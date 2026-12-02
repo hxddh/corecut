@@ -1,0 +1,8 @@
+# Corecut never writes to remote storage. These request builders must not be
+# used anywhere; the single IMDSv2 token request carries an explicit allow.
+disallowed-methods = [
+  { path = "reqwest::Client::put", reason = "Corecut is read-only against storage" },
+  { path = "reqwest::Client::post", reason = "Corecut is read-only against storage" },
+  { path = "reqwest::Client::delete", reason = "Corecut is read-only against storage" },
+  { path = "reqwest::Client::patch", reason = "Corecut is read-only against storage" },
+]

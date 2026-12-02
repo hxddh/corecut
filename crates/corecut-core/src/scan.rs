@@ -1,0 +1,413 @@
+//! Scan orchestration: list once, detect the format, probe files
+//! concurrently, assemble the unified model.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::sync::Arc;
+
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{CoreError, Result, Warning, warn};
+use crate::formats::{self, FieldRegistry};
+use crate::location::{Location, join_key, strip_key_prefix};
+use crate::model::{
+    ChunkRow, Dataset, DatasetMeta, FileRow, Format, FragmentRow, OrphanAnalysis, ProbeStatus,
+    SnapshotRow, TableIndexRow,
+};
+use crate::probe::tail::{W_INITIAL, WindowCalibrator};
+use crate::probe::{
+    Budget, ListEntry, ProbeCx, ProbeTelemetry, RangeReader, StoreOptions, reader_for,
+};
+
+/// Options of `corecut scan`.
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    pub max_requests: Option<u64>,
+    pub max_transfer_bytes: Option<u64>,
+    pub dry_run: bool,
+    pub orphan_grace_hours: u64,
+    /// Explicit Iceberg metadata file (`--metadata`).
+    pub metadata: Option<String>,
+    pub store: StoreOptions,
+    pub initial_window: u64,
+    /// Upper bound on concurrently pending file probes (the AIMD limiter
+    /// governs actual requests).
+    pub max_pending: usize,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            max_requests: None,
+            max_transfer_bytes: None,
+            dry_run: false,
+            orphan_grace_hours: 72,
+            metadata: None,
+            store: StoreOptions::default(),
+            initial_window: W_INITIAL,
+            max_pending: 1024,
+        }
+    }
+}
+
+/// Estimate produced by `--dry-run`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DryRunEstimate {
+    pub objects_listed: u64,
+    pub files_to_probe: u64,
+    pub metadata_objects: u64,
+    pub estimated_requests: u64,
+    pub estimated_wire_bytes: u64,
+}
+
+/// Result of a scan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScanOutput {
+    pub dataset: Dataset,
+    pub telemetry: ProbeTelemetry,
+    /// True when the budget stopped probing before every file was read.
+    pub partial: bool,
+    pub dry_run: Option<DryRunEstimate>,
+}
+
+/// Scan a location with a fresh reader.
+pub async fn scan(
+    loc: &Location,
+    opts: &ScanOptions,
+    cancel: CancellationToken,
+) -> Result<ScanOutput> {
+    let reader = reader_for(loc, &opts.store)?;
+    let cx = ProbeCx::new(
+        Budget::new(opts.max_requests, opts.max_transfer_bytes),
+        cancel,
+    );
+    scan_with(loc, reader, opts, &cx).await
+}
+
+/// Scan with a caller-provided reader and context (tests, GUI bridge).
+pub async fn scan_with(
+    loc: &Location,
+    reader: Arc<dyn RangeReader>,
+    opts: &ScanOptions,
+    cx: &ProbeCx,
+) -> Result<ScanOutput> {
+    let calib = WindowCalibrator::new(opts.initial_window);
+    let root_key = loc.root_key();
+    let (single, listing) = discover(loc, reader.as_ref(), &root_key, cx).await?;
+    let ctx = ScanCtx {
+        loc,
+        reader: reader.as_ref(),
+        cx,
+        calib: &calib,
+        opts,
+        root_key: root_key.trim_end_matches('/').to_string(),
+        listing: &listing,
+        now_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    let format = if let Some(entry) = &single {
+        if entry.key.to_ascii_lowercase().ends_with(".lance") {
+            Format::Lance
+        } else {
+            Format::Parquet
+        }
+    } else {
+        detect_format(&ctx)
+    };
+    let mut b = Builder::new(&ctx, format);
+    match (format, &single) {
+        (Format::Lance, Some(e)) => formats::lance::scan_single_file(&ctx, &mut b, e).await?,
+        (Format::Parquet, Some(e)) => {
+            formats::parquet::scan_files(&ctx, &mut b, std::slice::from_ref(e)).await?
+        }
+        (Format::Lance, None) => formats::lance::scan_dataset(&ctx, &mut b).await?,
+        (Format::Iceberg, _) => formats::iceberg::scan_table(&ctx, &mut b).await?,
+        (Format::Parquet, None) => {
+            let files = formats::parquet::select_data_files(&ctx, &mut b);
+            formats::parquet::scan_files(&ctx, &mut b, &files).await?;
+        }
+    }
+    Ok(b.finish(&ctx))
+}
+
+/// List the location. Returns the single object when the location names one.
+async fn discover(
+    loc: &Location,
+    reader: &dyn RangeReader,
+    root_key: &str,
+    cx: &ProbeCx,
+) -> Result<(Option<ListEntry>, Vec<ListEntry>)> {
+    match loc {
+        Location::Https(_) => Ok((
+            Some(ListEntry {
+                key: root_key.to_string(),
+                size: 0,
+                mtime_ms: None,
+                etag: None,
+            }),
+            Vec::new(),
+        )),
+        Location::Local(p) => {
+            let listing = reader.list_prefix(root_key, cx).await?;
+            if p.is_file() {
+                Ok((listing.into_iter().next(), Vec::new()))
+            } else {
+                Ok((None, listing))
+            }
+        }
+        Location::S3 { key, .. } => {
+            let dir = if key.is_empty() || key.ends_with('/') {
+                key.clone()
+            } else {
+                format!("{key}/")
+            };
+            let listing = reader.list_prefix(&dir, cx).await?;
+            if listing.is_empty() && !key.is_empty() && !key.ends_with('/') {
+                let exact = reader.list_prefix(key, cx).await?;
+                if let Some(e) = exact.into_iter().find(|e| &e.key == key) {
+                    return Ok((Some(e), Vec::new()));
+                }
+            }
+            Ok((None, listing))
+        }
+    }
+}
+
+fn detect_format(ctx: &ScanCtx<'_>) -> Format {
+    if ctx.opts.metadata.is_some() {
+        return Format::Iceberg;
+    }
+    let mut lance = false;
+    let mut iceberg = false;
+    for e in ctx.listing {
+        let Some(rel) = ctx.rel(&e.key) else { continue };
+        if rel.starts_with("_versions/") && rel.ends_with(".manifest") {
+            lance = true;
+        }
+        if rel.starts_with("metadata/")
+            && (rel.ends_with(".metadata.json")
+                || rel.ends_with(".metadata.json.gz")
+                || rel == "metadata/version-hint.text")
+        {
+            iceberg = true;
+        }
+    }
+    if lance {
+        Format::Lance
+    } else if iceberg {
+        Format::Iceberg
+    } else {
+        Format::Parquet
+    }
+}
+
+/// Shared scan context.
+#[derive(Debug)]
+pub struct ScanCtx<'a> {
+    pub loc: &'a Location,
+    pub reader: &'a dyn RangeReader,
+    pub cx: &'a ProbeCx,
+    pub calib: &'a WindowCalibrator,
+    pub opts: &'a ScanOptions,
+    /// Root key without a trailing `/`.
+    pub root_key: String,
+    pub listing: &'a [ListEntry],
+    pub now_ms: i64,
+}
+
+impl ScanCtx<'_> {
+    /// Key relative to the dataset root.
+    pub fn rel<'k>(&self, key: &'k str) -> Option<&'k str> {
+        strip_key_prefix(key, &self.root_key)
+    }
+    pub fn key(&self, rel: &str) -> String {
+        join_key(&self.root_key, rel)
+    }
+    pub fn listed(&self, key: &str) -> Option<&ListEntry> {
+        self.listing
+            .binary_search_by(|e| e.key.as_str().cmp(key))
+            .ok()
+            .map(|i| &self.listing[i])
+    }
+    pub fn grace_ms(&self) -> i64 {
+        (self.opts.orphan_grace_hours as i64).saturating_mul(3_600_000)
+    }
+
+    /// Run `f` over `items` with bounded pending futures, preserving order.
+    /// Cancellation aborts everything (all in-flight futures are dropped).
+    pub async fn probe_all<T, R, F, Fut>(&self, items: Vec<T>, f: F) -> Result<Vec<(T, Result<R>)>>
+    where
+        T: Clone,
+        F: Fn(T) -> Fut,
+        Fut: Future<Output = Result<R>>,
+    {
+        let n = items.len();
+        let mut results: Vec<Option<(T, Result<R>)>> = (0..n).map(|_| None).collect();
+        let mut stream = futures::stream::iter(items.into_iter().enumerate().map(|(i, t)| {
+            let fut = f(t.clone());
+            async move { (i, t, fut.await) }
+        }))
+        .buffer_unordered(self.opts.max_pending.max(1));
+        while let Some((i, t, r)) = stream.next().await {
+            if matches!(r, Err(CoreError::Cancelled)) || self.cx.cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            results[i] = Some((t, r));
+        }
+        Ok(results.into_iter().flatten().collect())
+    }
+}
+
+/// Accumulates model rows during a scan.
+#[derive(Debug)]
+pub struct Builder {
+    pub format: Format,
+    pub format_version: String,
+    pub metadata_resolution: Option<String>,
+    pub current_snapshot_id: Option<i64>,
+    pub reader_feature_flags: Option<u64>,
+    pub writer_feature_flags: Option<u64>,
+    pub orphan_analysis: OrphanAnalysis,
+    pub warnings: BTreeSet<Warning>,
+    pub fields: FieldRegistry,
+    pub snapshots: Vec<SnapshotRow>,
+    pub fragments: Vec<FragmentRow>,
+    pub files: Vec<FileRow>,
+    pub chunks: Vec<ChunkRow>,
+    pub indices: Vec<TableIndexRow>,
+    pub partial: bool,
+    /// Set when historical-only classification cannot be trusted (R8 fused).
+    pub retention_fused: bool,
+    pub dry_run: Option<DryRunEstimate>,
+    failures: BTreeMap<String, u64>,
+}
+
+impl Builder {
+    fn new(ctx: &ScanCtx<'_>, format: Format) -> Self {
+        let _ = ctx;
+        Self {
+            format,
+            format_version: String::new(),
+            metadata_resolution: None,
+            current_snapshot_id: None,
+            reader_feature_flags: None,
+            writer_feature_flags: None,
+            orphan_analysis: OrphanAnalysis::Enabled,
+            warnings: BTreeSet::new(),
+            fields: FieldRegistry::default(),
+            snapshots: Vec::new(),
+            fragments: Vec::new(),
+            files: Vec::new(),
+            chunks: Vec::new(),
+            indices: Vec::new(),
+            partial: false,
+            retention_fused: false,
+            dry_run: None,
+            failures: BTreeMap::new(),
+        }
+    }
+
+    pub fn warn(&mut self, code: &str, msg: impl Into<String>) {
+        self.warnings.insert(Warning::new(code, msg));
+    }
+
+    /// Disable orphan analysis (first reason wins) and warn.
+    pub fn disable_orphans(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        if self.orphan_analysis == OrphanAnalysis::Enabled {
+            self.warn(warn::ORPHAN_ANALYSIS_DISABLED, reason.clone());
+            self.orphan_analysis = OrphanAnalysis::Disabled(reason);
+        }
+    }
+
+    pub fn orphans_enabled(&self) -> bool {
+        self.orphan_analysis == OrphanAnalysis::Enabled
+    }
+
+    /// Mark orphan analysis as not applicable without a warning.
+    pub fn disable_orphans_silently(&mut self, reason: impl Into<String>) {
+        if self.orphan_analysis == OrphanAnalysis::Enabled {
+            self.orphan_analysis = OrphanAnalysis::Disabled(reason.into());
+        }
+    }
+
+    /// Append a file row, assigning its id.
+    pub fn add_file(&mut self, mut row: FileRow) -> u64 {
+        let id = self.files.len() as u64;
+        row.file_id = id;
+        self.files.push(row);
+        id
+    }
+
+    /// Record a per-file probe failure. Budget exhaustion marks the result partial.
+    pub fn record_failure(&mut self, file_id: u64, err: &CoreError) {
+        if matches!(err, CoreError::BudgetExceeded(_)) {
+            self.partial = true;
+        }
+        if let Some(f) = self.files.get_mut(file_id as usize) {
+            f.probe = ProbeStatus::Failed(err.code().to_string());
+        }
+        *self.failures.entry(err.code().to_string()).or_default() += 1;
+    }
+
+    fn finish(mut self, ctx: &ScanCtx<'_>) -> ScanOutput {
+        for (code, n) in std::mem::take(&mut self.failures) {
+            self.warn(
+                warn::FILE_PROBE_FAILED,
+                format!("{n} file(s) not probed: {code}"),
+            );
+        }
+        if self.partial {
+            self.warn(
+                warn::PARTIAL_RESULT,
+                "probe budget exhausted; results are partial",
+            );
+        }
+        if ctx
+            .cx
+            .telemetry
+            .range_ignored
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.warn(
+                warn::RANGE_IGNORED,
+                "the server ignored HTTP Range for at least one request",
+            );
+        }
+        let location = ctx.loc.display_safe();
+        let mut h = Sha256::new();
+        h.update(location.as_bytes());
+        h.update([self.format as u8]);
+        let dataset_id = hex::encode(&h.finalize()[..8]);
+        let meta = DatasetMeta {
+            dataset_id,
+            format: self.format,
+            format_version: self.format_version,
+            location,
+            metadata_resolution: self.metadata_resolution,
+            scanned_at_ms: ctx.now_ms,
+            current_snapshot_id: self.current_snapshot_id,
+            reader_feature_flags: self.reader_feature_flags,
+            writer_feature_flags: self.writer_feature_flags,
+            orphan_analysis: self.orphan_analysis,
+            orphan_grace_hours: ctx.opts.orphan_grace_hours,
+            warnings: self.warnings.into_iter().collect(),
+        };
+        ScanOutput {
+            dataset: Dataset {
+                meta,
+                snapshots: self.snapshots,
+                fields: self.fields.into_rows(),
+                fragments: self.fragments,
+                files: self.files,
+                chunks: self.chunks,
+                indices: self.indices,
+            },
+            telemetry: ctx.cx.telemetry.snapshot(),
+            partial: self.partial,
+            dry_run: self.dry_run,
+        }
+    }
+}

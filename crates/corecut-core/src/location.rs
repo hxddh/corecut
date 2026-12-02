@@ -1,0 +1,308 @@
+//! Dataset location parsing.
+//!
+//! Local paths, including Windows drive-letter (`C:\x`, `C:/x`), UNC
+//! (`\\server\share`) and verbatim (`\\?\C:\x`) forms, are recognised before
+//! any URL parsing so that `C:` is never taken for a URL scheme.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::error::{CoreError, Result};
+use crate::redact::scrub;
+
+/// Where a dataset lives.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Location {
+    /// A local file or directory (absolute).
+    Local(PathBuf),
+    /// An S3 or S3-compatible bucket and key prefix (no leading `/`).
+    S3 { bucket: String, key: String },
+    /// A single HTTP(S) object. No listing is possible.
+    Https(url::Url),
+}
+
+impl fmt::Debug for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Location({})", self.display_safe())
+    }
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display_safe())
+    }
+}
+
+/// True for `C:\…`, `C:/…` and a bare `C:`.
+pub fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+}
+
+/// True for UNC (`\\server\share`, `//server/share`) and verbatim (`\\?\…`) paths.
+pub fn is_windows_unc_path(s: &str) -> bool {
+    s.starts_with("\\\\") || (s.starts_with("//") && !s.starts_with("///"))
+}
+
+impl Location {
+    /// Parse a user-supplied location string.
+    pub fn parse(input: &str) -> Result<Self> {
+        let s = input.trim();
+        if s.is_empty() {
+            return Err(CoreError::InvalidUri("empty location".into()));
+        }
+        if is_windows_drive_path(s) || is_windows_unc_path(s) {
+            return Ok(Self::Local(PathBuf::from(s)));
+        }
+        let lower = s.to_ascii_lowercase();
+        for scheme in ["s3://", "s3a://"] {
+            if lower.starts_with(scheme) {
+                let rest = &s[scheme.len()..];
+                let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
+                if bucket.is_empty() {
+                    return Err(CoreError::InvalidUri(format!(
+                        "missing bucket in {}",
+                        scrub(s)
+                    )));
+                }
+                return Ok(Self::S3 {
+                    bucket: bucket.to_string(),
+                    key: key.trim_start_matches('/').to_string(),
+                });
+            }
+        }
+        if lower.starts_with("https://") || lower.starts_with("http://") {
+            let url =
+                url::Url::parse(s).map_err(|e| CoreError::InvalidUri(scrub(&e.to_string())))?;
+            return Ok(Self::Https(url));
+        }
+        if lower.starts_with("file:") {
+            return Ok(Self::Local(file_uri_to_path(s)?));
+        }
+        if let Some(pos) = s.find("://") {
+            let scheme = &s[..pos];
+            if scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-')
+            {
+                return Err(CoreError::Unsupported(format!(
+                    "scheme `{scheme}` (supported: local paths, file://, s3://, https://)"
+                )));
+            }
+        }
+        let path = PathBuf::from(s);
+        let abs = std::path::absolute(&path).map_err(|e| CoreError::io(s, e))?;
+        Ok(Self::Local(abs))
+    }
+
+    /// Location rendered without credentials or query strings.
+    pub fn display_safe(&self) -> String {
+        match self {
+            Self::Local(p) => p.display().to_string(),
+            Self::S3 { bucket, key } => format!("s3://{bucket}/{key}"),
+            Self::Https(u) => scrub(u.as_str()),
+        }
+    }
+
+    /// Root key used by the reader for this location (see [`crate::probe`]).
+    pub fn root_key(&self) -> String {
+        match self {
+            Self::Local(p) => path_to_key(p),
+            Self::S3 { key, .. } => key.clone(),
+            Self::Https(u) => u.path().to_string(),
+        }
+    }
+
+    /// Map an absolute URI found inside table metadata (Iceberg paths, Lance
+    /// base paths) into this location's key space. Returns `None` when the URI
+    /// points at a different store.
+    pub fn resolve_uri(&self, uri: &str) -> Option<String> {
+        match self {
+            Self::Local(_) => {
+                if uri.to_ascii_lowercase().starts_with("file:") {
+                    file_uri_to_path(uri).ok().map(|p| path_to_key(&p))
+                } else if uri.contains("://") && !is_windows_drive_path(uri) {
+                    None
+                } else {
+                    Some(path_to_key(Path::new(uri)))
+                }
+            }
+            Self::S3 { bucket, .. } => match Location::parse(uri).ok()? {
+                Self::S3 { bucket: b, key } if &b == bucket => Some(key),
+                _ => None,
+            },
+            Self::Https(_) => None,
+        }
+    }
+}
+
+/// Convert `file:` URIs (`file:/x`, `file:///x`, `file:///C:/x`, `file://host/share`) to paths.
+pub fn file_uri_to_path(uri: &str) -> Result<PathBuf> {
+    let rest = &uri["file:".len()..];
+    let path = if let Some(stripped) = rest.strip_prefix("///") {
+        if is_windows_drive_path(stripped) {
+            stripped.to_string()
+        } else {
+            format!("/{stripped}")
+        }
+    } else if let Some(stripped) = rest.strip_prefix("//") {
+        // file://host/share/... (UNC) or file://localhost/x
+        match stripped.split_once('/') {
+            Some(("localhost", p)) | Some(("", p)) => format!("/{p}"),
+            Some((host, p)) => format!("\\\\{host}\\{}", p.replace('/', "\\")),
+            None => {
+                return Err(CoreError::InvalidUri(scrub(uri)));
+            }
+        }
+    } else {
+        rest.to_string()
+    };
+    let decoded = percent_encoding::percent_decode_str(&path)
+        .decode_utf8()
+        .map_err(|e| CoreError::InvalidUri(e.to_string()))?;
+    Ok(PathBuf::from(decoded.as_ref()))
+}
+
+/// Keys for local paths use `/` separators on every platform; Windows accepts them.
+pub fn path_to_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Join a key prefix and a relative path with exactly one `/`.
+pub fn join_key(prefix: &str, rel: &str) -> String {
+    let rel = rel.trim_start_matches('/');
+    if prefix.is_empty() {
+        rel.to_string()
+    } else if prefix.ends_with('/') {
+        format!("{prefix}{rel}")
+    } else {
+        format!("{prefix}/{rel}")
+    }
+}
+
+/// The part of `key` below `prefix`, if it is below it.
+pub fn strip_key_prefix<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return Some(key);
+    }
+    let p = prefix.trim_end_matches('/');
+    key.strip_prefix(p).and_then(|r| {
+        if r.is_empty() {
+            Some(r)
+        } else {
+            r.strip_prefix('/')
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_drive_paths_are_local() {
+        for s in [r"C:\data\t", "C:/data/t", "d:", r"Z:\"] {
+            assert!(
+                matches!(Location::parse(s).unwrap(), Location::Local(_)),
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn unc_and_verbatim_paths_are_local() {
+        for s in [r"\\server\share\t", r"\\?\C:\data", "//server/share/t"] {
+            assert!(
+                matches!(Location::parse(s).unwrap(), Location::Local(_)),
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn s3_uris() {
+        assert_eq!(
+            Location::parse("s3://bkt/a/b/").unwrap(),
+            Location::S3 {
+                bucket: "bkt".into(),
+                key: "a/b/".into()
+            }
+        );
+        assert_eq!(
+            Location::parse("S3A://bkt").unwrap(),
+            Location::S3 {
+                bucket: "bkt".into(),
+                key: "".into()
+            }
+        );
+        assert!(Location::parse("s3:///x").is_err());
+    }
+
+    #[test]
+    fn unknown_schemes_are_rejected() {
+        assert!(matches!(
+            Location::parse("gs://b/k"),
+            Err(CoreError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn file_uris() {
+        assert_eq!(
+            file_uri_to_path("file:///tmp/a%20b").unwrap(),
+            PathBuf::from("/tmp/a b")
+        );
+        assert_eq!(
+            file_uri_to_path("file:/tmp/x").unwrap(),
+            PathBuf::from("/tmp/x")
+        );
+        assert_eq!(
+            file_uri_to_path("file:///C:/x/y").unwrap(),
+            PathBuf::from("C:/x/y")
+        );
+        assert_eq!(
+            file_uri_to_path("file://srv/share/x").unwrap(),
+            PathBuf::from(r"\\srv\share\x")
+        );
+    }
+
+    #[test]
+    fn https_location_is_scrubbed_in_display() {
+        let l =
+            Location::parse("https://h/x.parquet?X-Amz-Signature=abc&X-Amz-Credential=k").unwrap();
+        let shown = l.display_safe();
+        assert!(!shown.contains("abc"), "{shown}");
+    }
+
+    #[test]
+    fn resolve_uri_maps_into_key_space() {
+        let s3 = Location::parse("s3://b/t").unwrap();
+        assert_eq!(
+            s3.resolve_uri("s3://b/t/data/x.parquet").as_deref(),
+            Some("t/data/x.parquet")
+        );
+        assert_eq!(s3.resolve_uri("s3a://b/t/x").as_deref(), Some("t/x"));
+        assert_eq!(s3.resolve_uri("s3://other/t/x"), None);
+        let local = Location::Local(PathBuf::from("/w"));
+        assert_eq!(local.resolve_uri("file:/w/t/x").as_deref(), Some("/w/t/x"));
+        assert_eq!(local.resolve_uri("/w/t/x").as_deref(), Some("/w/t/x"));
+        assert_eq!(local.resolve_uri("s3://b/x"), None);
+    }
+
+    #[test]
+    fn key_helpers() {
+        assert_eq!(join_key("a/b", "c"), "a/b/c");
+        assert_eq!(join_key("a/b/", "/c"), "a/b/c");
+        assert_eq!(join_key("", "c"), "c");
+        assert_eq!(strip_key_prefix("a/b/c", "a/b"), Some("c"));
+        assert_eq!(strip_key_prefix("a/bc", "a/b"), None);
+    }
+}

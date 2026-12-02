@@ -1,0 +1,724 @@
+//! Parquet footer probing (spec §3.3.1).
+
+use std::ops::Range;
+
+use bytes::Bytes;
+use parquet::DecodeResult;
+use parquet::basic::{
+    Compression, ConvertedType, Encoding, LogicalType, PageType, TimeUnit, Type as PhysicalType,
+};
+use parquet::file::metadata::{
+    ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions,
+    ParquetMetaDataPushDecoder, ParquetMetaDataReader,
+};
+use parquet::file::statistics::Statistics;
+use parquet::schema::types::ColumnDescriptor;
+use serde::{Deserialize, Serialize};
+
+use super::{FieldRegistry, field_row};
+use crate::error::warn;
+use crate::error::{CoreError, Result};
+use crate::keycodec::{self, KeyKind};
+use crate::model::{ChunkRow, Encryption};
+use crate::model::{FileKind, FileRow, FragmentRow, ProbeStatus, Reachability};
+use crate::probe::ListEntry;
+use crate::probe::tail::Tail;
+use crate::probe::tail::{FetchOpts, fetch_tail};
+use crate::probe::{ProbeCx, RangeReader};
+use crate::redact::scrub;
+use crate::scan::{Builder, DryRunEstimate, ScanCtx};
+use crate::thrift_lite;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const MAGIC: &[u8; 4] = b"PAR1";
+pub const MAGIC_ENCRYPTED: &[u8; 4] = b"PARE";
+
+/// `need` callback for [`crate::probe::tail::fetch_tail`]: footer length + 8.
+pub fn need(tail: &Tail) -> Result<u64> {
+    let last = tail
+        .last(8)
+        .ok_or_else(|| CoreError::corrupt("parquet", "<tail>", "file shorter than 8 bytes"))?;
+    let magic = &last[4..8];
+    if magic != MAGIC && magic != MAGIC_ENCRYPTED {
+        return Err(CoreError::corrupt(
+            "parquet",
+            "<tail>",
+            "missing PAR1/PARE magic",
+        ));
+    }
+    let len = u32::from_le_bytes([last[0], last[1], last[2], last[3]]);
+    Ok(u64::from(len) + 8)
+}
+
+/// A decoded footer.
+#[derive(Debug, Clone)]
+pub struct ParquetFooter {
+    /// Footer length + 8.
+    pub meta_bytes: u64,
+    pub encryption: Encryption,
+    /// `None` for encrypted footers (and plaintext-footer files parquet-rs cannot decode).
+    pub metadata: Option<ParquetMetaData>,
+}
+
+/// Decode the footer from a tail that satisfies [`need`].
+pub fn parse_footer(tail: &Tail, key: &str) -> Result<ParquetFooter> {
+    let meta_bytes = need(tail)?;
+    let last = tail
+        .last(meta_bytes)
+        .ok_or_else(|| CoreError::corrupt("parquet", key, "tail too short"))?;
+    let magic = &last[last.len() - 4..];
+    if magic == MAGIC_ENCRYPTED {
+        return Ok(ParquetFooter {
+            meta_bytes,
+            encryption: Encryption::EncryptedFooter,
+            metadata: None,
+        });
+    }
+    let footer = &last[..last.len() - 8];
+    // FileMetaData field 8 = encryption_algorithm (plaintext-footer mode).
+    let plaintext_encrypted = thrift_lite::decode_struct(footer)
+        .map(|(f, _)| thrift_lite::field(&f, 8).is_some())
+        .unwrap_or(false);
+    let opts = ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false);
+    match ParquetMetaDataReader::decode_metadata_with_options(footer, Some(&opts)) {
+        Ok(md) => Ok(ParquetFooter {
+            meta_bytes,
+            encryption: if plaintext_encrypted {
+                Encryption::PlaintextFooter
+            } else {
+                Encryption::None
+            },
+            metadata: Some(md),
+        }),
+        Err(_) if plaintext_encrypted => Ok(ParquetFooter {
+            meta_bytes,
+            encryption: Encryption::PlaintextFooter,
+            metadata: None,
+        }),
+        Err(e) => Err(CoreError::corrupt("parquet", key, e)),
+    }
+}
+
+/// File-level facts extracted from a footer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileFacts {
+    pub row_count: u64,
+    pub writer: Option<String>,
+    pub format_version: String,
+}
+
+pub fn file_facts(md: &ParquetMetaData) -> FileFacts {
+    let fm = md.file_metadata();
+    // The footer `version` is unreliable; data page v2 use is what matters.
+    let v2 = md.row_groups().iter().flat_map(|rg| rg.columns()).any(|c| {
+        c.page_encoding_stats()
+            .is_some_and(|s| s.iter().any(|p| p.page_type == PageType::DATA_PAGE_V2))
+    });
+    FileFacts {
+        row_count: fm.num_rows().max(0) as u64,
+        writer: fm.created_by().map(str::to_string),
+        format_version: if v2 {
+            "2".into()
+        } else {
+            fm.version().to_string()
+        },
+    }
+}
+
+/// Map a column to its sort-key kind.
+pub fn key_kind(d: &ColumnDescriptor) -> KeyKind {
+    let lt = d.logical_type_ref();
+    let ct = d.converted_type();
+    match d.physical_type() {
+        PhysicalType::BOOLEAN => KeyKind::Bool,
+        PhysicalType::INT32 | PhysicalType::INT64 => match (lt, ct) {
+            (Some(LogicalType::Decimal(_)), _) | (_, ConvertedType::DECIMAL) => KeyKind::Decimal,
+            (Some(LogicalType::Integer(i)), _) if !i.is_signed => KeyKind::UInt,
+            (
+                _,
+                ConvertedType::UINT_8
+                | ConvertedType::UINT_16
+                | ConvertedType::UINT_32
+                | ConvertedType::UINT_64,
+            ) => KeyKind::UInt,
+            (Some(LogicalType::Date | LogicalType::Timestamp(_)), _)
+            | (
+                _,
+                ConvertedType::DATE
+                | ConvertedType::TIMESTAMP_MILLIS
+                | ConvertedType::TIMESTAMP_MICROS,
+            ) => KeyKind::Temporal,
+            _ => KeyKind::Int,
+        },
+        PhysicalType::INT96 => KeyKind::Unsupported,
+        PhysicalType::FLOAT | PhysicalType::DOUBLE => KeyKind::Float,
+        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => match (lt, ct) {
+            (Some(LogicalType::Decimal(_)), _) | (_, ConvertedType::DECIMAL) => KeyKind::Decimal,
+            (Some(LogicalType::Float16), _) => KeyKind::Float,
+            (
+                Some(
+                    LogicalType::Variant(_) | LogicalType::Geometry(_) | LogicalType::Geography(_),
+                ),
+                _,
+            )
+            | (_, ConvertedType::INTERVAL) => KeyKind::Unsupported,
+            _ => KeyKind::Bytes,
+        },
+    }
+}
+
+fn is_textual(d: &ColumnDescriptor) -> bool {
+    matches!(
+        d.logical_type_ref(),
+        Some(LogicalType::String | LogicalType::Enum | LogicalType::Json)
+    ) || matches!(
+        d.converted_type(),
+        ConvertedType::UTF8 | ConvertedType::ENUM | ConvertedType::JSON
+    )
+}
+
+fn timestamp_to_micros(v: i64, d: &ColumnDescriptor) -> i64 {
+    match d.logical_type_ref() {
+        Some(LogicalType::Timestamp(t)) => match t.unit {
+            TimeUnit::MILLIS => v.saturating_mul(1000),
+            TimeUnit::MICROS => v,
+            TimeUnit::NANOS => v.div_euclid(1000),
+        },
+        Some(LogicalType::Date) => v.saturating_mul(86_400_000_000),
+        _ => match d.converted_type() {
+            ConvertedType::TIMESTAMP_MILLIS => v.saturating_mul(1000),
+            ConvertedType::DATE => v.saturating_mul(86_400_000_000),
+            _ => v,
+        },
+    }
+}
+
+fn f16_to_f64(b: &[u8]) -> Option<f64> {
+    let bits = u16::from_le_bytes([*b.first()?, *b.get(1)?]);
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((bits >> 10) & 0x1f);
+    let frac = f64::from(bits & 0x3ff);
+    Some(match exp {
+        0 => sign * frac * 2f64.powi(-24),
+        31 if frac == 0.0 => sign * f64::INFINITY,
+        31 => f64::NAN,
+        e => sign * (1.0 + frac / 1024.0) * 2f64.powi(e - 15),
+    })
+}
+
+/// Sort keys and display strings for one bound.
+fn bound_key(
+    stats: &Statistics,
+    d: &ColumnDescriptor,
+    kind: KeyKind,
+    is_max: bool,
+) -> Option<(Vec<u8>, String)> {
+    let scale = d.type_scale();
+    match stats {
+        Statistics::Boolean(s) => {
+            let v = *(if is_max { s.max_opt() } else { s.min_opt() })?;
+            Some((keycodec::bool_key(v), v.to_string()))
+        }
+        Statistics::Int32(s) => {
+            let v = i64::from(*(if is_max { s.max_opt() } else { s.min_opt() })?);
+            int_like_key(v, d, kind, scale, |x| x as u32 as u64)
+        }
+        Statistics::Int64(s) => {
+            let v = *(if is_max { s.max_opt() } else { s.min_opt() })?;
+            int_like_key(v, d, kind, scale, |x| x as u64)
+        }
+        Statistics::Int96(_) => None,
+        Statistics::Float(s) => {
+            let v = f64::from(*(if is_max { s.max_opt() } else { s.min_opt() })?);
+            Some((keycodec::float_key(v)?, v.to_string()))
+        }
+        Statistics::Double(s) => {
+            let v = *(if is_max { s.max_opt() } else { s.min_opt() })?;
+            Some((keycodec::float_key(v)?, v.to_string()))
+        }
+        Statistics::ByteArray(_) | Statistics::FixedLenByteArray(_) => {
+            let b = if is_max {
+                stats.max_bytes_opt()
+            } else {
+                stats.min_bytes_opt()
+            }?;
+            match kind {
+                KeyKind::Decimal => {
+                    let u = keycodec::be_twos_complement_to_i128(b)?;
+                    Some((
+                        keycodec::decimal_key(u, scale, scale)?,
+                        format_decimal(u, scale),
+                    ))
+                }
+                KeyKind::Float => {
+                    let f = f16_to_f64(b)?;
+                    Some((keycodec::float_key(f)?, f.to_string()))
+                }
+                KeyKind::Bytes => {
+                    let shown = if is_textual(d) {
+                        keycodec::safe_display(&String::from_utf8_lossy(b))
+                    } else {
+                        format!("<{} bytes>", b.len())
+                    };
+                    Some((keycodec::bytes_key(b, is_max), shown))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+fn int_like_key(
+    v: i64,
+    d: &ColumnDescriptor,
+    kind: KeyKind,
+    scale: i32,
+    as_unsigned: impl Fn(i64) -> u64,
+) -> Option<(Vec<u8>, String)> {
+    match kind {
+        KeyKind::UInt => {
+            let u = as_unsigned(v);
+            Some((keycodec::uint_key(u), u.to_string()))
+        }
+        KeyKind::Decimal => Some((
+            keycodec::decimal_key(i128::from(v), scale, scale)?,
+            format_decimal(i128::from(v), scale),
+        )),
+        KeyKind::Temporal => {
+            let us = timestamp_to_micros(v, d);
+            Some((keycodec::int_key(KeyKind::Temporal, us), format_micros(us)))
+        }
+        _ => Some((keycodec::int_key(KeyKind::Int, v), v.to_string())),
+    }
+}
+
+fn format_decimal(u: i128, scale: i32) -> String {
+    if scale <= 0 {
+        return u.to_string();
+    }
+    let s = u.unsigned_abs().to_string();
+    let scale = scale as usize;
+    let padded = format!("{s:0>width$}", width = scale + 1);
+    let (i, f) = padded.split_at(padded.len() - scale);
+    format!("{}{i}.{f}", if u < 0 { "-" } else { "" })
+}
+
+fn format_micros(us: i64) -> String {
+    chrono::DateTime::from_timestamp_micros(us)
+        .map(|d| d.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
+        .unwrap_or_else(|| us.to_string())
+}
+
+pub fn codec_name(c: Compression) -> String {
+    match c {
+        Compression::UNCOMPRESSED => "UNCOMPRESSED",
+        Compression::SNAPPY => "SNAPPY",
+        Compression::GZIP(_) => "GZIP",
+        Compression::LZO => "LZO",
+        Compression::BROTLI(_) => "BROTLI",
+        Compression::LZ4 => "LZ4",
+        Compression::ZSTD(_) => "ZSTD",
+        Compression::LZ4_RAW => "LZ4_RAW",
+    }
+    .to_string()
+}
+
+fn is_dict_encoding(e: Encoding) -> bool {
+    matches!(e, Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY)
+}
+
+/// Share of data pages that are PLAIN, from `encoding_stats` only.
+pub fn data_page_plain_ratio(c: &ColumnChunkMetaData) -> Option<f64> {
+    let stats = c.page_encoding_stats()?;
+    let (mut plain, mut total) = (0u64, 0u64);
+    for s in stats {
+        if matches!(s.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2) {
+            let n = s.count.max(0) as u64;
+            total += n;
+            if s.encoding == Encoding::PLAIN {
+                plain += n;
+            }
+        }
+    }
+    (total > 0).then(|| plain as f64 / total as f64)
+}
+
+fn dotted(d: &ColumnDescriptor) -> String {
+    d.path().parts().join(".")
+}
+
+/// Register a file's leaf columns. `field_ids` maps column path to an
+/// external id (Iceberg schema); Parquet `field_id`s are used next.
+pub fn register_fields(
+    md: &ParquetMetaData,
+    reg: &mut FieldRegistry,
+    external: &dyn Fn(&str) -> Option<i32>,
+) -> Vec<i32> {
+    md.file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .map(|d| {
+            let path = dotted(d);
+            let info = d.self_type().get_basic_info();
+            let explicit = external(&path).or_else(|| info.has_id().then(|| info.id()));
+            let logical = d.logical_type_ref().map(|l| format!("{l:?}")).or_else(|| {
+                (d.converted_type() != ConvertedType::NONE).then(|| d.converted_type().to_string())
+            });
+            reg.register(
+                explicit,
+                field_row(
+                    d.name(),
+                    &path,
+                    &d.physical_type().to_string(),
+                    logical,
+                    key_kind(d),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// One chunk row per (row group, leaf column).
+pub fn chunk_rows(md: &ParquetMetaData, file_id: u64, field_ids: &[i32]) -> Vec<ChunkRow> {
+    let mut out = Vec::new();
+    for (rg_i, rg) in md.row_groups().iter().enumerate() {
+        for (ci, c) in rg.columns().iter().enumerate() {
+            let d = c.column_descr();
+            let kind = key_kind(d);
+            let encodings: Vec<Encoding> = c.encodings().collect();
+            let stats = c.statistics();
+            let usable =
+                stats.filter(|s| !s.is_min_max_deprecated() || s.is_min_max_backwards_compatible());
+            let (min, max) = match (usable, kind) {
+                (Some(s), k) if k != KeyKind::Unsupported => {
+                    (bound_key(s, d, k, false), bound_key(s, d, k, true))
+                }
+                _ => (None, None),
+            };
+            out.push(ChunkRow {
+                file_id,
+                unit_ordinal: rg_i as u32,
+                field_id: field_ids.get(ci).copied().unwrap_or(-1),
+                row_count: rg.num_rows().max(0) as u64,
+                compressed_bytes: c.compressed_size().max(0) as u64,
+                uncompressed_bytes: Some(c.uncompressed_size().max(0) as u64),
+                codec: Some(codec_name(c.compression())),
+                encodings: encodings.iter().map(|e| format!("{e:?}")).collect(),
+                data_page_plain_ratio: data_page_plain_ratio(c),
+                dict_present: c.dictionary_page_offset().is_some()
+                    || encodings.iter().any(|e| is_dict_encoding(*e)),
+                null_count: stats.and_then(|s| s.null_count_opt()),
+                distinct_count: stats.and_then(|s| s.distinct_count_opt()),
+                min_sort_key: min.as_ref().map(|(k, _)| k.clone()),
+                max_sort_key: max.as_ref().map(|(k, _)| k.clone()),
+                min_display: min.map(|(_, s)| s),
+                max_display: max.map(|(_, s)| s),
+                has_bloom: c.bloom_filter_offset().is_some(),
+                has_page_index: c.column_index_offset().is_some()
+                    && c.offset_index_offset().is_some(),
+            });
+        }
+    }
+    out
+}
+
+/// Page-level detail for one column chunk (`inspect --file-id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageDetail {
+    pub row_group: usize,
+    pub column: usize,
+    pub path: String,
+    pub pages: usize,
+    pub page_bytes: Vec<u64>,
+    pub first_rows: Vec<i64>,
+    pub has_column_index: bool,
+}
+
+/// The single merged byte range covering every ColumnIndex and OffsetIndex.
+pub fn page_index_range(md: &ParquetMetaData) -> Option<Range<u64>> {
+    md.row_groups()
+        .iter()
+        .flat_map(|rg| rg.columns())
+        .flat_map(|c| [c.column_index_range(), c.offset_index_range()])
+        .flatten()
+        .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+}
+
+/// Read and decode all page indexes of one file with exactly one range request.
+pub async fn read_page_index(
+    reader: &dyn RangeReader,
+    key: &str,
+    file_len: u64,
+    md: ParquetMetaData,
+    cx: &ProbeCx,
+) -> Result<Vec<PageDetail>> {
+    let Some(range) = page_index_range(&md) else {
+        return Ok(Vec::new());
+    };
+    let paths: Vec<String> = md
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .map(|d| dotted(d))
+        .collect();
+    let bytes: Bytes = reader.get_range(key, range.clone(), None, cx).await?;
+    let mut dec = ParquetMetaDataPushDecoder::try_new_with_metadata(file_len, md)
+        .map_err(|e| CoreError::corrupt("parquet", key, e))?
+        .with_page_index_policy(PageIndexPolicy::Optional);
+    dec.push_range(range, bytes)
+        .map_err(|e| CoreError::corrupt("parquet", key, e))?;
+    let (_, pi) = match dec
+        .try_decode_page_index()
+        .map_err(|e| CoreError::corrupt("parquet", key, e))?
+    {
+        DecodeResult::Data(d) => d,
+        DecodeResult::NeedsData(_) => {
+            return Err(CoreError::corrupt(
+                "parquet",
+                key,
+                "page index outside merged range",
+            ));
+        }
+        DecodeResult::Finished => return Ok(Vec::new()),
+    };
+    let Some(pi) = pi else { return Ok(Vec::new()) };
+    let (cols, offs) = pi.into_index_entries();
+    let with_ci: std::collections::HashSet<(usize, usize)> = cols.map(|(k, _)| k).collect();
+    let mut out: Vec<PageDetail> = offs
+        .map(|((rg, col), oi)| PageDetail {
+            row_group: rg,
+            column: col,
+            path: paths.get(col).cloned().unwrap_or_default(),
+            pages: oi.page_locations().len(),
+            page_bytes: oi
+                .page_locations()
+                .iter()
+                .map(|p| p.compressed_page_size.max(0) as u64)
+                .collect(),
+            first_rows: oi
+                .page_locations()
+                .iter()
+                .map(|p| p.first_row_index)
+                .collect(),
+            has_column_index: with_ci.contains(&(rg, col)),
+        })
+        .collect();
+    out.sort_by_key(|p| (p.row_group, p.column));
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Dataset-level scanning (plain Parquet files and directories)
+// ---------------------------------------------------------------------------
+
+/// Hive-style `k=v` directory segments as a JSON object.
+pub fn hive_partition(rel: &str) -> Option<String> {
+    let mut m = serde_json::Map::new();
+    let dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    for seg in dir.split('/') {
+        if let Some((k, v)) = seg.split_once('=')
+            && !k.is_empty()
+        {
+            let v = percent_encoding::percent_decode_str(v)
+                .decode_utf8_lossy()
+                .into_owned();
+            m.insert(k.to_string(), serde_json::Value::String(v));
+        }
+    }
+    (!m.is_empty()).then(|| serde_json::Value::Object(m).to_string())
+}
+
+fn hidden(rel: &str) -> bool {
+    rel.split('/')
+        .any(|seg| seg.starts_with('_') || seg.starts_with('.'))
+}
+
+/// Pick the data files of a plain Parquet directory and flag foreign table formats.
+pub fn select_data_files(ctx: &ScanCtx<'_>, b: &mut Builder) -> Vec<ListEntry> {
+    let mut foreign = BTreeSet::new();
+    let mut out = Vec::new();
+    for e in ctx.listing {
+        let Some(rel) = ctx.rel(&e.key) else { continue };
+        if rel.starts_with("_delta_log/") || rel.contains("/_delta_log/") {
+            foreign.insert("Delta Lake (_delta_log/)");
+        }
+        if rel.starts_with(".hoodie/") || rel.contains("/.hoodie/") {
+            foreign.insert("Apache Hudi (.hoodie/)");
+        }
+        if !hidden(rel) && rel.to_ascii_lowercase().ends_with(".parquet") {
+            out.push(e.clone());
+        }
+    }
+    if foreign.is_empty() {
+        b.disable_orphans_silently("plain Parquet directory has no table metadata");
+    } else {
+        let names: Vec<&str> = foreign.into_iter().collect();
+        b.warn(
+            warn::FOREIGN_TABLE_FORMAT,
+            format!(
+                "{} detected; files are analysed as plain Parquet and orphan analysis is disabled",
+                names.join(", ")
+            ),
+        );
+        b.disable_orphans_silently("foreign table format log not parsed");
+    }
+    out
+}
+
+/// Probe Parquet files and append file, fragment and chunk rows.
+pub async fn scan_files(ctx: &ScanCtx<'_>, b: &mut Builder, files: &[ListEntry]) -> Result<()> {
+    b.format_version = "1".into();
+    let mut ids = Vec::with_capacity(files.len());
+    for e in files {
+        let rel = ctx.rel(&e.key).unwrap_or(&e.key).to_string();
+        let id = b.add_file(FileRow {
+            file_id: 0,
+            fragment_id: None,
+            path: scrub(&rel),
+            kind: FileKind::Data,
+            reachability: Reachability::Active,
+            size_bytes: e.size,
+            meta_bytes: None,
+            row_count: None,
+            mtime_ms: e.mtime_ms,
+            writer: None,
+            format_version: None,
+            encryption: Encryption::None,
+            tombstoned_bytes: 0,
+            lineage_bytes: 0,
+            probe: ProbeStatus::NotProbed,
+        });
+        b.files[id as usize].fragment_id = Some(id);
+        b.fragments.push(FragmentRow {
+            fragment_id: id,
+            partition: hive_partition(&rel),
+            row_count: 0,
+            deleted_rows: 0,
+            has_index_coverage: None,
+        });
+        ids.push((id, e.clone()));
+    }
+    if ctx.opts.dry_run {
+        b.dry_run = Some(DryRunEstimate {
+            objects_listed: ctx.listing.len() as u64,
+            files_to_probe: ids.len() as u64,
+            metadata_objects: 0,
+            estimated_requests: ids.len() as u64,
+            estimated_wire_bytes: ids
+                .iter()
+                .map(|(_, e)| ctx.calib.window().min(e.size.max(ctx.calib.window())))
+                .sum(),
+        });
+        return Ok(());
+    }
+    let results = ctx
+        .probe_all(ids, |(_, e)| async move {
+            let known = (e.size > 0).then_some(e.size);
+            let tail = fetch_tail(
+                ctx.reader,
+                &e.key,
+                FetchOpts {
+                    known_size: known,
+                    meta_hint: None,
+                    max_gaps: 1,
+                },
+                ctx.calib,
+                ctx.cx,
+                need,
+            )
+            .await?;
+            match tail {
+                None => Ok(None),
+                Some(t) => Ok(Some((t.total_size, parse_footer(&t, &e.key)?))),
+            }
+        })
+        .await?;
+    let mut versions = BTreeMap::<String, u64>::new();
+    for ((id, _), r) in results {
+        match r {
+            Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
+            Ok(Some((size, footer))) => {
+                let added = add_footer(b, id, size, footer);
+                *versions.entry(added).or_default() += 1;
+            }
+            Err(e) => b.record_failure(id, &e),
+        }
+    }
+    if let Some((v, _)) = versions.into_iter().max_by_key(|(_, n)| *n) {
+        b.format_version = v;
+    }
+    Ok(())
+}
+
+/// Fill the rows of one probed file. Returns its format version.
+pub fn add_footer(b: &mut Builder, file_id: u64, size: u64, footer: ParquetFooter) -> String {
+    let f = &mut b.files[file_id as usize];
+    f.size_bytes = size;
+    f.meta_bytes = Some(footer.meta_bytes);
+    f.encryption = footer.encryption;
+    f.probe = ProbeStatus::Ok;
+    let Some(md) = footer.metadata else {
+        b.warn(
+            warn::ENCRYPTED_FILE,
+            "encrypted Parquet footers were recorded without column detail",
+        );
+        return "1".into();
+    };
+    if footer.encryption == Encryption::PlaintextFooter {
+        b.warn(
+            warn::ENCRYPTED_FILE,
+            "plaintext-footer encrypted Parquet files found",
+        );
+    }
+    let facts = file_facts(&md);
+    let f = &mut b.files[file_id as usize];
+    f.row_count = Some(facts.row_count);
+    f.writer = facts.writer.clone();
+    f.format_version = Some(facts.format_version.clone());
+    if let Some(frag) = f
+        .fragment_id
+        .and_then(|fid| b.fragments.iter_mut().find(|x| x.fragment_id == fid))
+    {
+        frag.row_count = facts.row_count;
+    }
+    let ids = register_fields(&md, &mut b.fields, &|_| None);
+    b.chunks.extend(chunk_rows(&md, file_id, &ids));
+    facts.format_version
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_formatting() {
+        assert_eq!(format_decimal(12345, 2), "123.45");
+        assert_eq!(format_decimal(-5, 3), "-0.005");
+        assert_eq!(format_decimal(7, 0), "7");
+    }
+
+    #[test]
+    fn half_floats() {
+        assert_eq!(f16_to_f64(&[0x00, 0x3c]), Some(1.0));
+        assert_eq!(f16_to_f64(&[0x00, 0xc0]), Some(-2.0));
+        assert_eq!(f16_to_f64(&[0x00, 0x7c]), Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn need_checks_magic() {
+        let t = Tail {
+            bytes: Bytes::from_static(b"xxxx\x04\x00\x00\x00PAR1"),
+            total_size: 100,
+            etag: None,
+            gap_reads: 0,
+        };
+        assert_eq!(need(&t).unwrap(), 12);
+        let bad = Tail {
+            bytes: Bytes::from_static(b"\x04\x00\x00\x00NOPE"),
+            ..t
+        };
+        assert!(need(&bad).is_err());
+    }
+}

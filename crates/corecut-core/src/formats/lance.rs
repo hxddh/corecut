@@ -1,0 +1,1325 @@
+//! Lance table and file probing (spec §3.3.3, §3.3.4).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use bytes::Bytes;
+use corecut_proto::field_ids;
+use corecut_proto::file::{FileDescriptor, Metadata as V1Metadata, field_type};
+use corecut_proto::file2::ColumnMetadata;
+use corecut_proto::table::{DataFile, IndexSection, Manifest};
+use prost::Message;
+use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+
+use super::field_row;
+use crate::error::{CoreError, Result, warn};
+use crate::keycodec::KeyKind;
+use crate::model::{
+    ChunkRow, Encryption, FileKind, FileRow, FragmentRow, ProbeStatus, Reachability, SnapshotRow,
+    TableIndexRow,
+};
+use crate::probe::ListEntry;
+use crate::probe::tail::{FetchOpts, Tail, fetch_tail};
+use crate::redact::scrub;
+use crate::scan::{Builder, DryRunEstimate, ScanCtx};
+
+pub const MAGIC: &[u8; 4] = b"LANC";
+pub const V1_FOOTER: u64 = 16;
+pub const V2_FOOTER: u64 = 40;
+pub const MANIFEST_TRAILER: u64 = 16;
+
+// ---------------------------------------------------------------------------
+// Feature flags
+// ---------------------------------------------------------------------------
+
+/// What an understood or unknown feature bit does to the analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlagEffect {
+    Supported,
+    /// Orphan files (R9) cannot be judged.
+    FuseOrphans,
+    /// Neither retention (R8) nor orphans (R9) can be judged.
+    FuseRetention,
+}
+
+/// Effect of one bit (index 0..64), per the table in spec §3.3.4.
+pub fn flag_effect(bit: u32) -> (FlagEffect, &'static str) {
+    use FlagEffect::*;
+    match bit {
+        0 => (Supported, "deletion files"),
+        1 => (Supported, "stable row ids"),
+        2 => (Supported, "v2 format (deprecated)"),
+        3 => (Supported, "table config"),
+        4 => (Supported, "base paths"),
+        5 => (Supported, "no transaction file"),
+        6 => (FuseRetention, "data overlay files"),
+        7 => (Supported, "covered index metadata"),
+        8 => (Supported, "mixed data file versions"),
+        9 => (FuseOrphans, "fragment reuse with stable row ids"),
+        10 => (FuseOrphans, "fragment reuse index"),
+        11 => (Supported, "spilled row lineage"),
+        12 => (FuseRetention, "fragment tree"),
+        13 => (Supported, "independent covering fields"),
+        14 => (FuseOrphans, "managed blobs"),
+        15 => (Supported, "non-reusable field ids"),
+        16 => (Supported, "zone write seeds"),
+        17 => (Supported, "object metadata"),
+        18 => (Supported, "row address indices"),
+        19 => (Supported, "inline deletions"),
+        20 => (FuseOrphans, "local fragment aliases"),
+        21 => (Supported, "deletion file paths"),
+        22 => (Supported, "btree key layout"),
+        _ => (FuseRetention, "unknown feature"),
+    }
+}
+
+/// Apply the feature-flag gate to the builder.
+pub fn apply_feature_gate(b: &mut Builder, reader: u64, writer: u64) {
+    let bits = reader | writer;
+    let mut fuse_retention = Vec::new();
+    let mut fuse_orphans = Vec::new();
+    for bit in 0..64u32 {
+        if bits & (1u64 << bit) == 0 {
+            continue;
+        }
+        let (effect, name) = flag_effect(bit);
+        match effect {
+            FlagEffect::Supported => {}
+            FlagEffect::FuseOrphans => fuse_orphans.push(format!("1<<{bit} ({name})")),
+            FlagEffect::FuseRetention => {
+                if bit >= 23 {
+                    b.warn(
+                        warn::LANCE_UNKNOWN_FEATURE,
+                        format!("feature bit 1<<{bit} is not known to Corecut"),
+                    );
+                }
+                fuse_retention.push(format!("1<<{bit} ({name})"));
+            }
+        }
+    }
+    if !fuse_retention.is_empty() {
+        b.warn(
+            warn::LANCE_FEATURE_FUSE,
+            format!(
+                "retention and orphan analysis disabled by {}",
+                fuse_retention.join(", ")
+            ),
+        );
+        b.disable_orphans(format!(
+            "Lance features not traversed: {}",
+            fuse_retention.join(", ")
+        ));
+        b.retention_fused = true;
+    } else if !fuse_orphans.is_empty() {
+        b.warn(
+            warn::LANCE_FEATURE_FUSE,
+            format!("orphan analysis disabled by {}", fuse_orphans.join(", ")),
+        );
+        b.disable_orphans(format!(
+            "Lance features not traversed: {}",
+            fuse_orphans.join(", ")
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data files
+// ---------------------------------------------------------------------------
+
+fn le_u64(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+}
+fn le_u32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+fn le_u16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+
+/// `(major, minor)` from the last 8 bytes, checking the magic.
+pub fn version(tail: &Tail, key: &str) -> Result<(u16, u16)> {
+    let last = tail
+        .last(8)
+        .ok_or_else(|| CoreError::corrupt("lance", key, "file shorter than 8 bytes"))?;
+    if &last[4..8] != MAGIC {
+        return Err(CoreError::corrupt("lance", key, "missing LANC magic"));
+    }
+    Ok((le_u16(last, 0).unwrap_or(0), le_u16(last, 2).unwrap_or(0)))
+}
+
+/// Legacy (0.1 / 0.2) files use the 16-byte footer.
+pub fn is_v1(v: (u16, u16)) -> bool {
+    v.0 == 0 && v.1 < 3
+}
+
+/// Display form of a file version (`0.3` is reported as `2.0`).
+pub fn version_label(v: (u16, u16)) -> String {
+    match v {
+        (0, 3) => "2.0".into(),
+        (a, b) => format!("{a}.{b}"),
+    }
+}
+
+/// Parsed v2 footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V2Footer {
+    pub column_meta_start: u64,
+    pub cmo_table_offset: u64,
+    pub gbo_table_offset: u64,
+    pub num_global_buffers: u32,
+    pub num_columns: u32,
+    pub major: u16,
+    pub minor: u16,
+}
+
+pub fn parse_v2_footer(tail: &Tail, key: &str) -> Result<V2Footer> {
+    let f = tail
+        .last(V2_FOOTER)
+        .ok_or_else(|| CoreError::corrupt("lance", key, "file shorter than the 40-byte footer"))?;
+    let bad = || CoreError::corrupt("lance", key, "truncated footer");
+    let footer = V2Footer {
+        column_meta_start: le_u64(f, 0).ok_or_else(bad)?,
+        cmo_table_offset: le_u64(f, 8).ok_or_else(bad)?,
+        gbo_table_offset: le_u64(f, 16).ok_or_else(bad)?,
+        num_global_buffers: le_u32(f, 24).ok_or_else(bad)?,
+        num_columns: le_u32(f, 28).ok_or_else(bad)?,
+        major: le_u16(f, 32).ok_or_else(bad)?,
+        minor: le_u16(f, 34).ok_or_else(bad)?,
+    };
+    let body_end = tail.total_size - V2_FOOTER;
+    if footer.column_meta_start > footer.cmo_table_offset
+        || footer.cmo_table_offset > body_end
+        || footer.gbo_table_offset > body_end
+    {
+        return Err(CoreError::corrupt(
+            "lance",
+            key,
+            "footer offsets out of order",
+        ));
+    }
+    Ok(footer)
+}
+
+/// `need` for data files: bytes from the end that cover the column metadata
+/// (v2) or the page table and metadata block (v1).
+pub fn data_file_need(tail: &Tail, key: &str) -> Result<u64> {
+    let v = version(tail, key)?;
+    if is_v1(v) {
+        let f = tail.last(V1_FOOTER).ok_or_else(|| {
+            CoreError::corrupt("lance", key, "file shorter than the 16-byte footer")
+        })?;
+        let meta_pos = le_u64(f, 0).unwrap_or(0);
+        if meta_pos >= tail.total_size {
+            return Err(CoreError::corrupt(
+                "lance",
+                key,
+                "metadata position beyond end of file",
+            ));
+        }
+        let meta_len = tail.total_size - V1_FOOTER - meta_pos;
+        match tail.at(meta_pos, meta_len) {
+            Some(bytes) => {
+                let md =
+                    V1Metadata::decode(bytes).map_err(|e| CoreError::corrupt("lance", key, e))?;
+                Ok(tail.total_size - md.page_table_position.min(meta_pos))
+            }
+            None => Ok(tail.total_size - meta_pos),
+        }
+    } else {
+        let footer = parse_v2_footer(tail, key)?;
+        Ok(tail.total_size - footer.column_meta_start)
+    }
+}
+
+/// Physical facts of one Lance data file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataFileStats {
+    pub version: String,
+    /// v2: bytes per column index.
+    pub column_bytes: Vec<u64>,
+    pub column_pages: Vec<u64>,
+    /// v1: bytes per field id.
+    pub field_bytes: BTreeMap<i32, u64>,
+    pub rows: Option<u64>,
+    /// Bytes from global buffer 0 (or the column metadata) to the end.
+    pub meta_bytes: u64,
+    pub descriptor_fields: Vec<(i32, String, i32)>,
+}
+
+/// Parse a data file tail that satisfies [`data_file_need`]. `fields` are the
+/// field ids recorded in the manifest (needed for v1 page tables).
+pub fn parse_data_file(tail: &Tail, key: &str, fields: &[i32]) -> Result<DataFileStats> {
+    let v = version(tail, key)?;
+    if is_v1(v) {
+        return parse_v1(tail, key, fields, v);
+    }
+    let footer = parse_v2_footer(tail, key)?;
+    let n = footer.num_columns as u64;
+    let cmo = tail.at(footer.cmo_table_offset, n * 16).ok_or_else(|| {
+        CoreError::corrupt(
+            "lance",
+            key,
+            "column metadata offset table outside the tail",
+        )
+    })?;
+    let mut stats = DataFileStats {
+        version: version_label(v),
+        ..DataFileStats::default()
+    };
+    for i in 0..n as usize {
+        let pos = le_u64(cmo, i * 16).unwrap_or(0);
+        let len = le_u64(cmo, i * 16 + 8).unwrap_or(0);
+        let bytes = tail.at(pos, len).ok_or_else(|| {
+            CoreError::corrupt(
+                "lance",
+                key,
+                format!("column {i} metadata outside the tail"),
+            )
+        })?;
+        let cm = ColumnMetadata::decode(bytes).map_err(|e| CoreError::corrupt("lance", key, e))?;
+        let page_bytes: u64 = cm.pages.iter().flat_map(|p| p.buffer_sizes.iter()).sum();
+        let col_bytes: u64 = cm.buffer_sizes.iter().sum();
+        stats.column_bytes.push(page_bytes + col_bytes);
+        stats.column_pages.push(cm.pages.len() as u64);
+    }
+    let mut meta_start = footer.column_meta_start;
+    if footer.num_global_buffers > 0
+        && let Some(gbo) = tail.at(footer.gbo_table_offset, 16)
+    {
+        let gb0_pos = le_u64(gbo, 0).unwrap_or(u64::MAX);
+        let gb0_len = le_u64(gbo, 8).unwrap_or(0);
+        meta_start = meta_start.min(gb0_pos);
+        if let Some(bytes) = tail.at(gb0_pos, gb0_len)
+            && let Ok(fd) = FileDescriptor::decode(bytes)
+        {
+            stats.rows = Some(fd.length);
+            if let Some(schema) = fd.schema {
+                stats.descriptor_fields = schema
+                    .fields
+                    .iter()
+                    .map(|f| (f.id, f.name.clone(), f.parent_id))
+                    .collect();
+            }
+        }
+    }
+    stats.meta_bytes = tail.total_size - meta_start;
+    Ok(stats)
+}
+
+fn parse_v1(tail: &Tail, key: &str, fields: &[i32], v: (u16, u16)) -> Result<DataFileStats> {
+    let f = tail
+        .last(V1_FOOTER)
+        .ok_or_else(|| CoreError::corrupt("lance", key, "file shorter than the 16-byte footer"))?;
+    let meta_pos = le_u64(f, 0).unwrap_or(0);
+    let meta_len = tail.total_size.saturating_sub(V1_FOOTER + meta_pos);
+    let md = V1Metadata::decode(
+        tail.at(meta_pos, meta_len)
+            .ok_or_else(|| CoreError::corrupt("lance", key, "metadata outside the tail"))?,
+    )
+    .map_err(|e| CoreError::corrupt("lance", key, e))?;
+    let num_batches = md.batch_offsets.len().saturating_sub(1) as u64;
+    let rows = md.batch_offsets.last().map(|r| (*r).max(0) as u64);
+    let mut stats = DataFileStats {
+        version: version_label(v),
+        rows,
+        meta_bytes: tail.total_size - md.page_table_position.min(meta_pos),
+        ..DataFileStats::default()
+    };
+    let ids: Vec<i32> = fields.iter().copied().filter(|f| *f >= 0).collect();
+    let (Some(&min), Some(&max)) = (ids.iter().min(), ids.iter().max()) else {
+        return Ok(stats);
+    };
+    let n_fields = (max - min + 1) as u64;
+    let table = tail
+        .at(md.page_table_position, n_fields * num_batches * 16)
+        .ok_or_else(|| CoreError::corrupt("lance", key, "page table outside the tail"))?;
+    for fi in 0..n_fields {
+        let mut total = 0u64;
+        for bi in 0..num_batches {
+            let at = ((fi * num_batches + bi) * 16) as usize;
+            total += le_u64(table, at + 8).unwrap_or(0);
+        }
+        let id = min + fi as i32;
+        if ids.contains(&id) {
+            stats.field_bytes.insert(id, total);
+        }
+    }
+    Ok(stats)
+}
+
+// ---------------------------------------------------------------------------
+// Manifests
+// ---------------------------------------------------------------------------
+
+/// `need` for manifest files: everything from `manifest_pos` to the end.
+pub fn manifest_need(tail: &Tail, key: &str) -> Result<u64> {
+    let t = tail
+        .last(MANIFEST_TRAILER)
+        .ok_or_else(|| CoreError::corrupt("lance", key, "manifest shorter than 16 bytes"))?;
+    if &t[12..16] != MAGIC {
+        return Err(CoreError::corrupt(
+            "lance",
+            key,
+            "manifest missing LANC magic",
+        ));
+    }
+    let pos = le_u64(t, 0).unwrap_or(u64::MAX);
+    if pos >= tail.total_size {
+        return Err(CoreError::corrupt(
+            "lance",
+            key,
+            "manifest position beyond end of file",
+        ));
+    }
+    Ok(tail.total_size - pos)
+}
+
+/// Decode the `u32`-length-prefixed message at absolute `pos`.
+fn prefixed<M: Message + Default>(tail: &Tail, pos: u64, key: &str) -> Result<Option<M>> {
+    let Some(lenb) = tail.at(pos, 4) else {
+        return Ok(None);
+    };
+    let len = u64::from(u32::from_le_bytes(lenb.try_into().unwrap_or_default()));
+    let Some(body) = tail.at(pos + 4, len) else {
+        return Ok(None);
+    };
+    M::decode(body)
+        .map(Some)
+        .map_err(|e| CoreError::corrupt("lance", key, e))
+}
+
+/// Decode the manifest from a tail that satisfies [`manifest_need`].
+pub fn parse_manifest(tail: &Tail, key: &str) -> Result<(Manifest, u64)> {
+    let need = manifest_need(tail, key)?;
+    let pos = tail.total_size - need;
+    let m = prefixed::<Manifest>(tail, pos, key)?
+        .ok_or_else(|| CoreError::corrupt("lance", key, "manifest outside the tail"))?;
+    Ok((m, pos))
+}
+
+/// Naming of a manifest file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestName {
+    Attached(u64),
+    Detached(u64),
+}
+
+/// Parse a file name under `_versions/`. Version 2 names are 20 digits of
+/// `u64::MAX - version`.
+pub fn parse_manifest_name(name: &str) -> Option<ManifestName> {
+    let stem = name.strip_suffix(".manifest")?;
+    if let Some(d) = stem.strip_prefix('d') {
+        return d.parse().ok().map(ManifestName::Detached);
+    }
+    let n: u64 = stem.parse().ok()?;
+    if stem.len() == 20 {
+        Some(ManifestName::Attached(u64::MAX - n))
+    } else {
+        Some(ManifestName::Attached(n))
+    }
+}
+
+/// `google.protobuf.Any`, for the index type name.
+#[derive(Clone, PartialEq, Message)]
+struct Any {
+    #[prost(string, tag = "1")]
+    type_url: String,
+}
+
+fn index_kind(details: Option<&[u8]>) -> String {
+    details
+        .and_then(|b| Any::decode(b).ok())
+        .map(|a| {
+            a.type_url
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn uuid_string(b: &[u8]) -> String {
+    let h = hex::encode(b);
+    if h.len() == 32 {
+        format!(
+            "{}-{}-{}-{}-{}",
+            &h[0..8],
+            &h[8..12],
+            &h[12..16],
+            &h[16..20],
+            &h[20..32]
+        )
+    } else {
+        h
+    }
+}
+
+/// One loaded manifest version.
+#[derive(Debug, Clone)]
+struct Version {
+    version: u64,
+    detached: bool,
+    key: String,
+    manifest: Manifest,
+    indices: Vec<corecut_proto::table::IndexMetadata>,
+}
+
+// ---------------------------------------------------------------------------
+// Dataset scan
+// ---------------------------------------------------------------------------
+
+/// Paths referenced by one manifest, relative to the dataset root (or absolute
+/// keys for base paths).
+#[derive(Debug, Default)]
+struct Refs {
+    data: BTreeSet<String>,
+    deletions: BTreeSet<String>,
+    index_dirs: BTreeSet<String>,
+    transactions: BTreeSet<String>,
+}
+
+struct Resolver<'a> {
+    ctx: &'a ScanCtx<'a>,
+    bases: HashMap<u32, (String, bool)>,
+}
+
+impl Resolver<'_> {
+    fn new<'a>(ctx: &'a ScanCtx<'a>, m: &Manifest) -> Resolver<'a> {
+        Resolver {
+            ctx,
+            bases: m
+                .base_paths
+                .iter()
+                .map(|b| (b.id, (b.path.clone(), b.is_dataset_root)))
+                .collect(),
+        }
+    }
+
+    /// Full key of a data file, or `None` when it lives in another store.
+    fn data_key(&self, df: &DataFile) -> Option<String> {
+        match df.base_id.and_then(|id| self.bases.get(&id)) {
+            None => Some(self.ctx.key(&format!("data/{}", df.path))),
+            Some((base, is_root)) => {
+                let base_key = self.ctx.loc.resolve_uri(base)?;
+                let rel = if *is_root {
+                    format!("data/{}", df.path)
+                } else {
+                    df.path.clone()
+                };
+                Some(crate::location::join_key(&base_key, &rel))
+            }
+        }
+    }
+
+    fn deletion_key(&self, frag_id: u64, d: &corecut_proto::table::DeletionFile) -> Option<String> {
+        if d.inline.is_some() {
+            return None;
+        }
+        let rel = match &d.path {
+            Some(p) if p.starts_with("_deletions/") => p.clone(),
+            Some(p) => format!("_deletions/{p}"),
+            None => {
+                let ext = if d.file_type == 1 { "bin" } else { "arrow" };
+                format!("_deletions/{frag_id}-{}-{}.{ext}", d.read_version, d.id)
+            }
+        };
+        match d.base_id.and_then(|id| self.bases.get(&id)) {
+            None => Some(self.ctx.key(&rel)),
+            Some((base, _)) => Some(crate::location::join_key(
+                &self.ctx.loc.resolve_uri(base)?,
+                &rel,
+            )),
+        }
+    }
+
+    fn refs(&self, v: &Version) -> Refs {
+        let mut r = Refs::default();
+        for frag in &v.manifest.fragments {
+            for df in &frag.files {
+                if let Some(k) = self.data_key(df) {
+                    r.data.insert(k);
+                }
+            }
+            if let Some(k) = frag
+                .deletion_file
+                .as_ref()
+                .and_then(|d| self.deletion_key(frag.id, d))
+            {
+                r.deletions.insert(k);
+            }
+        }
+        for idx in &v.indices {
+            if let Some(u) = &idx.uuid {
+                r.index_dirs
+                    .insert(self.ctx.key(&format!("_indices/{}", uuid_string(&u.uuid))));
+            }
+        }
+        if !v.manifest.transaction_file.is_empty() {
+            r.transactions.insert(
+                self.ctx
+                    .key(&format!("_transactions/{}", v.manifest.transaction_file)),
+            );
+        }
+        r
+    }
+}
+
+async fn load_version(ctx: &ScanCtx<'_>, e: &ListEntry, name: ManifestName) -> Result<Version> {
+    let tail = fetch_tail(
+        ctx.reader,
+        &e.key,
+        FetchOpts {
+            known_size: Some(e.size),
+            meta_hint: None,
+            max_gaps: 1,
+        },
+        ctx.calib,
+        ctx.cx,
+        |t| manifest_need(t, &e.key),
+    )
+    .await?
+    .ok_or_else(|| CoreError::corrupt("lance", &e.key, "empty manifest"))?;
+    let (manifest, manifest_pos) = parse_manifest(&tail, &e.key)?;
+    let mut indices = Vec::new();
+    if let Some(pos) = manifest.index_section {
+        let section = match prefixed::<IndexSection>(&tail, pos, &e.key)? {
+            Some(s) => s,
+            None => {
+                let end = manifest_pos.max(pos + 4);
+                let bytes = ctx
+                    .reader
+                    .get_range(&e.key, pos..end, tail.etag.as_deref(), ctx.cx)
+                    .await?;
+                let t = Tail {
+                    bytes,
+                    total_size: end,
+                    etag: None,
+                    gap_reads: 0,
+                };
+                prefixed::<IndexSection>(&t, pos, &e.key)?
+                    .ok_or_else(|| CoreError::corrupt("lance", &e.key, "index section truncated"))?
+            }
+        };
+        indices = section.indices;
+    }
+    let (version, detached) = match name {
+        ManifestName::Attached(v) => (v, false),
+        ManifestName::Detached(v) => (v, true),
+    };
+    Ok(Version {
+        version,
+        detached,
+        key: e.key.clone(),
+        manifest,
+        indices,
+    })
+}
+
+/// Scan a Lance dataset directory.
+pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
+    let mut candidates: Vec<(ListEntry, ManifestName)> = Vec::new();
+    let mut naming = BTreeSet::new();
+    for e in ctx.listing {
+        let Some(rel) = ctx.rel(&e.key) else { continue };
+        let Some(name) = rel.strip_prefix("_versions/") else {
+            continue;
+        };
+        if name.contains('/') {
+            continue;
+        }
+        if let Some(n) = parse_manifest_name(name) {
+            naming.insert(if name.len() == "00000000000000000000.manifest".len() {
+                "V2"
+            } else {
+                "V1"
+            });
+            candidates.push((e.clone(), n));
+        }
+    }
+    let latest = candidates
+        .iter()
+        .filter_map(|(_, n)| match n {
+            ManifestName::Attached(v) => Some(*v),
+            ManifestName::Detached(_) => None,
+        })
+        .max()
+        .ok_or_else(|| {
+            CoreError::corrupt(
+                "lance",
+                &ctx.root_key,
+                "no attached manifest under _versions/",
+            )
+        })?;
+    b.metadata_resolution = Some(format!(
+        "listed _versions/ ({} naming), latest version {latest}",
+        naming.into_iter().collect::<Vec<_>>().join("+")
+    ));
+    b.current_snapshot_id = Some(latest as i64);
+
+    if ctx.opts.dry_run {
+        let latest_entry = candidates
+            .iter()
+            .find(|(_, n)| *n == ManifestName::Attached(latest))
+            .map(|(e, _)| e.clone());
+        let mut est = DryRunEstimate {
+            objects_listed: ctx.listing.len() as u64,
+            metadata_objects: candidates.len() as u64,
+            ..DryRunEstimate::default()
+        };
+        if let Some(e) = latest_entry {
+            let v = load_version(ctx, &e, ManifestName::Attached(latest)).await?;
+            let files: u64 = v
+                .manifest
+                .fragments
+                .iter()
+                .map(|f| f.files.len() as u64)
+                .sum();
+            est.files_to_probe = files;
+            est.estimated_requests = candidates.len() as u64 + files;
+            est.estimated_wire_bytes = candidates
+                .iter()
+                .map(|(e, _)| e.size.min(ctx.calib.window()))
+                .sum::<u64>()
+                + v.manifest
+                    .fragments
+                    .iter()
+                    .flat_map(|f| &f.files)
+                    .map(|df| {
+                        if df.file_metadata_size_bytes > 0 {
+                            df.file_metadata_size_bytes
+                        } else {
+                            ctx.calib.window()
+                        }
+                    })
+                    .sum::<u64>();
+        }
+        b.dry_run = Some(est);
+        return Ok(());
+    }
+
+    // Every manifest is read: older versions keep their files alive.
+    let loaded = ctx
+        .probe_all(candidates.clone(), |(e, n)| async move {
+            load_version(ctx, &e, n).await
+        })
+        .await?;
+    let mut versions = Vec::new();
+    let mut unreadable = 0usize;
+    for ((e, _), r) in loaded {
+        match r {
+            Ok(v) => versions.push(v),
+            Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
+            Err(err) => {
+                unreadable += 1;
+                b.warn(
+                    warn::FILE_PROBE_FAILED,
+                    format!("manifest {} unreadable: {}", scrub(&e.key), err.code()),
+                );
+            }
+        }
+    }
+    versions.sort_by_key(|v| (v.detached, v.version));
+    let cur = versions
+        .iter()
+        .find(|v| !v.detached && v.version == latest)
+        .cloned()
+        .ok_or_else(|| CoreError::corrupt("lance", &ctx.root_key, "latest manifest unreadable"))?;
+    if unreadable > 0 {
+        b.disable_orphans(format!("{unreadable} manifest(s) could not be read"));
+    }
+    let m = &cur.manifest;
+    b.reader_feature_flags = Some(m.reader_feature_flags);
+    b.writer_feature_flags = Some(m.writer_feature_flags);
+    b.format_version = m
+        .data_format
+        .as_ref()
+        .map(|d| d.version.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "legacy".into());
+    apply_feature_gate(b, m.reader_feature_flags, m.writer_feature_flags);
+    if m.fragment_tree.is_some() || m.fragments.iter().any(|f| !f.overlays.is_empty()) {
+        b.disable_orphans("manifest contains fragment trees or overlays");
+        b.retention_fused = true;
+    }
+
+    // Snapshots
+    for v in &versions {
+        b.snapshots.push(SnapshotRow {
+            snapshot_id: v.version as i64,
+            parent_id: None,
+            sequence_number: Some(v.version as i64),
+            timestamp_ms: v
+                .manifest
+                .timestamp
+                .as_ref()
+                .map(|t| t.seconds * 1000 + i64::from(t.nanos) / 1_000_000),
+            operation: v.detached.then(|| "detached".to_string()),
+            is_current: !v.detached && v.version == latest,
+            refs: v.manifest.branch.iter().cloned().collect(),
+        });
+    }
+
+    register_schema(b, m);
+
+    // Reachability
+    let resolver = Resolver::new(ctx, m);
+    let cur_refs = resolver.refs(&cur);
+    let mut hist = Refs::default();
+    for v in versions
+        .iter()
+        .filter(|v| !(v.version == latest && !v.detached))
+    {
+        let r = Resolver::new(ctx, &v.manifest).refs(v);
+        hist.data.extend(r.data);
+        hist.deletions.extend(r.deletions);
+        hist.index_dirs.extend(r.index_dirs);
+        hist.transactions.extend(r.transactions);
+    }
+    for bp in &m.base_paths {
+        if ctx
+            .loc
+            .resolve_uri(&bp.path)
+            .is_none_or(|k| ctx.rel(&k).is_none())
+        {
+            b.disable_orphans(format!(
+                "base path {} is outside the scanned location",
+                scrub(&bp.path)
+            ));
+        }
+    }
+    let class = |key: &str, cur: &BTreeSet<String>, hist: &BTreeSet<String>| {
+        if cur.contains(key) {
+            Reachability::Active
+        } else if hist.contains(key) {
+            Reachability::HistoricalOnly
+        } else {
+            Reachability::Unknown
+        }
+    };
+
+    // Active data files of the current version, probed.
+    let mut index_frags: Vec<(usize, RoaringBitmap)> = Vec::new();
+    for (i, idx) in cur.indices.iter().enumerate() {
+        let bm = RoaringBitmap::deserialize_from(&idx.fragment_bitmap[..]).unwrap_or_default();
+        index_frags.push((i, bm));
+    }
+    let any_index = !cur.indices.is_empty();
+    let mut probes = Vec::new();
+    for frag in &m.fragments {
+        let in_index = index_frags
+            .iter()
+            .any(|(_, bm)| u32::try_from(frag.id).is_ok_and(|id| bm.contains(id)));
+        b.fragments.push(FragmentRow {
+            fragment_id: frag.id,
+            partition: None,
+            row_count: frag.physical_rows,
+            deleted_rows: frag
+                .deletion_file
+                .as_ref()
+                .map(|d| d.num_deleted_rows)
+                .unwrap_or(0),
+            has_index_coverage: any_index.then_some(in_index),
+        });
+        for df in &frag.files {
+            let key = resolver.data_key(df);
+            let listed = key.as_deref().and_then(|k| ctx.listed(k));
+            let id = b.add_file(FileRow {
+                file_id: 0,
+                fragment_id: Some(frag.id),
+                path: scrub(key.as_deref().and_then(|k| ctx.rel(k)).unwrap_or(&df.path)),
+                kind: FileKind::Data,
+                reachability: Reachability::Active,
+                size_bytes: if df.file_size_bytes > 0 {
+                    df.file_size_bytes
+                } else {
+                    listed.map(|l| l.size).unwrap_or(0)
+                },
+                meta_bytes: (df.file_metadata_size_bytes > 0)
+                    .then_some(df.file_metadata_size_bytes),
+                row_count: Some(frag.physical_rows),
+                mtime_ms: listed.and_then(|l| l.mtime_ms),
+                writer: None,
+                format_version: Some(
+                    if df.file_major_version == 0 && df.file_minor_version == 0 {
+                        "0.1".into()
+                    } else {
+                        version_label((df.file_major_version as u16, df.file_minor_version as u16))
+                    },
+                ),
+                encryption: Encryption::None,
+                tombstoned_bytes: 0,
+                lineage_bytes: 0,
+                probe: ProbeStatus::NotProbed,
+            });
+            match key {
+                Some(k) => probes.push((id, k, df.clone(), listed.map(|l| l.size))),
+                None => {
+                    b.files[id as usize].probe =
+                        ProbeStatus::Skipped("base path in another store".into());
+                }
+            }
+        }
+        if let Some(d) = &frag.deletion_file {
+            // Inline deletions have no file.
+            if let Some(k) = resolver.deletion_key(frag.id, d) {
+                let listed = ctx.listed(&k);
+                b.add_file(FileRow {
+                    file_id: 0,
+                    fragment_id: Some(frag.id),
+                    path: scrub(ctx.rel(&k).unwrap_or(&k)),
+                    kind: FileKind::LanceDeletion,
+                    reachability: Reachability::Active,
+                    size_bytes: listed.map(|l| l.size).unwrap_or(0),
+                    meta_bytes: None,
+                    row_count: Some(d.num_deleted_rows),
+                    mtime_ms: listed.and_then(|l| l.mtime_ms),
+                    writer: None,
+                    format_version: None,
+                    encryption: Encryption::None,
+                    tombstoned_bytes: 0,
+                    lineage_bytes: 0,
+                    probe: ProbeStatus::NotProbed,
+                });
+            }
+        }
+    }
+
+    let results = ctx
+        .probe_all(probes, |(_, key, df, listed)| async move {
+            let size = if df.file_size_bytes > 0 {
+                Some(df.file_size_bytes)
+            } else {
+                listed
+            };
+            let hint = (df.file_metadata_size_bytes > 0).then_some(df.file_metadata_size_bytes);
+            let v1 = df.file_major_version == 0 && df.file_minor_version < 3;
+            let fields = df.fields.clone();
+            let tail = fetch_tail(
+                ctx.reader,
+                &key,
+                FetchOpts {
+                    known_size: size,
+                    meta_hint: hint,
+                    max_gaps: if v1 { 2 } else { 1 },
+                },
+                ctx.calib,
+                ctx.cx,
+                |t| data_file_need(t, &key),
+            )
+            .await?;
+            let Some(tail) = tail else { return Ok(None) };
+            if hint.is_some() {
+                let c = if tail.gap_reads == 0 {
+                    &ctx.cx.telemetry.lance_meta_hint_hits
+                } else {
+                    &ctx.cx.telemetry.lance_meta_hint_misses
+                };
+                ctx.cx.telemetry.add(c, 1);
+            }
+            let stats = parse_data_file(&tail, &key, &fields)?;
+            Ok(Some((tail.total_size, stats)))
+        })
+        .await?;
+    for ((id, _, df, _), r) in results {
+        match r {
+            Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
+            Ok(Some((size, stats))) => add_data_file(b, id, size, &df, &stats),
+            Err(e) => b.record_failure(id, &e),
+        }
+    }
+
+    // Indices
+    for (i, idx) in cur.indices.iter().enumerate() {
+        let bm = &index_frags[i].1;
+        let covered_n = m
+            .fragments
+            .iter()
+            .filter(|f| u32::try_from(f.id).is_ok_and(|id| bm.contains(id)))
+            .count() as u64;
+        let uuid = idx
+            .uuid
+            .as_ref()
+            .map(|u| uuid_string(&u.uuid))
+            .unwrap_or_default();
+        let dir = ctx.key(&format!("_indices/{uuid}"));
+        let size: u64 = ctx
+            .listing
+            .iter()
+            .filter(|e| {
+                crate::location::strip_key_prefix(&e.key, &dir).is_some_and(|r| !r.is_empty())
+            })
+            .map(|e| e.size)
+            .sum();
+        b.indices.push(TableIndexRow {
+            index_id: uuid,
+            name: idx.name.clone(),
+            kind: index_kind(idx.index_details.as_deref()),
+            fields: idx.fields.clone(),
+            covered_fragments: covered_n,
+            uncovered_fragments: m.fragments.len() as u64 - covered_n,
+            size_bytes: Some(size),
+        });
+    }
+
+    // Manifests, historical files and orphans from the listing.
+    let referenced_manifests: BTreeSet<&str> = versions.iter().map(|v| v.key.as_str()).collect();
+    let in_dir = |k: &str, set: &BTreeSet<String>| {
+        set.iter()
+            .any(|d| crate::location::strip_key_prefix(k, d).is_some_and(|r| !r.is_empty()))
+    };
+    let known: BTreeSet<String> = b.files.iter().map(|f| f.path.clone()).collect();
+    for e in ctx.listing {
+        let Some(rel) = ctx.rel(&e.key) else { continue };
+        if known.contains(&scrub(rel)) {
+            continue;
+        }
+        let top = rel.split('/').next().unwrap_or("");
+        let (kind, reach) = match top {
+            "_versions" => (
+                FileKind::Manifest,
+                if referenced_manifests.contains(e.key.as_str()) {
+                    if e.key == cur.key {
+                        Reachability::Active
+                    } else {
+                        Reachability::HistoricalOnly
+                    }
+                } else if rel.ends_with(".json") {
+                    Reachability::Active
+                } else {
+                    Reachability::Unknown
+                },
+            ),
+            "data" => (FileKind::Data, class(&e.key, &cur_refs.data, &hist.data)),
+            "_deletions" => (
+                FileKind::LanceDeletion,
+                class(&e.key, &cur_refs.deletions, &hist.deletions),
+            ),
+            "_indices" => (
+                FileKind::Index,
+                if in_dir(&e.key, &cur_refs.index_dirs) {
+                    Reachability::Active
+                } else if in_dir(&e.key, &hist.index_dirs) {
+                    Reachability::HistoricalOnly
+                } else {
+                    Reachability::Unknown
+                },
+            ),
+            "_transactions" => (
+                FileKind::Metadata,
+                class(&e.key, &cur_refs.transactions, &hist.transactions),
+            ),
+            _ => (FileKind::Other, Reachability::Active),
+        };
+        let reach = match reach {
+            Reachability::Unknown if b.orphans_enabled() => {
+                if e.mtime_ms.is_some_and(|t| ctx.now_ms - t < ctx.grace_ms()) {
+                    Reachability::UnreferencedRecent
+                } else {
+                    Reachability::UnreferencedOrphan
+                }
+            }
+            Reachability::HistoricalOnly if b.retention_fused => Reachability::Unknown,
+            r => r,
+        };
+        b.add_file(FileRow {
+            file_id: 0,
+            fragment_id: None,
+            path: scrub(rel),
+            kind,
+            reachability: reach,
+            size_bytes: e.size,
+            meta_bytes: None,
+            row_count: None,
+            mtime_ms: e.mtime_ms,
+            writer: None,
+            format_version: None,
+            encryption: Encryption::None,
+            tombstoned_bytes: 0,
+            lineage_bytes: 0,
+            probe: ProbeStatus::NotProbed,
+        });
+    }
+    Ok(())
+}
+
+fn register_schema(b: &mut Builder, m: &Manifest) {
+    let by_id: HashMap<i32, &corecut_proto::file::Field> =
+        m.fields.iter().map(|f| (f.id, f)).collect();
+    let path_of = |f: &corecut_proto::file::Field| {
+        let mut parts = vec![f.name.clone()];
+        let mut p = f.parent_id;
+        let mut guard = 0;
+        while p >= 0 && guard < 64 {
+            match by_id.get(&p) {
+                Some(pf) => {
+                    parts.push(pf.name.clone());
+                    p = pf.parent_id;
+                }
+                None => break,
+            }
+            guard += 1;
+        }
+        parts.reverse();
+        parts.join(".")
+    };
+    for f in &m.fields {
+        let kind = if f.r#type == field_type::LEAF {
+            lance_key_kind(&f.logical_type)
+        } else {
+            KeyKind::Unsupported
+        };
+        b.fields.register(
+            Some(f.id),
+            field_row(
+                &f.name,
+                &path_of(f),
+                "lance",
+                Some(f.logical_type.clone()),
+                kind,
+            ),
+        );
+    }
+}
+
+fn lance_key_kind(logical: &str) -> KeyKind {
+    match logical {
+        "bool" => KeyKind::Bool,
+        "int8" | "int16" | "int32" | "int64" => KeyKind::Int,
+        "uint8" | "uint16" | "uint32" | "uint64" => KeyKind::UInt,
+        "halffloat" | "float" | "double" => KeyKind::Float,
+        "string" | "large_string" | "binary" | "large_binary" => KeyKind::Bytes,
+        l if l.starts_with("date") || l.starts_with("timestamp") || l.starts_with("time") => {
+            KeyKind::Temporal
+        }
+        l if l.starts_with("decimal") => KeyKind::Decimal,
+        _ => KeyKind::Unsupported,
+    }
+}
+
+fn special_field(b: &mut Builder, id: i32) {
+    if b.fields.get(id).is_some() {
+        return;
+    }
+    let (name, lineage, tomb) = match id {
+        field_ids::TOMBSTONE => ("<tombstoned>", false, true),
+        field_ids::ROW_ID => ("_rowid", true, false),
+        field_ids::ROW_CREATED_AT_VERSION => ("_row_created_at_version", true, false),
+        field_ids::ROW_LAST_UPDATED_AT_VERSION => ("_row_last_updated_at_version", true, false),
+        _ => ("<unknown>", false, false),
+    };
+    let mut row = field_row(name, name, "lance", None, KeyKind::Unsupported);
+    row.is_system_lineage = lineage;
+    row.is_tombstoned = tomb;
+    b.fields.register(Some(id), row);
+}
+
+/// Fill rows for one probed data file.
+fn add_data_file(b: &mut Builder, file_id: u64, size: u64, df: &DataFile, stats: &DataFileStats) {
+    let mut tomb = 0u64;
+    let mut lineage = 0u64;
+    let mut chunks = Vec::new();
+    let rows = b.files[file_id as usize].row_count.unwrap_or_default();
+    let mut push = |field: i32, unit: u32, bytes: u64, b: &mut Builder| {
+        if field == field_ids::TOMBSTONE {
+            tomb += bytes;
+        } else if field_ids::is_system_lineage(field) {
+            lineage += bytes;
+        }
+        if field < 0 {
+            special_field(b, field);
+        }
+        chunks.push(ChunkRow {
+            file_id,
+            unit_ordinal: unit,
+            field_id: field,
+            row_count: rows,
+            compressed_bytes: bytes,
+            uncompressed_bytes: None,
+            codec: None,
+            encodings: Vec::new(),
+            data_page_plain_ratio: None,
+            dict_present: false,
+            null_count: None,
+            distinct_count: None,
+            min_sort_key: None,
+            max_sort_key: None,
+            min_display: None,
+            max_display: None,
+            has_bloom: false,
+            has_page_index: false,
+        });
+    };
+    if df.column_indices.is_empty() {
+        // Legacy files: bytes per field id.
+        for (i, (field, bytes)) in stats.field_bytes.iter().enumerate() {
+            push(*field, i as u32, *bytes, b);
+        }
+        // Tombstoned fields in v1 keep their id slot as -2 in `fields`.
+    } else {
+        for (field, col) in df.fields.iter().zip(&df.column_indices) {
+            if *col < 0 {
+                continue;
+            }
+            let bytes = stats.column_bytes.get(*col as usize).copied().unwrap_or(0);
+            push(*field, *col as u32, bytes, b);
+        }
+    }
+    b.chunks.extend(chunks);
+    let f = &mut b.files[file_id as usize];
+    f.size_bytes = size;
+    f.meta_bytes = Some(stats.meta_bytes);
+    f.tombstoned_bytes = tomb;
+    f.lineage_bytes = lineage;
+    f.format_version = Some(stats.version.clone());
+    f.probe = ProbeStatus::Ok;
+}
+
+/// Scan a single `.lance` file (no manifest): physical columns only.
+pub async fn scan_single_file(ctx: &ScanCtx<'_>, b: &mut Builder, e: &ListEntry) -> Result<()> {
+    b.disable_orphans_silently("single file");
+    let key = e.key.clone();
+    let id = b.add_file(FileRow {
+        file_id: 0,
+        fragment_id: Some(0),
+        path: scrub(&key),
+        kind: FileKind::Data,
+        reachability: Reachability::Active,
+        size_bytes: e.size,
+        meta_bytes: None,
+        row_count: None,
+        mtime_ms: e.mtime_ms,
+        writer: None,
+        format_version: None,
+        encryption: Encryption::None,
+        tombstoned_bytes: 0,
+        lineage_bytes: 0,
+        probe: ProbeStatus::NotProbed,
+    });
+    if ctx.opts.dry_run {
+        b.dry_run = Some(DryRunEstimate {
+            objects_listed: 1,
+            files_to_probe: 1,
+            metadata_objects: 0,
+            estimated_requests: 1,
+            estimated_wire_bytes: ctx.calib.window(),
+        });
+        return Ok(());
+    }
+    let tail = fetch_tail(
+        ctx.reader,
+        &key,
+        FetchOpts {
+            known_size: (e.size > 0).then_some(e.size),
+            meta_hint: None,
+            max_gaps: 2,
+        },
+        ctx.calib,
+        ctx.cx,
+        |t| {
+            // Also pull global buffer 0 for the schema when it is close by.
+            let base = data_file_need(t, &key)?;
+            let v = version(t, &key)?;
+            if is_v1(v) {
+                return Ok(base);
+            }
+            let f = parse_v2_footer(t, &key)?;
+            match t.at(f.gbo_table_offset, 8) {
+                Some(g) if f.num_global_buffers > 0 => {
+                    Ok(base.max(t.total_size - le_u64(g, 0).unwrap_or(t.total_size)))
+                }
+                _ => Ok(base),
+            }
+        },
+    )
+    .await;
+    let tail = match tail {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            b.files[id as usize].probe = ProbeStatus::ZeroByte;
+            return Ok(());
+        }
+        Err(e) => {
+            b.record_failure(id, &e);
+            return Ok(());
+        }
+    };
+    let stats = parse_data_file(&tail, &key, &[])?;
+    b.format_version = stats.version.clone();
+    b.fragments.push(FragmentRow {
+        fragment_id: 0,
+        partition: None,
+        row_count: stats.rows.unwrap_or(0),
+        deleted_rows: 0,
+        has_index_coverage: None,
+    });
+    b.files[id as usize].row_count = stats.rows;
+    let df = DataFile {
+        fields: (0..stats.column_bytes.len() as i32).collect(),
+        column_indices: (0..stats.column_bytes.len() as i32).collect(),
+        ..DataFile::default()
+    };
+    for (fid, name, parent) in &stats.descriptor_fields {
+        let _ = parent;
+        b.fields.register(
+            Some(*fid),
+            field_row(name, name, "lance", None, KeyKind::Unsupported),
+        );
+    }
+    add_data_file(b, id, tail.total_size, &df, &stats);
+    Ok(())
+}
+
+/// Bytes helper for tests and the corpus generator.
+pub fn frame_prefixed(msg: &impl Message) -> Bytes {
+    let body = msg.encode_to_vec();
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    Bytes::from(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_names() {
+        assert_eq!(
+            parse_manifest_name("3.manifest"),
+            Some(ManifestName::Attached(3))
+        );
+        let v2 = format!("{:020}.manifest", u64::MAX - 7);
+        assert_eq!(parse_manifest_name(&v2), Some(ManifestName::Attached(7)));
+        assert_eq!(
+            parse_manifest_name("d12.manifest"),
+            Some(ManifestName::Detached(12))
+        );
+        assert_eq!(parse_manifest_name("latest_version_hint.json"), None);
+    }
+
+    #[test]
+    fn flag_table() {
+        assert_eq!(flag_effect(12).0, FlagEffect::FuseRetention);
+        assert_eq!(flag_effect(6).0, FlagEffect::FuseRetention);
+        assert_eq!(flag_effect(14).0, FlagEffect::FuseOrphans);
+        assert_eq!(flag_effect(0).0, FlagEffect::Supported);
+        assert_eq!(flag_effect(23).0, FlagEffect::FuseRetention);
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(version_label((0, 3)), "2.0");
+        assert_eq!(version_label((2, 1)), "2.1");
+        assert!(is_v1((0, 2)));
+        assert!(!is_v1((0, 3)));
+        assert_eq!(
+            uuid_string(&[0u8; 16]),
+            "00000000-0000-0000-0000-000000000000"
+        );
+    }
+}

@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = ["crates/corecut-proto", "crates/corecut-core"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/hxddh/corecut"
+
+[workspace.dependencies]
+corecut-proto = { path = "crates/corecut-proto", version = "1.0.0" }
+async-trait = "0.1"
+blake3 = "1"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+fastrand = "2"
+flate2 = "1"
+futures = "0.3"
+hex = "0.4"
+hmac = "0.13"
+parquet = { version = "60", default-features = false }
+apache-avro = { version = "0.23", features = ["snappy", "zstandard"] }
+percent-encoding = "2"
+prost = "0.14"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
+roaring = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net"] }
+tokio-util = "0.7"
+url = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

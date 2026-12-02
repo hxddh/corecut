@@ -1,0 +1,904 @@
+//! Apache Iceberg table probing, format versions 1–3 (spec §3.3.2).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read;
+
+use apache_avro::types::Value as Avro;
+use bytes::{Bytes, BytesMut};
+use serde_json::Value as Json;
+
+use super::field_row;
+use crate::error::{CoreError, Result, warn};
+use crate::keycodec::KeyKind;
+use crate::model::{
+    Encryption, FileKind, FileRow, FragmentRow, ProbeStatus, Reachability, SnapshotRow,
+};
+use crate::probe::tail::{FetchOpts, fetch_tail};
+use crate::redact::scrub;
+use crate::scan::{Builder, DryRunEstimate, ScanCtx};
+
+// ---------------------------------------------------------------------------
+// Reading whole small objects
+// ---------------------------------------------------------------------------
+
+const WHOLE_READ_SUFFIX: u64 = 8 << 20;
+
+/// Read a whole (metadata-sized) object: one suffix read, plus one range
+/// read if it is larger than the suffix window.
+pub async fn read_whole(ctx: &ScanCtx<'_>, key: &str) -> Result<Bytes> {
+    if let Some(e) = ctx.listed(key) {
+        if e.size == 0 {
+            return Ok(Bytes::new());
+        }
+        return ctx.reader.get_range(key, 0..e.size, None, ctx.cx).await;
+    }
+    let s = ctx
+        .reader
+        .get_suffix(key, WHOLE_READ_SUFFIX, ctx.cx)
+        .await?;
+    let have = s.bytes.len() as u64;
+    if have >= s.total_size {
+        return Ok(s.bytes);
+    }
+    let head = ctx
+        .reader
+        .get_range(key, 0..s.total_size - have, s.etag.as_deref(), ctx.cx)
+        .await?;
+    let mut buf = BytesMut::with_capacity(s.total_size as usize);
+    buf.extend_from_slice(&head);
+    buf.extend_from_slice(&s.bytes);
+    Ok(buf.freeze())
+}
+
+fn maybe_gunzip(b: Bytes, key: &str) -> Result<Bytes> {
+    if b.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(&b[..])
+            .read_to_end(&mut out)
+            .map_err(|e| CoreError::corrupt("iceberg", key, e))?;
+        Ok(Bytes::from(out))
+    } else {
+        Ok(b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata resolution
+// ---------------------------------------------------------------------------
+
+/// Leading number of a metadata file name: `v12.metadata.json` → 12,
+/// `00012-<uuid>.metadata.json` → 12.
+pub fn metadata_file_number(name: &str) -> Option<u64> {
+    let n = name.strip_prefix('v').unwrap_or(name);
+    let digits: String = n.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let rest = &n[digits.len()..];
+    (rest.starts_with('-') || rest.starts_with(".metadata.json")).then(|| digits.parse().ok())?
+}
+
+fn is_metadata_json(rel: &str) -> bool {
+    rel.starts_with("metadata/")
+        && (rel.ends_with(".metadata.json") || rel.ends_with(".metadata.json.gz"))
+}
+
+async fn load_json(ctx: &ScanCtx<'_>, key: &str) -> Result<Json> {
+    let b = maybe_gunzip(read_whole(ctx, key).await?, key)?;
+    serde_json::from_slice(&b).map_err(|e| CoreError::corrupt("iceberg", key, e))
+}
+
+async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String, Json)> {
+    if let Some(m) = &ctx.opts.metadata {
+        let key = ctx
+            .loc
+            .resolve_uri(m)
+            .or_else(|| crate::Location::parse(m).ok().map(|l| l.root_key()))
+            .ok_or_else(|| {
+                CoreError::Unsupported(format!("metadata file {} is in another store", scrub(m)))
+            })?;
+        b.metadata_resolution = Some("explicit --metadata".into());
+        let j = load_json(ctx, &key).await?;
+        return Ok((key, j));
+    }
+    let hint_key = ctx.key("metadata/version-hint.text");
+    if ctx.listed(&hint_key).is_some() {
+        let raw = read_whole(ctx, &hint_key).await?;
+        let text = String::from_utf8_lossy(&raw).trim().to_string();
+        let mut names = Vec::new();
+        if text.chars().all(|c| c.is_ascii_digit()) && !text.is_empty() {
+            names.push(format!("metadata/v{text}.metadata.json"));
+            names.push(format!("metadata/v{text}.metadata.json.gz"));
+        } else {
+            names.push(format!("metadata/{text}"));
+        }
+        for n in names {
+            let k = ctx.key(&n);
+            if ctx.listed(&k).is_some() {
+                b.metadata_resolution = Some("metadata/version-hint.text".into());
+                let j = load_json(ctx, &k).await?;
+                return Ok((k, j));
+            }
+        }
+    }
+    // Heuristic: highest numbered metadata files, then last-sequence-number.
+    let candidates: Vec<&crate::probe::ListEntry> = ctx
+        .listing
+        .iter()
+        .filter(|e| ctx.rel(&e.key).is_some_and(is_metadata_json))
+        .collect();
+    if candidates.is_empty() {
+        return Err(CoreError::corrupt(
+            "iceberg",
+            &ctx.root_key,
+            "no metadata/*.metadata.json found",
+        ));
+    }
+    let num = |e: &crate::probe::ListEntry| {
+        ctx.rel(&e.key)
+            .and_then(|r| r.strip_prefix("metadata/"))
+            .and_then(metadata_file_number)
+    };
+    let max_num = candidates.iter().filter_map(|e| num(e)).max();
+    let pick: Vec<&crate::probe::ListEntry> = match max_num {
+        Some(m) => candidates
+            .iter()
+            .copied()
+            .filter(|e| num(e) == Some(m))
+            .collect(),
+        None => candidates.clone(),
+    };
+    let mut best: Option<(i64, i64, String, Json)> = None;
+    for e in pick {
+        let j = load_json(ctx, &e.key).await?;
+        let seq = j
+            .get("last-sequence-number")
+            .and_then(Json::as_i64)
+            .unwrap_or(0);
+        let upd = j.get("last-updated-ms").and_then(Json::as_i64).unwrap_or(0);
+        if best
+            .as_ref()
+            .is_none_or(|(s, u, _, _)| (seq, upd) > (*s, *u))
+        {
+            best = Some((seq, upd, e.key.clone(), j));
+        }
+    }
+    let (_, _, key, j) =
+        best.ok_or_else(|| CoreError::corrupt("iceberg", &ctx.root_key, "no readable metadata"))?;
+    b.metadata_resolution = Some("highest metadata file by number and last-sequence-number".into());
+    b.warn(
+        warn::METADATA_HEURISTIC,
+        "current metadata chosen heuristically; pass --metadata for catalog-managed tables",
+    );
+    Ok((key, j))
+}
+
+// ---------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------
+
+/// Sort-key kind of an Iceberg primitive type.
+pub fn iceberg_key_kind(t: &str) -> KeyKind {
+    match t {
+        "boolean" => KeyKind::Bool,
+        "int" | "long" => KeyKind::Int,
+        "float" | "double" => KeyKind::Float,
+        "date" | "time" | "timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns" => {
+            KeyKind::Temporal
+        }
+        "string" | "uuid" | "binary" => KeyKind::Bytes,
+        t if t.starts_with("decimal") => KeyKind::Decimal,
+        t if t.starts_with("fixed") => KeyKind::Bytes,
+        _ => KeyKind::Unsupported,
+    }
+}
+
+fn walk_type(b: &mut Builder, ty: &Json, id: Option<i32>, name: &str, path: &str) {
+    match ty {
+        Json::String(t) => {
+            b.fields.register(
+                id,
+                field_row(
+                    name,
+                    path,
+                    &format!("iceberg:{t}"),
+                    Some(t.clone()),
+                    iceberg_key_kind(t),
+                ),
+            );
+        }
+        Json::Object(o) => {
+            let kind = o.get("type").and_then(Json::as_str).unwrap_or("");
+            if id.is_some() {
+                b.fields.register(
+                    id,
+                    field_row(
+                        name,
+                        path,
+                        &format!("iceberg:{kind}"),
+                        Some(kind.into()),
+                        KeyKind::Unsupported,
+                    ),
+                );
+            }
+            match kind {
+                "struct" => {
+                    for f in o
+                        .get("fields")
+                        .and_then(Json::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        let fname = f.get("name").and_then(Json::as_str).unwrap_or("");
+                        let fid = f.get("id").and_then(Json::as_i64).map(|v| v as i32);
+                        let fpath = if path.is_empty() {
+                            fname.to_string()
+                        } else {
+                            format!("{path}.{fname}")
+                        };
+                        if let Some(t) = f.get("type") {
+                            walk_type(b, t, fid, fname, &fpath);
+                        }
+                    }
+                }
+                "list" => {
+                    let eid = o.get("element-id").and_then(Json::as_i64).map(|v| v as i32);
+                    if let Some(t) = o.get("element") {
+                        walk_type(b, t, eid, "element", &format!("{path}.element"));
+                    }
+                }
+                "map" => {
+                    for (k, idk) in [("key", "key-id"), ("value", "value-id")] {
+                        let fid = o.get(idk).and_then(Json::as_i64).map(|v| v as i32);
+                        if let Some(t) = o.get(k) {
+                            walk_type(b, t, fid, k, &format!("{path}.{k}"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn register_schema(b: &mut Builder, md: &Json) {
+    let current = md.get("current-schema-id").and_then(Json::as_i64);
+    let schema = md
+        .get("schemas")
+        .and_then(Json::as_array)
+        .and_then(|s| {
+            s.iter()
+                .find(|x| x.get("schema-id").and_then(Json::as_i64) == current)
+                .or_else(|| s.last())
+        })
+        .or_else(|| md.get("schema"));
+    if let Some(s) = schema {
+        walk_type(b, s, None, "", "");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Avro helpers
+// ---------------------------------------------------------------------------
+
+fn unwrap_union(v: &Avro) -> &Avro {
+    match v {
+        Avro::Union(_, inner) => unwrap_union(inner),
+        other => other,
+    }
+}
+
+fn rec<'a>(v: &'a Avro, name: &str) -> Option<&'a Avro> {
+    match unwrap_union(v) {
+        Avro::Record(fields) => fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| unwrap_union(v)),
+        _ => None,
+    }
+}
+
+fn as_i64(v: Option<&Avro>) -> Option<i64> {
+    match v? {
+        Avro::Long(x) => Some(*x),
+        Avro::Int(x) => Some(i64::from(*x)),
+        _ => None,
+    }
+}
+
+fn as_str(v: Option<&Avro>) -> Option<&str> {
+    match v? {
+        Avro::String(s) | Avro::Enum(_, s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn avro_to_json(v: &Avro) -> Json {
+    match unwrap_union(v) {
+        Avro::Null => Json::Null,
+        Avro::Boolean(b) => Json::Bool(*b),
+        Avro::Int(x) | Avro::Date(x) | Avro::TimeMillis(x) => Json::from(*x),
+        Avro::Long(x)
+        | Avro::TimeMicros(x)
+        | Avro::TimestampMillis(x)
+        | Avro::TimestampMicros(x) => Json::from(*x),
+        Avro::Float(x) => Json::from(f64::from(*x)),
+        Avro::Double(x) => Json::from(*x),
+        Avro::String(s) | Avro::Enum(_, s) => Json::String(s.clone()),
+        Avro::Bytes(b) | Avro::Fixed(_, b) => Json::String(hex::encode(b)),
+        Avro::Record(f) => Json::Object(
+            f.iter()
+                .map(|(k, v)| (k.clone(), avro_to_json(v)))
+                .collect(),
+        ),
+        Avro::Array(a) => Json::Array(a.iter().map(avro_to_json).collect()),
+        other => Json::String(format!("{other:?}")),
+    }
+}
+
+fn read_avro(bytes: &[u8], key: &str) -> Result<Vec<Avro>> {
+    let reader =
+        apache_avro::Reader::new(bytes).map_err(|e| CoreError::corrupt("iceberg", key, e))?;
+    reader
+        .map(|r| r.map_err(|e| CoreError::corrupt("iceberg", key, e)))
+        .collect()
+}
+
+/// One entry of a manifest list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ManifestRef {
+    pub path: String,
+    pub length: Option<u64>,
+    /// 0 data, 1 deletes.
+    pub content: i64,
+}
+
+/// One live or deleted entry of a manifest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestEntry {
+    /// 0 existing, 1 added, 2 deleted.
+    pub status: i64,
+    /// 0 data, 1 position deletes, 2 equality deletes.
+    pub content: i64,
+    pub path: String,
+    pub file_format: String,
+    pub record_count: u64,
+    pub file_size: u64,
+    pub partition: Option<String>,
+    pub referenced_data_file: Option<String>,
+    pub content_offset: Option<u64>,
+}
+
+pub fn parse_manifest_list(rows: &[Avro]) -> Vec<ManifestRef> {
+    rows.iter()
+        .filter_map(|r| {
+            Some(ManifestRef {
+                path: as_str(rec(r, "manifest_path"))?.to_string(),
+                length: as_i64(rec(r, "manifest_length")).map(|v| v.max(0) as u64),
+                content: as_i64(rec(r, "content")).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+pub fn parse_manifest(rows: &[Avro]) -> Vec<ManifestEntry> {
+    rows.iter()
+        .filter_map(|r| {
+            let df = rec(r, "data_file")?;
+            let partition = rec(df, "partition")
+                .map(avro_to_json)
+                .filter(|j| j.as_object().is_some_and(|o| !o.is_empty()))
+                .map(|j| j.to_string());
+            Some(ManifestEntry {
+                status: as_i64(rec(r, "status")).unwrap_or(1),
+                content: as_i64(rec(df, "content")).unwrap_or(0),
+                path: as_str(rec(df, "file_path"))?.to_string(),
+                file_format: as_str(rec(df, "file_format"))
+                    .unwrap_or("PARQUET")
+                    .to_ascii_uppercase(),
+                record_count: as_i64(rec(df, "record_count")).unwrap_or(0).max(0) as u64,
+                file_size: as_i64(rec(df, "file_size_in_bytes")).unwrap_or(0).max(0) as u64,
+                partition,
+                referenced_data_file: as_str(rec(df, "referenced_data_file")).map(str::to_string),
+                content_offset: as_i64(rec(df, "content_offset")).map(|v| v.max(0) as u64),
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Table scan
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Snap {
+    id: i64,
+    parent: Option<i64>,
+    seq: Option<i64>,
+    ts: Option<i64>,
+    op: Option<String>,
+    manifest_list: Option<String>,
+    inline_manifests: Vec<String>,
+}
+
+fn parse_snapshots(md: &Json) -> Vec<Snap> {
+    md.get("snapshots")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            Some(Snap {
+                id: s.get("snapshot-id")?.as_i64()?,
+                parent: s.get("parent-snapshot-id").and_then(Json::as_i64),
+                seq: s.get("sequence-number").and_then(Json::as_i64),
+                ts: s.get("timestamp-ms").and_then(Json::as_i64),
+                op: s
+                    .get("summary")
+                    .and_then(|x| x.get("operation"))
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                manifest_list: s
+                    .get("manifest-list")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                inline_manifests: s
+                    .get("manifests")
+                    .and_then(Json::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m.as_str().map(str::to_string))
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// Paths of referenced metadata-type files.
+fn metadata_refs(md: &Json) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in md
+        .get("metadata-log")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(p) = e.get("metadata-file").and_then(Json::as_str) {
+            out.push(p.to_string());
+        }
+    }
+    for k in ["statistics", "partition-statistics"] {
+        for e in md.get(k).and_then(Json::as_array).into_iter().flatten() {
+            if let Some(p) = e.get("statistics-path").and_then(Json::as_str) {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Scan an Iceberg table.
+pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
+    let (meta_key, md) = resolve_metadata(ctx, b).await?;
+    b.format_version = md
+        .get("format-version")
+        .and_then(Json::as_i64)
+        .unwrap_or(1)
+        .to_string();
+    let current = md
+        .get("current-snapshot-id")
+        .and_then(Json::as_i64)
+        .filter(|id| *id >= 0);
+    b.current_snapshot_id = current;
+
+    // Table location must map into the scanned key space for orphan analysis.
+    if let Some(loc) = md.get("location").and_then(Json::as_str) {
+        match ctx.loc.resolve_uri(loc) {
+            Some(k) if k.trim_end_matches('/') == ctx.root_key => {}
+            Some(_) | None => b.disable_orphans("table location differs from the scanned location"),
+        }
+    }
+    let props = md.get("properties").and_then(Json::as_object);
+    for p in [
+        "write.data.path",
+        "write.object-storage.path",
+        "write.folder-storage.path",
+    ] {
+        if let Some(v) = props.and_then(|o| o.get(p)).and_then(Json::as_str)
+            && ctx.loc.resolve_uri(v).is_none_or(|k| ctx.rel(&k).is_none())
+        {
+            b.warn(
+                warn::EXTERNAL_DATA_LOCATION,
+                format!("{p} points outside the table location"),
+            );
+        }
+    }
+    register_schema(b, &md);
+
+    let snaps = parse_snapshots(&md);
+    let mut refs: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    if let Some(r) = md.get("refs").and_then(Json::as_object) {
+        for (name, v) in r {
+            if let Some(id) = v.get("snapshot-id").and_then(Json::as_i64) {
+                refs.entry(id).or_default().push(name.clone());
+            }
+        }
+    }
+    if let Some(c) = current {
+        refs.entry(c).or_default();
+    }
+    let heads: BTreeSet<i64> = refs.keys().copied().collect();
+    for s in &snaps {
+        b.snapshots.push(SnapshotRow {
+            snapshot_id: s.id,
+            parent_id: s.parent,
+            sequence_number: s.seq,
+            timestamp_ms: s.ts,
+            operation: s.op.clone(),
+            is_current: Some(s.id) == current,
+            refs: refs.get(&s.id).cloned().unwrap_or_default(),
+        });
+    }
+
+    let resolve = |p: &str| ctx.loc.resolve_uri(p);
+
+    // Manifest lists (one per snapshot).
+    let mut list_paths: BTreeSet<String> = BTreeSet::new();
+    for s in &snaps {
+        if let Some(l) = &s.manifest_list {
+            list_paths.insert(l.clone());
+        }
+    }
+    let lists = ctx
+        .probe_all(list_paths.iter().cloned().collect(), |p| async move {
+            let key = resolve(&p).ok_or_else(|| {
+                CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
+            })?;
+            let bytes = read_whole(ctx, &key).await?;
+            Ok(parse_manifest_list(&read_avro(&bytes, &key)?))
+        })
+        .await?;
+    let mut list_map: HashMap<String, Vec<ManifestRef>> = HashMap::new();
+    let mut incomplete = false;
+    for (p, r) in lists {
+        match r {
+            Ok(v) => {
+                list_map.insert(p, v);
+            }
+            Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
+            Err(e) => {
+                incomplete = true;
+                b.warn(
+                    warn::FILE_PROBE_FAILED,
+                    format!("manifest list {} unreadable: {}", scrub(&p), e.code()),
+                );
+            }
+        }
+    }
+    let manifests_of = |s: &Snap| -> Vec<ManifestRef> {
+        match &s.manifest_list {
+            Some(l) => list_map.get(l).cloned().unwrap_or_default(),
+            None => s
+                .inline_manifests
+                .iter()
+                .map(|p| ManifestRef {
+                    path: p.clone(),
+                    length: None,
+                    content: 0,
+                })
+                .collect(),
+        }
+    };
+    let mut manifest_paths: BTreeSet<String> = BTreeSet::new();
+    for s in &snaps {
+        manifest_paths.extend(manifests_of(s).into_iter().map(|m| m.path));
+    }
+    if ctx.opts.dry_run {
+        b.dry_run = Some(DryRunEstimate {
+            objects_listed: ctx.listing.len() as u64,
+            files_to_probe: 0,
+            metadata_objects: (1 + list_paths.len() + manifest_paths.len()) as u64,
+            estimated_requests: (1 + list_paths.len() + manifest_paths.len()) as u64,
+            estimated_wire_bytes: 0,
+        });
+        return Ok(());
+    }
+    let manifests = ctx
+        .probe_all(manifest_paths.iter().cloned().collect(), |p| async move {
+            let key = resolve(&p).ok_or_else(|| {
+                CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
+            })?;
+            let bytes = read_whole(ctx, &key).await?;
+            Ok(parse_manifest(&read_avro(&bytes, &key)?))
+        })
+        .await?;
+    let mut manifest_map: HashMap<String, Vec<ManifestEntry>> = HashMap::new();
+    for (p, r) in manifests {
+        match r {
+            Ok(v) => {
+                manifest_map.insert(p, v);
+            }
+            Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
+            Err(e) => {
+                incomplete = true;
+                b.warn(
+                    warn::FILE_PROBE_FAILED,
+                    format!("manifest {} unreadable: {}", scrub(&p), e.code()),
+                );
+            }
+        }
+    }
+    if incomplete {
+        b.disable_orphans("not every manifest list and manifest could be read");
+    }
+
+    // Live files per snapshot; active = heads, historical = others.
+    let mut entries: BTreeMap<String, ManifestEntry> = BTreeMap::new();
+    let mut active: BTreeSet<String> = BTreeSet::new();
+    let mut active_meta: BTreeSet<String> = BTreeSet::new();
+    let mut all_meta: BTreeSet<String> = BTreeSet::new();
+    for s in &snaps {
+        let is_head = heads.contains(&s.id);
+        if let Some(l) = &s.manifest_list {
+            all_meta.insert(l.clone());
+            if is_head {
+                active_meta.insert(l.clone());
+            }
+        }
+        for m in manifests_of(s) {
+            all_meta.insert(m.path.clone());
+            if is_head {
+                active_meta.insert(m.path.clone());
+            }
+            for e in manifest_map.get(&m.path).into_iter().flatten() {
+                if e.status == 2 {
+                    continue;
+                }
+                if is_head {
+                    active.insert(e.path.clone());
+                }
+                entries.entry(e.path.clone()).or_insert_with(|| e.clone());
+            }
+        }
+    }
+
+    // Data and delete files.
+    let mut fragment_of: HashMap<String, u64> = HashMap::new();
+    let mut probes = Vec::new();
+    let mut ref_keys: BTreeSet<String> = BTreeSet::new();
+    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+    let ordered: Vec<&ManifestEntry> = {
+        let mut v: Vec<&ManifestEntry> = entries.values().collect();
+        v.sort_by_key(|e| (e.content, e.path.clone()));
+        v
+    };
+    for e in ordered {
+        if !seen_paths.insert(e.path.clone()) {
+            continue;
+        }
+        let key = resolve(&e.path);
+        if let Some(k) = &key {
+            ref_keys.insert(k.clone());
+        }
+        let listed = key.as_deref().and_then(|k| ctx.listed(k));
+        let kind = match (e.content, e.file_format.as_str()) {
+            (0, _) => FileKind::Data,
+            (1, "PUFFIN") => FileKind::DeletionVector,
+            (1, _) => FileKind::PositionDelete,
+            _ => FileKind::EqualityDelete,
+        };
+        let reach = if active.contains(&e.path) {
+            Reachability::Active
+        } else if b.retention_fused {
+            Reachability::Unknown
+        } else {
+            Reachability::HistoricalOnly
+        };
+        let rel_display = key
+            .as_deref()
+            .and_then(|k| ctx.rel(k))
+            .map(str::to_string)
+            .unwrap_or_else(|| e.path.clone());
+        let id = b.add_file(FileRow {
+            file_id: 0,
+            fragment_id: None,
+            path: scrub(&rel_display),
+            kind,
+            reachability: reach,
+            size_bytes: e.file_size,
+            meta_bytes: None,
+            row_count: Some(e.record_count),
+            mtime_ms: listed.and_then(|l| l.mtime_ms),
+            writer: None,
+            format_version: None,
+            encryption: Encryption::None,
+            tombstoned_bytes: 0,
+            lineage_bytes: 0,
+            probe: ProbeStatus::NotProbed,
+        });
+        if kind == FileKind::Data {
+            fragment_of.insert(e.path.clone(), id);
+            b.files[id as usize].fragment_id = Some(id);
+            if reach == Reachability::Active {
+                b.fragments.push(FragmentRow {
+                    fragment_id: id,
+                    partition: e.partition.clone(),
+                    row_count: e.record_count,
+                    deleted_rows: 0,
+                    has_index_coverage: None,
+                });
+                match (e.file_format.as_str(), &key) {
+                    ("PARQUET", Some(k)) => probes.push((id, k.clone(), e.file_size)),
+                    ("PARQUET", None) => {
+                        b.files[id as usize].probe =
+                            ProbeStatus::Skipped("data file in another store".into());
+                    }
+                    (other, _) => {
+                        b.files[id as usize].probe =
+                            ProbeStatus::Skipped(format!("{other} data file"));
+                        b.warn(
+                            warn::UNSUPPORTED_DATA_FILE_FORMAT,
+                            format!("{other} data files are listed but not probed"),
+                        );
+                    }
+                }
+            }
+        } else if let Some(target) = &e.referenced_data_file
+            && let Some(fid) = fragment_of.get(target).copied()
+        {
+            b.files[id as usize].fragment_id = Some(fid);
+            if reach == Reachability::Active
+                && kind != FileKind::EqualityDelete
+                && let Some(frag) = b.fragments.iter_mut().find(|f| f.fragment_id == fid)
+            {
+                frag.deleted_rows += e.record_count;
+            }
+        }
+    }
+    // Metadata-type files.
+    let mut active_meta_keys: BTreeSet<String> =
+        active_meta.iter().filter_map(|p| resolve(p)).collect();
+    active_meta_keys.insert(meta_key.clone());
+    active_meta_keys.insert(ctx.key("metadata/version-hint.text"));
+    let mut all_meta_keys: BTreeSet<String> = all_meta.iter().filter_map(|p| resolve(p)).collect();
+    all_meta_keys.extend(metadata_refs(&md).iter().filter_map(|p| resolve(p)));
+    for p in ["statistics", "partition-statistics"] {
+        for e in md.get(p).and_then(Json::as_array).into_iter().flatten() {
+            if let Some(k) = e
+                .get("statistics-path")
+                .and_then(Json::as_str)
+                .and_then(resolve)
+            {
+                active_meta_keys.insert(k);
+            }
+        }
+    }
+    all_meta_keys.extend(active_meta_keys.iter().cloned());
+
+    for e in ctx.listing {
+        let Some(rel) = ctx.rel(&e.key) else { continue };
+        if ref_keys.contains(&e.key) {
+            continue;
+        }
+        let in_meta_dir = rel.starts_with("metadata/");
+        let (kind, reach) = if active_meta_keys.contains(&e.key) {
+            (meta_kind(rel), Reachability::Active)
+        } else if all_meta_keys.contains(&e.key) {
+            (
+                meta_kind(rel),
+                if b.retention_fused {
+                    Reachability::Unknown
+                } else {
+                    Reachability::HistoricalOnly
+                },
+            )
+        } else if b.orphans_enabled() {
+            let recent = e.mtime_ms.is_some_and(|t| ctx.now_ms - t < ctx.grace_ms());
+            (
+                if in_meta_dir {
+                    meta_kind(rel)
+                } else {
+                    FileKind::Other
+                },
+                if recent {
+                    Reachability::UnreferencedRecent
+                } else {
+                    Reachability::UnreferencedOrphan
+                },
+            )
+        } else {
+            (
+                if in_meta_dir {
+                    meta_kind(rel)
+                } else {
+                    FileKind::Other
+                },
+                Reachability::Unknown,
+            )
+        };
+        b.add_file(FileRow {
+            file_id: 0,
+            fragment_id: None,
+            path: scrub(rel),
+            kind,
+            reachability: reach,
+            size_bytes: e.size,
+            meta_bytes: None,
+            row_count: None,
+            mtime_ms: e.mtime_ms,
+            writer: None,
+            format_version: None,
+            encryption: Encryption::None,
+            tombstoned_bytes: 0,
+            lineage_bytes: 0,
+            probe: ProbeStatus::NotProbed,
+        });
+    }
+
+    // Probe active Parquet data files.
+    let results = ctx
+        .probe_all(probes, |(_, key, size)| async move {
+            let tail = fetch_tail(
+                ctx.reader,
+                &key,
+                FetchOpts {
+                    known_size: (size > 0).then_some(size),
+                    meta_hint: None,
+                    max_gaps: 1,
+                },
+                ctx.calib,
+                ctx.cx,
+                super::parquet::need,
+            )
+            .await?;
+            match tail {
+                None => Ok(None),
+                Some(t) => Ok(Some((
+                    t.total_size,
+                    super::parquet::parse_footer(&t, &key)?,
+                ))),
+            }
+        })
+        .await?;
+    for ((id, _, _), r) in results {
+        match r {
+            Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
+            Ok(Some((size, footer))) => {
+                super::parquet::add_footer(b, id, size, footer);
+            }
+            Err(e) => b.record_failure(id, &e),
+        }
+    }
+    Ok(())
+}
+
+fn meta_kind(rel: &str) -> FileKind {
+    if rel.ends_with(".avro") {
+        FileKind::Manifest
+    } else {
+        FileKind::Metadata
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_numbers() {
+        assert_eq!(metadata_file_number("v12.metadata.json"), Some(12));
+        assert_eq!(metadata_file_number("00012-6b1a.metadata.json"), Some(12));
+        assert_eq!(
+            metadata_file_number("00012-6b1a.metadata.json.gz"),
+            Some(12)
+        );
+        assert_eq!(metadata_file_number("abc.metadata.json"), None);
+    }
+
+    #[test]
+    fn key_kinds() {
+        assert_eq!(iceberg_key_kind("decimal(10,2)"), KeyKind::Decimal);
+        assert_eq!(iceberg_key_kind("timestamptz"), KeyKind::Temporal);
+        assert_eq!(iceberg_key_kind("variant"), KeyKind::Unsupported);
+    }
+}
