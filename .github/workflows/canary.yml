@@ -1,0 +1,32 @@
+name: nsh canary
+
+# Daily: take the newest nsh 0.8.x patch releases and run the GUI suite, and
+# report when a newer 0.x line (which may break the API) is published.
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Update nsh crates within 0.8
+        run: |
+          cargo update -p nsh-core -p nsh-base -p nsh-engine -p nsh-testing
+          git diff --stat Cargo.lock || true
+      - run: cargo test -p corecut-gui
+      - name: Newer nsh line?
+        run: |
+          latest=$(cargo search nsh-core --limit 1 | sed -n 's/^nsh-core = "\([^"]*\)".*/\1/p')
+          echo "newest nsh-core on crates.io: $latest"
+          case "$latest" in
+            0.8.*) echo "still on 0.8" ;;
+            *) echo "::warning::nsh-core $latest is out; corecut-gui pins >=0.8,<0.9 — plan a migration" ;;
+          esac

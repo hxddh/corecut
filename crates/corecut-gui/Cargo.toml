@@ -1,0 +1,36 @@
+[package]
+name = "corecut-gui"
+description = "Corecut desktop workbench: a Native Shell (TSX) app over corecut-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# Native Shell 0.8 requires Rust 1.97.
+rust-version = "1.97"
+publish = false
+keywords = ["nshm"]
+
+[lib]
+name = "corecut_gui"
+
+[dependencies]
+corecut-core = { path = "../corecut-core", version = "1.0.0", features = ["sample"] }
+nsh-core = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+nsh-testing = { version = "0.8", features = ["bundle"] }
+nsh-base = "0.8"
+nsh-engine = "0.8"
+corecut-testkit = { path = "../corecut-testkit" }
+tempfile.workspace = true
+parquet.workspace = true
+nsh-core = "0.8"
+
+[lints]
+workspace = true

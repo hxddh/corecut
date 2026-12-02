@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/corecut-proto", "crates/corecut-core", "crates/corecut-cli", "crates/corecut-testkit"]
+members = ["crates/corecut-proto", "crates/corecut-core", "crates/corecut-cli", "crates/corecut-gui", "crates/corecut-testkit"]
 
 [workspace.package]
 version = "1.0.0"

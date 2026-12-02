@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
   pull_request:
 
 permissions:
@@ -42,6 +42,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+
+  gui-desktop:
+    name: GUI headless desktop tests (Linux idiom)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Headless: no GTK needed, the engine renders without a display.
+      - run: cargo test -p corecut-gui --locked
 
   msrv:
     name: MSRV (proto, core, cli — Rust 1.90)

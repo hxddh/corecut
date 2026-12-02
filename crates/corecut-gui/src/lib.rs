@@ -1,0 +1,275 @@
+//! Corecut desktop workbench: the Rust half of a Native Shell app.
+//!
+//! TSX (`app/`) imports `corecut-native` and talks to one module, `Corecut`,
+//! whose functions take and return JSON. All state lives in [`bridge::AppBridge`]:
+//! the views re-read [`Corecut::state`] after every request and poll it while
+//! something runs, so a stale request can never overwrite a newer view.
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::prelude::*;
+
+pub mod bridge;
+
+use bridge::{AppBridge, JobKind, Outcome, View};
+
+static BRIDGE: OnceLock<AppBridge> = OnceLock::new();
+
+/// The process-wide bridge.
+pub fn bridge() -> &'static AppBridge {
+    BRIDGE.get_or_init(AppBridge::new)
+}
+
+fn outcome_json(o: Result<Outcome, futures::channel::oneshot::Canceled>) -> Result<String, String> {
+    match o {
+        Ok(o) => serde_json::to_string(&o).map_err(|e| e.to_string()),
+        Err(_) => Err("the request was dropped".into()),
+    }
+}
+
+fn err(e: corecut_core::CoreError) -> String {
+    format!("{} ({})", e, e.code())
+}
+
+fn kind(s: &str) -> Option<JobKind> {
+    match s {
+        "load" => Some(JobKind::Load),
+        "sample" => Some(JobKind::Sample),
+        "diff" => Some(JobKind::Diff),
+        "sql" => Some(JobKind::Sql),
+        "export" => Some(JobKind::Export),
+        _ => None,
+    }
+}
+
+/// Corecut's workbench: datasets, views, simulation and evidence.
+#[module]
+#[derive(Debug)]
+pub struct Corecut;
+
+#[module]
+impl Corecut {
+    /// The Corecut version.
+    pub fn version() -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+
+    /// The whole workbench state as JSON (see `StateView` in Rust).
+    pub fn state() -> String {
+        bridge().state_json()
+    }
+
+    /// A number that changes whenever the state changes.
+    pub fn revision() -> f64 {
+        bridge().revision() as f64
+    }
+
+    /// Paths given on the command line or in `CORECUT_OPEN` (separated by the OS path separator).
+    pub fn initial_paths() -> Vec<String> {
+        let mut out: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|a| !a.starts_with('-'))
+            .collect();
+        if let Some(v) = std::env::var_os("CORECUT_OPEN") {
+            out.extend(std::env::split_paths(&v).map(|p| p.display().to_string()));
+        }
+        out
+    }
+
+    /// Shows view `name`: overview, skyline, simulator or diff.
+    pub fn set_view(name: String) -> Result<(), String> {
+        let v = match name.as_str() {
+            "overview" => View::Overview,
+            "skyline" => View::Skyline,
+            "simulator" => View::Simulator,
+            "diff" => View::Diff,
+            _ => return Err(format!("unknown view `{name}`")),
+        };
+        bridge().set_view(v);
+        Ok(())
+    }
+
+    /// Opens a `.corecut` archive; resolves with the request's outcome as JSON.
+    pub async fn open(path: String) -> Result<String, String> {
+        outcome_json(bridge().open(PathBuf::from(path)).await)
+    }
+
+    /// Scans a location (local path, s3://, https://); resolves with the outcome as JSON.
+    pub async fn scan(uri: String) -> Result<String, String> {
+        outcome_json(bridge().scan(uri, None).await)
+    }
+
+    /// Opens dropped or chosen paths: two archives compare, one archive opens, anything else is scanned.
+    pub async fn open_paths(paths: Vec<String>) -> Result<String, String> {
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| {
+                let s = p.strip_prefix("file://").unwrap_or(p);
+                corecut_core::location::file_uri_to_path(&format!("file://{s}"))
+                    .unwrap_or_else(|_| PathBuf::from(s))
+            })
+            .collect();
+        match bridge().open_paths(paths) {
+            Some(rx) => outcome_json(rx.await),
+            None => Err("nothing to open".into()),
+        }
+    }
+
+    /// Asks for a `.corecut` file and opens it.
+    pub async fn pick_archive() -> Result<String, String> {
+        let picked = pick_paths(
+            OpenDialog::files()
+                .filter(FileFilter::new("Corecut snapshot", ["corecut"]))
+                .button_label("Open"),
+        )
+        .await;
+        match picked {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                outcome_json(bridge().open(paths[0].clone()).await)
+            }
+            Ok(_) => Ok(r#"{"outcome":"cancelled"}"#.into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Asks for a dataset directory and scans it.
+    pub async fn pick_folder() -> Result<String, String> {
+        let picked = pick_paths(OpenDialog::folders().button_label("Scan")).await;
+        match picked {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                outcome_json(bridge().scan(paths[0].display().to_string(), None).await)
+            }
+            Ok(_) => Ok(r#"{"outcome":"cancelled"}"#.into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Asks for two `.corecut` files, before then after, and compares them.
+    pub async fn pick_diff() -> Result<String, String> {
+        let filter = || FileFilter::new("Corecut snapshot", ["corecut"]);
+        let before = pick_paths(OpenDialog::files().filter(filter()).button_label("Before")).await;
+        let Ok(Some(b)) = before else {
+            return Ok(r#"{"outcome":"cancelled"}"#.into());
+        };
+        let after = pick_paths(OpenDialog::files().filter(filter()).button_label("After")).await;
+        let Ok(Some(a)) = after else {
+            return Ok(r#"{"outcome":"cancelled"}"#.into());
+        };
+        match (b.first(), a.first()) {
+            (Some(b), Some(a)) => outcome_json(bridge().load_diff(b.clone(), a.clone()).await),
+            _ => Ok(r#"{"outcome":"cancelled"}"#.into()),
+        }
+    }
+
+    /// Compares two archives given as paths, strictly in this order.
+    pub async fn compare(before: String, after: String) -> Result<String, String> {
+        outcome_json(
+            bridge()
+                .load_diff(PathBuf::from(before), PathBuf::from(after))
+                .await,
+        )
+    }
+
+    /// Swaps the before and after snapshots of the diff view.
+    pub fn swap_diff() {
+        bridge().swap_diff();
+    }
+
+    /// Saves the current dataset; `redact` anonymises names, paths and statistics.
+    pub async fn export(redact: bool) -> Result<String, String> {
+        let picked = pick_save_path(SaveDialog::new().file_name(if redact {
+            "redacted.corecut"
+        } else {
+            "snapshot.corecut"
+        }))
+        .await;
+        match picked {
+            Ok(Some(path)) => match bridge().export(path, redact) {
+                Ok(rx) => outcome_json(rx.await),
+                Err(e) => Err(err(e)),
+            },
+            Ok(None) => Ok(r#"{"outcome":"cancelled"}"#.into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Saves the current dataset to `path`.
+    pub async fn export_to(path: String, redact: bool) -> Result<String, String> {
+        match bridge().export(PathBuf::from(path), redact) {
+            Ok(rx) => outcome_json(rx.await),
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    /// Selects the column of the skyline view.
+    pub fn select_column(name: String) -> Result<(), String> {
+        bridge().select_column(&name).map_err(err)
+    }
+
+    /// The selected column's zone-map strip and skyline as JSON (`null` without a column).
+    pub fn column_view(buckets: f64) -> Result<String, String> {
+        let v = bridge()
+            .column_view(buckets.max(16.0) as usize)
+            .map_err(err)?;
+        serde_json::to_string(&v).map_err(|e| e.to_string())
+    }
+
+    /// Sets the relayout plan (JSON `SimPlan`) and computes stage 1 at once.
+    pub fn set_plan(plan: String) -> Result<(), String> {
+        let p = serde_json::from_str(&plan).map_err(|e| format!("invalid plan: {e}"))?;
+        bridge().set_plan(p).map_err(err)
+    }
+
+    /// Calibrates the plan by sampling `megabytes` of row groups.
+    pub async fn sample(megabytes: f64) -> Result<String, String> {
+        match bridge().sample(megabytes.max(1.0) as u64) {
+            Ok(rx) => outcome_json(rx.await),
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    /// Cancels the running request of `kind` (load, sample, diff, sql, export), or every one for "all".
+    pub fn cancel(kind_name: String) {
+        bridge().cancel(kind(&kind_name));
+    }
+
+    /// The maintenance script of the current plan in `dialect`.
+    pub fn script(dialect: String, table: String) -> Result<String, String> {
+        bridge()
+            .script(&dialect, Some(table).filter(|t| !t.is_empty()))
+            .map_err(err)
+    }
+
+    /// The `corecut sim` command reproducing the current plan.
+    pub fn repro() -> String {
+        bridge().repro_command()
+    }
+
+    /// Opens the evidence drawer with the query behind `id` and runs it.
+    pub async fn evidence(id: String) -> Result<String, String> {
+        match bridge().evidence(Some(id), None) {
+            Ok(rx) => outcome_json(rx.await),
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    /// Runs a read-only SQL query in the drawer.
+    pub async fn query(sql: String) -> Result<String, String> {
+        match bridge().evidence(None, Some(sql)) {
+            Ok(rx) => outcome_json(rx.await),
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    /// Closes the evidence drawer.
+    pub fn close_drawer() {
+        bridge().close_drawer();
+    }
+}
+
+#[native_module("corecut-native")]
+fn native(registry: &mut Registry) {
+    registry.module::<Corecut>();
+}

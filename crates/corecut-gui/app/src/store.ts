@@ -1,0 +1,89 @@
+// The app's single source of truth is the Rust bridge. TSX keeps a parsed
+// copy, re-read after every request and polled while requests run, so a
+// stale request can never overwrite a newer view (the bridge drops it).
+
+import { computed, signal } from "nsh";
+import { Corecut } from "corecut-native";
+import type { ColumnPhysics, State, ViewName } from "./types";
+
+export const state = signal<State>(JSON.parse(Corecut.state()));
+export const toast = signal<string | null>(null);
+export const drawerOpen = signal(false);
+
+export function refresh() {
+  const next: State = JSON.parse(Corecut.state());
+  if (next.revision !== state().revision || next.busy.length > 0 || state().busy.length > 0) state.set(next);
+}
+
+let timer: number | undefined;
+
+function ensurePolling() {
+  if (timer !== undefined) return;
+  timer = setInterval(() => {
+    refresh();
+    if (state().busy.length === 0 && timer !== undefined) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  }, 100);
+}
+
+/** Runs a bridge request, polling progress until it settles. */
+export async function run(request: Promise<string>): Promise<void> {
+  refresh();
+  ensurePolling();
+  try {
+    const outcome = JSON.parse(await request);
+    if (outcome.outcome === "failed") toast.set(`${outcome.error.code}: ${outcome.error.message}`);
+  } catch (e) {
+    toast.set(String((e as Error)?.message ?? e));
+  } finally {
+    refresh();
+  }
+}
+
+/** Runs a synchronous bridge call, reporting a thrown error. */
+export function act(f: () => void) {
+  try {
+    f();
+  } catch (e) {
+    toast.set(String((e as Error)?.message ?? e));
+  }
+  refresh();
+}
+
+export function show(view: ViewName) {
+  act(() => Corecut.setView(view));
+}
+
+export function cancelAll() {
+  Corecut.cancel("all");
+  refresh();
+}
+
+export const busy = computed(() => state().busy);
+export const dataset = computed(() => state().dataset);
+
+export const skylineBuckets = signal(256);
+
+/** The selected column's physics; recomputed when the column or the dataset changes. */
+export const physics = computed<ColumnPhysics | null>(() => {
+  const s = state();
+  if (!s.dataset || !s.column) return null;
+  try {
+    return JSON.parse(Corecut.columnView(skylineBuckets()));
+  } catch {
+    return null;
+  }
+});
+
+export function openEvidence(id: string) {
+  drawerOpen.set(true);
+  void run(Corecut.evidence(id));
+}
+
+// Changes that do not come from a TSX call (paths opened on the command line,
+// a second window, tests driving the bridge) show within 400 ms.
+setInterval(() => {
+  if (Corecut.revision() !== state().revision) refresh();
+}, 400);

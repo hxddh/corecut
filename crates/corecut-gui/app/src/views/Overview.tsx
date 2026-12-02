@@ -1,0 +1,109 @@
+// View 1 · X-Ray overview: telemetry strip, column bytes and degradation, findings.
+import { Scroll, Text, View } from "nsh";
+import { bytes, count, fixed, num, pct } from "../format";
+import { openEvidence, state } from "../store";
+import type { ColumnStats, Finding } from "../types";
+import { Bar, Card, Stat, severityTone } from "../ui";
+
+function healthTone(score: number) {
+  return score >= 85 ? "text-good" : score >= 60 ? "text-medium" : "text-critical";
+}
+
+function ColumnRow(props: { c: ColumnStats; max: number }) {
+  const c = props.c;
+  const share = (num(c.share) ?? 0) / (props.max || 1);
+  const plain = num(c.plain_ratio);
+  const tags = [
+    c.is_dead ? "dead bytes" : null,
+    plain !== null && plain >= 0.5 && c.dict_present ? "dictionary → PLAIN" : null,
+    c.codecs.includes("UNCOMPRESSED") ? "uncompressed" : null,
+    c.is_system_lineage ? "lineage" : null,
+  ].filter((t): t is string => t !== null);
+  return (
+    <View testID={`column-${c.path}`} class="gap-1 py-1.5">
+      <View class="flex-row items-center gap-2">
+        <Text class={`flex-1 text-[13px] ${c.is_dead ? "text-dead" : "text-foreground"}`} numberOfLines={1}>{c.path}</Text>
+        <Each of={tags}>{(t) => <Text class="rounded bg-muted px-1.5 text-[10px] text-muted-foreground">{t()}</Text>}</Each>
+        <Text class="w-[72px] text-right text-[12px] text-muted-foreground">{bytes(c.compressed_bytes)}</Text>
+        <Text class="w-[52px] text-right text-[12px] text-muted-foreground">{pct(c.share)}</Text>
+        <Text class="w-[52px] text-right text-[12px] text-muted-foreground">{fixed(c.compression_ratio, 2)}×</Text>
+      </View>
+      <Bar value={share} tone={c.is_dead ? "bg-dead" : plain !== null && plain >= 0.5 ? "bg-high" : "bg-chart-1"} />
+    </View>
+  );
+}
+
+function FindingCard(props: { f: Finding }) {
+  const f = props.f;
+  return (
+    <View
+      role="button"
+      testID={`finding-${f.rule}`}
+      accessibilityLabel={`${f.rule} ${f.title}`}
+      onPress={() => openEvidence(f.evidence_sql_id)}
+      class="gap-1.5 rounded-lg border border-border bg-card p-3 hover:bg-accent"
+    >
+      <View class="flex-row items-center gap-2">
+        <View class={`size-2 rounded-full ${severityTone[f.severity]}`} />
+        <Text class="text-[11px] font-semibold uppercase text-muted-foreground">{`${f.rule} · ${f.severity}`}</Text>
+        <View class="flex-1" />
+        <Text class="text-[11px] text-muted-foreground">{f.evidence_sql_id}</Text>
+      </View>
+      <Text class="text-[14px] font-medium text-foreground">{f.title}</Text>
+      <Text class="text-[12px] text-muted-foreground">
+        {`${bytes(f.affected_bytes)} of ${bytes(f.base_bytes)} (${pct(f.ratio)})${f.file_count ? ` · ${count(f.file_count)} files` : ""}`}
+      </Text>
+      {f.reclaimable_bytes ? <Text class="text-[12px] font-medium text-good">{`Reclaim ${bytes(f.reclaimable_bytes)}`}</Text> : null}
+      <Bar value={num(f.ratio) ?? 0} tone={severityTone[f.severity]} height={4} />
+    </View>
+  );
+}
+
+export function Overview() {
+  const o = () => state().dataset!;
+  const t = () => o().totals;
+  const maxShare = () => Math.max(0.0001, ...o().columns.map((c) => num(c.share) ?? 0));
+  return (
+    <View class="flex-1 gap-3 p-4">
+      <View testID="telemetry" class="flex-row flex-wrap items-end gap-8 rounded-lg border border-border bg-card px-4 py-3">
+        <Stat label="Health" value={`${o().health_score}/100`} tone={healthTone(o().health_score)} testID="health" />
+        <Stat label="Physical size" value={bytes(t().active_data_bytes)} />
+        <Stat label="Rows" value={count(t().rows)} />
+        <Stat label="Files" value={count(t().active_data_files)} />
+        <Stat label="Probe read" value={pct(t().probe_ratio, 3)} />
+        <Stat label="Reclaimable" value={bytes(o().reclaimable.total_bytes)} tone="text-good" />
+        <View class="flex-1" />
+        <Text class="text-[12px] text-muted-foreground">{`${o().dataset.format} ${o().dataset.format_version}${o().dataset.partial ? " · partial" : ""}`}</Text>
+      </View>
+      <View class="flex-1 flex-row gap-3">
+        <Card title="Columns: compressed bytes and encoding health" class="flex-[3]">
+          <View class="flex-row gap-2 px-0.5">
+            <Text class="flex-1 text-[11px] text-muted-foreground">column</Text>
+            <Text class="w-[72px] text-right text-[11px] text-muted-foreground">bytes</Text>
+            <Text class="w-[52px] text-right text-[11px] text-muted-foreground">share</Text>
+            <Text class="w-[52px] text-right text-[11px] text-muted-foreground">ratio</Text>
+          </View>
+          <Scroll class="flex-1">
+            <Each of={o().columns}>{(c) => <ColumnRow c={c()} max={maxShare()} />}</Each>
+          </Scroll>
+        </Card>
+        <View class="flex-[2] gap-3">
+          <Card title="Reclaimable">
+            <Text testID="reclaim" class="text-[13px] text-foreground">
+              {`Orphans ${bytes(o().reclaimable.orphan_bytes)} · Historical ${bytes(o().reclaimable.historical_bytes)} · Dead columns ${bytes(o().reclaimable.dead_column_bytes)}`}
+            </Text>
+          </Card>
+          <Text class="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Findings</Text>
+          <Scroll class="flex-1">
+            <View class="gap-2">
+              <If when={o().findings.length > 0} else={<Text class="text-[13px] text-muted-foreground">No findings: the layout is healthy.</Text>}>
+                <Each of={o().findings}>{(f) => <FindingCard f={f()} />}</Each>
+              </If>
+              <Each of={o().warnings}>{(w) => <Text class="text-[11px] text-muted-foreground">{`${w().code}: ${w().message}`}</Text>}</Each>
+            </View>
+          </Scroll>
+        </View>
+      </View>
+    </View>
+  );
+}

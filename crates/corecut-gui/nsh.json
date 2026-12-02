@@ -1,0 +1,22 @@
+{
+  "name": "Corecut",
+  "id": "dev.corecut.workbench",
+  "version": "1.0.0",
+  "build": 1,
+  "nsh": ">=0.8, <0.9",
+  "entry": "app/App.tsx",
+  "rust": ".",
+  "theme": "app/theme.json",
+  "appearance": "system",
+  "singleInstance": false,
+  "fileTypes": [{ "name": "Corecut snapshot", "extensions": ["corecut"], "mimeTypes": ["application/vnd.corecut+zip"] }],
+  "window": {
+    "title": "Corecut",
+    "defaultSize": { "width": 1320, "height": 860 },
+    "minSize": { "width": 960, "height": 620 },
+    "titleBar": { "style": "hidden", "height": 40 }
+  },
+  "capabilities": {
+    "network": { "hosts": [] }
+  }
+}

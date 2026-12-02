@@ -81,6 +81,19 @@
 | 性能 | 1 万文件 × 200 列的第一阶段测得：调试构建 < 300 ms 的门槛内通过；发布构建门槛 30 ms |
 | 脚本 | duckdb/spark（Parquet 目录）、iceberg/spark（Iceberg，Spark SQL 存储过程）、trino（Iceberg 连接器）、lance-maintenance（pylance 15 API 已核实：`compact_files`、`optimize_indices`、`cleanup_old_versions`）。方言不适用时返回 `E_INVALID_ARGUMENT`；Iceberg/Trino 需 `--table`；不支持的曲线会降级并在脚本注释中说明 |
 
+### 0.6 M4 实现中的修订（2026-12-02）
+
+| 项 | 结论 |
+|---|---|
+| 开发与测试路径 | 只用 cargo：`nsh-testing`（feature `bundle`）在进程内编译 TSX 并以无头引擎运行，GUI 测试不需要 nsh CLI、显示器或 GTK。nsh CLI（crates.io 上的 `nsh-cli` 0.8，二进制名 `nsh`）只在发布工作流中用 `cargo install` 安装并执行 `nsh package` |
+| rolldown | `nsh-bundler` 0.8 与 rolldown 1.3.x 的 `rolldown_std_utils` 不兼容，Cargo.lock 将 rolldown 系列固定在 1.2.13；canary 只在 0.8 内更新 nsh 包 |
+| 桥接 | 一个 `#[module] Corecut`，函数的入参与返回值都是 JSON 字符串；状态全部在 Rust 的 `AppBridge` 中，TSX 每次请求后重读状态并在运行时轮询 `revision()`。同类请求以代号（generation）取代：旧请求被取消，迟到的结果被丢弃（抽样结果还要求计划未变） |
+| 主窗口 | `mount` 一个普通根组件，即 nsh.json `window` 描述的隐式主窗口；显式 `<Window>` 在桌面上需要 `capabilities.windows` 授权（无头桌面测试发现），不再使用 |
+| 菜单 | `Menu.setApplicationMenu` 一份菜单；macOS 用系统菜单栏，Linux/Windows 由标题栏中的 `MenuBar`（nsh/base）绘制，测试以 Linux 桌面环境点选菜单并应答打开/保存对话框 |
+| 主题 | 浅色/深色跟随系统或手动切换；附加 Paper 主题经 `setTheme` 应用 |
+| 无头视口 | 无头引擎默认手机尺寸，测试先设为 nsh.json 的 1320×860，以免离屏文本缺失 |
+| 打包 | CLI：Linux x86_64/aarch64、macOS aarch64、Windows x86_64 压缩包；App：`nsh package --target linux --format appimage`、`macos --format dmg`、`windows --format msix`；全部附 SHA256SUMS，发布为草稿 Release |
+
 ---
 
 ## 1. 产品定义
