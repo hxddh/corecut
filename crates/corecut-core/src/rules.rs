@@ -221,6 +221,9 @@ pub struct Totals {
     pub active_data_bytes: u64,
     pub rows: u64,
     pub chunk_bytes: u64,
+    /// Distinct storage units (row groups / Lance columns) with chunks.
+    #[serde(default)]
+    pub units: u64,
     pub delete_files: u64,
     pub delete_bytes: u64,
     pub historical_bytes: u64,
@@ -289,6 +292,12 @@ pub fn totals(ds: &Dataset) -> Totals {
     }
     t.rows = ds.fragments.iter().map(|f| f.row_count).sum();
     t.chunk_bytes = ds.chunks.iter().map(|c| c.compressed_bytes).sum();
+    t.units = ds
+        .chunks
+        .iter()
+        .map(|c| (c.file_id, c.unit_ordinal))
+        .collect::<BTreeSet<_>>()
+        .len() as u64;
     t.probe_wire_bytes = ds.meta.telemetry.wire_bytes;
     t.probe_ratio = ratio(t.probe_wire_bytes, t.active_data_bytes);
     t

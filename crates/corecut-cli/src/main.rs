@@ -108,6 +108,43 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Simulate a relayout; optionally calibrate by sampling and emit a maintenance script.
+    Sim {
+        archive: PathBuf,
+        /// Sort columns, comma separated.
+        #[arg(long, value_delimiter = ',')]
+        order_by: Vec<String>,
+        /// Clustering curve over the sort columns: zorder or hilbert.
+        #[arg(long, default_value = "none")]
+        curve: String,
+        /// Target codec, e.g. zstd:3, snappy.
+        #[arg(long)]
+        codec: Option<String>,
+        /// Bloom filter columns, comma separated.
+        #[arg(long, value_delimiter = ',')]
+        bloom: Vec<String>,
+        #[arg(long, default_value_t = 512)]
+        target_file_mb: u64,
+        /// Stage 2: read up to this many MiB of row groups and measure.
+        #[arg(long)]
+        sample_mb: Option<u64>,
+        /// Source location for sampling (defaults to the archive's location).
+        #[arg(long)]
+        source: Option<String>,
+        /// Emit a script: duckdb, spark, iceberg, trino, lance-maintenance.
+        #[arg(long)]
+        emit_sql: Option<String>,
+        /// Catalog table identifier for iceberg/trino scripts.
+        #[arg(long)]
+        table: Option<String>,
+        /// Snapshot retention used by expiry statements.
+        #[arg(long, default_value_t = 168)]
+        retention_hours: u64,
+        #[command(flatten)]
+        store: StoreArgs,
+        #[arg(long)]
+        json: bool,
+    },
     /// Compare two snapshots: deltas are after − before.
     Diff {
         before: PathBuf,

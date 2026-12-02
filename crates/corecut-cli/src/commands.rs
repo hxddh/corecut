@@ -12,6 +12,10 @@ use corecut_core::redact::Redactor;
 use corecut_core::report::{self, Envelope, PriceProfile};
 use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{ScanOptions, scan};
+use corecut_core::sim::{
+    self, SimPlan,
+    scripts::{Dialect, ScriptOptions},
+};
 use corecut_core::sql::{SandboxOptions, SandboxSession};
 use corecut_core::{Location, formats};
 use serde::Serialize;
@@ -233,6 +237,81 @@ pub async fn run(cli: Cli) -> u8 {
             }
             .await;
             r.unwrap_or_else(|e| fail("inspect", json, &e))
+        }
+        Command::Sim {
+            archive: path,
+            order_by,
+            curve,
+            codec,
+            bloom,
+            target_file_mb,
+            sample_mb,
+            source,
+            emit_sql,
+            table,
+            retention_hours,
+            store,
+            json,
+        } => {
+            let r: Result<u8> = async {
+                let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                let plan = SimPlan {
+                    order_by,
+                    curve: curve.parse()?,
+                    codec: codec.map(|c| c.parse()).transpose()?,
+                    bloom,
+                    target_file_mb,
+                };
+                let dialect: Option<Dialect> = emit_sql.as_deref().map(str::parse).transpose()?;
+                let (projection, sample) = match sample_mb {
+                    None => (sim::project(&a.snapshot, &plan, None)?, None),
+                    Some(mb) => {
+                        let src = source.as_deref().map(Location::parse).transpose()?;
+                        let loc = match &src {
+                            Some(l) => l.clone(),
+                            None => Location::parse(&a.snapshot.dataset.meta.location)?,
+                        };
+                        let reader = reader_for(&loc, &store.options())?;
+                        let cx = ProbeCx::new(corecut_core::probe::Budget::unlimited(), cancel.clone());
+                        let (p, rep) = sim::sample::run(
+                            &a.snapshot,
+                            &plan,
+                            &sim::sample::SampleOptions { sample_mb: mb, source: src },
+                            reader.as_ref(),
+                            &cx,
+                        )
+                        .await?;
+                        (p, Some(rep))
+                    }
+                };
+                let script = dialect
+                    .map(|d| {
+                        sim::scripts::emit(
+                            d,
+                            &a.snapshot,
+                            &plan,
+                            &projection,
+                            &ScriptOptions {
+                                table,
+                                retention_hours: Some(retention_hours),
+                                repro: Some(std::env::args().collect::<Vec<_>>().join(" ")),
+                            },
+                        )
+                    })
+                    .transpose()?;
+                let data = serde_json::json!({ "projection": projection, "sample": sample, "script": script });
+                emit(json, &ok("sim", &data), || {
+                    let mut t = human::projection(&projection, sample.as_ref());
+                    if let Some(sc) = &script {
+                        t.push('\n');
+                        t.push_str(sc);
+                    }
+                    t
+                });
+                Ok(exit::OK)
+            }
+            .await;
+            r.unwrap_or_else(|e| fail("sim", json, &e))
         }
         Command::Diff {
             before,

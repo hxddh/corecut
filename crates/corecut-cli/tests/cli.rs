@@ -109,6 +109,48 @@ fn scan_inspect_sql_contract() {
     assert_eq!(env["ok"], false);
     assert_eq!(env["error"]["code"], "E_SQL_FORBIDDEN");
 
+    let o = run(&[
+        "sim",
+        &p(&arc),
+        "--order-by",
+        "id",
+        "--codec",
+        "zstd:3",
+        "--bloom",
+        "tag",
+        "--sample-mb",
+        "4",
+        "--emit-sql",
+        "duckdb",
+        "--json",
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let env = json_of(&o);
+    assert_eq!(env["data"]["projection"]["basis"], "measured");
+    assert!(
+        env["data"]["sample"]["sampled_row_groups"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+    assert!(
+        env["data"]["script"]
+            .as_str()
+            .unwrap()
+            .contains("ORDER BY \"id\"")
+    );
+    let o = run(&["sim", &p(&arc), "--emit-sql", "trino", "--json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "trino does not apply to plain Parquet"
+    );
+
     let o = run(&["inspect", &p(&t.path().join("missing.corecut")), "--json"]);
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(json_of(&o)["error"]["code"], "E_NOT_FOUND");
@@ -402,6 +444,13 @@ fn mcp_session() {
     );
     assert_eq!(r["isError"], true);
     assert_eq!(r["structuredContent"]["error"]["code"], "E_SQL_FORBIDDEN");
+
+    let r = m.tool(
+        "simulate_relayout",
+        json!({"archive": handle, "order_by": ["id"], "sample_mb": 2, "emit_sql": "duckdb"}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"]["projection"]["basis"], "measured");
 
     let r = m.tool("scan_dataset", json!({"uri": p(&root.join("ice"))}));
     assert_eq!(r["isError"], false, "{r}");

@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 arrow-array.workspace = true
 arrow-cast = "60"
+arrow-ord = "60"
 arrow-select = "60"
 getrandom = "0.4"
 arrow-schema.workspace = true
@@ -41,6 +42,12 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true
+
+[features]
+default = []
+# Stage-2 sampling decodes real data pages: enable every Parquet codec
+# (pure-Rust implementations). The CLI and GUI enable this.
+sample = ["parquet/snap", "parquet/lz4", "parquet/flate2-rust_backend", "parquet/brotli"]
 
 [dev-dependencies]
 corecut-testkit = { path = "../corecut-testkit" }

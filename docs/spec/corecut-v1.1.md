@@ -68,6 +68,19 @@
 | MCP | 手写 stdio JSON-RPC（换行分隔），支持协议版本 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05。`simulate_relayout` 随 M3 加入 |
 | 构建 | `libduckdb-sys` 在 dev/test profile 关闭调试信息（否则每份构建约 5 GB）；CI 与本地统一用 `--workspace` 构建，避免 feature 组合不同导致 DuckDB 重复编译 |
 
+### 0.5 M3 实现中的修订（2026-12-02）
+
+| 项 | 结论 |
+|---|---|
+| 排序位置 | 第二阶段的排序在 Rust 中用 Arrow（`lexsort_to_indices` / 曲线键 + `take`）完成，不经 DuckDB：任意 Arrow 类型都能排序，且省去一次往返。Z-Order 为 Morton 交织，Hilbert 为 Skilling 算法，坐标为各列的秩 |
+| 编解码器 | 抽样要解码真实数据页，core 新增 `sample` feature 打开 parquet 的 snap/lz4/flate2(rust)/brotli（均为纯 Rust）；CLI 启用，core 默认构建仍只有 zstd（D4 照常审计默认构建） |
+| 稀疏读取 | 每个被抽中的文件 1 次 Footer 读取 + 每个行组 1 次范围读取，交给自实现的稀疏 `ChunkReader` 解码 |
+| Lance | 第二阶段不支持（需要 Lance 编码解码器，与 D1 冲突），返回 `E_UNSUPPORTED`；第一阶段与维护脚本可用 |
+| 第一阶段公式 | 合并后行组数 N' = ⌈数据字节 / min(target, 128 MiB)⌉；字典序首列 EBSF' = 1/N'，后续列保守视为不变；曲线 k 列各为 N'^(-1/k)；未参与排序的列不变；第二阶段改用实测比例 EBSF_before × (样本 opt/base)，下限 1/N' |
+| 回本次数 | 扫描字节含 Footer 字节，因此小表合并文件即使排序无收益也可能回本（元数据读取减少），这是有意为之 |
+| 性能 | 1 万文件 × 200 列的第一阶段测得：调试构建 < 300 ms 的门槛内通过；发布构建门槛 30 ms |
+| 脚本 | duckdb/spark（Parquet 目录）、iceberg/spark（Iceberg，Spark SQL 存储过程）、trino（Iceberg 连接器）、lance-maintenance（pylance 15 API 已核实：`compact_files`、`optimize_indices`、`cleanup_old_versions`）。方言不适用时返回 `E_INVALID_ARGUMENT`；Iceberg/Trino 需 `--table`；不支持的曲线会降级并在脚本注释中说明 |
+
 ---
 
 ## 1. 产品定义

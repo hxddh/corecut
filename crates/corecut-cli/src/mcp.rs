@@ -15,6 +15,7 @@ use corecut_core::error::{CoreError, Result};
 use corecut_core::report;
 use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{ScanOptions, scan};
+use corecut_core::sim::{self, SimPlan};
 use corecut_core::sql::{Exposure, SandboxOptions, SandboxSession};
 use corecut_core::{Location, redact::Redactor};
 use serde_json::{Value, json};
@@ -63,6 +64,21 @@ fn tools() -> Value {
             "name": "diff_snapshots",
             "description": "Compare two archives; every delta is after minus before.",
             "inputSchema": {"type": "object", "properties": {"before": archive, "after": archive}, "required": ["before", "after"]}
+        },
+        {
+            "name": "simulate_relayout",
+            "description": "Project the effect of a rewrite (sort/curve, codec, Bloom filters, file size, cleanup). Stage 1 reads nothing; pass sample_mb to calibrate on sampled row groups (Parquet/Iceberg). Optionally emit a maintenance script.",
+            "inputSchema": {"type": "object", "properties": {
+                "archive": archive,
+                "order_by": {"type": "array", "items": {"type": "string"}},
+                "curve": {"type": "string", "enum": ["none", "zorder", "hilbert"]},
+                "codec": {"type": "string", "description": "e.g. zstd:3"},
+                "bloom": {"type": "array", "items": {"type": "string"}},
+                "target_file_mb": {"type": "integer", "minimum": 1},
+                "sample_mb": {"type": "integer", "minimum": 1},
+                "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "trino", "lance-maintenance"]},
+                "table": {"type": "string", "description": "catalog.namespace.table for iceberg/trino scripts"}
+            }, "required": ["archive"]}
         },
         {
             "name": "run_evidence_sql",
@@ -192,6 +208,70 @@ impl Server {
                 let b = self.archive(need(args, "before")?)?;
                 let a = self.archive(need(args, "after")?)?;
                 Ok(serde_json::to_value(report::diff(&b, &a)).unwrap_or_default())
+            }
+            "simulate_relayout" => {
+                let a = self.archive(need(args, "archive")?)?;
+                let strings = |k: &str| -> Vec<String> {
+                    args.get(k)
+                        .and_then(Value::as_array)
+                        .map(|v| {
+                            v.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let plan = SimPlan {
+                    order_by: strings("order_by"),
+                    curve: str_arg(args, "curve").unwrap_or("none").parse()?,
+                    codec: str_arg(args, "codec").map(str::parse).transpose()?,
+                    bloom: strings("bloom"),
+                    target_file_mb: args
+                        .get("target_file_mb")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(512),
+                };
+                let (projection, sample) = match args.get("sample_mb").and_then(Value::as_u64) {
+                    None => (sim::project(&a.snapshot, &plan, None)?, None),
+                    Some(mb) => {
+                        let loc = Location::parse(&a.snapshot.dataset.meta.location)?;
+                        if let Location::Local(p) = &loc {
+                            self.allowed(p)?;
+                        }
+                        let reader = corecut_core::probe::reader_for(&loc, &Default::default())?;
+                        let cx = corecut_core::probe::ProbeCx::new(
+                            corecut_core::probe::Budget::unlimited(),
+                            self.cancel.child_token(),
+                        );
+                        let (p, r) = sim::sample::run(
+                            &a.snapshot,
+                            &plan,
+                            &sim::sample::SampleOptions {
+                                sample_mb: mb,
+                                source: None,
+                            },
+                            reader.as_ref(),
+                            &cx,
+                        )
+                        .await?;
+                        (p, Some(r))
+                    }
+                };
+                let script = str_arg(args, "emit_sql")
+                    .map(|d| -> Result<String> {
+                        sim::scripts::emit(
+                            d.parse()?,
+                            &a.snapshot,
+                            &plan,
+                            &projection,
+                            &sim::scripts::ScriptOptions {
+                                table: str_arg(args, "table").map(str::to_string),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .transpose()?;
+                Ok(json!({ "projection": projection, "sample": sample, "script": script }))
             }
             "run_evidence_sql" => {
                 let a = self.archive(need(args, "archive")?)?;

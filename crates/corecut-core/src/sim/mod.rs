@@ -1,0 +1,451 @@
+//! Relayout simulator (spec §7).
+//!
+//! Stage 1 projects a rewrite from the snapshot alone (no data read).
+//! Stage 2 ([`sample`]) reads a stratified sample of row groups, rewrites it
+//! twice (baseline and target layout) and replaces the stage-1 coefficients
+//! with measured ones.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::archive::Snapshot;
+use crate::error::{CoreError, Result};
+use crate::keycodec::KeyKind;
+use crate::metrics::fixed6;
+use crate::model::{FileKind, Format, Reachability};
+use crate::rules::ColumnStats;
+
+pub mod curve;
+pub mod sample;
+pub mod scripts;
+
+const MIB: u64 = 1 << 20;
+
+/// Clustering strategy for the sort columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Curve {
+    /// Lexicographic `ORDER BY`.
+    #[default]
+    None,
+    ZOrder,
+    Hilbert,
+}
+
+impl std::str::FromStr for Curve {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().replace('-', "").as_str() {
+            "" | "none" | "lex" | "lexicographic" => Ok(Self::None),
+            "zorder" | "z" | "morton" => Ok(Self::ZOrder),
+            "hilbert" => Ok(Self::Hilbert),
+            _ => Err(CoreError::InvalidArgument(format!(
+                "unknown curve `{s}` (zorder|hilbert)"
+            ))),
+        }
+    }
+}
+
+/// Target codec, e.g. `zstd:3`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodecSpec {
+    /// Upper-case Parquet codec name.
+    pub name: String,
+    pub level: Option<i32>,
+}
+
+impl std::str::FromStr for CodecSpec {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self> {
+        let (n, l) = match s.split_once([':', '(']) {
+            Some((n, l)) => (n, Some(l.trim_end_matches(')'))),
+            None => (s, None),
+        };
+        let name = n.trim().to_ascii_uppercase();
+        let name = match name.as_str() {
+            "NONE" => "UNCOMPRESSED".to_string(),
+            "LZ4" => "LZ4_RAW".to_string(),
+            _ => name,
+        };
+        if ![
+            "UNCOMPRESSED",
+            "SNAPPY",
+            "GZIP",
+            "BROTLI",
+            "LZ4_RAW",
+            "ZSTD",
+        ]
+        .contains(&name.as_str())
+        {
+            return Err(CoreError::InvalidArgument(format!("unknown codec `{s}`")));
+        }
+        let level = l
+            .map(|l| {
+                l.trim()
+                    .parse::<i32>()
+                    .map_err(|_| CoreError::InvalidArgument(format!("bad codec level in `{s}`")))
+            })
+            .transpose()?;
+        Ok(Self { name, level })
+    }
+}
+
+impl std::fmt::Display for CodecSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.level {
+            Some(l) => write!(f, "{}({l})", self.name),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
+/// What to simulate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimPlan {
+    pub order_by: Vec<String>,
+    pub curve: Curve,
+    pub codec: Option<CodecSpec>,
+    pub bloom: Vec<String>,
+    pub target_file_mb: u64,
+}
+
+impl Default for SimPlan {
+    fn default() -> Self {
+        Self {
+            order_by: Vec::new(),
+            curve: Curve::None,
+            codec: None,
+            bloom: Vec::new(),
+            target_file_mb: 512,
+        }
+    }
+}
+
+/// Conservative size of a codec relative to ZSTD(3) (stage 1 only; stage 2 measures).
+pub fn codec_factor(name: &str) -> f64 {
+    match name {
+        "UNCOMPRESSED" => 3.0,
+        "SNAPPY" | "LZ4" | "LZ4_RAW" | "LZO" => 1.35,
+        "GZIP" => 1.05,
+        "BROTLI" => 0.95,
+        _ => 1.0,
+    }
+}
+
+/// Layout before or after.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Layout {
+    pub files: u64,
+    /// Row groups (Parquet) or fragments × columns (Lance).
+    pub units: u64,
+    pub data_bytes: u64,
+    pub metadata_bytes: u64,
+    /// Requests to read every footer once.
+    pub footer_requests: u64,
+}
+
+/// Bytes a rewrite plus maintenance frees.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Freed {
+    pub dead_column_bytes: u64,
+    pub deleted_row_bytes: u64,
+    pub delete_file_bytes: u64,
+    pub orphan_bytes: u64,
+    pub historical_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Per-column projection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnProjection {
+    pub field_id: i32,
+    pub path: String,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    /// `bytes_after / bytes_before`.
+    #[serde(with = "fixed6")]
+    pub gamma: f64,
+    #[serde(with = "fixed6::opt")]
+    pub ebsf_before: Option<f64>,
+    #[serde(with = "fixed6::opt")]
+    pub ebsf_after: Option<f64>,
+    pub sort_position: Option<usize>,
+    pub bloom: bool,
+}
+
+/// Where the projection's coefficients come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    /// Stage 1: codec coefficient table and ideal sort.
+    Estimated,
+    /// Stage 2: sample rewrites.
+    Measured,
+}
+
+/// Simulation result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Projection {
+    pub plan: SimPlan,
+    pub basis: Basis,
+    pub before: Layout,
+    pub after: Layout,
+    pub freed: Freed,
+    pub columns: Vec<ColumnProjection>,
+    /// Bytes read plus written by the rewrite.
+    pub rewrite_bytes: u64,
+    /// Expected bytes scanned by an equality predicate on the first sort column.
+    pub scan_bytes_before: Option<u64>,
+    pub scan_bytes_after: Option<u64>,
+    /// Queries until the rewrite pays for itself (spec §5.4).
+    pub payback_queries: Option<u64>,
+    pub payback_note: Option<String>,
+    pub notes: Vec<String>,
+}
+
+fn find<'a>(cols: &'a [ColumnStats], name: &str) -> Option<&'a ColumnStats> {
+    cols.iter()
+        .find(|c| c.path == name || c.path.rsplit('.').next() == Some(name))
+}
+
+/// Validate the plan against the snapshot.
+pub fn validate(s: &Snapshot, plan: &SimPlan) -> Result<()> {
+    if plan.target_file_mb == 0 {
+        return Err(CoreError::InvalidArgument(
+            "--target-file-mb must be positive".into(),
+        ));
+    }
+    for c in plan.order_by.iter().chain(&plan.bloom) {
+        let col = find(&s.assessment.columns, c)
+            .ok_or_else(|| CoreError::InvalidArgument(format!("unknown column `{c}`")))?;
+        if plan.order_by.contains(c) && matches!(col.key_kind, KeyKind::Unsupported) {
+            return Err(CoreError::InvalidArgument(format!(
+                "column `{c}` has no sortable type"
+            )));
+        }
+    }
+    if plan.curve != Curve::None && plan.order_by.len() < 2 {
+        return Err(CoreError::InvalidArgument(
+            "space-filling curves need at least two --order-by columns".into(),
+        ));
+    }
+    if s.dataset.meta.format == Format::Lance && plan.codec.is_some() {
+        return Err(CoreError::InvalidArgument(
+            "Lance files have per-page encodings; --codec applies to Parquet and Iceberg".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Measured coefficients from stage 2, keyed by column path.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Measured {
+    pub gamma: BTreeMap<String, f64>,
+    /// Measured EBSF improvement factor (after / before) per sort column.
+    pub ebsf_factor: BTreeMap<String, f64>,
+}
+
+/// Stage 1 (or stage 1 with measured coefficients).
+pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Result<Projection> {
+    validate(s, plan)?;
+    let ds = &s.dataset;
+    let t = &s.assessment.totals;
+    let target = plan.target_file_mb.max(1) * MIB;
+    let mut notes = Vec::new();
+
+    let data: Vec<&crate::model::FileRow> = ds
+        .files
+        .iter()
+        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
+        .collect();
+    let meta_before: u64 = data.iter().filter_map(|f| f.meta_bytes).sum();
+    let before = Layout {
+        files: data.len() as u64,
+        units: if ds.meta.format == Format::Lance {
+            ds.fragments.len() as u64
+        } else {
+            t.units
+        },
+        data_bytes: t.active_data_bytes,
+        metadata_bytes: meta_before,
+        footer_requests: data.len() as u64,
+    };
+
+    // Rows removed by materialising deletes.
+    let deleted: u64 = ds.fragments.iter().map(|f| f.deleted_rows).sum();
+    let keep = if t.rows > 0 {
+        1.0 - (deleted as f64 / t.rows as f64).min(1.0)
+    } else {
+        1.0
+    };
+
+    let sort_ids: Vec<i32> = plan
+        .order_by
+        .iter()
+        .filter_map(|o| find(&s.assessment.columns, o).map(|c| c.field_id))
+        .collect();
+    let bloom_ids: Vec<i32> = plan
+        .bloom
+        .iter()
+        .filter_map(|o| find(&s.assessment.columns, o).map(|c| c.field_id))
+        .collect();
+    let mut cols = Vec::new();
+    let mut after_bytes_total = 0f64;
+    let chunk_total = t.chunk_bytes.max(1) as f64;
+    let non_chunk = t.active_data_bytes.saturating_sub(t.chunk_bytes) as f64;
+    for c in &s.assessment.columns {
+        if c.is_dead || (c.is_system_lineage && ds.meta.format != Format::Lance) {
+            continue;
+        }
+        let gamma = match measured.and_then(|m| m.gamma.get(&c.path)) {
+            Some(g) => *g,
+            None => {
+                let current = c.codecs.first().map(String::as_str).unwrap_or("ZSTD");
+                plan.codec
+                    .as_ref()
+                    .map(|k| codec_factor(&k.name) / codec_factor(current))
+                    .unwrap_or(1.0)
+            }
+        };
+        let bytes_after = (c.compressed_bytes as f64 * gamma * keep).round();
+        after_bytes_total += bytes_after;
+        cols.push(ColumnProjection {
+            field_id: c.field_id,
+            path: c.path.clone(),
+            bytes_before: c.compressed_bytes,
+            bytes_after: bytes_after as u64,
+            gamma,
+            ebsf_before: c.overlap.ebsf,
+            ebsf_after: c.overlap.ebsf,
+            sort_position: sort_ids.iter().position(|id| *id == c.field_id),
+            bloom: bloom_ids.contains(&c.field_id),
+        });
+    }
+    // Footers, page indexes and other non-chunk bytes scale with the file count.
+    let after_data =
+        after_bytes_total + non_chunk * keep * (after_bytes_total / chunk_total).min(1.0);
+    let files_after = ((after_data / target as f64).ceil() as u64).max(1);
+    let rg_target = target.min(128 * MIB) as f64;
+    let units_after = ((after_data / rg_target).ceil() as u64).max(files_after);
+    let meta_after = meta_before
+        .checked_div(before.files)
+        .map(|per| per * files_after)
+        .unwrap_or(0);
+
+    // Sort effect: the leading column reaches ~1/N'; curves share it across k columns.
+    let k = plan.order_by.len();
+    for c in &mut cols {
+        let Some(pos) = c.sort_position else { continue };
+        let ideal = match plan.curve {
+            Curve::None if pos == 0 => 1.0 / units_after as f64,
+            Curve::None => c.ebsf_before.unwrap_or(1.0),
+            _ => (units_after as f64).powf(-1.0 / k as f64),
+        };
+        let projected = match measured.and_then(|m| m.ebsf_factor.get(&c.path)) {
+            Some(f) => (c.ebsf_before.unwrap_or(1.0) * f).max(1.0 / units_after as f64),
+            None => ideal,
+        };
+        c.ebsf_after = Some(projected.min(c.ebsf_before.unwrap_or(1.0)).clamp(0.0, 1.0));
+    }
+    if plan.curve == Curve::None && k > 1 {
+        notes.push("secondary ORDER BY columns are assumed unchanged (conservative)".into());
+    }
+    if ds.meta.format == Format::Lance && k > 0 {
+        notes
+            .push("Lance compaction does not sort; the script re-writes the dataset sorted".into());
+    }
+
+    let freed = Freed {
+        dead_column_bytes: t.dead_column_bytes,
+        deleted_row_bytes: ((t.active_data_bytes.saturating_sub(t.dead_column_bytes)) as f64
+            * (1.0 - keep)) as u64,
+        delete_file_bytes: t.delete_bytes,
+        orphan_bytes: t.orphan_bytes,
+        historical_bytes: t.historical_bytes,
+        total_bytes: 0,
+    };
+    let freed = Freed {
+        total_bytes: freed.dead_column_bytes
+            + freed.deleted_row_bytes
+            + freed.delete_file_bytes
+            + freed.orphan_bytes
+            + freed.historical_bytes,
+        ..freed
+    };
+    let after = Layout {
+        files: files_after,
+        units: units_after,
+        data_bytes: after_data.round() as u64,
+        metadata_bytes: meta_after,
+        footer_requests: files_after,
+    };
+
+    // Payback against the first sort column.
+    let lead = cols.iter().find(|c| c.sort_position == Some(0));
+    let (scan_before, scan_after, payback, note) = match lead {
+        None => (
+            None,
+            None,
+            None,
+            Some("no --order-by column: scans do not change".to_string()),
+        ),
+        Some(c) => {
+            let sb = c.ebsf_before.unwrap_or(1.0) * c.bytes_before as f64 + meta_before as f64;
+            let sa = c.ebsf_after.unwrap_or(1.0) * c.bytes_after as f64 + meta_after as f64;
+            let rewrite = (before.data_bytes + after.data_bytes) as f64;
+            if sb <= sa {
+                (
+                    Some(sb as u64),
+                    Some(sa as u64),
+                    None,
+                    Some("the target layout scans no fewer bytes".into()),
+                )
+            } else {
+                let q = (rewrite / (sb - sa).max(1.0)).ceil() as u64;
+                (Some(sb as u64), Some(sa as u64), Some(q), None)
+            }
+        }
+    };
+    Ok(Projection {
+        plan: plan.clone(),
+        basis: if measured.is_some() {
+            Basis::Measured
+        } else {
+            Basis::Estimated
+        },
+        before: before.clone(),
+        after: after.clone(),
+        freed,
+        columns: cols,
+        rewrite_bytes: before.data_bytes + after.data_bytes,
+        scan_bytes_before: scan_before,
+        scan_bytes_after: scan_after,
+        payback_queries: payback,
+        payback_note: note,
+        notes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_plan_parts() {
+        let c: CodecSpec = "zstd:3".parse().unwrap();
+        assert_eq!(
+            c,
+            CodecSpec {
+                name: "ZSTD".into(),
+                level: Some(3)
+            }
+        );
+        assert_eq!(c.to_string(), "ZSTD(3)");
+        assert_eq!("ZSTD(9)".parse::<CodecSpec>().unwrap().level, Some(9));
+        assert_eq!("lz4".parse::<CodecSpec>().unwrap().name, "LZ4_RAW");
+        assert!("lzma".parse::<CodecSpec>().is_err());
+        assert_eq!("z-order".parse::<Curve>().unwrap(), Curve::ZOrder);
+        assert!("peano".parse::<Curve>().is_err());
+    }
+}

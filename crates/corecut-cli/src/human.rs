@@ -5,6 +5,8 @@ use std::fmt::Write;
 use corecut_core::metrics::ratio_str;
 use corecut_core::report::{ColumnPhysics, DiffReport, FileDetail, Overview};
 use corecut_core::scan::DryRunEstimate;
+use corecut_core::sim::Projection;
+use corecut_core::sim::sample::SampleReport;
 use corecut_core::sql::QueryResult;
 
 pub fn bytes(n: u64) -> String {
@@ -322,4 +324,76 @@ pub fn dry_run(e: &DryRunEstimate) -> String {
         e.estimated_requests,
         bytes(e.estimated_wire_bytes)
     )
+}
+
+pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "Relayout projection ({:?})", p.basis);
+    let _ = writeln!(
+        s,
+        "  files {} → {}   row groups {} → {}   data {} → {}",
+        p.before.files,
+        p.after.files,
+        p.before.units,
+        p.after.units,
+        bytes(p.before.data_bytes),
+        bytes(p.after.data_bytes)
+    );
+    let f = &p.freed;
+    let _ = writeln!(
+        s,
+        "  freed {} (dead columns {}, deleted rows {}, delete files {}, orphans {}, historical {})",
+        bytes(f.total_bytes),
+        bytes(f.dead_column_bytes),
+        bytes(f.deleted_row_bytes),
+        bytes(f.delete_file_bytes),
+        bytes(f.orphan_bytes),
+        bytes(f.historical_bytes)
+    );
+    if let (Some(b), Some(a)) = (p.scan_bytes_before, p.scan_bytes_after) {
+        let _ = writeln!(s, "  point-lookup scan {} → {}", bytes(b), bytes(a));
+    }
+    match (p.payback_queries, &p.payback_note) {
+        (Some(q), _) => {
+            let _ = writeln!(
+                s,
+                "  rewrite {} pays back after ~{q} queries",
+                bytes(p.rewrite_bytes)
+            );
+        }
+        (None, Some(n)) => {
+            let _ = writeln!(s, "  payback: {n}");
+        }
+        _ => {}
+    }
+    for c in p
+        .columns
+        .iter()
+        .filter(|c| c.sort_position.is_some() || c.bloom)
+    {
+        let _ = writeln!(
+            s,
+            "  {:<28} {:>10} → {:>10}  ebsf {} → {}{}",
+            truncate(&c.path, 28),
+            bytes(c.bytes_before),
+            bytes(c.bytes_after),
+            opt(c.ebsf_before),
+            opt(c.ebsf_after),
+            if c.bloom { "  bloom" } else { "" }
+        );
+    }
+    if let Some(r) = sample {
+        let _ = writeln!(
+            s,
+            "  sample: {} row groups from {} files, {} rows, read {}",
+            r.sampled_row_groups,
+            r.sampled_files,
+            r.sample_rows,
+            bytes(r.sample_wire_bytes)
+        );
+    }
+    for n in &p.notes {
+        let _ = writeln!(s, "  note: {n}");
+    }
+    s
 }

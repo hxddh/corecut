@@ -13,8 +13,8 @@ The specification is [docs/spec/corecut-v1.1.md](docs/spec/corecut-v1.1.md).
 |---|---|---|
 | M1 | `corecut-proto`, probing layer, Parquet / Iceberg / Lance parsers, golden corpus | done |
 | M2 | model tables, metrics, rules R1–R9, `.corecut` archive, SQL sandbox, CLI, MCP | done |
-| M3 | relayout simulator (both stages) and script export | next |
-| M4 | Native Shell desktop app, packaging, canary | planned |
+| M3 | relayout simulator (both stages) and script export | done |
+| M4 | Native Shell desktop app, packaging, canary | in progress |
 
 ## Layout
 
@@ -33,6 +33,7 @@ scripts/deps-audit.sh   dependency rules D1–D4
 corecut scan s3://bucket/warehouse/events -o events.corecut
 corecut inspect events.corecut --column event_time
 corecut sql events.corecut "SELECT kind, reachability, sum(size_bytes) FROM files GROUP BY ALL"
+corecut sim events.corecut --order-by event_time,user_id --curve zorder --codec zstd:3 --sample-mb 256 --emit-sql iceberg --table prod.db.events
 corecut diff before.corecut after.corecut
 corecut mcp --allow-root ~/data
 ```
