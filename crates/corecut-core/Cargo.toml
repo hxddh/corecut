@@ -33,9 +33,7 @@ tokio-util.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-parquet = { workspace = true, features = ["arrow"] }
-arrow-array = "60"
-arrow-schema = "60"
+corecut-testkit = { path = "../corecut-testkit" }
 tempfile.workspace = true
 
 [lints]

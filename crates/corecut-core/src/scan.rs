@@ -36,6 +36,9 @@ pub struct ScanOptions {
     /// Upper bound on concurrently pending file probes (the AIMD limiter
     /// governs actual requests).
     pub max_pending: usize,
+    /// `(from, to)` URI prefix rewrites applied to paths found in table
+    /// metadata before they are resolved (relocated or copied tables).
+    pub rewrite_prefixes: Vec<(String, String)>,
 }
 
 impl Default for ScanOptions {
@@ -49,6 +52,7 @@ impl Default for ScanOptions {
             store: StoreOptions::default(),
             initial_window: W_INITIAL,
             max_pending: 1024,
+            rewrite_prefixes: Vec::new(),
         }
     }
 }
@@ -231,6 +235,16 @@ impl ScanCtx<'_> {
             .ok()
             .map(|i| &self.listing[i])
     }
+    /// Resolve a URI from table metadata into this location's key space,
+    /// after applying `rewrite_prefixes` (first match wins).
+    pub fn resolve(&self, uri: &str) -> Option<String> {
+        let rewritten = self.opts.rewrite_prefixes.iter().find_map(|(from, to)| {
+            uri.strip_prefix(from.as_str())
+                .map(|rest| format!("{to}{rest}"))
+        });
+        self.loc.resolve_uri(rewritten.as_deref().unwrap_or(uri))
+    }
+
     pub fn grace_ms(&self) -> i64 {
         (self.opts.orphan_grace_hours as i64).saturating_mul(3_600_000)
     }

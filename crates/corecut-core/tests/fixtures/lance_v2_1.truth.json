@@ -1,0 +1,126 @@
+{
+  "count_rows": 97,
+  "data_storage_version": "2.1",
+  "fragments": [
+    {
+      "files": [
+        {
+          "column_indices": [
+            0,
+            1,
+            2
+          ],
+          "fields": [
+            0,
+            1,
+            2
+          ],
+          "file_metadata_size_bytes": null,
+          "file_size_bytes": 2077,
+          "major": 2,
+          "minor": 1,
+          "path": "data/1000111101010111011010105a14fb47e0b7635a294a7336ec.lance"
+        },
+        {
+          "column_indices": [
+            0
+          ],
+          "fields": [
+            3
+          ],
+          "file_metadata_size_bytes": null,
+          "file_size_bytes": 671,
+          "major": 2,
+          "minor": 1,
+          "path": "data/10100100001010001011001129a707484c9531523dc6443803.lance"
+        }
+      ],
+      "id": 0,
+      "num_deletions": 3,
+      "physical_rows": 40
+    },
+    {
+      "files": [
+        {
+          "column_indices": [
+            0,
+            1,
+            2
+          ],
+          "fields": [
+            0,
+            1,
+            2
+          ],
+          "file_metadata_size_bytes": null,
+          "file_size_bytes": 2077,
+          "major": 2,
+          "minor": 1,
+          "path": "data/0100001111010101000000013df53d45febbe72d782c09e590.lance"
+        },
+        {
+          "column_indices": [
+            0
+          ],
+          "fields": [
+            3
+          ],
+          "file_metadata_size_bytes": null,
+          "file_size_bytes": 671,
+          "major": 2,
+          "minor": 1,
+          "path": "data/11101000101100101110111006eca6444fbcd53862ae190ed0.lance"
+        }
+      ],
+      "id": 1,
+      "num_deletions": 0,
+      "physical_rows": 40
+    },
+    {
+      "files": [
+        {
+          "column_indices": [
+            0,
+            1,
+            2
+          ],
+          "fields": [
+            0,
+            2,
+            3
+          ],
+          "file_metadata_size_bytes": null,
+          "file_size_bytes": 1309,
+          "major": 2,
+          "minor": 1,
+          "path": "data/0110101001001110101001106d367040608c5fe514483498e9.lance"
+        }
+      ],
+      "id": 2,
+      "num_deletions": 0,
+      "physical_rows": 20
+    }
+  ],
+  "generator": {
+    "pyarrow": "26.0.1",
+    "pylance": "15.0.0"
+  },
+  "indices": [
+    {
+      "fragment_ids": [
+        0,
+        1
+      ],
+      "name": "id_idx",
+      "type": "BTree",
+      "uuid": "5760bda6-b779-4e80-ae03-514d5daf1aec"
+    }
+  ],
+  "manifests": 7,
+  "schema_field_ids": [
+    0,
+    2,
+    3
+  ],
+  "version": 7
+}

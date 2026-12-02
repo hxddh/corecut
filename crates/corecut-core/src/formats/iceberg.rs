@@ -90,13 +90,9 @@ async fn load_json(ctx: &ScanCtx<'_>, key: &str) -> Result<Json> {
 
 async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String, Json)> {
     if let Some(m) = &ctx.opts.metadata {
-        let key = ctx
-            .loc
-            .resolve_uri(m)
-            .or_else(|| crate::Location::parse(m).ok().map(|l| l.root_key()))
-            .ok_or_else(|| {
-                CoreError::Unsupported(format!("metadata file {} is in another store", scrub(m)))
-            })?;
+        let key = ctx.resolve(m).ok_or_else(|| {
+            CoreError::Unsupported(format!("metadata file {} is in another store", scrub(m)))
+        })?;
         b.metadata_resolution = Some("explicit --metadata".into());
         let j = load_json(ctx, &key).await?;
         return Ok((key, j));
@@ -493,7 +489,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
 
     // Table location must map into the scanned key space for orphan analysis.
     if let Some(loc) = md.get("location").and_then(Json::as_str) {
-        match ctx.loc.resolve_uri(loc) {
+        match ctx.resolve(loc) {
             Some(k) if k.trim_end_matches('/') == ctx.root_key => {}
             Some(_) | None => b.disable_orphans("table location differs from the scanned location"),
         }
@@ -505,7 +501,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         "write.folder-storage.path",
     ] {
         if let Some(v) = props.and_then(|o| o.get(p)).and_then(Json::as_str)
-            && ctx.loc.resolve_uri(v).is_none_or(|k| ctx.rel(&k).is_none())
+            && ctx.resolve(v).is_none_or(|k| ctx.rel(&k).is_none())
         {
             b.warn(
                 warn::EXTERNAL_DATA_LOCATION,
@@ -540,7 +536,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         });
     }
 
-    let resolve = |p: &str| ctx.loc.resolve_uri(p);
+    let resolve = |p: &str| ctx.resolve(p);
 
     // Manifest lists (one per snapshot).
     let mut list_paths: BTreeSet<String> = BTreeSet::new();

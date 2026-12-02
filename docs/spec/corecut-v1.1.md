@@ -43,6 +43,17 @@
 | Lance Manifest 命名 | V1 `_versions/{version}.manifest`；V2 `_versions/{u64::MAX - version:020}.manifest`；游离版本 `_versions/d{version}.manifest`；提示文件 `_versions/latest_version_hint.json` | `lance-table` `io/commit.rs` |
 | Lance 特性位 | 见 §3.3.4 全表 | `lance-table` `feature_flags.rs` |
 
+### 0.3 M1 实现中的修订（2026-12-02）
+
+| 项 | 结论 |
+|---|---|
+| MSRV | proto/core/cli 定为 1.90（`roaring` 0.12 的要求），已用 1.90 工具链实测 |
+| Lance 死字节 | 除 `-2` 外，还包括数据文件中存在、当前 schema 已删除的字段（见 §3.3.3）。通过 pylance 公开 API 无法产生 `-2`，`-2` 由合成样本覆盖 |
+| Lance 版本提示 | 已经 LIST 过 `_versions/`，不再额外读取 `latest_version_hint.json`（省一次请求），该文件归为 Active 元数据 |
+| 传输预算 | LIST 页事后计费，可能超出一页（见 §3.2） |
+| 路径改写 | 新增 `--rewrite-prefix`（见 §3.3.2），外部真值样本也依赖它在任意目录下复现 |
+| S3 实现 | `reqwest` + 自实现 SigV4，已用 AWS 文档的 GetObject 示例向量验证 |
+
 ---
 
 ## 1. 产品定义
@@ -76,10 +87,10 @@ corecut/
 | D1 | `corecut-proto` 只依赖 `prost`、`bytes`；不依赖 `lance*`、`prost-build`、`protoc` | `cargo tree -p corecut-proto` 白名单 |
 | D2 | `corecut-core` 的依赖树中不得出现 `nsh-*`、`gtk*`、`winit`、`gpui`、`wgpu` | `xtask deps-audit` 对 `cargo tree -p corecut-core -e normal` 做模式匹配 |
 | D3 | `corecut-core` 不依赖 `aws-sdk-*`、`object_store`、`opendal` 及其他带写删接口的存储 SDK | 同上 |
-| D4 | `parquet` 只启用 `arrow`、`zstd`；`default-features = false` | `cargo tree -e features` 断言 |
+| D4 | `parquet` 设 `default-features = false`：M1 的 core 不启用任何 feature（只做 Thrift 元数据解码）；M2 起为归档读写启用 `arrow`、`zstd`。snap/brotli/lz4/flate2 始终禁用（apache-avro 自带的 snappy 用于 Iceberg 清单，不在此限） | `scripts/deps-audit.sh`（`cargo tree -e normal,features`） |
 | D5 | `duckdb` 启用 `bundled`、`appender-arrow`；禁止 `extensions-full` | 同上 |
 | D6 | `corecut-cli` 只依赖 `corecut-core`（和通用 crate），不依赖 GUI | `cargo build -p corecut-cli` 在未安装 GTK 的 runner 上执行 |
-| D7 | MSRV：proto/core/cli 为 **1.89**；gui 为 **1.97**（跟随 nsh） | CI 矩阵含 MSRV 任务 |
+| D7 | MSRV：proto/core/cli 为 **1.90**（`roaring` 0.12 要求 1.90）；gui 为 **1.97**（跟随 nsh） | CI 矩阵含 MSRV 任务 |
 
 ### 2.2 Native Shell 版本策略
 
@@ -131,6 +142,7 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 - AIMD：初始并发 16；每连续 32 次成功 +1，上限 256；遇到 `429`、`503` 或 `SlowDown` 时并发减半（下限 1）。
 - 重试：指数退避加全抖动，基数 100 ms，上限 10 s，最多 5 次；遵守 `Retry-After`。
 - `ProbeBudget { max_requests, max_wire_bytes }`：**发出请求前**预占额度；额度不足时不发请求，任务以 `E_BUDGET_EXCEEDED` 结束，已获得的结果保留，报告标为 `partial = true`。
+- LIST 响应大小无法预知，按实际收到的字节事后计入：一次列举最多超出传输预算一页，此后所有预占都会失败，不会再发出对象请求。
 - `CancellationToken`：所有 await 点用 `select!` 监听取消；额度与在途计数用 RAII guard 归还，保证取消后计数归零、任务全部 join。
 - `--dry-run`：只 LIST，按对象数和当前窗口估算请求数与传输字节，不读对象内容。
 
@@ -175,6 +187,8 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 
 活跃数据文件随后并发走 §3.2 的尾部探针。
 
+**路径改写**：`--rewrite-prefix FROM=TO`（可多次）在解析元数据中的绝对路径前先做前缀替换，用于被复制或迁移过的表（备份桶、`s3a://` 与 `s3://` 混用、本地拷贝）。Lance 的 base path 同样适用。
+
 #### 3.3.3 Lance
 
 **文件尾部**：末尾 8 字节为 `[major u16 LE][minor u16 LE]["LANC"]`。
@@ -195,6 +209,7 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 
 - `DataFile.fields[i]` ↔ `column_indices[i]`；`column_indices = -1` 表示非叶子容器（2.1+），不对应物理列。
 - `fields[i] = -2`：墓碑列，其物理页字节计入 `files.tombstoned_bytes`。
+- `fields[i] >= 0` 但不在当前 schema 中：同样是死字节，计入 `files.tombstoned_bytes`，字段登记为 `<dropped:{id}>`。pylance 15 的 `drop_columns`（只改元数据）和 `alter_columns` 都会留下这种列，而不会写 `-2`。
 - `-3 / -4 / -5`：行血缘隐藏列，`fields.is_system_lineage = true`，不参与列级病灶规则，体积单独汇总。
 - `base_id` 指向 `Manifest.base_paths`；无法访问的 base path 触发 §3.3.4 的熔断。
 
@@ -413,7 +428,7 @@ SET lock_configuration = true;
 ```
 corecut scan <uri> [-o out.corecut] [--metadata <uri>] [--max-requests N] [--max-transfer-mb M]
              [--dry-run] [--redact] [--redact-salt-file F] [--orphan-grace 72h]
-             [--endpoint URL] [--path-style] [--price-profile F] [--json]
+             [--endpoint URL] [--path-style] [--rewrite-prefix FROM=TO]... [--price-profile F] [--json]
 corecut inspect <in.corecut> [--column <name>] [--file-id <id>] [--skyline-buckets N] [--json]
 corecut sim <in.corecut> [--order-by c1,c2] [--curve zorder|hilbert] [--codec zstd:3]
             [--bloom c1,c2] [--target-file-mb N] [--sample-mb M] [--source <uri>]

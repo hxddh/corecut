@@ -154,7 +154,8 @@ pub struct FileRow {
     /// File-level format version (`"1"`, `"2"`, `"2.1"`, …).
     pub format_version: Option<String>,
     pub encryption: Encryption,
-    /// Lance: bytes of columns whose field id is `-2`.
+    /// Lance: dead column bytes — field id `-2`, or a field id no longer in
+    /// the current schema (metadata-only `drop_columns`, `alter_columns`).
     pub tombstoned_bytes: u64,
     /// Lance: bytes of hidden row lineage columns.
     pub lineage_bytes: u64,

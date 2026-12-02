@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/corecut-proto", "crates/corecut-core"]
+members = ["crates/corecut-proto", "crates/corecut-core", "crates/corecut-testkit"]
 
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.90"
 license = "Apache-2.0"
 repository = "https://github.com/hxddh/corecut"
 

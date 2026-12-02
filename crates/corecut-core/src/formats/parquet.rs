@@ -608,7 +608,13 @@ pub async fn scan_files(ctx: &ScanCtx<'_>, b: &mut Builder, files: &[ListEntry])
             estimated_requests: ids.len() as u64,
             estimated_wire_bytes: ids
                 .iter()
-                .map(|(_, e)| ctx.calib.window().min(e.size.max(ctx.calib.window())))
+                .map(|(_, e)| {
+                    if e.size > 0 {
+                        ctx.calib.window().min(e.size)
+                    } else {
+                        ctx.calib.window()
+                    }
+                })
                 .sum(),
         });
         return Ok(());

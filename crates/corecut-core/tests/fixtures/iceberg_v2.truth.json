@@ -1,0 +1,37 @@
+{
+  "all_data_files": [
+    "data/00000-0-a9042925-6f54-426c-9f20-cf079681ed3e.parquet",
+    "data/00000-0-b66ed426-4535-4891-8c34-4b948394a899.parquet",
+    "data/00000-0-e07ff17f-3ebf-45c5-aec7-3ae0f46a3b71.parquet"
+  ],
+  "current_snapshot_id": 8134721424924791935,
+  "field_ids": {
+    "id": 1,
+    "name": 2,
+    "score": 3
+  },
+  "format_version": 2,
+  "generator": {
+    "pyarrow": "26.0.1",
+    "pyiceberg": "0.12.0"
+  },
+  "live_data_files": [
+    {
+      "file_size_in_bytes": 1542,
+      "record_count": 20,
+      "rel": "data/00000-0-a9042925-6f54-426c-9f20-cf079681ed3e.parquet"
+    },
+    {
+      "file_size_in_bytes": 1627,
+      "record_count": 30,
+      "rel": "data/00000-0-b66ed426-4535-4891-8c34-4b948394a899.parquet"
+    }
+  ],
+  "metadata_file": "metadata/00003-e9affae5-3a81-4050-993f-b1193d1c99c5.metadata.json",
+  "original_location": "file:///tmp/tmpahm2jrlo/warehouse/db/events",
+  "snapshot_ids": [
+    8851217166583400488,
+    4867719840989149909,
+    8134721424924791935
+  ]
+}

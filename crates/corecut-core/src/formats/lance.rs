@@ -505,7 +505,7 @@ impl Resolver<'_> {
         match df.base_id.and_then(|id| self.bases.get(&id)) {
             None => Some(self.ctx.key(&format!("data/{}", df.path))),
             Some((base, is_root)) => {
-                let base_key = self.ctx.loc.resolve_uri(base)?;
+                let base_key = self.ctx.resolve(base)?;
                 let rel = if *is_root {
                     format!("data/{}", df.path)
                 } else {
@@ -530,10 +530,7 @@ impl Resolver<'_> {
         };
         match d.base_id.and_then(|id| self.bases.get(&id)) {
             None => Some(self.ctx.key(&rel)),
-            Some((base, _)) => Some(crate::location::join_key(
-                &self.ctx.loc.resolve_uri(base)?,
-                &rel,
-            )),
+            Some((base, _)) => Some(crate::location::join_key(&self.ctx.resolve(base)?, &rel)),
         }
     }
 
@@ -765,6 +762,7 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     }
 
     register_schema(b, m);
+    let schema_ids: BTreeSet<i32> = m.fields.iter().map(|f| f.id).collect();
 
     // Reachability
     let resolver = Resolver::new(ctx, m);
@@ -781,11 +779,7 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         hist.transactions.extend(r.transactions);
     }
     for bp in &m.base_paths {
-        if ctx
-            .loc
-            .resolve_uri(&bp.path)
-            .is_none_or(|k| ctx.rel(&k).is_none())
-        {
+        if ctx.resolve(&bp.path).is_none_or(|k| ctx.rel(&k).is_none()) {
             b.disable_orphans(format!(
                 "base path {} is outside the scanned location",
                 scrub(&bp.path)
@@ -928,7 +922,7 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     for ((id, _, df, _), r) in results {
         match r {
             Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
-            Ok(Some((size, stats))) => add_data_file(b, id, size, &df, &stats),
+            Ok(Some((size, stats))) => add_data_file(b, id, size, &df, &stats, Some(&schema_ids)),
             Err(e) => b.record_failure(id, &e),
         }
     }
@@ -1118,8 +1112,28 @@ fn special_field(b: &mut Builder, id: i32) {
     b.fields.register(Some(id), row);
 }
 
-/// Fill rows for one probed data file.
-fn add_data_file(b: &mut Builder, file_id: u64, size: u64, df: &DataFile, stats: &DataFileStats) {
+/// A field id still stored in a data file but absent from the current schema
+/// (metadata-only `drop_columns`, or the old side of `alter_columns`).
+fn dropped_field(b: &mut Builder, id: i32) {
+    if b.fields.get(id).is_some() {
+        return;
+    }
+    let name = format!("<dropped:{id}>");
+    let mut row = field_row(&name, &name, "lance", None, KeyKind::Unsupported);
+    row.is_tombstoned = true;
+    b.fields.register(Some(id), row);
+}
+
+/// Fill rows for one probed data file. `schema` holds the field ids of the
+/// current schema; `None` means unknown (single-file scans).
+fn add_data_file(
+    b: &mut Builder,
+    file_id: u64,
+    size: u64,
+    df: &DataFile,
+    stats: &DataFileStats,
+    schema: Option<&BTreeSet<i32>>,
+) {
     let mut tomb = 0u64;
     let mut lineage = 0u64;
     let mut chunks = Vec::new();
@@ -1129,6 +1143,9 @@ fn add_data_file(b: &mut Builder, file_id: u64, size: u64, df: &DataFile, stats:
             tomb += bytes;
         } else if field_ids::is_system_lineage(field) {
             lineage += bytes;
+        } else if field >= 0 && schema.is_some_and(|s| !s.contains(&field)) {
+            tomb += bytes;
+            dropped_field(b, field);
         }
         if field < 0 {
             special_field(b, field);
@@ -1270,7 +1287,7 @@ pub async fn scan_single_file(ctx: &ScanCtx<'_>, b: &mut Builder, e: &ListEntry)
             field_row(name, name, "lance", None, KeyKind::Unsupported),
         );
     }
-    add_data_file(b, id, tail.total_size, &df, &stats);
+    add_data_file(b, id, tail.total_size, &df, &stats, None);
     Ok(())
 }
 

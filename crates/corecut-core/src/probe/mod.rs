@@ -89,6 +89,11 @@ pub fn reader_for(loc: &Location, opts: &StoreOptions) -> Result<Arc<dyn RangeRe
 // ---------------------------------------------------------------------------
 
 /// Hard request / transfer limits (spec §3.2).
+///
+/// Object reads reserve their full range before they are sent, so no read
+/// ever crosses the transfer limit. Listing pages have no size known in
+/// advance: they are charged when received, so a listing can overshoot the
+/// transfer limit by at most one page, after which every reservation fails.
 #[derive(Debug, Default)]
 pub struct Budget {
     max_requests: Option<u64>,

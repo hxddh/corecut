@@ -423,12 +423,11 @@ name = "corecut-core"
 version = "1.0.0"
 dependencies = [
  "apache-avro",
- "arrow-array",
- "arrow-schema",
  "async-trait",
  "bytes",
  "chrono",
  "corecut-proto",
+ "corecut-testkit",
  "fastrand",
  "flate2",
  "futures",
@@ -455,6 +454,22 @@ name = "corecut-proto"
 version = "1.0.0"
 dependencies = [
  "prost",
+]
+
+[[package]]
+name = "corecut-testkit"
+version = "1.0.0"
+dependencies = [
+ "apache-avro",
+ "arrow-array",
+ "arrow-schema",
+ "bytes",
+ "corecut-proto",
+ "parquet",
+ "prost",
+ "roaring",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1392,6 +1407,7 @@ dependencies = [
  "num-traits",
  "seq-macro",
  "twox-hash",
+ "zstd",
 ]
 
 [[package]]

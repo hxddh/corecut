@@ -1,0 +1,169 @@
+//! Real Parquet files written with parquet-rs.
+
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use parquet::arrow::ArrowWriter;
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::metadata::{
+    ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter, RowGroupMetaData,
+};
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder};
+
+fn write(batch: &RecordBatch, props: WriterProperties) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut w = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).expect("writer");
+    w.write(batch).expect("write");
+    w.close().expect("close");
+    buf
+}
+
+fn base_props() -> WriterPropertiesBuilder {
+    WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).expect("level")))
+}
+
+/// Two columns: `id: int64` with the given values and `tag: utf8` drawn from
+/// `tags` distinct strings. Row groups of `rows_per_group` rows.
+pub fn int_file(values: &[i64], tags: usize, rows_per_group: usize) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let tag: Vec<String> = values
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!("tag-{:04}", i % tags.max(1)))
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(values.to_vec())) as ArrayRef,
+            Arc::new(StringArray::from(tag)) as ArrayRef,
+        ],
+    )
+    .expect("batch");
+    write(
+        &batch,
+        base_props()
+            .set_max_row_group_row_count(Some(rows_per_group))
+            .build(),
+    )
+}
+
+/// Low-cardinality strings: every data page stays dictionary encoded.
+pub fn dictionary_file(rows: usize) -> Vec<u8> {
+    let values: Vec<i64> = (0..rows as i64).collect();
+    int_file(&values, 8, rows)
+}
+
+/// High-cardinality strings with a tiny dictionary page limit: the writer
+/// falls back to PLAIN for most data pages (genuine dictionary degradation).
+pub fn degraded_dictionary_file(rows: usize) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "payload",
+        DataType::Utf8,
+        false,
+    )]));
+    let payload: Vec<String> = (0..rows)
+        .map(|i| format!("unique-value-{i:08}-{}", i * 7919))
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(StringArray::from(payload)) as ArrayRef],
+    )
+    .expect("batch");
+    write(
+        &batch,
+        base_props()
+            .set_dictionary_page_size_limit(1024)
+            .set_data_page_size_limit(1024)
+            .set_data_page_row_count_limit(64)
+            .set_write_batch_size(64)
+            .build(),
+    )
+}
+
+/// `cols` int64 columns with long names, producing a footer well above 32 KiB.
+pub fn wide_file(cols: usize, rows: usize) -> Vec<u8> {
+    let fields: Vec<Field> = (0..cols)
+        .map(|i| {
+            Field::new(
+                format!("a_rather_long_column_name_number_{i:05}"),
+                DataType::Int64,
+                false,
+            )
+        })
+        .collect();
+    let schema = Arc::new(Schema::new(fields));
+    let arrays: Vec<ArrayRef> = (0..cols)
+        .map(|c| {
+            Arc::new(Int64Array::from(
+                (0..rows as i64).map(|r| r * c as i64).collect::<Vec<_>>(),
+            )) as ArrayRef
+        })
+        .collect();
+    let batch = RecordBatch::try_new(schema, arrays).expect("batch");
+    write(&batch, base_props().build())
+}
+
+/// Footer length + 8 of a Parquet file.
+pub fn footer_total(file: &[u8]) -> u64 {
+    let n = file.len();
+    u64::from(u32::from_le_bytes(
+        file[n - 8..n - 4].try_into().expect("len"),
+    )) + 8
+}
+
+/// Decode a file's footer metadata.
+pub fn metadata(file: &[u8]) -> ParquetMetaData {
+    let total = footer_total(file) as usize;
+    let n = file.len();
+    ParquetMetaDataReader::decode_metadata(&file[n - total..n - 8]).expect("metadata")
+}
+
+/// Rewrite the footer without `encoding_stats` (as Parquet 1.0 writers did),
+/// leaving the data region byte-identical.
+pub fn strip_encoding_stats(file: &[u8]) -> Vec<u8> {
+    let md = metadata(file);
+    let row_groups: Vec<RowGroupMetaData> = md
+        .row_groups()
+        .iter()
+        .map(|rg| {
+            let mut b = rg.clone().into_builder();
+            let cols = b
+                .take_columns()
+                .into_iter()
+                .map(|c| {
+                    c.into_builder()
+                        .clear_page_encoding_stats()
+                        .build()
+                        .expect("column")
+                })
+                .collect();
+            b.set_column_metadata(cols).build().expect("row group")
+        })
+        .collect();
+    let rebuilt = md.into_builder().set_row_groups(row_groups).build();
+    let total = footer_total(file) as usize;
+    let mut out = file[..file.len() - total].to_vec();
+    let mut footer = Vec::new();
+    ParquetMetaDataWriter::new(&mut footer, &rebuilt)
+        .finish()
+        .expect("footer");
+    out.extend_from_slice(&footer);
+    out
+}
+
+/// A file whose last 8 bytes declare an encrypted footer (`PARE`).
+pub fn encrypted_footer_file(payload: usize) -> Vec<u8> {
+    let mut out = b"PARE".to_vec();
+    out.extend(std::iter::repeat_n(0xAB, payload));
+    let footer_len = 64u32;
+    out.extend(std::iter::repeat_n(0xCD, footer_len as usize));
+    out.extend_from_slice(&footer_len.to_le_bytes());
+    out.extend_from_slice(b"PARE");
+    out
+}
