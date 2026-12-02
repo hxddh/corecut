@@ -1,0 +1,540 @@
+# Corecut 规格 v1.1
+
+> 状态：待实现（取代 v1.0）
+> 日期：2026-12-02
+> 本版对 v1.0 的修订依据均来自实地核查（见 §0.2），凡标注「实现时核实」的条目，实现者须在编码前以上游源码为准并在 PR 中记录结论。
+
+---
+
+## 0. 修订说明
+
+### 0.1 相对 v1.0 的主要变更
+
+| # | v1.0 原文 | v1.1 修订 | 原因 |
+|---|---|---|---|
+| 1 | GUI 依赖 `nsh`（最新版） | 依赖 Native Shell 的 `nsh-*` crate 家族（当前 0.8.x），版本约束 `"0.8"` + 提交 `Cargo.lock` + 每日 Canary | crates.io 上 `nsh` 是 nuta/nsh 命令行 shell，与 UI 框架无关；0.x 次版本升级属破坏性变更 |
+| 2 | `.corecut` 免解压「直接挂载」进 DuckDB | 进程内解码 Parquet → Arrow → `Appender::append_record_batch` 装入私有内存 DuckDB；超阈值时回退到进程私有临时目录 + `allowed_directories` | DuckDB 不能原生读取 zip 条目，zipfs 扩展需联网安装且被沙盒拦截 |
+| 3 | `parquet` 仅启用 Thrift 元数据 | `parquet` 启用 `arrow` + `zstd`（仍禁用 snap/brotli/lz4/flate2） | 归档表读写需要 Arrow；探测路径仍只解码元数据 |
+| 4 | SQL 沙盒仅 `enable_external_access=false` | 追加 `lock_configuration`、禁用扩展自动加载、`InterruptHandle` 看门狗超时、语句类型白名单 | DuckDB 无原生查询超时；未锁配置时用户 SQL 可改写资源限制 |
+| 5 | DuckDB 做 Hilbert/Z-Order | 由 Rust 计算 Morton / Hilbert 键后作为列注入 DuckDB | 核心无此函数；spatial/lindel 扩展需下载 |
+| 6 | 第二阶段按列 Bloom Filter 实测 | 第二阶段改用 parquet-rs `ArrowWriter` 写出 $P_{opt}$（可按列控制 Bloom / 编码 / Codec），DuckDB 只负责抽样与排序 | DuckDB 写 Parquet 不支持按列开关 Bloom Filter |
+| 7 | 「物理剔除远端写/删方法」 | 不引入 `aws-sdk-s3`；用 `reqwest` + `aws-sigv4` 自实现 GET/LIST；clippy `disallowed-methods` + CI 依赖审计 | SDK 写删方法无法剔除 |
+| 8 | `--redact` 随机盐 | 支持 `--redact-salt-file` 共享盐；脱敏前先把字符串统计量转成秩，保住重叠分析能力 | 随机盐使两份脱敏快照无法 `diff`；哈希破坏序关系 |
+| 9 | Lance 特性位列举 3 个 | 改为**已知位白名单 + 未知位整体熔断**，并按语义分级 | lance-table 15.0.0 已定义 0–22 共 23 个位 |
+| 10 | Iceberg 用 `version-hint.text` / 最大 `v*.metadata.json` | 三级定位策略 + 显式 `--metadata` 入口；新增 v3（删除向量）识别 | Catalog 管理表的元数据名为 `NNNNN-<uuid>.metadata.json`，取最大文件名不可靠 |
+| 11 | 未定义公式 | §5 给出 EBSF、重叠深度、Skyline、健康分、成本、回本次数的精确定义 | 不定义就无法做「精确吻合」断言 |
+| 12 | 一次性交付 | 4 个里程碑，每个里程碑都必须达到生产质量、零 `todo!()`、全绿门禁 | 总规模约 2–4 万行，一次性交付不可验证 |
+| 13 | 「九大病灶」只列了部分 | §6 完整列出 R1–R9 及阈值 | 原文缺项 |
+| 14 | 未处理服务端忽略 Range | 回 200 时立即中断流并降级 | 否则可能整文件下载 TB 级对象 |
+| 15 | 未处理非 Iceberg 的表格式目录 | 检测 `_delta_log/`、`.hoodie/` 时禁用孤儿判定并告警 | 裸 Parquet 视角会把 Delta/Hudi 的活跃文件误判为孤儿 |
+
+### 0.2 已核实事实（2026-12-02）
+
+| 项 | 结论 | 来源 |
+|---|---|---|
+| 工具链 | `rustc 1.97.0` | 本地 |
+| `parquet` | 60.2.0，MSRV 1.88；`ParquetMetaDataReader::decode_metadata`、`ParquetMetaDataPushDecoder::{try_new(file_len), push_ranges, try_decode, try_decode_page_index}` 可用 | crate 源码 |
+| `duckdb` | 1.20001.0，MSRV 1.88；`Appender::append_record_batch`、`Connection::interrupt_handle()` → `InterruptHandle`、`ArrowVTab` 可用 | crate 源码 |
+| `prost` | 0.14.6；可手写 `#[derive(prost::Message)]`，无需 `protoc` | crates.io |
+| `apache-avro` | 0.23.0，MSRV 1.89 | crates.io |
+| Native Shell | `nsh-core / nsh-engine / nsh-js / nsh-bundler / nsh-testing / nsh-platform-{linux,macos,windows} / nsh-package / nsh-macros / nsh-extra / nsh-icon` 均为 0.8.0，MSRV **1.97**；Linux 后端为 GTK 4；无头测试入口 `nsh_testing::Headless`、`nsh_testing::tsx(path, registries)`；测试驱动含 `menu`、`drag` 模块 | crate 源码 |
+| Lance 字段 ID | `-1` 不得落盘；`-2` 墓碑（已废弃列）；`-3` `_rowid`、`-4` `_row_created_at_version`、`-5` `_row_last_updated_at_version`（隐藏行血缘列） | `lance-table` 15.0.0 `pb/lance.table.rs` |
+| Lance `DataFile` | 含 `fields`、`column_indices`、`file_size_bytes`、`base_id`、`file_metadata_size_bytes`（读取尾部元数据的建议长度） | 同上 |
+| Lance Manifest 命名 | V1 `_versions/{version}.manifest`；V2 `_versions/{u64::MAX - version:020}.manifest`；游离版本 `_versions/d{version}.manifest`；提示文件 `_versions/latest_version_hint.json` | `lance-table` `io/commit.rs` |
+| Lance 特性位 | 见 §3.3.4 全表 | `lance-table` `feature_flags.rs` |
+
+---
+
+## 1. 产品定义
+
+- **名称**：应用名 `Corecut`；仓库、CLI 命令、快照扩展名均为小写 `corecut`。
+- **定位**：本地优先的列式数据 / 数据湖物理显微镜与重排推演台。支持 Parquet（v1/v2 页格式）、Apache Iceberg（format-version 1/2/3）、Lance（文件格式 v1、v2.0–2.2+；表格式 manifest）。
+- **核心承诺**：
+  - 对远端存储**严格只读**：代码中不存在任何 PUT / POST(写) / DELETE 请求路径。
+  - **默认不泄露业务明文**：MCP 不返回任何原始统计值（min/max）或行数据；CLI 与 GUI 只显示截断后的统计值。
+  - 无常驻守护进程、无外部数据库服务、无遥测外联。
+- **非目标（v1.1 明确不做）**：Iceberg REST/Hive/Glue Catalog 接入（通过 `--metadata` 显式指定元数据文件替代）；Delta Lake / Hudi 解析（只做识别与告警）；GCS / Azure 原生协议（S3 兼容端点可用）；任何对远端的写入或自动修复。
+
+---
+
+## 2. Workspace 与依赖规则
+
+```
+corecut/
+├─ crates/corecut-proto   # Lance prost 消息（手写派生）
+├─ crates/corecut-core    # 探测、模型、规则、模拟器、归档、SQL 沙盒
+├─ crates/corecut-cli     # CLI + MCP stdio server（bin: corecut）
+├─ crates/corecut-gui     # Native Shell 桌面工作台（Rust + TSX）
+├─ tests/fixtures/        # 外部真值样本（见 §9.1）
+└─ xtask/                 # 语料生成、打包、依赖审计
+```
+
+### 2.1 依赖规则
+
+| 规则 | 约束 | CI 校验方式 |
+|---|---|---|
+| D1 | `corecut-proto` 只依赖 `prost`、`bytes`；不依赖 `lance*`、`prost-build`、`protoc` | `cargo tree -p corecut-proto` 白名单 |
+| D2 | `corecut-core` 的依赖树中不得出现 `nsh-*`、`gtk*`、`winit`、`gpui`、`wgpu` | `xtask deps-audit` 对 `cargo tree -p corecut-core -e normal` 做模式匹配 |
+| D3 | `corecut-core` 不依赖 `aws-sdk-*`、`object_store`、`opendal` 及其他带写删接口的存储 SDK | 同上 |
+| D4 | `parquet` 只启用 `arrow`、`zstd`；`default-features = false` | `cargo tree -e features` 断言 |
+| D5 | `duckdb` 启用 `bundled`、`appender-arrow`；禁止 `extensions-full` | 同上 |
+| D6 | `corecut-cli` 只依赖 `corecut-core`（和通用 crate），不依赖 GUI | `cargo build -p corecut-cli` 在未安装 GTK 的 runner 上执行 |
+| D7 | MSRV：proto/core/cli 为 **1.89**；gui 为 **1.97**（跟随 nsh） | CI 矩阵含 MSRV 任务 |
+
+### 2.2 Native Shell 版本策略
+
+- 依赖写成 `nsh-xxx = "0.8"`，提交 `Cargo.lock`。主构建可复现。
+- **每日 Canary**：执行 `cargo update -p 'nsh-*'` 后跑 GUI 构建与无头测试；另外用 `cargo info` 检查是否出现更高 0.x 次版本，出现则把 Canary 结果标为需要人工迁移（不自动改约束）。
+- 实现前须核实：应用骨架的官方模板（`nsh` 开发 CLI 的发行渠道、`nsh run` / `nsh test` / `nsh add` 的用法）、原生菜单、一体化标题栏、文件拖放、深浅色主题的 API。若某项能力 0.8 尚不提供，在 PR 中说明并给出替代，不得静默删减。
+
+---
+
+## 3. 探测层（`corecut-core::probe`）
+
+### 3.1 URI 解析
+
+- 判定顺序：`s3://bucket/prefix` → `https://`（仅单对象，无 LIST） → `file://` → 其余一律按本地路径处理。
+- Windows 盘符（`C:\x`、`C:/x`）、UNC（`\\server\share`）、`\\?\` 前缀**不得**进入 `Url::parse`；用 `std::path` 判定绝对路径后再转为内部 `Location::Local(PathBuf)`。
+- S3 配置来源：环境变量（`AWS_ACCESS_KEY_ID` 等）→ `AWS_PROFILE` 指定的共享凭据/配置文件 → IMDSv2 / ECS 容器凭据。自定义端点用 `--endpoint` 或 `AWS_ENDPOINT_URL`；支持 path-style（`--path-style`）。Web Identity / SSO 视为 v1.1 范围内但实现时须核实凭据链细节。
+
+### 3.2 只读接口与自适应尾部探针
+
+```rust
+#[async_trait]
+pub trait RangeReader: Send + Sync {
+    async fn get_suffix(&self, key: &ObjKey, n: u64, cx: &ProbeCx) -> Result<SuffixRead>;
+    async fn get_range(&self, key: &ObjKey, r: Range<u64>, cx: &ProbeCx) -> Result<Bytes>;
+    async fn list_prefix(&self, prefix: &ObjKey, cx: &ProbeCx) -> Result<ListStream>;
+}
+pub struct SuffixRead { pub bytes: Bytes, pub total_size: u64, pub etag: Option<String> }
+```
+
+只有以上三个方法。S3 实现只构造 `GET`（对象读取、`ListObjectsV2`）请求；`clippy.toml` 用 `disallowed-methods` 禁止 `reqwest::Client::{put, delete, patch}` 和 `Method::{PUT, DELETE, PATCH, POST}` 的直接使用。
+
+**首发请求**（不发 `HEAD`）：
+
+1. 发 `GET Range: bytes=-W`（$W_0 = 32\,\text{KiB}$）。
+2. 返回 `206`：从 `Content-Range: bytes a-b/total` 取 `total_size`；若 `total_size ≤ W`，响应体就是整个文件。
+3. 返回 `416` 且 `Content-Range: bytes */0`：记为 `zero_byte`，跳过并计入遥测。
+4. 返回 `416` 但对象非空（部分 S3 兼容存储不接受超长后缀）：若 LIST 已给出 `size`，改发闭区间 `bytes=(size-W')-(size-1)`（$W' = \min(W, size)$）；否则记录 `E_RANGE_UNSUPPORTED`。
+5. 返回 `200`（服务端忽略 Range）：读取不超过 `W` 字节后**立即丢弃连接**，标记该端点 `range_ignored = true`；后续该端点的对象必须先有 LIST `size` 才发闭区间请求，若再次回 200 则以 `E_RANGE_IGNORED` 中止扫描。不得出现整文件下载。
+6. 空对象回 `200` 空体：等同于第 3 条。
+
+**缺口补读**：格式解析器从尾部字节得出所需元数据总长 `meta_total`。若 `meta_total > len(bytes)`，补发**一次** `Range: bytes=(total - meta_total)-(total - len - 1)`，带 `If-Match: <etag>`；返回 `412` 时以 `E_OBJECT_CHANGED` 记录并重试整个对象一次。
+
+**窗口校准**：取前 32 个已完成对象，计算 `meta_total` 的 p95，后续窗口
+$W = \text{clamp}(\text{next\_pow2}(1.25 \cdot p95),\ 16\,\text{KiB},\ 512\,\text{KiB})$。
+Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
+
+**并发、重试、预算、取消**：
+
+- AIMD：初始并发 16；每连续 32 次成功 +1，上限 256；遇到 `429`、`503` 或 `SlowDown` 时并发减半（下限 1）。
+- 重试：指数退避加全抖动，基数 100 ms，上限 10 s，最多 5 次；遵守 `Retry-After`。
+- `ProbeBudget { max_requests, max_wire_bytes }`：**发出请求前**预占额度；额度不足时不发请求，任务以 `E_BUDGET_EXCEEDED` 结束，已获得的结果保留，报告标为 `partial = true`。
+- `CancellationToken`：所有 await 点用 `select!` 监听取消；额度与在途计数用 RAII guard 归还，保证取消后计数归零、任务全部 join。
+- `--dry-run`：只 LIST，按对象数和当前窗口估算请求数与传输字节，不读对象内容。
+
+**本地文件**：用 `pread`（Windows 用 `seek_read`）实现同一个 trait，遥测口径与远端一致（请求次数 = 读调用次数）。
+
+**脱敏**（写入日志、错误、归档、导出脚本前统一经过 `redact::scrub`）：
+
+- 去掉 URL 查询串中的 `X-Amz-*`、`Signature`、`sig`、`token` 等参数，以及 userinfo（`user:pass@`）。
+- 去掉 `Authorization`、`x-amz-security-token`、`Cookie` 头。
+- 用正则匹配 AKIA/ASIA 开头的访问键、40 位 base64 密钥、JWT，替换为 `«redacted»`。
+
+### 3.3 格式解析
+
+#### 3.3.1 Parquet
+
+- 解析尾部 8 字节 `[footer_len: u32 LE][magic]`，`meta_total = footer_len + 8`。
+- `PAR1`：用 `ParquetMetaDataReader::decode_metadata` 解码。若 `FileMetaData.encryption_algorithm` 存在（明文 Footer 加密模式），记为 `encryption = plaintext_footer`，列块统计中加密列的统计视为不可用。
+- `PARE`：加密 Footer。只记录 `encryption = encrypted_footer`、文件大小、Footer 大小，跳过列块。
+- 提取：行组（行数、字节、排序列）、列块（各类大小、`encodings`、`encoding_stats`、codec、`statistics`、`bloom_filter_offset/length`、`column_index_offset/length`、`offset_index_offset/length`）。
+- `inspect --file-id` 单文件深挖：把所有 ColumnIndex 与 OffsetIndex 区间合并成**一个**覆盖区间发一次 Range，交给 `ParquetMetaDataPushDecoder::push_ranges` + `try_decode_page_index` 解码。
+- 目录视角：数据集 = 前缀下所有 `*.parquet`（排除 `_` 和 `.` 开头的文件）。Hive 分区路径 `k=v/` 解析为分区列。若发现 `_delta_log/` 或 `.hoodie/`，在 `warnings` 写入 `W_FOREIGN_TABLE_FORMAT`，并**禁用 R8/R9**（孤儿判定）。
+
+#### 3.3.2 Apache Iceberg（format-version 1/2/3）
+
+**定位元数据**（按顺序尝试，所用策略写进 `dataset_meta.metadata_resolution`）：
+
+1. `--metadata <uri>` 显式指定。
+2. `metadata/version-hint.text` → `metadata/v{N}.metadata.json[.gz]`。
+3. 列出 `metadata/*.metadata.json[.gz]`，逐个读取后取 `last-sequence-number` 最大者（并列时取 `last-updated-ms` 最大者）。此策略附带 `W_METADATA_HEURISTIC` 告警。
+
+**解析**：`schemas`、`current-schema-id`、`sort-orders`、`partition-specs`、`snapshots`、`refs`（branch/tag 及其保留策略）、`statistics`、`partition-statistics`。
+
+**Avro**：manifest-list → manifest。按 `content` 区分 `DATA(0)`、`POSITION_DELETES(1)`、`EQUALITY_DELETES(2)`。v3 中 `file_format = PUFFIN` 且带 `referenced_data_file`、`content_offset`、`content_size_in_bytes` 的删除文件识别为**删除向量**，记入 `files.kind = deletion_vector`，只从 manifest 取大小，不读 Puffin。v3 的行血缘字段（`first-row-id` 等）记入元数据。未知字段类型（如 variant、geometry）标记为 `keycodec_unsupported`，不参与重叠分析。
+
+**可达性**（R8/R9 的依据）：
+
+- `active`：当前快照及所有 branch/tag 头可达的文件。
+- `historical_only`：只被保留中的历史快照可达。
+- `unreferenced_orphan`：在表 `location` 前缀 LIST 结果中，却不被任何快照、manifest、manifest-list、元数据 JSON、统计文件引用。
+- 孤儿判定前提：所有快照的 manifest-list 都可读取。任一读取失败则**整体禁用** `unreferenced_orphan` 判定，并写入 `W_ORPHAN_ANALYSIS_DISABLED`。
+- 宽限期：`mtime` 晚于 `now - grace`（默认 72h，`--orphan-grace` 可调）的未引用文件记为 `unreferenced_recent`，不计入孤儿回收量。
+
+活跃数据文件随后并发走 §3.2 的尾部探针。
+
+#### 3.3.3 Lance
+
+**文件尾部**：末尾 8 字节为 `[major u16 LE][minor u16 LE]["LANC"]`。
+
+- `0.1` / `0.2`（v1，16 字节尾部）：`[metadata_pos u64][major][minor][magic]`。
+- `0.3`（即 v2.0）/ `2.1` / `2.2+`（40 字节 Footer）：`column_meta_start u64, cmo_table_offset u64, gbo_table_offset u64, num_global_buffers u32, num_columns u32, major u16, minor u16, "LANC"`。
+- 未知版本记为 `E_LANCE_VERSION_UNSUPPORTED`。
+
+**Manifest**：
+
+- 在 `_versions/` 下识别 V1（`{version}.manifest`）、V2（20 位零填充的 `u64::MAX - version`）、游离版本（`d{version}.manifest`，不视为最新）。存在 `latest_version_hint.json` 时先读它，再用 LIST 校验。
+- Manifest 文件尾部 16 字节为 `[manifest_pos u64 LE][major u16][minor u16]["LANC"]`；`manifest_pos` 处是 `u32 LE` 长度前缀 + `Manifest` protobuf；index section 位置由 `Manifest.index_section` 给出。
+
+**单次命中**：对 `DataFile`，若 `file_size_bytes > 0` 且 `file_metadata_size_bytes > 0`，直接发
+`Range: bytes=(size - meta)-(size - 1)`，一次取齐全局缓冲区 0、列元数据与 Footer。该字段只是建议值：若解析发现不足，按 §3.2 缺口补读一次，并记 `lance_meta_hint_miss` 遥测。
+
+**字段映射**：
+
+- `DataFile.fields[i]` ↔ `column_indices[i]`；`column_indices = -1` 表示非叶子容器（2.1+），不对应物理列。
+- `fields[i] = -2`：墓碑列，其物理页字节计入 `files.tombstoned_bytes`。
+- `-3 / -4 / -5`：行血缘隐藏列，`fields.is_system_lineage = true`，不参与列级病灶规则，体积单独汇总。
+- `base_id` 指向 `Manifest.base_paths`；无法访问的 base path 触发 §3.3.4 的熔断。
+
+#### 3.3.4 Lance 特性位策略
+
+只认白名单。`reader_feature_flags` 或 `writer_feature_flags` 中出现白名单外的位时，**整个数据集**禁用 R8/R9，并写入 `W_LANCE_UNKNOWN_FEATURE{bits}`；其余物理指标照常输出。
+
+| 位 | 名称 | Corecut 处理 |
+|---|---|---|
+| 0 | DELETION_FILES | 支持：删除文件计入 R6 |
+| 1 | STABLE_ROW_IDS | 支持 |
+| 2 | USE_V2_FORMAT_DEPRECATED | 支持 |
+| 3 | TABLE_CONFIG | 支持 |
+| 4 | BASE_PATHS | 支持；任一 base path 无法 LIST 时禁用 R9 |
+| 5 | DISABLE_TRANSACTION_FILE | 支持（影响 `_transactions/` 孤儿判定） |
+| 6 | UNSTABLE_DATA_OVERLAY_FILES | 熔断 R8/R9，并告警「overlay 文件未遍历」 |
+| 7 | COVERED_INDEX_METADATA | 支持 |
+| 8 | MIXED_DATA_FILE_VERSIONS | 支持（逐文件按自身版本解析） |
+| 9 | FRAG_REUSE_WITH_STABLE_ROW_IDS | 熔断 R9 |
+| 10 | FRAGMENT_REUSE_INDEX | 熔断 R9 |
+| 11 | SPILLED_ROW_LINEAGE | 支持（血缘列体积来自数据文件） |
+| 12 | FRAGMENT_TREE | 上游预留、读写端均拒绝 → 熔断 R8/R9 |
+| 13 | INDEPENDENT_COVERING_FIELDS | 支持（只读索引元数据） |
+| 14 | MANAGED_BLOBS | 熔断 R9（blob 存储位置未遍历） |
+| 15 | NON_REUSABLE_FIELD_IDS | 支持 |
+| 16 | ZONE_WRITE_SEEDS | 支持 |
+| 17 | OBJECT_METADATA | 支持 |
+| 18 | ROW_ADDR_INDICES | 支持 |
+| 19 | INLINE_DELETIONS | 支持：内联删除计入 R6 |
+| 20 | LOCAL_FRAGMENT_ALIASES | 熔断 R9 |
+| 21 | DELETION_FILE_PATHS | 支持：按显式路径解析删除文件 |
+| 22 | BTREE_KEY_LAYOUT | 支持 |
+| ≥23 | 未知 | 熔断 R8/R9 |
+
+实现时须对照最新 `lance-table` 的 `feature_flags.rs` 刷新此表；新增位默认归入「熔断」。
+
+---
+
+## 4. 统一物理模型（7 张表）
+
+每张表都带 `dataset_id`。以下 `*_bytes` 一律为 `u64`。
+
+| 表 | 主键 | 关键列 |
+|---|---|---|
+| `dataset_meta` | dataset_id | format, format_version, location(脱敏), metadata_resolution, scanned_at, probe_* 遥测, feature_flags, warnings(JSON) |
+| `snapshots` | (dataset_id, snapshot_id) | parent_id, sequence_number, timestamp_ms, operation, is_current, refs[], retained |
+| `fields` | (dataset_id, field_id) | name, path, physical_type, logical_type, is_system_lineage, is_tombstoned, keycodec_kind |
+| `fragments` | (dataset_id, fragment_id) | partition(JSON), row_count, deleted_rows, has_index_coverage |
+| `files` | (dataset_id, file_id) | fragment_id, path(脱敏), kind(`data`/`position_delete`/`equality_delete`/`deletion_vector`/`lance_deletion`/`manifest`/`metadata`/`index`/`other`), reachability(`active`/`historical_only`/`unreferenced_orphan`/`unreferenced_recent`/`unknown`), size_bytes, meta_bytes, row_count, mtime, writer(created_by), encryption, tombstoned_bytes |
+| `chunks` | (dataset_id, file_id, unit_ordinal, field_id) | unit = 行组 / Lance 列页组；compressed_bytes, uncompressed_bytes, codec, encodings, data_page_plain_ratio(可空), dict_present, null_count, distinct_count(可空), min_sort_key, max_sort_key, min_display, max_display, has_bloom, has_page_index |
+| `table_indices` | (dataset_id, index_id) | name, kind, fields, covered_fragments, uncovered_fragments, size_bytes |
+
+### 4.1 keycodec
+
+输出可按字节比较的 `Vec<u8>`，前置 1 字节类型标签。
+
+- 有符号整数：大端序 + 符号位取反。
+- 无符号整数：大端序。
+- IEEE-754 浮点：`-0.0` 规范化为 `+0.0`；`NaN` 不产生键（该端点视为缺失）；正数翻转符号位，负数全部取反。
+- 定点数：按 scale 对齐到列内统一 scale，转为 i128 后按有符号整数编码。
+- 时间戳/日期：统一换算为 UTC 微秒的 i64（INT96 先转换）。
+- UTF-8 / 二进制：取前 32 字节原样保存。若被截断，`max` 键在末尾追加 `0xFF`，保证区间仍包含真实值。
+- 布尔：0/1。
+
+距离近似：重叠计算需要「区间长度」，取 `sort_key` 去掉标签后的前 8 字节，按大端 `u64` 转 `f64` 作为数轴坐标。同一列内所有区间共享该映射。这是近似值，报告中必须注明。
+
+### 4.2 统计值显示与脱敏
+
+- `min_display` / `max_display`：`safe` 模式（默认）下字符串截断为 16 个字符加 `…`，二进制只显示长度。
+- `--redact`：先计算每列所有端点的**稠密秩**，`min_sort_key` / `max_sort_key` 改为秩编码，`*_display` 置空。路径、列名、bucket、writer 字符串替换为 `blake3(salt ‖ value)` 前 16 个 hex。盐来自 `--redact-salt-file`，未提供则随机生成且不落盘。
+- MCP 会话永远不注册 `*_display` 列（见 §7.3）。
+
+---
+
+## 5. 指标的精确定义
+
+记列 $j$ 有区间集合 $I = \{(l_i, h_i, b_i, r_i)\}$：端点坐标、压缩字节、行数。忽略统计缺失的区间，并把它们的字节计入 `unknown_bytes`。
+
+### 5.1 扫描线
+
+把所有端点排序得到 $x_0 < x_1 < \dots < x_K$。
+
+- **开区间段**：$s_k = [x_k, x_{k+1})$，长度 $\ell_k$。
+- **点原子**：对每个 $l_i = h_i$ 的区间，在该坐标建一个原子。
+
+每个段（或原子）$s$ 的统计量：
+
+- 行质量：$m_s = \sum_{i \ni s} r_i \cdot \dfrac{\ell_s}{h_i - l_i}$。若 $h_i = l_i$，该区间的全部行质量 $r_i$ 归入其原子。
+- 覆盖字节：$B_s = \sum_{i \ni s} b_i$。
+- 深度：$d_s = |\{i \ni s\}|$。
+
+令 $M = \sum_s m_s$，$B = \sum_i b_i$。
+
+- **平均重叠深度**：$\bar d_j = \sum_s \dfrac{m_s}{M} d_s$。
+- **期望字节扫描比**：$\mathrm{EBSF}_j = \sum_s \dfrac{m_s}{M} \cdot \dfrac{B_s}{B}$。含义：对一次从数据分布中随机取值的等值谓词，按 zone map 需要扫描的列字节比例。完全有序且无重叠时 $\approx 1/N$，完全乱序时 $\to 1$。
+- **边界情形**：$|I| = 0$ 时两者皆为 `null`；$M = 0$ 时 $\bar d = 1$、$\mathrm{EBSF} = 1$。
+
+复杂度为 $O(M \log M)$，使用差分数组 + 排序。
+
+### 5.2 Overlap Skyline
+
+- 输入：桶数 $n$（默认 256，范围 [16, 4096]）。
+- 桶边界在 $[x_0, x_K]$ 上均分；第 $k$ 个桶的值为与之相交的段/原子的加权平均深度（按 $m_s$ 与重叠长度加权）。
+- 输出 `Vec<f32>`，长度恒为 $n$，所有值有限且 $\ge 0$。
+- 空列输出全 0，并带 `empty = true`。
+- $x_0 = x_K$（单值列）时，全部桶取该原子的深度，并带 `degenerate = true`。
+
+### 5.3 健康分
+
+$$\text{score} = \operatorname{round}\Big(100 \cdot \prod_{r \in R1..R9} (1 - w_r \cdot x_r)\Big)$$
+
+$x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条），未触发时 $x_r = 0$。权重：
+
+| R1 | R2 | R3 | R4 | R5 | R6 | R7 | R8 | R9 |
+|---|---|---|---|---|---|---|---|---|
+| 0.30 | 0.20 | 0.40 | 0.30 | 0.10 | 0.30 | 0.20 | 0.15 | 0.25 |
+
+### 5.4 比例、成本与回本次数
+
+- JSON 中比例一律为 6 位小数的**定点字符串**（如 `"0.031250"`），字节为整数。
+- **成本**：只有传入 `--price-profile <toml>` 时才计算。配置项为 `storage_per_gib_month`、`get_per_1k`、`list_per_1k`、`currency`。计算用十进制定点（`rust_decimal`），输出字符串。未传时所有金额字段为 `null`。
+- **回本次数**：
+
+  $$\text{payback} = \left\lceil \frac{\text{rewrite\_bytes}}{\max(\epsilon,\ \text{scan}_{base} - \text{scan}_{opt})} \right\rceil$$
+
+  其中 $\text{rewrite\_bytes}$ = 重排需读取字节 + 写出字节；$\text{scan}$ = 目标排序首列上等值谓词的期望扫描字节，即 $\mathrm{EBSF} \cdot \text{列字节} + \text{元数据字节}$。若 $\text{scan}_{base} \le \text{scan}_{opt}$，回本次数输出 `null` 并给出原因。
+
+---
+
+## 6. 病灶规则 R1–R9
+
+所有阈值都在 `RuleConfig` 中，可通过 CLI 和 GUI 修改；默认值如下。每条结果均带 `evidence_sql_id`。
+
+| ID | 名称 | 触发条件（默认） | $x_r$ | 防误报 |
+|---|---|---|---|---|
+| R1 | 字典退化 | 列块存在 `encoding_stats` 且数据页 `PLAIN` 占比 ≥ 0.5，同时该列在其他列块使用字典编码 | 退化列块字节 / 总字节 | 无 `encoding_stats` 时**不判定**（Parquet 1.0 字典页本身就是 PLAIN）；只看数据页 |
+| R2 | 未压缩高熵列 | codec = UNCOMPRESSED 且列字节 ≥ 64 MiB；或压缩比 < 1.05 且列字节 ≥ 64 MiB | 命中列字节 / 总字节 | 布尔与 dictionary-only 列豁免 |
+| R3 | 乱序重叠 | $\mathrm{EBSF}_j > \max(0.25,\ 4/N_j)$ 且 $\bar d_j \ge 2$ | 被判定列字节 / 总字节 | 豁免：布尔列；`distinct_count` ≤ 16 或区间端点去重数 ≤ 16 的列；块数 ≤ 2 的表；`keycodec_unsupported` 列 |
+| R4 | 小文件 / 小行组风暴 | 活跃数据文件数 ≥ 8，中位数 < target/4（target 默认 512 MiB），且 $\lfloor \text{总字节}/\text{target} \rfloor \ge 2$；或行组中位数 < 16 MiB 且行组数 ≥ 32 | 小文件字节 / 总字节 | 两个数量门槛共同防误报 |
+| R5 | 索引覆盖缺口 | Lance：存在索引且未覆盖片段的行数 ≥ 5%；Parquet：被选为排序列 / Bloom 列的列缺少 page index 或 Bloom | 未覆盖片段字节 / 总字节 | 无任何索引时不触发（属于设计选择） |
+| R6 | 删除堆积 | 删除文件（位置 / 等值 / DV / Lance 删除）行数 ÷ 活跃行数 ≥ 10% | 受影响数据文件字节 / 总字节 | — |
+| R7 | 墓碑死字节 | Lance `tombstoned_bytes` ≥ 1% 或 ≥ 1 GiB | 墓碑字节 / 总字节 | 血缘列不算墓碑 |
+| R8 | 快照保留膨胀 | `historical_only` 字节 ≥ 20% 活跃字节 | historical_only / 总字节 | 被特性位或外部表格式熔断时不判定 |
+| R9 | 孤儿文件 | `unreferenced_orphan` 字节 > 0 | orphan / 总字节 | 默认 72h 宽限期；任何可达性证据不完整时禁用 |
+
+---
+
+## 7. 模拟器（`sim`）
+
+### 7.1 第一阶段：零读取推演（GUI 目标 < 30 ms，对应 1 万文件 × 200 列）
+
+输入 `SimPlan { order_by, curve: none|zorder|hilbert, codec, bloom_cols, target_file_mb }`，输出：
+
+- 合并后的文件数、行组数，以及请求数降幅。
+- 清理墓碑、删除堆积、`historical_only`、孤儿后释放的字节。
+- 排序后的 $\mathrm{EBSF}'$：理想化为按目标列重新切分成 $N'$ 个不重叠区间，取 $1/N'$。多列排序时，第 $k$ 列按前缀列基数衰减（公式写入实现文档并在测试中固定）。
+- 估算体积：沿用当前压缩比；codec 变化时使用内置的保守系数表（报告中注明为估算）。
+
+### 7.2 第二阶段：抽样校准（`--sample-mb M`）
+
+1. 分层抽样：按文件大小和排序列区间分位分层，**只读取被选中行组的列块**（Range 读取，计入预算），最多 M MiB。
+2. 用 parquet-rs 解码为 Arrow，装入内存 DuckDB；Z-Order / Hilbert 键在 Rust 中计算后作为列注入。
+3. 写出两个版本：
+   - $P_{base}$：沿用原 codec、行组大小、排序；
+   - $P_{opt}$：用 parquet-rs `ArrowWriter` 按 `ORDER BY` / 曲线键排序，设置目标 codec（例如 `ZSTD(3)`）和按列 Bloom。
+4. 按列计算 $\gamma_j = \text{bytes}_{opt,j} / \text{bytes}_{base,j}$，外推到全表；查询扫描削减率由 $P_{opt}$ 的 zone map 重新计算 EBSF。
+5. 抽样数据只存在于进程内存，不写盘、不进入 `.corecut`，也不通过 MCP 返回。
+6. 每处理一个行组检查一次取消令牌；取消到返回的时间 < 100 ms。
+
+### 7.3 脚本导出（`--emit-sql duckdb|spark|iceberg|trino|lance-maintenance`）
+
+- 标识符按方言转义；字符串字面量按方言转义。
+- 位置、凭据、端点一律经过 `redact::scrub`。
+- 文件头注释包含：版本、数据集 ID、生成时间、对应的 CLI 复现命令（已脱敏）。
+- `lance-maintenance` 输出 Python（`lance.dataset(...).optimize.compact_files(...)` 等）。具体 API 名称须在实现时对照 pylance 最新文档核实。
+
+---
+
+## 8. 归档、SQL 沙盒、CLI 与 MCP
+
+### 8.1 `.corecut` 归档
+
+- ZIP，所有条目 `STORED`。条目顺序固定；时间戳固定为 1980-01-01；数据起始位置 64 字节对齐（`zip` crate 的对齐写入接口，实现时核实）。同样的输入必须产出**逐字节相同**的文件。
+- 条目：
+  - `manifest.json`：`{"schema":"corecut.archive/v1","corecut_version","created_at","dataset_ids","entries":[{path,size,sha256}],"redaction":"safe|redacted","salt_fingerprint"}`
+  - `findings.json`
+  - `sql/evidence.sql`：每个 `evidence_sql_id` 对应一条查询
+  - `tables/{name}.parquet`：ZSTD(3) 压缩
+- **打开**：mmap 整个文件 → 用中央目录定位条目 → 对 `tables/*.parquet` 的切片（`Bytes` 零拷贝视图）用 parquet-rs 解码 → `Appender::append_record_batch` 写入**进程私有的内存 DuckDB**。
+- **大归档回退**：解码后预计超过 `--mem-budget`（默认 2 GiB）时，把表条目抽取到进程私有临时目录（`tempfile`，权限 0700，关闭时删除），用 `read_parquet` 建表，并通过 `allowed_directories` 只放行该目录（该设置在 `enable_external_access=false` 时仍生效——实现时核实版本支持）。
+- 原归档文件只以只读方式打开，任意数量的 GUI / CLI / MCP 进程可以并发使用而不会互相加锁。
+
+### 8.2 SQL 沙盒（`sql`、MCP、GUI 证据抽屉共用 `SandboxSession`）
+
+建表完成后依次执行：
+
+```sql
+SET autoinstall_known_extensions = false;
+SET autoload_known_extensions = false;
+SET allow_community_extensions = false;
+SET enable_external_access = false;
+SET memory_limit = '512MB';
+SET threads = 2;
+SET max_temp_directory_size = '0B';
+SET lock_configuration = true;
+```
+
+具体设置名须对照 duckdb 1.20001 绑定的 DuckDB 版本核实。
+
+- 查询超时（默认 10 s）：看门狗线程到时调用 `InterruptHandle::interrupt()`，返回 `E_SQL_TIMEOUT`。
+- 只接受单条语句，类型限 `SELECT / WITH / DESCRIBE / SHOW / SUMMARIZE / EXPLAIN`；其余返回 `E_SQL_FORBIDDEN`。这是纵深防御，主防线仍是上面的设置。
+- 结果最多 10 000 行，超出时截断并标记。
+
+### 8.3 CLI
+
+```
+corecut scan <uri> [-o out.corecut] [--metadata <uri>] [--max-requests N] [--max-transfer-mb M]
+             [--dry-run] [--redact] [--redact-salt-file F] [--orphan-grace 72h]
+             [--endpoint URL] [--path-style] [--price-profile F] [--json]
+corecut inspect <in.corecut> [--column <name>] [--file-id <id>] [--skyline-buckets N] [--json]
+corecut sim <in.corecut> [--order-by c1,c2] [--curve zorder|hilbert] [--codec zstd:3]
+            [--bloom c1,c2] [--target-file-mb N] [--sample-mb M] [--source <uri>]
+            [--emit-sql <dialect>] [--json]
+corecut diff <before.corecut> <after.corecut> [--json]
+corecut sql <in.corecut> "<readonly_sql>" [--json] [--timeout 10s]
+corecut mcp [--allow-root <path|uri>]...
+```
+
+- `sim --sample-mb` 需要能访问原始数据：默认使用归档中记录的位置，也可用 `--source` 覆盖。
+- `diff` 严格按参数顺序取 before 与 after；所有差值定义为 `after - before`。两份归档都脱敏且盐指纹不同时，只做数据集级汇总对比，并给出 `W_DIFF_UNMATCHED_IDENTIFIERS`。
+- **退出码**：0 成功；1 运行错误；2 用法错误；3 预算熔断（结果不完整）；4 取消；5 SQL 被拒绝。
+
+**`--json` 信封**：
+
+```json
+{
+  "schema": "corecut.report/v1",
+  "command": "scan",
+  "ok": true,
+  "partial": false,
+  "data": {},
+  "probe_telemetry": {"get": 0, "head": 0, "list": 0, "wire_bytes": 0, "retries": 0, "zero_byte_skipped": 0, "range_ignored": false},
+  "warnings": [{"code": "W_…", "message": "…"}],
+  "error": null
+}
+```
+
+`error` 为 `{"code":"E_…","message":"…","retryable":bool}`。错误码清单在 `corecut-core::error` 中集中定义，且须与文档同步（CI 校验）。
+
+### 8.4 MCP
+
+- 使用 stdio JSON-RPC，协议版本按实现时的最新稳定版。优先使用官方 Rust SDK `rmcp`，实现时核实其 API；若不合适，手写 JSON-RPC 也可接受。
+- 工具：`scan_dataset`、`get_overview_and_findings`、`inspect_column_physics`、`simulate_relayout`（只做第一阶段；第二阶段需显式传 `sample_mb`）、`diff_snapshots`、`run_evidence_sql`。
+- `scan_dataset` 的本地路径必须位于 `--allow-root` 白名单之内；没有配置白名单时只允许扫描远端 URI。
+- MCP 的 DuckDB 会话不注册 `min_display`、`max_display`、`min_sort_key`、`max_sort_key` 原值列，只暴露秩与派生指标。工具返回结果中不含任何业务行数据。
+
+---
+
+## 9. GUI（`corecut-gui`）
+
+### 9.1 架构
+
+- 结构：`AppBridge`（Rust）← 纯状态投影 → TSX 视图。TSX 只读取投影后的视图模型（Skyline 坐标、条形图数据都由 Rust 计算），不直接调用 core。
+- **世代号保护**：每次探测、列切换、模拟都分配单调递增的 `generation_id` 和新的 `CancellationToken`。只有 `generation_id == current` 的结果允许写入状态，旧任务在发起新任务时被取消。
+- 视图模型中所有浮点数在投影时检查有限性，出现非有限值直接 `debug_assert!` 失败；release 构建中替换为 0 并记录告警。
+
+### 9.2 四个视图
+
+快捷键 `Cmd/Ctrl + 1..4` 切换。
+
+1. **解剖总览**：
+   - 顶部遥测条：总大小、总行数、探测读取占全表比例、健康分。
+   - 左侧：列体积占比与编码退化条形图（标出 R1、R2、R7）。
+   - 右侧：按严重度排序的病灶卡片，含可回收字节。
+2. **区间重叠带**：
+   - 选择一列后，上半区按文件顺序画 `[min, max]` 微条，下半区画 Skyline，两者共享横轴。
+   - 悬停微条显示文件、行组、writer；点击后在证据抽屉中定位。
+3. **重排手术台**：
+   - 左侧可设置排序列 / 曲线、codec、目标文件大小、Bloom 列，修改后第一阶段结果在 30 ms 内刷新（双柱对比）。
+   - 「抽样校准」按钮触发第二阶段，显示进度条；`Esc` 在 100 ms 内取消。
+   - 底部可复制维护脚本或 CLI 复现命令。
+4. **前后对比**：before 和 after 两个槽位固定，由用户显式指定（拖入两个文件时按拖入列表顺序，并提供「交换」按钮）。不依赖侧边栏的排序。
+
+**证据抽屉**：`Cmd/Ctrl + E` 展开或收起。点击任何指标或卡片，抽屉中展示对应的 `evidence_sql_id` 原文及执行结果（走 `SandboxSession`）。
+
+**原生交互**：系统菜单（打开目录、输入 URI、打开 / 对比 `.corecut`、脱敏导出）；文件拖放（目录或单文件触发扫描，两个 `.corecut` 进入对比视图）；跟随系统深浅色，另提供「纸张」配色；一体化标题栏。以上均以 Native Shell 0.8 实际提供的 API 为准（见 §2.2）。
+
+---
+
+## 10. 测试与验收
+
+### 10.1 语料
+
+1. **生成语料**（测试中动态生成）：
+   - Parquet：
+     - 字典正常且无 `encoding_stats`：用 parquet-rs 写出后，解码 FileMetaData、清空 `encoding_stats`、重新编码 Footer；
+     - 真退化；
+     - 有序与乱序各一份。
+   - Iceberg v2：position deletes、旧快照保留、mtime 超过 72h 的真孤儿、1h 内新写入的临时文件；另有一份 v3 删除向量样本。
+   - Lance：40B Footer、16B Manifest Trailer、`file_metadata_size_bytes` 精确命中与命中失败各一份、带 3 个旁路文件的 Fragment、`-2` 墓碑列、`-3/-4/-5` 血缘列、未索引增量片段、`1<<12` 熔断样本、未知位 `1<<23` 熔断样本。
+2. **外部真值样本**（提交进 `tests/fixtures/`，单个不超过 256 KiB，附生成脚本与生成工具版本）：
+   - pylance 写出的 v2.0 / v2.1 数据集各一份；
+   - pyiceberg 写出的 v2 表一份。
+   - 作用：防止「自己写、自己读」两侧同样写错而测试仍然通过。CI 不运行 Python，只读取这些 fixture。
+
+### 10.2 必须通过的断言
+
+| 类别 | 断言 |
+|---|---|
+| Range 协议 | Mock HTTP 服务（hyper）计数：普通文件 `HEAD = 0`、`GET = 1`；宽 Footer 文件 `GET = 2`；0 字节对象回 416 时跳过；超长后缀回 416 时用闭区间重试成功；服务端回 200 时读取字节 ≤ W 并中止；429 时退避、并发减半 |
+| 预算与取消 | 预算熔断后 `partial = true`；扫描中途取消后在途计数 = 0；所有 tokio 任务都已 join（用 `JoinSet` 计数断言） |
+| 指标 | 有序样本 `EBSF ≈ 1/N`（误差 1e-6）；乱序样本超过 R3 阈值；空列和单值列的 Skyline 全部有限 |
+| 规则 | 每个防误报样本都不触发相应规则；每个病灶样本触发且 $x_r$ 精确吻合 |
+| 归档 | 同输入重复归档的 SHA-256 一致；8 个进程（GUI bridge + CLI + MCP）同时打开同一归档全部成功 |
+| 沙盒 | `read_text`、`read_csv`、`read_parquet`、`COPY … TO`、`ATTACH`、`INSTALL`、`LOAD`、`SET enable_external_access=true`、`SET memory_limit` 全部被拒绝；超时生效 |
+| 脱敏 | 对 `--redact` 归档做全字节扫描，所有原始路径、列名、bucket、字符串统计值的残留数为 0；预签名 URL 和凭据头在日志、错误、导出脚本中的残留数为 0 |
+| 路径 | Windows 盘符、UNC、`\\?\` 路径单元测试（在所有平台运行） |
+| GUI | `nsh_testing` 无头测试：四视图切换；空表与单值 Skyline；第二阶段中途 `Esc` 后旧结果不覆盖新状态；对比视图交换前后符号取反 |
+| MCP | 端到端 stdio 会话：`initialize` → `tools/list` → 逐个调用工具；响应中不出现 fixture 的任何明文统计值 |
+
+### 10.3 CI（GitHub Actions）
+
+- `lint`：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`xtask deps-audit`、错误码与文档一致性检查。
+- `test`：ubuntu / macos / windows 三平台 `cargo test --workspace`；Linux 任务先安装 `libgtk-4-dev`。另有一个不装 GTK 的任务只构建 `-p corecut-cli`。
+- `msrv`：用 1.89 检查 proto/core/cli，用 1.97 检查 gui。
+- `canary`（每日定时）：见 §2.2。
+- `release`（打 tag 时）：
+  - CLI 二进制：x86_64/aarch64 Linux（musl）、macOS universal、Windows x64；
+  - GUI 安装包：按 `nsh-package` 的 `.nshpkg` 与各平台原生格式打包，签名密钥用 secrets 注入；
+  - 所有产物附 SHA-256。
+
+---
+
+## 11. 里程碑
+
+每个里程碑都是生产质量：零 `todo!()` / `unimplemented!()`，并通过 §10.3 中适用的全部门禁。
+
+| 里程碑 | 内容 | 退出条件 |
+|---|---|---|
+| M1 | proto、探测层（§3）、三格式解析、语料生成器与外部 fixture | Range 协议与解析断言全绿 |
+| M2 | 统一模型、keycodec、指标（§5）、R1–R9、归档、沙盒、CLI（scan / inspect / diff / sql）、MCP | 除 GUI、第二阶段外的断言全绿 |
+| M3 | 模拟器两阶段与脚本导出 | sim 相关断言全绿 |
+| M4 | GUI、打包、Canary | 全部断言全绿，三平台产物可安装 |
