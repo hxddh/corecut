@@ -1,0 +1,461 @@
+//! End-to-end tests of the `corecut` binary: JSON contract, exit codes,
+//! lock-free concurrent readers, and an MCP stdio session.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use corecut_testkit::{GenFile, iceberg_gen, parquet_gen, write_dir};
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_corecut");
+
+fn run(args: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .output()
+        .expect("spawn corecut")
+}
+
+fn json_of(o: &Output) -> Value {
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+        panic!(
+            "not JSON ({e}): {}\nstderr: {}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    })
+}
+
+fn p(path: &Path) -> String {
+    path.display().to_string()
+}
+
+/// Shuffled ids in 8 files: triggers R3.
+fn shuffled(dir: &Path) {
+    let files: Vec<GenFile> = (0..8i64)
+        .map(|i| {
+            let vals: Vec<i64> = (0..1000).map(|r| r * 8 + i).collect();
+            GenFile::new(
+                &format!("p{i}.parquet"),
+                parquet_gen::int_file(&vals, 4, 1000),
+            )
+        })
+        .collect();
+    write_dir(dir, &files);
+}
+
+fn scan_to(dir: &Path, out: &Path, extra: &[&str]) -> Output {
+    let (d, o) = (p(dir), p(out));
+    let mut args = vec!["scan", d.as_str(), "-o", o.as_str(), "--json"];
+    args.extend_from_slice(extra);
+    run(&args)
+}
+
+#[test]
+fn scan_inspect_sql_contract() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    shuffled(&data);
+    let arc = t.path().join("a.corecut");
+    let o = scan_to(&data, &arc, &[]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let env = json_of(&o);
+    assert_eq!(env["schema"], "corecut.report/v1");
+    assert_eq!(env["command"], "scan");
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["probe_telemetry"]["head"], 0);
+    assert_eq!(env["probe_telemetry"]["get"], 8);
+    let findings = env["data"]["findings"].as_array().unwrap();
+    let r3 = findings.iter().find(|f| f["rule"] == "R3").expect("R3");
+    assert!(r3["ratio"].is_string(), "ratios are fixed-point strings");
+    assert_eq!(
+        r3["ratio"]
+            .as_str()
+            .unwrap()
+            .split('.')
+            .nth(1)
+            .unwrap()
+            .len(),
+        6
+    );
+    assert!(arc.exists());
+
+    let o = run(&["inspect", &p(&arc), "--column", "id", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let env = json_of(&o);
+    assert_eq!(
+        env["data"]["skyline"]["buckets"].as_array().unwrap().len(),
+        256
+    );
+
+    let o = run(&["sql", &p(&arc), "SELECT count(*) AS n FROM files", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(json_of(&o)["data"]["rows"][0][0], 8);
+
+    let o = run(&[
+        "sql",
+        &p(&arc),
+        "SELECT * FROM read_text('/etc/hosts')",
+        "--json",
+    ]);
+    assert_eq!(o.status.code(), Some(5));
+    let env = json_of(&o);
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["code"], "E_SQL_FORBIDDEN");
+
+    let o = run(&["inspect", &p(&t.path().join("missing.corecut")), "--json"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(json_of(&o)["error"]["code"], "E_NOT_FOUND");
+
+    let o = run(&["scan"]);
+    assert_eq!(o.status.code(), Some(2), "usage error");
+}
+
+#[test]
+fn budget_and_dry_run_exit_codes() {
+    let t = tempfile::tempdir().unwrap();
+    shuffled(t.path());
+    // 1 LIST + 2 GETs.
+    let o = run(&["scan", &p(t.path()), "--max-requests", "3", "--json"]);
+    assert_eq!(o.status.code(), Some(3), "partial result");
+    let env = json_of(&o);
+    assert_eq!(env["partial"], true);
+    assert!(
+        env["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "W_PARTIAL_RESULT")
+    );
+
+    let o = run(&["scan", &p(t.path()), "--dry-run", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let env = json_of(&o);
+    assert_eq!(env["data"]["files_to_probe"], 8);
+    assert_eq!(env["probe_telemetry"]["get"], 0);
+}
+
+#[test]
+fn diff_order_and_shared_salt_redaction() {
+    let t = tempfile::tempdir().unwrap();
+    let (before, after) = (t.path().join("before"), t.path().join("after"));
+    shuffled(&before);
+    let sorted: Vec<GenFile> = (0..2i64)
+        .map(|i| {
+            GenFile::new(
+                &format!("p{i}.parquet"),
+                parquet_gen::int_file(&(i * 4000..(i + 1) * 4000).collect::<Vec<_>>(), 4, 4000),
+            )
+        })
+        .collect();
+    write_dir(&after, &sorted);
+    let salt = t.path().join("salt.bin");
+    std::fs::write(&salt, b"shared-team-salt").unwrap();
+    let (ba, aa) = (t.path().join("b.corecut"), t.path().join("a.corecut"));
+    for (d, a) in [(&before, &ba), (&after, &aa)] {
+        let o = scan_to(d, a, &["--redact", "--redact-salt-file", &p(&salt)]);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let o = run(&["diff", &p(&ba), &p(&aa), "--json"]);
+    let env = json_of(&o);
+    assert_eq!(env["data"]["delta"]["active_data_files"], -6);
+    assert_eq!(env["data"]["resolved"], json!(["R3"]));
+    assert!(!env["data"]["columns"].as_array().unwrap().is_empty());
+    let o = run(&["diff", &p(&aa), &p(&ba), "--json"]);
+    let env = json_of(&o);
+    assert_eq!(env["data"]["delta"]["active_data_files"], 6);
+    assert_eq!(env["data"]["introduced"], json!(["R3"]));
+    // Redacted archives contain no column names or paths.
+    let o = run(&[
+        "sql",
+        &p(&ba),
+        "SELECT name, path FROM fields UNION ALL SELECT path, writer FROM files",
+        "--json",
+    ]);
+    let rows = json_of(&o)["data"]["rows"].clone();
+    for r in rows.as_array().unwrap() {
+        for v in r.as_array().unwrap() {
+            let s = v.as_str().unwrap_or_default();
+            assert!(
+                !["id", "tag"].contains(&s)
+                    && !s.contains("p0.parquet")
+                    && !s.contains("parquet-rs"),
+                "{s}"
+            );
+        }
+    }
+}
+
+#[test]
+fn concurrent_readers_never_block() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    shuffled(&data);
+    let arc = t.path().join("shared.corecut");
+    assert_eq!(scan_to(&data, &arc, &[]).status.code(), Some(0));
+
+    // Stand-in for the GUI bridge: keep the archive open and loaded.
+    let _handle = std::fs::File::open(&arc).unwrap();
+    let held =
+        corecut_core::archive::open(&arc, corecut_core::archive::DEFAULT_MEM_BUDGET).unwrap();
+    let _session = corecut_core::sql::SandboxSession::open(&held, Default::default()).unwrap();
+
+    let a = p(&arc);
+    let jobs: Vec<Vec<String>> = (0..12)
+        .map(|i| match i % 4 {
+            0 => vec![
+                "sql".into(),
+                a.clone(),
+                "SELECT sum(compressed_bytes) FROM chunks".into(),
+                "--json".into(),
+            ],
+            1 => vec!["inspect".into(), a.clone(), "--json".into()],
+            2 => vec!["diff".into(), a.clone(), a.clone(), "--json".into()],
+            _ => vec![
+                "inspect".into(),
+                a.clone(),
+                "--column".into(),
+                "id".into(),
+                "--json".into(),
+            ],
+        })
+        .collect();
+    let children: Vec<_> = jobs
+        .iter()
+        .map(|args| {
+            Command::new(BIN)
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    // On Unix, also replace the archive while readers run: writes are atomic renames.
+    #[cfg(unix)]
+    let writer = Command::new(BIN)
+        .args(["scan", &p(&data), "-o", &a, "--json"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    for c in children {
+        let o = c.wait_with_output().unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(json_of(&o)["ok"], true);
+    }
+    #[cfg(unix)]
+    assert!(writer.wait_with_output().unwrap().status.success());
+    assert!(corecut_core::archive::open(&arc, corecut_core::archive::DEFAULT_MEM_BUDGET).is_ok());
+}
+
+struct Mcp {
+    child: std::process::Child,
+    out: BufReader<std::process::ChildStdout>,
+    next: u64,
+    transcript: String,
+}
+
+impl Mcp {
+    fn start(root: &Path) -> Self {
+        let mut child = Command::new(BIN)
+            .args(["mcp", "--allow-root", &p(root)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            out,
+            next: 0,
+            transcript: String::new(),
+        }
+    }
+
+    fn send(&mut self, msg: &Value) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params}));
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        self.transcript.push_str(&line);
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["id"], self.next);
+        v
+    }
+
+    fn tool(&mut self, name: &str, args: Value) -> Value {
+        self.request("tools/call", json!({"name": name, "arguments": args}))["result"].clone()
+    }
+}
+
+#[test]
+fn mcp_session() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("root");
+    let data = root.join("data");
+    shuffled(&data);
+    let (files, _) = iceberg_gen::reference_table_v2(&url_of(&root.join("ice")));
+    write_dir(&root.join("ice"), &files);
+    let outside = t.path().join("outside");
+    shuffled(&outside);
+
+    let mut m = Mcp::start(&root);
+    let init = m.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["serverInfo"]["name"], "corecut");
+    m.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let tools = m.request("tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for n in [
+        "scan_dataset",
+        "get_overview_and_findings",
+        "inspect_column_physics",
+        "diff_snapshots",
+        "run_evidence_sql",
+    ] {
+        assert!(names.contains(&n), "{n}");
+    }
+
+    let out_path = root.join("snap.corecut");
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": p(&data), "output": p(&out_path)}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    let handle = r["structuredContent"]["archive"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(out_path.exists());
+    assert!(
+        r["structuredContent"]["overview"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule"] == "R3")
+    );
+
+    let r = m.tool(
+        "get_overview_and_findings",
+        json!({"archive": p(&out_path)}),
+    );
+    assert_eq!(r["isError"], false);
+    let r = m.tool(
+        "inspect_column_physics",
+        json!({"archive": handle, "column": "tag", "skyline_buckets": 64}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(
+        r["structuredContent"]["skyline"]["buckets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        64
+    );
+    let r = m.tool(
+        "run_evidence_sql",
+        json!({"archive": handle, "evidence_id": "ev.r3"}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    assert!(
+        !r["structuredContent"]["sql"]["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let r = m.tool(
+        "run_evidence_sql",
+        json!({"archive": handle, "sql": "SELECT min_display FROM chunks"}),
+    );
+    assert_eq!(r["isError"], true, "raw values are not available to agents");
+    let r = m.tool(
+        "run_evidence_sql",
+        json!({"archive": handle, "sql": "SELECT * FROM read_text('/etc/hosts')"}),
+    );
+    assert_eq!(r["isError"], true);
+    assert_eq!(r["structuredContent"]["error"]["code"], "E_SQL_FORBIDDEN");
+
+    let r = m.tool("scan_dataset", json!({"uri": p(&root.join("ice"))}));
+    assert_eq!(r["isError"], false, "{r}");
+    let ice = r["structuredContent"]["archive"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = m.tool("diff_snapshots", json!({"before": handle, "after": ice}));
+    assert_eq!(r["isError"], false);
+    assert!(
+        r["structuredContent"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "W_DIFF_FORMAT_CHANGED")
+    );
+
+    // Sandbox: nothing outside the allowed roots.
+    for args in [
+        json!({"uri": p(&outside)}),
+        json!({"uri": p(&data), "output": p(&outside.join("x.corecut"))}),
+        json!({"uri": format!("{}/../outside", p(&root))}),
+    ] {
+        let r = m.tool("scan_dataset", args.clone());
+        assert_eq!(r["isError"], true, "{args}");
+        assert_eq!(
+            r["structuredContent"]["error"]["code"], "E_ACCESS_DENIED",
+            "{args}"
+        );
+    }
+    let r = m.tool(
+        "get_overview_and_findings",
+        json!({"archive": "/etc/hosts"}),
+    );
+    assert_eq!(r["isError"], true);
+
+    let bad = m.request("no/such/method", json!({}));
+    assert_eq!(bad["error"]["code"], -32601);
+
+    // No statistic values anywhere in the session.
+    assert!(
+        !m.transcript.contains("tag-0"),
+        "display values leaked over MCP"
+    );
+    drop(m.child.stdin.take());
+    assert!(m.child.wait().unwrap().success());
+}
+
+fn url_of(p: &Path) -> String {
+    let p: PathBuf = std::path::absolute(p).unwrap();
+    let mut s = String::from("file://");
+    if !p.to_string_lossy().starts_with('/') {
+        s.push('/');
+    }
+    s.push_str(&p.to_string_lossy().replace('\\', "/"));
+    s
+}

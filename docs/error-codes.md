@@ -1,0 +1,49 @@
+# Error and warning codes
+
+Every `--json` envelope carries `error.code` (`E_*`) on failure and
+`warnings[].code` (`W_*`). This list is checked against the source by a unit
+test in `corecut-core` (`error::tests::codes_are_documented`).
+
+## Errors
+
+| Code | Meaning | CLI exit |
+|---|---|---|
+| `E_BUDGET_EXCEEDED` | `--max-requests` / `--max-transfer-mb` reached | 3 |
+| `E_CANCELLED` | interrupted (Ctrl-C, GUI cancel) | 4 |
+| `E_NOT_FOUND` | object, file or archive does not exist | 1 |
+| `E_ACCESS_DENIED` | storage refused access, or an MCP path is outside `--allow-root` | 1 |
+| `E_RANGE_IGNORED` | the server ignored `Range`; the transfer was aborted | 1 |
+| `E_RANGE_UNSUPPORTED` | the server rejects suffix ranges and the size is unknown | 1 |
+| `E_OBJECT_CHANGED` | the object changed between two reads (`If-Match`) | 1 |
+| `E_HTTP` | other HTTP failure after retries | 1 |
+| `E_NETWORK` | connection failure after retries | 1 |
+| `E_IO` | local I/O failure | 1 |
+| `E_INVALID_URI` | the location cannot be parsed | 1 |
+| `E_CORRUPT_METADATA` | a footer, manifest or metadata file cannot be decoded | 1 |
+| `E_UNSUPPORTED` | unsupported scheme, format version or layout | 1 |
+| `E_CREDENTIALS` | the credential provider returned an unusable response | 1 |
+| `E_SQL_FORBIDDEN` | SQL rejected by the sandbox | 5 |
+| `E_SQL_TIMEOUT` | SQL exceeded the time limit | 1 |
+| `E_SQL` | other SQL error (syntax, unknown column) | 1 |
+| `E_ARCHIVE_CORRUPT` | archive structure or checksum invalid | 1 |
+| `E_ARCHIVE_TOO_LARGE` | archive exceeds the memory budget | 1 |
+| `E_INVALID_ARGUMENT` | bad argument value | 2 |
+
+## Warnings
+
+| Code | Meaning |
+|---|---|
+| `W_FOREIGN_TABLE_FORMAT` | `_delta_log/` or `.hoodie/` found; analysed as plain Parquet |
+| `W_METADATA_HEURISTIC` | Iceberg metadata chosen by file number; pass `--metadata` |
+| `W_ORPHAN_ANALYSIS_DISABLED` | reachability evidence incomplete; R9 disabled |
+| `W_LANCE_UNKNOWN_FEATURE` | a Lance feature bit Corecut does not know |
+| `W_LANCE_FEATURE_FUSE` | a Lance feature bit disabled R8 and/or R9 |
+| `W_FILE_PROBE_FAILED` | some files could not be probed (count and code) |
+| `W_UNSUPPORTED_DATA_FILE_FORMAT` | ORC/Avro data files are listed but not probed |
+| `W_EXTERNAL_DATA_LOCATION` | Iceberg data path points outside the table location |
+| `W_ENCRYPTED_FILE` | encrypted Parquet footers recorded without column detail |
+| `W_ANONYMOUS_S3` | S3 requests were sent unsigned |
+| `W_RANGE_IGNORED` | a server ignored `Range` at least once |
+| `W_PARTIAL_RESULT` | the budget stopped probing early |
+| `W_DIFF_UNMATCHED_IDENTIFIERS` | redaction salts differ; columns not compared |
+| `W_DIFF_FORMAT_CHANGED` | the two snapshots have different table formats |

@@ -100,10 +100,10 @@ impl CoreError {
         )
     }
 
-    pub(crate) fn not_found(key: &str) -> Self {
+    pub fn not_found(key: &str) -> Self {
         Self::NotFound(scrub(key))
     }
-    pub(crate) fn access_denied(key: &str) -> Self {
+    pub fn access_denied(key: &str) -> Self {
         Self::AccessDenied(scrub(key))
     }
     pub(crate) fn http(status: u16, key: &str) -> Self {
@@ -115,7 +115,7 @@ impl CoreError {
     pub(crate) fn network(e: impl std::fmt::Display) -> Self {
         Self::Network(scrub(&e.to_string()))
     }
-    pub(crate) fn io(key: &str, e: impl std::fmt::Display) -> Self {
+    pub fn io(key: &str, e: impl std::fmt::Display) -> Self {
         Self::Io(scrub(&format!("{key}: {e}")))
     }
     pub(crate) fn corrupt(format: &'static str, key: &str, msg: impl std::fmt::Display) -> Self {
@@ -176,4 +176,63 @@ pub mod warn {
     pub const PARTIAL_RESULT: &str = "W_PARTIAL_RESULT";
     pub const DIFF_UNMATCHED_IDENTIFIERS: &str = "W_DIFF_UNMATCHED_IDENTIFIERS";
     pub const DIFF_FORMAT_CHANGED: &str = "W_DIFF_FORMAT_CHANGED";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_documented() {
+        let doc = include_str!("../../../docs/error-codes.md");
+        let errors = [
+            CoreError::BudgetExceeded(String::new()),
+            CoreError::Cancelled,
+            CoreError::NotFound(String::new()),
+            CoreError::AccessDenied(String::new()),
+            CoreError::RangeIgnored(String::new()),
+            CoreError::SuffixUnsupported {
+                key: String::new(),
+                size: None,
+            },
+            CoreError::ObjectChanged(String::new()),
+            CoreError::Http {
+                status: 500,
+                key: String::new(),
+            },
+            CoreError::Network(String::new()),
+            CoreError::Io(String::new()),
+            CoreError::InvalidUri(String::new()),
+            CoreError::corrupt("x", "", ""),
+            CoreError::Unsupported(String::new()),
+            CoreError::Credentials(String::new()),
+            CoreError::SqlForbidden(String::new()),
+            CoreError::SqlTimeout(0),
+            CoreError::Sql(String::new()),
+            CoreError::ArchiveCorrupt(String::new()),
+            CoreError::ArchiveTooLarge {
+                needed: 0,
+                budget: 0,
+            },
+            CoreError::InvalidArgument(String::new()),
+        ];
+        for e in &errors {
+            assert!(
+                doc.contains(&format!("`{}`", e.code())),
+                "{} is not documented",
+                e.code()
+            );
+        }
+        let src = include_str!("error.rs");
+        for line in src
+            .lines()
+            .filter(|l| l.trim_start().starts_with("pub const") && l.contains("\"W_"))
+        {
+            let code = line.split('"').nth(1).unwrap_or_default();
+            assert!(
+                doc.contains(&format!("`{code}`")),
+                "{code} is not documented"
+            );
+        }
+    }
 }

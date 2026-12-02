@@ -300,7 +300,11 @@ pub fn read(bytes: Bytes) -> Result<Archive> {
 /// open the same archive concurrently.
 pub fn open(path: &Path, mem_budget: u64) -> Result<Archive> {
     let key = path.display().to_string();
-    let meta = std::fs::metadata(path).map_err(|e| CoreError::io(&key, e))?;
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => CoreError::not_found(&key),
+        std::io::ErrorKind::PermissionDenied => CoreError::access_denied(&key),
+        _ => CoreError::io(&key, e),
+    })?;
     // Decoded tables are typically 2-4x the archive size.
     let needed = meta.len().saturating_mul(4);
     if needed > mem_budget {

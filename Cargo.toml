@@ -56,3 +56,12 @@ dbg_macro = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The bundled DuckDB is large; its debug info alone is several GB per build.
+[profile.dev.package.libduckdb-sys]
+debug = false
+opt-level = 1
+
+[profile.test.package.libduckdb-sys]
+debug = false
+opt-level = 1

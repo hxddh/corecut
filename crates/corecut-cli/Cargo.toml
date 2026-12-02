@@ -16,12 +16,14 @@ corecut-core = { path = "../corecut-core", version = "1.0.0" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal", "io-std"] }
+bytes.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
 corecut-testkit = { path = "../corecut-testkit" }
 tempfile.workspace = true
+corecut-core = { path = "../corecut-core" }
 
 [lints]
 workspace = true

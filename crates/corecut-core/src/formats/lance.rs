@@ -1061,8 +1061,11 @@ fn register_schema(b: &mut Builder, m: &Manifest) {
         parts.reverse();
         parts.join(".")
     };
+    // A leaf is a field nobody points at as parent (writers do not all set `type`).
+    let parents: BTreeSet<i32> = m.fields.iter().map(|f| f.parent_id).collect();
     for f in &m.fields {
-        let kind = if f.r#type == field_type::LEAF {
+        let leaf = f.r#type == field_type::LEAF || !parents.contains(&f.id);
+        let kind = if leaf {
             lance_key_kind(&f.logical_type)
         } else {
             KeyKind::Unsupported

@@ -157,6 +157,12 @@ async fn check_lance(name: &str) {
         }
     }
     assert_eq!(live_rows, t["count_rows"].as_u64().unwrap());
+    let id = ds.fields.iter().find(|f| f.name == "id").unwrap();
+    assert_eq!(
+        id.key_kind,
+        corecut_core::keycodec::KeyKind::Int,
+        "leaf detection"
+    );
     assert!(
         ds.fields
             .iter()

@@ -29,7 +29,7 @@ fn roundtrip(s: &Snapshot) -> Archive {
     archive::read(Bytes::from(archive::write(s, None).unwrap())).unwrap()
 }
 
-fn rule<'a>(s: &'a Snapshot, r: RuleId) -> Option<&'a Finding> {
+fn rule(s: &Snapshot, r: RuleId) -> Option<&Finding> {
     s.assessment.findings.iter().find(|f| f.rule == r)
 }
 

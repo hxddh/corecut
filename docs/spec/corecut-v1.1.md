@@ -54,6 +54,20 @@
 | 路径改写 | 新增 `--rewrite-prefix`（见 §3.3.2），外部真值样本也依赖它在任意目录下复现 |
 | S3 实现 | `reqwest` + 自实现 SigV4，已用 AWS 文档的 GetObject 示例向量验证 |
 
+### 0.4 M2 实现中的修订（2026-12-02）
+
+| 项 | 结论 |
+|---|---|
+| DuckDB 版本 | 引擎 2.0.1。duckdb-rs 的版本号编码为 `1.MAJOR_MINOR_PATCH`，`1.20001.0` 即 2.0.1；约束写为 `>=1.20001, <1.20100`，只跟随 2.0.x 补丁。沙盒所需设置（`enable_external_access`、`lock_configuration`、`allowed_directories`、`autoload/autoinstall_known_extensions`、`allow_community_extensions`、`max_temp_directory_size`、`memory_limit`）均已在 2.0.1 源码中核实 |
+| 打开归档 | 整个文件读入内存，STORED 条目从缓冲区零拷贝切片，解码为 Arrow 后经 Appender 装入私有内存 DuckDB。**不实现临时目录回退**：DuckDB 的 parquet 扩展不编进来，沙盒里根本没有文件读取能力，攻击面更小；超过内存预算时返回 `E_ARCHIVE_TOO_LARGE`。core 禁用 `unsafe`，因此不用 mmap |
+| 归档 chunks 表 | 额外存 `min_rank`/`max_rank`（按字段的稠密排名）。MCP 会话和证据 SQL 只用排名，不接触原值 |
+| 数轴精度 | 原规格「取前 8 字节转 f64」在整数键上会塌缩（符号位翻转后落在 2^63 附近，f64 间距 2048）。改为每列以最小端点为原点，先算 u64 差值再转 f64 |
+| R3 低基数豁免 | 「端点去重数 ≤ 16」只有在端点重复时才说明基数低；改为：有 `distinct_count` 用它，否则要求端点数 ≤ 16 且少于列块数 |
+| R4 行组分支 | 加与文件分支相同的体量门槛（列块总字节 ≥ 2 × target），小表不误报 |
+| R1–R9 证据 | 每条发现的证据 SQL 在沙盒中执行，其结果与 Rust 计算的受影响字节逐条一致（测试断言） |
+| MCP | 手写 stdio JSON-RPC（换行分隔），支持协议版本 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05。`simulate_relayout` 随 M3 加入 |
+| 构建 | `libduckdb-sys` 在 dev/test profile 关闭调试信息（否则每份构建约 5 GB）；CI 与本地统一用 `--workspace` 构建，避免 feature 组合不同导致 DuckDB 重复编译 |
+
 ---
 
 ## 1. 产品定义
@@ -399,7 +413,7 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
   - `sql/evidence.sql`：每个 `evidence_sql_id` 对应一条查询
   - `tables/{name}.parquet`：ZSTD(3) 压缩
 - **打开**：mmap 整个文件 → 用中央目录定位条目 → 对 `tables/*.parquet` 的切片（`Bytes` 零拷贝视图）用 parquet-rs 解码 → `Appender::append_record_batch` 写入**进程私有的内存 DuckDB**。
-- **大归档回退**：解码后预计超过 `--mem-budget`（默认 2 GiB）时，把表条目抽取到进程私有临时目录（`tempfile`，权限 0700，关闭时删除），用 `read_parquet` 建表，并通过 `allowed_directories` 只放行该目录（该设置在 `enable_external_access=false` 时仍生效——实现时核实版本支持）。
+- **内存预算**：预计解码体积超过 `--mem-budget`（默认 2 GiB）时返回 `E_ARCHIVE_TOO_LARGE`。不做临时目录回退（见 §0.4）。
 - 原归档文件只以只读方式打开，任意数量的 GUI / CLI / MCP 进程可以并发使用而不会互相加锁。
 
 ### 8.2 SQL 沙盒（`sql`、MCP、GUI 证据抽屉共用 `SandboxSession`）

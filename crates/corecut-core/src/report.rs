@@ -163,6 +163,11 @@ pub struct ColumnPhysics {
     pub widest: Vec<ChunkView>,
 }
 
+/// `(file_id, unit_ordinal, field_id)`.
+type ChunkKey = (u64, u32, i32);
+/// `(min_rank, max_rank)`.
+type RankPair = (Option<u64>, Option<u64>);
+
 fn find_column<'a>(s: &'a Snapshot, column: &str) -> Result<&'a ColumnStats> {
     let ds = &s.dataset;
     let fid = ds
@@ -206,7 +211,7 @@ pub fn column_physics(
         })
     };
     let ranks = crate::rules::chunk_ranks(ds);
-    let rank_of: BTreeMap<(u64, u32, i32), (Option<u64>, Option<u64>)> = ds
+    let rank_of: BTreeMap<ChunkKey, RankPair> = ds
         .chunks
         .iter()
         .zip(ranks)
