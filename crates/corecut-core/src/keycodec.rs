@@ -121,14 +121,16 @@ pub fn be_twos_complement_to_i128(b: &[u8]) -> Option<i128> {
     Some(i128::from_be_bytes(buf))
 }
 
-/// Number axis used for interval lengths: the first 8 value bytes after the tag,
-/// big-endian, as `f64`. Approximate by design (spec §4.1).
-pub fn axis(key: &[u8]) -> f64 {
+/// Number axis used for interval lengths: the first 8 value bytes after the
+/// tag, big-endian, as `u64` (spec §4.1). Order-preserving; callers subtract a
+/// per-column origin before converting to `f64` so that nearby values keep
+/// full precision.
+pub fn axis_u64(key: &[u8]) -> u64 {
     let mut b = [0u8; 8];
     let body = key.get(1..).unwrap_or(&[]);
     let n = body.len().min(8);
     b[..n].copy_from_slice(&body[..n]);
-    u64::from_be_bytes(b) as f64
+    u64::from_be_bytes(b)
 }
 
 /// Shorten a display value for `safe` mode: 16 characters plus an ellipsis.

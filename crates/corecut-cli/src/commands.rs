@@ -1,0 +1,358 @@
+//! Subcommand implementations.
+
+use std::path::Path;
+use std::time::Duration;
+
+use corecut_core::archive::{self, DEFAULT_MEM_BUDGET};
+use corecut_core::error::{CoreError, Result};
+use corecut_core::location::join_key;
+use corecut_core::probe::tail::{FetchOpts, WindowCalibrator, fetch_tail};
+use corecut_core::probe::{ProbeCx, StoreOptions, reader_for};
+use corecut_core::redact::Redactor;
+use corecut_core::report::{self, Envelope, PriceProfile};
+use corecut_core::rules::RuleConfig;
+use corecut_core::scan::{ScanOptions, scan};
+use corecut_core::sql::{SandboxOptions, SandboxSession};
+use corecut_core::{Location, formats};
+use serde::Serialize;
+use tokio_util::sync::CancellationToken;
+
+use crate::{Cli, Command, StoreArgs, exit, human};
+
+impl StoreArgs {
+    pub fn options(&self) -> StoreOptions {
+        StoreOptions {
+            endpoint: self.endpoint.clone(),
+            path_style: self.path_style,
+            region: self.region.clone(),
+            anonymous: self.no_sign,
+        }
+    }
+}
+
+/// Parse `72h`, `3d`, `90m`, `500ms`, `10s` or a bare number of `unit_default`.
+pub fn parse_duration(s: &str, default_unit_secs: u64) -> Result<Duration> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let n: u64 = num
+        .parse()
+        .map_err(|_| CoreError::InvalidArgument(format!("invalid duration `{s}`")))?;
+    Ok(match unit {
+        "" => Duration::from_secs(n * default_unit_secs),
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n * 60),
+        "h" => Duration::from_secs(n * 3600),
+        "d" => Duration::from_secs(n * 86_400),
+        _ => {
+            return Err(CoreError::InvalidArgument(format!(
+                "invalid duration unit in `{s}`"
+            )));
+        }
+    })
+}
+
+pub fn parse_rewrites(v: &[String]) -> Result<Vec<(String, String)>> {
+    v.iter()
+        .map(|r| {
+            r.split_once('=')
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .ok_or_else(|| {
+                    CoreError::InvalidArgument(format!(
+                        "--rewrite-prefix expects FROM=TO, got `{r}`"
+                    ))
+                })
+        })
+        .collect()
+}
+
+fn load_prices(p: Option<&Path>) -> Result<Option<PriceProfile>> {
+    p.map(|p| {
+        let text =
+            std::fs::read_to_string(p).map_err(|e| CoreError::io(&p.display().to_string(), e))?;
+        PriceProfile::parse(&text)
+    })
+    .transpose()
+}
+
+fn exit_code_for(e: &CoreError) -> u8 {
+    match e {
+        CoreError::Cancelled => exit::CANCELLED,
+        CoreError::BudgetExceeded(_) => exit::PARTIAL,
+        CoreError::SqlForbidden(_) => exit::SQL_DENIED,
+        CoreError::InvalidArgument(_) => exit::USAGE,
+        _ => exit::ERROR,
+    }
+}
+
+fn emit(json: bool, env: &Envelope, text: impl FnOnce() -> String) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(env).unwrap_or_default());
+    } else if env.ok {
+        print!("{}", text());
+    }
+    if !env.ok
+        && !json
+        && let Some(e) = &env.error
+    {
+        eprintln!("error [{}]: {}", e.code, e.message);
+    }
+}
+
+fn fail(command: &str, json: bool, e: &CoreError) -> u8 {
+    emit(json, &Envelope::err(command, e), String::new);
+    exit_code_for(e)
+}
+
+fn ok<T: Serialize>(command: &str, data: &T) -> Envelope {
+    Envelope::ok(command, data)
+}
+
+pub async fn run(cli: Cli) -> u8 {
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            c2.cancel();
+        }
+    });
+    match cli.command {
+        Command::Scan {
+            uri,
+            output,
+            metadata,
+            max_requests,
+            max_transfer_mb,
+            dry_run,
+            redact,
+            redact_salt_file,
+            orphan_grace,
+            rewrite_prefix,
+            price_profile,
+            store,
+            json,
+        } => {
+            let r: Result<u8> = async {
+                let loc = Location::parse(&uri)?;
+                let grace = parse_duration(&orphan_grace, 3600)?;
+                let opts = ScanOptions {
+                    max_requests,
+                    max_transfer_bytes: max_transfer_mb.map(|m| m << 20),
+                    dry_run,
+                    orphan_grace_hours: grace.as_secs() / 3600,
+                    metadata,
+                    store: store.options(),
+                    rewrite_prefixes: parse_rewrites(&rewrite_prefix)?,
+                    ..ScanOptions::default()
+                };
+                let prices = load_prices(price_profile.as_deref())?;
+                let out = scan(&loc, &opts, cancel.clone()).await?;
+                if let Some(est) = &out.dry_run {
+                    let mut env = ok("scan", est);
+                    env.probe_telemetry = Some(out.telemetry.clone());
+                    env.warnings = out.dataset.meta.warnings.clone();
+                    emit(json, &env, || human::dry_run(est));
+                    return Ok(exit::OK);
+                }
+                let redactor = if redact {
+                    let salt = match &redact_salt_file {
+                        Some(p) => std::fs::read(p)
+                            .map_err(|e| CoreError::io(&p.display().to_string(), e))?,
+                        None => Redactor::random_salt()?,
+                    };
+                    Some(Redactor::new(&salt))
+                } else {
+                    None
+                };
+                let snap = report::snapshot(out.dataset, &RuleConfig::default(), redactor.as_ref());
+                if let Some(path) = &output {
+                    let bytes =
+                        archive::write(&snap, redactor.as_ref().map(Redactor::fingerprint))?;
+                    archive::write_file(path, &bytes)?;
+                }
+                let ov = report::overview(&snap, prices.as_ref());
+                let mut env = ok("scan", &ov);
+                env.partial = out.partial;
+                env.probe_telemetry = Some(out.telemetry);
+                env.warnings = ov.warnings.clone();
+                emit(json, &env, || {
+                    let mut s = human::overview(&ov);
+                    if let Some(p) = &output {
+                        s.push_str(&format!("\nwrote {}\n", p.display()));
+                    }
+                    s
+                });
+                Ok(if out.partial { exit::PARTIAL } else { exit::OK })
+            }
+            .await;
+            r.unwrap_or_else(|e| fail("scan", json, &e))
+        }
+        Command::Inspect {
+            archive: path,
+            column,
+            file_id,
+            pages,
+            skyline_buckets,
+            price_profile,
+            store,
+            json,
+        } => {
+            let r: Result<u8> = async {
+                let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                let s = &a.snapshot;
+                if let Some(c) = column {
+                    let p = report::column_physics(s, &c, skyline_buckets, true)?;
+                    emit(json, &ok("inspect", &p), || human::column(&p));
+                } else if let Some(id) = file_id {
+                    let d = report::file_detail(s, id, true)?;
+                    if pages {
+                        let detail = page_index(s, id, &store.options(), cancel.clone()).await?;
+                        let data = serde_json::json!({ "file": d, "pages": detail });
+                        emit(json, &ok("inspect", &data), || {
+                            let mut t = human::file(&d);
+                            for p in &detail {
+                                t.push_str(&format!(
+                                    "  rg {:>3} col {:>4} {:<28} pages {:>4}  column index {}\n",
+                                    p.row_group, p.column, p.path, p.pages, p.has_column_index
+                                ));
+                            }
+                            t
+                        });
+                    } else {
+                        emit(json, &ok("inspect", &d), || human::file(&d));
+                    }
+                } else {
+                    let prices = load_prices(price_profile.as_deref())?;
+                    let ov = report::overview(s, prices.as_ref());
+                    let mut env = ok("inspect", &ov);
+                    env.warnings = ov.warnings.clone();
+                    emit(json, &env, || human::overview(&ov));
+                }
+                Ok(exit::OK)
+            }
+            .await;
+            r.unwrap_or_else(|e| fail("inspect", json, &e))
+        }
+        Command::Diff {
+            before,
+            after,
+            json,
+        } => {
+            let r: Result<u8> = (|| {
+                let b = archive::open(&before, DEFAULT_MEM_BUDGET)?;
+                let a = archive::open(&after, DEFAULT_MEM_BUDGET)?;
+                let d = report::diff(&b, &a);
+                let mut env = ok("diff", &d);
+                env.warnings = d.warnings.clone();
+                emit(json, &env, || human::diff(&d));
+                Ok(exit::OK)
+            })();
+            r.unwrap_or_else(|e| fail("diff", json, &e))
+        }
+        Command::Sql {
+            archive: path,
+            query,
+            timeout,
+            json,
+        } => {
+            let r: Result<u8> = (|| {
+                let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                let session = SandboxSession::open(
+                    &a,
+                    SandboxOptions {
+                        timeout: parse_duration(&timeout, 1)?,
+                        ..SandboxOptions::default()
+                    },
+                )?;
+                let q = session.query(&query)?;
+                emit(json, &ok("sql", &q), || human::query(&q));
+                Ok(exit::OK)
+            })();
+            r.unwrap_or_else(|e| fail("sql", json, &e))
+        }
+        Command::Mcp { allow_root } => match crate::mcp::serve(allow_root, cancel).await {
+            Ok(()) => exit::OK,
+            Err(e) => {
+                eprintln!("error [{}]: {}", e.code(), e);
+                exit_code_for(&e)
+            }
+        },
+    }
+}
+
+/// Read one Parquet file's page index from the original source.
+async fn page_index(
+    s: &archive::Snapshot,
+    file_id: u64,
+    store: &StoreOptions,
+    cancel: CancellationToken,
+) -> Result<Vec<formats::parquet::PageDetail>> {
+    let ds = &s.dataset;
+    if ds.meta.redaction == "redacted" {
+        return Err(CoreError::InvalidArgument(
+            "redacted archives do not record the source location".into(),
+        ));
+    }
+    let f = ds
+        .file(file_id)
+        .ok_or_else(|| CoreError::InvalidArgument(format!("unknown file id {file_id}")))?;
+    let loc = Location::parse(&ds.meta.location)?;
+    let root = loc.root_key();
+    let key = if root.ends_with(&f.path) {
+        root
+    } else {
+        join_key(&root, &f.path)
+    };
+    let reader = reader_for(&loc, store)?;
+    let cx = ProbeCx::new(corecut_core::probe::Budget::unlimited(), cancel);
+    let tail = fetch_tail(
+        reader.as_ref(),
+        &key,
+        FetchOpts {
+            known_size: Some(f.size_bytes).filter(|s| *s > 0),
+            ..FetchOpts::default()
+        },
+        &WindowCalibrator::default(),
+        &cx,
+        formats::parquet::need,
+    )
+    .await?
+    .ok_or_else(|| CoreError::InvalidArgument("zero-byte file".into()))?;
+    let footer = formats::parquet::parse_footer(&tail, &key)?;
+    let md = footer
+        .metadata
+        .ok_or_else(|| CoreError::Unsupported("encrypted footer".into()))?;
+    formats::parquet::read_page_index(reader.as_ref(), &key, tail.total_size, md, &cx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(
+            parse_duration("72h", 3600).unwrap(),
+            Duration::from_secs(72 * 3600)
+        );
+        assert_eq!(
+            parse_duration("3d", 3600).unwrap(),
+            Duration::from_secs(3 * 86_400)
+        );
+        assert_eq!(
+            parse_duration("500ms", 1).unwrap(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            parse_duration("12", 3600).unwrap(),
+            Duration::from_secs(12 * 3600)
+        );
+        assert!(parse_duration("x", 1).is_err());
+        assert!(parse_duration("5y", 1).is_err());
+        assert_eq!(
+            parse_rewrites(&["a=b=c".into()]).unwrap(),
+            vec![("a".into(), "b=c".into())]
+        );
+    }
+}

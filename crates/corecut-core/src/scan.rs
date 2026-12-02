@@ -408,6 +408,9 @@ impl Builder {
             orphan_analysis: self.orphan_analysis,
             orphan_grace_hours: ctx.opts.orphan_grace_hours,
             warnings: self.warnings.into_iter().collect(),
+            telemetry: ctx.cx.telemetry.snapshot(),
+            partial: self.partial,
+            redaction: "safe".into(),
         };
         ScanOutput {
             dataset: Dataset {

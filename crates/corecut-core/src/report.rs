@@ -1,0 +1,547 @@
+//! Report views shared by the CLI, MCP and GUI, and the
+//! `corecut.report/v1` JSON envelope (spec §8.3).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use crate::archive::{Archive, Snapshot};
+use crate::error::{CoreError, ErrorInfo, Result, Warning, warn};
+use crate::metrics::{self, ColumnOverlap, Skyline, fixed6};
+use crate::model::{ChunkRow, Dataset, FileRow, Format, OrphanAnalysis};
+use crate::probe::ProbeTelemetry;
+use crate::rules::{Assessment, ColumnStats, Finding, RuleId, Totals};
+
+pub const REPORT_SCHEMA: &str = "corecut.report/v1";
+
+/// The JSON envelope of every `--json` output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Envelope {
+    pub schema: String,
+    pub command: String,
+    pub ok: bool,
+    pub partial: bool,
+    pub data: serde_json::Value,
+    pub probe_telemetry: Option<ProbeTelemetry>,
+    pub warnings: Vec<Warning>,
+    pub error: Option<ErrorInfo>,
+}
+
+impl Envelope {
+    pub fn ok(command: &str, data: impl Serialize) -> Self {
+        Self {
+            schema: REPORT_SCHEMA.into(),
+            command: command.into(),
+            ok: true,
+            partial: false,
+            data: serde_json::to_value(data).unwrap_or(serde_json::Value::Null),
+            probe_telemetry: None,
+            warnings: Vec::new(),
+            error: None,
+        }
+    }
+
+    pub fn err(command: &str, e: &CoreError) -> Self {
+        Self {
+            schema: REPORT_SCHEMA.into(),
+            command: command.into(),
+            ok: false,
+            partial: false,
+            data: serde_json::Value::Null,
+            probe_telemetry: None,
+            warnings: Vec::new(),
+            error: Some(e.to_info()),
+        }
+    }
+}
+
+/// Short dataset description.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatasetSummary {
+    pub dataset_id: String,
+    pub format: Format,
+    pub format_version: String,
+    pub location: String,
+    pub current_snapshot_id: Option<i64>,
+    pub snapshots: usize,
+    pub orphan_analysis: OrphanAnalysis,
+    pub redaction: String,
+    pub partial: bool,
+}
+
+pub fn summary(ds: &Dataset) -> DatasetSummary {
+    DatasetSummary {
+        dataset_id: ds.meta.dataset_id.clone(),
+        format: ds.meta.format,
+        format_version: ds.meta.format_version.clone(),
+        location: ds.meta.location.clone(),
+        current_snapshot_id: ds.meta.current_snapshot_id,
+        snapshots: ds.snapshots.len(),
+        orphan_analysis: ds.meta.orphan_analysis.clone(),
+        redaction: ds.meta.redaction.clone(),
+        partial: ds.meta.partial,
+    }
+}
+
+/// View 1 / `get_overview_and_findings`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Overview {
+    pub dataset: DatasetSummary,
+    pub health_score: u32,
+    pub totals: Totals,
+    pub findings: Vec<Finding>,
+    pub columns: Vec<ColumnStats>,
+    /// Bytes maintenance could free: orphans, historical-only files, dead columns.
+    pub reclaimable: Reclaimable,
+    pub cost: Option<CostEstimate>,
+    pub warnings: Vec<Warning>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reclaimable {
+    pub orphan_bytes: u64,
+    pub historical_bytes: u64,
+    pub dead_column_bytes: u64,
+    pub total_bytes: u64,
+}
+
+pub fn overview(s: &Snapshot, prices: Option<&PriceProfile>) -> Overview {
+    let a = &s.assessment;
+    let t = &a.totals;
+    let r = Reclaimable {
+        orphan_bytes: t.orphan_bytes,
+        historical_bytes: t.historical_bytes,
+        dead_column_bytes: t.dead_column_bytes,
+        total_bytes: t.orphan_bytes + t.historical_bytes + t.dead_column_bytes,
+    };
+    Overview {
+        dataset: summary(&s.dataset),
+        health_score: a.health_score,
+        totals: t.clone(),
+        findings: a.findings.clone(),
+        columns: a.columns.clone(),
+        cost: prices.map(|p| p.estimate(t, &s.dataset.meta.telemetry)),
+        reclaimable: r,
+        warnings: s.dataset.meta.warnings.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Column physics (view 2 / inspect --column)
+// ---------------------------------------------------------------------------
+
+/// One chunk as shown in the zone-map strip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChunkView {
+    pub file_id: u64,
+    pub path: String,
+    pub unit_ordinal: u32,
+    pub row_count: u64,
+    pub compressed_bytes: u64,
+    pub min_rank: Option<u64>,
+    pub max_rank: Option<u64>,
+    /// Position of the bounds on the skyline axis, in `[0, 1]`.
+    pub x0: Option<f64>,
+    pub x1: Option<f64>,
+    /// Truncated display values; absent for agents and redacted archives.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_display: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_display: Option<String>,
+    pub writer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnPhysics {
+    pub column: ColumnStats,
+    pub overlap: ColumnOverlap,
+    pub skyline: Skyline,
+    /// Chunks in file order.
+    pub chunks: Vec<ChunkView>,
+    /// The widest intervals (by rank span), most suspicious first.
+    pub widest: Vec<ChunkView>,
+}
+
+fn find_column<'a>(s: &'a Snapshot, column: &str) -> Result<&'a ColumnStats> {
+    let ds = &s.dataset;
+    let fid = ds
+        .field_by_name(column)
+        .map(|f| f.field_id)
+        .or_else(|| column.parse::<i32>().ok())
+        .ok_or_else(|| CoreError::InvalidArgument(format!("unknown column `{column}`")))?;
+    s.assessment
+        .columns
+        .iter()
+        .find(|c| c.field_id == fid)
+        .ok_or_else(|| CoreError::InvalidArgument(format!("column `{column}` has no chunks")))
+}
+
+/// Zone-map strip and skyline of one column. `with_values` controls display values.
+pub fn column_physics(
+    s: &Snapshot,
+    column: &str,
+    buckets: usize,
+    with_values: bool,
+) -> Result<ColumnPhysics> {
+    let col = find_column(s, column)?.clone();
+    let ds = &s.dataset;
+    let chunks: Vec<&ChunkRow> = ds
+        .chunks
+        .iter()
+        .filter(|c| c.field_id == col.field_id)
+        .collect();
+    let sky = metrics::skyline(&chunks, buckets);
+    let overlap = metrics::column_overlap(&chunks);
+    let files: BTreeMap<u64, &FileRow> = ds.files.iter().map(|f| (f.file_id, f)).collect();
+    let span = (sky.x_max - sky.x_min).max(f64::MIN_POSITIVE);
+    let origin = metrics::axis_origin(&chunks);
+    let pos = |k: &Option<Vec<u8>>| {
+        k.as_ref().map(|k| {
+            if sky.degenerate {
+                0.5
+            } else {
+                ((metrics::axis_pos(k, origin) - sky.x_min) / span).clamp(0.0, 1.0)
+            }
+        })
+    };
+    let ranks = crate::rules::chunk_ranks(ds);
+    let rank_of: BTreeMap<(u64, u32, i32), (Option<u64>, Option<u64>)> = ds
+        .chunks
+        .iter()
+        .zip(ranks)
+        .map(|(c, r)| ((c.file_id, c.unit_ordinal, c.field_id), r))
+        .collect();
+    let views: Vec<ChunkView> = chunks
+        .iter()
+        .map(|c| {
+            let f = files.get(&c.file_id);
+            let (lo, hi) = rank_of
+                .get(&(c.file_id, c.unit_ordinal, c.field_id))
+                .copied()
+                .unwrap_or((None, None));
+            ChunkView {
+                file_id: c.file_id,
+                path: f.map(|f| f.path.clone()).unwrap_or_default(),
+                unit_ordinal: c.unit_ordinal,
+                row_count: c.row_count,
+                compressed_bytes: c.compressed_bytes,
+                min_rank: c.min_rank.or(lo),
+                max_rank: c.max_rank.or(hi),
+                x0: pos(&c.min_sort_key),
+                x1: pos(&c.max_sort_key),
+                min_display: if with_values {
+                    c.min_display.clone()
+                } else {
+                    None
+                },
+                max_display: if with_values {
+                    c.max_display.clone()
+                } else {
+                    None
+                },
+                writer: f.and_then(|f| f.writer.clone()),
+            }
+        })
+        .collect();
+    let mut widest = views.clone();
+    widest.sort_by(|a, b| {
+        let w = |v: &ChunkView| v.x1.zip(v.x0).map(|(h, l)| h - l).unwrap_or(-1.0);
+        w(b).total_cmp(&w(a)).then(a.file_id.cmp(&b.file_id))
+    });
+    widest.truncate(10);
+    Ok(ColumnPhysics {
+        column: col,
+        overlap,
+        skyline: sky,
+        chunks: views,
+        widest,
+    })
+}
+
+/// `inspect --file-id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileDetail {
+    pub file: FileRow,
+    pub chunks: Vec<ChunkRow>,
+}
+
+pub fn file_detail(s: &Snapshot, file_id: u64, with_values: bool) -> Result<FileDetail> {
+    let file = s
+        .dataset
+        .file(file_id)
+        .cloned()
+        .ok_or_else(|| CoreError::InvalidArgument(format!("unknown file id {file_id}")))?;
+    let chunks = s
+        .dataset
+        .chunks
+        .iter()
+        .filter(|c| c.file_id == file_id)
+        .cloned()
+        .map(|mut c| {
+            if !with_values {
+                c.min_display = None;
+                c.max_display = None;
+                c.min_sort_key = None;
+                c.max_sort_key = None;
+            }
+            c
+        })
+        .collect();
+    Ok(FileDetail { file, chunks })
+}
+
+// ---------------------------------------------------------------------------
+// Diff (view 4)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffSide {
+    pub dataset: DatasetSummary,
+    pub health_score: u32,
+    pub totals: Totals,
+}
+
+/// Signed `after − before` values.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiffDelta {
+    pub health_score: i64,
+    pub active_data_bytes: i64,
+    pub active_data_files: i64,
+    pub rows: i64,
+    pub delete_bytes: i64,
+    pub historical_bytes: i64,
+    pub orphan_bytes: i64,
+    pub dead_column_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnDiff {
+    pub path: String,
+    pub before_bytes: Option<u64>,
+    pub after_bytes: Option<u64>,
+    pub delta_bytes: i64,
+    #[serde(with = "fixed6::opt")]
+    pub before_compression_ratio: Option<f64>,
+    #[serde(with = "fixed6::opt")]
+    pub after_compression_ratio: Option<f64>,
+    #[serde(with = "fixed6::opt")]
+    pub before_ebsf: Option<f64>,
+    #[serde(with = "fixed6::opt")]
+    pub after_ebsf: Option<f64>,
+    /// `after − before`; negative means fewer bytes scanned.
+    #[serde(with = "fixed6::opt")]
+    pub ebsf_delta: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub before: DiffSide,
+    pub after: DiffSide,
+    pub delta: DiffDelta,
+    pub columns: Vec<ColumnDiff>,
+    pub resolved: Vec<RuleId>,
+    pub introduced: Vec<RuleId>,
+    pub persisting: Vec<RuleId>,
+    pub warnings: Vec<Warning>,
+}
+
+fn d(a: u64, b: u64) -> i64 {
+    b as i64 - a as i64
+}
+
+/// Compare two archives strictly in the given `[before, after]` order.
+pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
+    let (b, a) = (&before.snapshot, &after.snapshot);
+    let (bt, at) = (&b.assessment.totals, &a.assessment.totals);
+    let mut warnings = Vec::new();
+    let redacted = |x: &Archive| x.manifest.redaction == "redacted";
+    let comparable_names = match (redacted(before), redacted(after)) {
+        (false, false) => true,
+        (true, true) => before.manifest.salt_fingerprint == after.manifest.salt_fingerprint,
+        _ => false,
+    };
+    if !comparable_names {
+        warnings.push(Warning::new(
+            warn::DIFF_UNMATCHED_IDENTIFIERS,
+            "column names are not comparable (redaction salts differ); only dataset totals are compared",
+        ));
+    }
+    if b.dataset.meta.format != a.dataset.meta.format {
+        warnings.push(Warning::new(
+            warn::DIFF_FORMAT_CHANGED,
+            "the two snapshots have different table formats",
+        ));
+    }
+    let mut columns = Vec::new();
+    if comparable_names {
+        let bm: BTreeMap<&str, &ColumnStats> = b
+            .assessment
+            .columns
+            .iter()
+            .map(|c| (c.path.as_str(), c))
+            .collect();
+        let am: BTreeMap<&str, &ColumnStats> = a
+            .assessment
+            .columns
+            .iter()
+            .map(|c| (c.path.as_str(), c))
+            .collect();
+        let names: BTreeSet<&str> = bm.keys().chain(am.keys()).copied().collect();
+        for n in names {
+            let (x, y) = (bm.get(n), am.get(n));
+            let be = x.and_then(|c| c.overlap.ebsf);
+            let ae = y.and_then(|c| c.overlap.ebsf);
+            columns.push(ColumnDiff {
+                path: n.to_string(),
+                before_bytes: x.map(|c| c.compressed_bytes),
+                after_bytes: y.map(|c| c.compressed_bytes),
+                delta_bytes: d(
+                    x.map(|c| c.compressed_bytes).unwrap_or(0),
+                    y.map(|c| c.compressed_bytes).unwrap_or(0),
+                ),
+                before_compression_ratio: x.and_then(|c| c.compression_ratio),
+                after_compression_ratio: y.and_then(|c| c.compression_ratio),
+                before_ebsf: be,
+                after_ebsf: ae,
+                ebsf_delta: be.zip(ae).map(|(p, q)| q - p),
+            });
+        }
+        columns.sort_by(|p, q| p.delta_bytes.cmp(&q.delta_bytes).then(p.path.cmp(&q.path)));
+    }
+    let rules = |s: &Snapshot| {
+        s.assessment
+            .findings
+            .iter()
+            .map(|f| f.rule)
+            .collect::<BTreeSet<_>>()
+    };
+    let (br, ar) = (rules(b), rules(a));
+    DiffReport {
+        before: DiffSide {
+            dataset: summary(&b.dataset),
+            health_score: b.assessment.health_score,
+            totals: bt.clone(),
+        },
+        after: DiffSide {
+            dataset: summary(&a.dataset),
+            health_score: a.assessment.health_score,
+            totals: at.clone(),
+        },
+        delta: DiffDelta {
+            health_score: i64::from(a.assessment.health_score)
+                - i64::from(b.assessment.health_score),
+            active_data_bytes: d(bt.active_data_bytes, at.active_data_bytes),
+            active_data_files: d(bt.active_data_files, at.active_data_files),
+            rows: d(bt.rows, at.rows),
+            delete_bytes: d(bt.delete_bytes, at.delete_bytes),
+            historical_bytes: d(bt.historical_bytes, at.historical_bytes),
+            orphan_bytes: d(bt.orphan_bytes, at.orphan_bytes),
+            dead_column_bytes: d(bt.dead_column_bytes, at.dead_column_bytes),
+        },
+        columns,
+        resolved: br.difference(&ar).copied().collect(),
+        introduced: ar.difference(&br).copied().collect(),
+        persisting: br.intersection(&ar).copied().collect(),
+        warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cost (spec §5.4)
+// ---------------------------------------------------------------------------
+
+/// `--price-profile` TOML.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceProfile {
+    /// Price per GiB-month of storage.
+    pub storage_per_gib_month: Decimal,
+    /// Price per 1000 GET requests.
+    pub get_per_1k: Decimal,
+    /// Price per 1000 LIST requests.
+    pub list_per_1k: Decimal,
+    pub currency: String,
+}
+
+/// Money as decimal strings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostEstimate {
+    pub currency: String,
+    pub storage_per_month: String,
+    pub reclaimable_per_month: String,
+    pub probe_requests: String,
+}
+
+impl PriceProfile {
+    pub fn parse(toml_text: &str) -> Result<Self> {
+        toml::from_str(toml_text)
+            .map_err(|e| CoreError::InvalidArgument(format!("price profile: {e}")))
+    }
+
+    pub fn estimate(&self, t: &Totals, tel: &ProbeTelemetry) -> CostEstimate {
+        let gib = Decimal::from(1u64 << 30);
+        let money = |bytes: u64| {
+            (Decimal::from(bytes) / gib * self.storage_per_gib_month)
+                .round_dp(4)
+                .to_string()
+        };
+        let stored = t.active_data_bytes
+            + t.delete_bytes
+            + t.historical_bytes
+            + t.orphan_bytes
+            + t.recent_unreferenced_bytes;
+        let reclaim = t.orphan_bytes + t.historical_bytes + t.dead_column_bytes;
+        let k = Decimal::from(1000u64);
+        let probe = Decimal::from(tel.get) / k * self.get_per_1k
+            + Decimal::from(tel.list) / k * self.list_per_1k;
+        CostEstimate {
+            currency: self.currency.clone(),
+            storage_per_month: money(stored),
+            reclaimable_per_month: money(reclaim),
+            probe_requests: probe.round_dp(6).to_string(),
+        }
+    }
+}
+
+/// Build a snapshot from a dataset (assess + optional redaction).
+pub fn snapshot(
+    mut dataset: Dataset,
+    cfg: &crate::rules::RuleConfig,
+    redactor: Option<&crate::redact::Redactor>,
+) -> Snapshot {
+    let mut assessment: Assessment = crate::rules::assess(&dataset, cfg);
+    if let Some(r) = redactor {
+        r.dataset(&mut dataset, &mut assessment);
+    }
+    Snapshot {
+        dataset,
+        assessment,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn price_profile() {
+        let p = PriceProfile::parse(
+            "storage_per_gib_month = \"0.023\"\nget_per_1k = \"0.0004\"\nlist_per_1k = \"0.005\"\ncurrency = \"USD\"\n",
+        )
+        .unwrap();
+        let t = Totals {
+            active_data_bytes: 10 << 30,
+            orphan_bytes: 1 << 30,
+            ..Totals::default()
+        };
+        let tel = ProbeTelemetry {
+            get: 2000,
+            list: 1000,
+            ..ProbeTelemetry::default()
+        };
+        let c = p.estimate(&t, &tel);
+        assert_eq!(c.storage_per_month, "0.253");
+        assert_eq!(c.reclaimable_per_month, "0.023");
+        assert_eq!(c.probe_requests, "0.0058");
+    }
+}

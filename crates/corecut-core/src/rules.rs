@@ -1,0 +1,997 @@
+//! Diagnostics R1–R9, the health score and the evidence SQL behind every
+//! number (spec §5.3, §6).
+//!
+//! Every finding carries an `evidence_sql_id`; running that query in the
+//! sandbox over the archive reproduces the finding's affected bytes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::keycodec::KeyKind;
+use crate::metrics::{self, ColumnOverlap, fixed6};
+use crate::model::{ChunkRow, Dataset, FileKind, Format, OrphanAnalysis, Reachability};
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// Thresholds (spec §6 defaults).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleConfig {
+    pub r1_plain_ratio: f64,
+    pub r2_min_column_bytes: u64,
+    pub r2_min_compression_ratio: f64,
+    pub r3_ebsf_floor: f64,
+    pub r3_ebsf_chunk_factor: f64,
+    pub r3_min_depth: f64,
+    pub r3_low_cardinality: u64,
+    pub r3_min_chunks: usize,
+    pub r4_min_files: usize,
+    pub r4_target_file_bytes: u64,
+    pub r4_small_row_group_bytes: u64,
+    pub r4_min_row_groups: usize,
+    pub r5_uncovered_row_ratio: f64,
+    pub r6_delete_ratio: f64,
+    pub r7_min_ratio: f64,
+    pub r7_min_bytes: u64,
+    pub r8_min_ratio: f64,
+}
+
+impl Default for RuleConfig {
+    fn default() -> Self {
+        Self {
+            r1_plain_ratio: 0.5,
+            r2_min_column_bytes: 64 * MIB,
+            r2_min_compression_ratio: 1.05,
+            r3_ebsf_floor: 0.25,
+            r3_ebsf_chunk_factor: 4.0,
+            r3_min_depth: 2.0,
+            r3_low_cardinality: 16,
+            r3_min_chunks: 3,
+            r4_min_files: 8,
+            r4_target_file_bytes: 512 * MIB,
+            r4_small_row_group_bytes: 16 * MIB,
+            r4_min_row_groups: 32,
+            r5_uncovered_row_ratio: 0.05,
+            r6_delete_ratio: 0.10,
+            r7_min_ratio: 0.01,
+            r7_min_bytes: GIB,
+            r8_min_ratio: 0.20,
+        }
+    }
+}
+
+/// Rule identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RuleId {
+    R1,
+    R2,
+    R3,
+    R4,
+    R5,
+    R6,
+    R7,
+    R8,
+    R9,
+}
+
+impl RuleId {
+    pub const ALL: [RuleId; 9] = [
+        Self::R1,
+        Self::R2,
+        Self::R3,
+        Self::R4,
+        Self::R5,
+        Self::R6,
+        Self::R7,
+        Self::R8,
+        Self::R9,
+    ];
+
+    /// Health score weight (spec §5.3).
+    pub fn weight(self) -> f64 {
+        match self {
+            Self::R1 => 0.30,
+            Self::R2 => 0.20,
+            Self::R3 => 0.40,
+            Self::R4 => 0.30,
+            Self::R5 => 0.10,
+            Self::R6 => 0.30,
+            Self::R7 => 0.20,
+            Self::R8 => 0.15,
+            Self::R9 => 0.25,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::R1 => "Dictionary encoding degraded to PLAIN",
+            Self::R2 => "Uncompressed or incompressible large columns",
+            Self::R3 => "Out-of-order data: overlapping zone maps",
+            Self::R4 => "Small files / small row groups",
+            Self::R5 => "Index coverage gap",
+            Self::R6 => "Accumulated deletes",
+            Self::R7 => "Dead column bytes (tombstoned or dropped)",
+            Self::R8 => "Snapshot retention bloat",
+            Self::R9 => "Orphan files",
+        }
+    }
+
+    pub fn evidence_id(self) -> String {
+        format!("ev.{}", format!("{self:?}").to_ascii_lowercase())
+    }
+}
+
+/// Severity from the rule's weighted impact `w × x`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub fn from_impact(v: f64) -> Self {
+        if v >= 0.2 {
+            Self::Critical
+        } else if v >= 0.1 {
+            Self::High
+        } else if v >= 0.03 {
+            Self::Medium
+        } else {
+            Self::Low
+        }
+    }
+}
+
+/// One diagnosis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Finding {
+    pub rule: RuleId,
+    pub title: String,
+    pub severity: Severity,
+    /// Bytes the rule applies to.
+    pub affected_bytes: u64,
+    /// The denominator used for `ratio`.
+    pub base_bytes: u64,
+    /// `x_r` of the health score, in `[0, 1]`.
+    #[serde(with = "fixed6")]
+    pub ratio: f64,
+    /// Bytes a maintenance action could free.
+    pub reclaimable_bytes: Option<u64>,
+    pub field_ids: Vec<i32>,
+    pub file_count: u64,
+    /// Up to 20 example file ids.
+    pub sample_file_ids: Vec<u64>,
+    /// Rule-specific numbers (never business values).
+    pub detail: serde_json::Value,
+    pub evidence_sql_id: String,
+}
+
+/// A named query over the archive tables.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceQuery {
+    pub id: String,
+    pub title: String,
+    pub sql: String,
+}
+
+/// Physical summary of one column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnStats {
+    pub field_id: i32,
+    pub path: String,
+    pub key_kind: KeyKind,
+    pub chunks: usize,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: Option<u64>,
+    /// Share of all chunk bytes.
+    #[serde(with = "fixed6")]
+    pub share: f64,
+    #[serde(with = "fixed6::opt")]
+    pub compression_ratio: Option<f64>,
+    /// Bytes-weighted PLAIN data page share, when encoding stats exist.
+    #[serde(with = "fixed6::opt")]
+    pub plain_ratio: Option<f64>,
+    pub dict_present: bool,
+    pub codecs: Vec<String>,
+    pub is_dead: bool,
+    pub is_system_lineage: bool,
+    pub overlap: ColumnOverlap,
+}
+
+/// Everything derived from a dataset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Assessment {
+    pub health_score: u32,
+    pub findings: Vec<Finding>,
+    pub columns: Vec<ColumnStats>,
+    pub evidence: Vec<EvidenceQuery>,
+    pub totals: Totals,
+    pub config: RuleConfig,
+}
+
+/// Dataset-level byte and row totals.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Totals {
+    pub active_data_files: u64,
+    pub active_data_bytes: u64,
+    pub rows: u64,
+    pub chunk_bytes: u64,
+    pub delete_files: u64,
+    pub delete_bytes: u64,
+    pub historical_bytes: u64,
+    pub orphan_bytes: u64,
+    pub recent_unreferenced_bytes: u64,
+    pub dead_column_bytes: u64,
+    pub probe_wire_bytes: u64,
+    /// Probe bytes read / active data bytes.
+    #[serde(with = "fixed6")]
+    pub probe_ratio: f64,
+}
+
+fn ratio(n: u64, d: u64) -> f64 {
+    if d == 0 {
+        0.0
+    } else {
+        (n as f64 / d as f64).clamp(0.0, 1.0)
+    }
+}
+
+/// Median with linear interpolation (DuckDB `median`).
+fn median(mut v: Vec<u64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    let n = v.len();
+    Some(if n % 2 == 1 {
+        v[n / 2] as f64
+    } else {
+        (v[n / 2 - 1] as f64 + v[n / 2] as f64) / 2.0
+    })
+}
+
+fn is_delete(k: FileKind) -> bool {
+    matches!(
+        k,
+        FileKind::PositionDelete
+            | FileKind::EqualityDelete
+            | FileKind::DeletionVector
+            | FileKind::LanceDeletion
+    )
+}
+
+pub fn totals(ds: &Dataset) -> Totals {
+    let mut t = Totals::default();
+    for f in &ds.files {
+        match (f.kind, f.reachability) {
+            (FileKind::Data, Reachability::Active) => {
+                t.active_data_files += 1;
+                t.active_data_bytes += f.size_bytes;
+                t.dead_column_bytes += f.tombstoned_bytes;
+            }
+            (k, Reachability::Active) if is_delete(k) => {
+                t.delete_files += 1;
+                t.delete_bytes += f.size_bytes;
+            }
+            _ => {}
+        }
+        match f.reachability {
+            Reachability::HistoricalOnly => t.historical_bytes += f.size_bytes,
+            Reachability::UnreferencedOrphan => t.orphan_bytes += f.size_bytes,
+            Reachability::UnreferencedRecent => t.recent_unreferenced_bytes += f.size_bytes,
+            _ => {}
+        }
+    }
+    t.rows = ds.fragments.iter().map(|f| f.row_count).sum();
+    t.chunk_bytes = ds.chunks.iter().map(|c| c.compressed_bytes).sum();
+    t.probe_wire_bytes = ds.meta.telemetry.wire_bytes;
+    t.probe_ratio = ratio(t.probe_wire_bytes, t.active_data_bytes);
+    t
+}
+
+/// Per-column statistics, ordered by compressed bytes (largest first).
+pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
+    let total: u64 = ds.chunks.iter().map(|c| c.compressed_bytes).sum();
+    let mut by_field: BTreeMap<i32, Vec<&ChunkRow>> = BTreeMap::new();
+    for c in &ds.chunks {
+        by_field.entry(c.field_id).or_default().push(c);
+    }
+    let fields: BTreeMap<i32, &crate::model::FieldRow> =
+        ds.fields.iter().map(|f| (f.field_id, f)).collect();
+    let mut out: Vec<ColumnStats> = by_field
+        .into_iter()
+        .map(|(fid, cs)| {
+            let f = fields.get(&fid);
+            let kind = f.map(|f| f.key_kind).unwrap_or(KeyKind::Unsupported);
+            let compressed: u64 = cs.iter().map(|c| c.compressed_bytes).sum();
+            let uncompressed = cs.iter().map(|c| c.uncompressed_bytes).sum::<Option<u64>>();
+            let (mut pn, mut pd) = (0f64, 0f64);
+            for c in &cs {
+                if let Some(r) = c.data_page_plain_ratio {
+                    pn += r * c.compressed_bytes as f64;
+                    pd += c.compressed_bytes as f64;
+                }
+            }
+            let codecs: BTreeSet<String> = cs.iter().filter_map(|c| c.codec.clone()).collect();
+            let sortable = !matches!(kind, KeyKind::Unsupported);
+            ColumnStats {
+                field_id: fid,
+                path: f
+                    .map(|f| f.path.clone())
+                    .unwrap_or_else(|| format!("<field {fid}>")),
+                key_kind: kind,
+                chunks: cs.len(),
+                compressed_bytes: compressed,
+                uncompressed_bytes: uncompressed,
+                share: ratio(compressed, total),
+                compression_ratio: uncompressed
+                    .filter(|_| compressed > 0)
+                    .map(|u| u as f64 / compressed as f64),
+                plain_ratio: (pd > 0.0).then(|| pn / pd),
+                dict_present: cs.iter().any(|c| c.dict_present),
+                codecs: codecs.into_iter().collect(),
+                is_dead: f.is_some_and(|f| f.is_tombstoned),
+                is_system_lineage: f.is_some_and(|f| f.is_system_lineage),
+                overlap: if sortable {
+                    metrics::column_overlap(&cs)
+                } else {
+                    metrics::column_overlap(&[])
+                },
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.compressed_bytes
+            .cmp(&a.compressed_bytes)
+            .then(a.field_id.cmp(&b.field_id))
+    });
+    out
+}
+
+struct Ctx<'a> {
+    ds: &'a Dataset,
+    cfg: &'a RuleConfig,
+    t: &'a Totals,
+    cols: &'a [ColumnStats],
+}
+
+fn finding(rule: RuleId, affected: u64, base: u64, x: f64) -> Finding {
+    Finding {
+        rule,
+        title: rule.title().into(),
+        severity: Severity::from_impact(rule.weight() * x),
+        affected_bytes: affected,
+        base_bytes: base,
+        ratio: x.clamp(0.0, 1.0),
+        reclaimable_bytes: None,
+        field_ids: Vec::new(),
+        file_count: 0,
+        sample_file_ids: Vec::new(),
+        detail: serde_json::Value::Null,
+        evidence_sql_id: rule.evidence_id(),
+    }
+}
+
+fn with_files(mut f: Finding, ids: impl IntoIterator<Item = u64>) -> Finding {
+    let ids: BTreeSet<u64> = ids.into_iter().collect();
+    f.file_count = ids.len() as u64;
+    f.sample_file_ids = ids.into_iter().take(20).collect();
+    f
+}
+
+const DELETE_KINDS_SQL: &str =
+    "('position_delete','equality_delete','deletion_vector','lance_deletion')";
+
+fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let t = c.cfg.r1_plain_ratio;
+    let dict_fields: BTreeSet<i32> =
+        c.ds.chunks
+            .iter()
+            .filter(|x| x.dict_present)
+            .map(|x| x.field_id)
+            .collect();
+    let hits: Vec<&ChunkRow> =
+        c.ds.chunks
+            .iter()
+            .filter(|x| {
+                x.data_page_plain_ratio.is_some_and(|r| r >= t)
+                    && (x.dict_present || dict_fields.contains(&x.field_id))
+            })
+            .collect();
+    let ev = EvidenceQuery {
+        id: RuleId::R1.evidence_id(),
+        title: "Chunks whose data pages are mostly PLAIN on dictionary-encoded columns".into(),
+        sql: format!(
+            "SELECT f.path AS column_path, c.file_id, c.unit_ordinal, c.compressed_bytes, c.data_page_plain_ratio\n\
+             FROM chunks c JOIN fields f USING (field_id)\n\
+             WHERE c.data_page_plain_ratio >= {t}\n  \
+             AND (c.dict_present OR c.field_id IN (SELECT field_id FROM chunks WHERE dict_present))\n\
+             ORDER BY c.compressed_bytes DESC"
+        ),
+    };
+    if hits.is_empty() {
+        return (None, ev);
+    }
+    let bytes: u64 = hits.iter().map(|x| x.compressed_bytes).sum();
+    let mut f = finding(
+        RuleId::R1,
+        bytes,
+        c.t.chunk_bytes,
+        ratio(bytes, c.t.chunk_bytes),
+    );
+    f.field_ids = hits
+        .iter()
+        .map(|x| x.field_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    f.detail = serde_json::json!({ "chunks": hits.len(), "threshold": t });
+    (Some(with_files(f, hits.iter().map(|x| x.file_id))), ev)
+}
+
+fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let cfg = c.cfg;
+    let mut by_field: BTreeMap<i32, Vec<&ChunkRow>> = BTreeMap::new();
+    for x in &c.ds.chunks {
+        by_field.entry(x.field_id).or_default().push(x);
+    }
+    let kinds: BTreeMap<i32, KeyKind> =
+        c.ds.fields
+            .iter()
+            .map(|f| (f.field_id, f.key_kind))
+            .collect();
+    let mut hit_fields = Vec::new();
+    let mut bytes = 0u64;
+    let mut files = BTreeSet::new();
+    for (fid, cs) in &by_field {
+        if kinds.get(fid) == Some(&KeyKind::Bool) {
+            continue;
+        }
+        let comp: u64 = cs.iter().map(|x| x.compressed_bytes).sum();
+        let Some(unc) = cs.iter().map(|x| x.uncompressed_bytes).sum::<Option<u64>>() else {
+            continue;
+        };
+        if cs.iter().any(|x| x.codec.is_none()) || comp < cfg.r2_min_column_bytes {
+            continue;
+        }
+        let all_unc = cs
+            .iter()
+            .all(|x| x.codec.as_deref() == Some("UNCOMPRESSED"));
+        let weak = (unc as f64) < cfg.r2_min_compression_ratio * comp as f64;
+        let dict_only = cs.iter().all(|x| x.data_page_plain_ratio == Some(0.0));
+        if (all_unc || weak) && !dict_only {
+            hit_fields.push(*fid);
+            bytes += comp;
+            files.extend(cs.iter().map(|x| x.file_id));
+        }
+    }
+    let ev = EvidenceQuery {
+        id: RuleId::R2.evidence_id(),
+        title: "Large columns stored uncompressed or with a compression ratio below the threshold"
+            .into(),
+        sql: format!(
+            "SELECT f.path AS column_path, sum(c.compressed_bytes) AS compressed_bytes,\n       \
+             sum(c.uncompressed_bytes) AS uncompressed_bytes, bool_and(c.codec = 'UNCOMPRESSED') AS all_uncompressed\n\
+             FROM chunks c JOIN fields f USING (field_id)\n\
+             WHERE f.key_kind <> 'bool'\n\
+             GROUP BY f.path, c.field_id\n\
+             HAVING bool_and(c.codec IS NOT NULL) AND count(c.uncompressed_bytes) = count(*)\n   \
+             AND sum(c.compressed_bytes) >= {}\n   \
+             AND (bool_and(c.codec = 'UNCOMPRESSED') OR sum(c.uncompressed_bytes)::DOUBLE < {} * sum(c.compressed_bytes))\n   \
+             AND NOT bool_and(coalesce(c.data_page_plain_ratio = 0, false))\n\
+             ORDER BY compressed_bytes DESC",
+            cfg.r2_min_column_bytes, cfg.r2_min_compression_ratio
+        ),
+    };
+    if hit_fields.is_empty() {
+        return (None, ev);
+    }
+    let mut f = finding(
+        RuleId::R2,
+        bytes,
+        c.t.chunk_bytes,
+        ratio(bytes, c.t.chunk_bytes),
+    );
+    f.field_ids = hit_fields;
+    (Some(with_files(f, files)), ev)
+}
+
+fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let cfg = c.cfg;
+    let mut hits = Vec::new();
+    let mut detail = Vec::new();
+    for col in c.cols {
+        if matches!(col.key_kind, KeyKind::Bool | KeyKind::Unsupported)
+            || col.is_dead
+            || col.is_system_lineage
+        {
+            continue;
+        }
+        let o = &col.overlap;
+        let n = o.intervals;
+        // Low-cardinality guard: few endpoints only mean few values when
+        // they repeat across chunks (an enum column), not when a handful of
+        // chunks each have distinct bounds.
+        let repeated_few =
+            o.distinct_endpoints as u64 <= cfg.r3_low_cardinality && o.distinct_endpoints < n;
+        if n < cfg.r3_min_chunks || repeated_few {
+            continue;
+        }
+        let max_distinct =
+            c.ds.chunks
+                .iter()
+                .filter(|x| x.field_id == col.field_id)
+                .map(|x| x.distinct_count)
+                .collect::<Option<Vec<u64>>>()
+                .and_then(|v| v.into_iter().max());
+        if max_distinct.is_some_and(|d| d <= cfg.r3_low_cardinality) {
+            continue;
+        }
+        let (Some(e), Some(d)) = (o.ebsf, o.mean_overlap_depth) else {
+            continue;
+        };
+        let threshold = cfg.r3_ebsf_floor.max(cfg.r3_ebsf_chunk_factor / n as f64);
+        if e > threshold && d >= cfg.r3_min_depth {
+            hits.push(col);
+            detail.push(serde_json::json!({
+                "field_id": col.field_id,
+                "ebsf": metrics::ratio_str(e),
+                "mean_overlap_depth": metrics::ratio_str(d),
+                "intervals": n,
+                "threshold": metrics::ratio_str(threshold),
+            }));
+        }
+    }
+    let ids: Vec<i32> = hits.iter().map(|h| h.field_id).collect();
+    let id_list = if ids.is_empty() {
+        "NULL".to_string()
+    } else {
+        ids.iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let ev = EvidenceQuery {
+        id: RuleId::R3.evidence_id(),
+        title: "Zone-map intervals of the out-of-order columns, by rank".into(),
+        sql: format!(
+            "SELECT f.path AS column_path, c.file_id, c.unit_ordinal, c.min_rank, c.max_rank, c.compressed_bytes\n\
+             FROM chunks c JOIN fields f USING (field_id)\n\
+             WHERE c.field_id IN ({id_list})\n\
+             ORDER BY f.path, c.min_rank, c.max_rank"
+        ),
+    };
+    if hits.is_empty() {
+        return (None, ev);
+    }
+    let bytes: u64 = hits.iter().map(|h| h.compressed_bytes).sum();
+    let mut f = finding(
+        RuleId::R3,
+        bytes,
+        c.t.chunk_bytes,
+        ratio(bytes, c.t.chunk_bytes),
+    );
+    f.field_ids = ids.clone();
+    f.detail = serde_json::Value::Array(detail);
+    let files =
+        c.ds.chunks
+            .iter()
+            .filter(|x| ids.contains(&x.field_id))
+            .map(|x| x.file_id);
+    (Some(with_files(f, files)), ev)
+}
+
+fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let cfg = c.cfg;
+    let target = cfg.r4_target_file_bytes;
+    let small_limit = target / 4;
+    let data: Vec<&crate::model::FileRow> =
+        c.ds.files
+            .iter()
+            .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
+            .collect();
+    let total: u64 = data.iter().map(|f| f.size_bytes).sum();
+    let med = median(data.iter().map(|f| f.size_bytes).collect());
+    let files_hit = data.len() >= cfg.r4_min_files
+        && med.is_some_and(|m| m < small_limit as f64)
+        && total / target.max(1) >= 2;
+    let small: Vec<&&crate::model::FileRow> =
+        data.iter().filter(|f| f.size_bytes < small_limit).collect();
+    let x_files = if files_hit {
+        ratio(
+            small.iter().map(|f| f.size_bytes).sum(),
+            c.t.active_data_bytes,
+        )
+    } else {
+        0.0
+    };
+
+    let mut units: BTreeMap<(u64, u32), u64> = BTreeMap::new();
+    if matches!(c.ds.meta.format, Format::Parquet | Format::Iceberg) {
+        for x in &c.ds.chunks {
+            *units.entry((x.file_id, x.unit_ordinal)).or_default() += x.compressed_bytes;
+        }
+    }
+    let rg_med = median(units.values().copied().collect());
+    // Same size guard as for files: the table must be large enough to fill
+    // at least two target files before small row groups matter.
+    let rg_hit = units.len() >= cfg.r4_min_row_groups
+        && rg_med.is_some_and(|m| m < cfg.r4_small_row_group_bytes as f64)
+        && c.t.chunk_bytes / target.max(1) >= 2;
+    let small_rg: u64 = units
+        .values()
+        .filter(|b| **b < cfg.r4_small_row_group_bytes)
+        .sum();
+    let x_rg = if rg_hit {
+        ratio(small_rg, c.t.chunk_bytes)
+    } else {
+        0.0
+    };
+
+    let ev = EvidenceQuery {
+        id: RuleId::R4.evidence_id(),
+        title: "Active data file sizes and row group sizes".into(),
+        sql: format!(
+            "SELECT 'files' AS unit, count(*) AS n, median(size_bytes) AS median_bytes, sum(size_bytes) AS total_bytes,\n       \
+             coalesce(sum(size_bytes) FILTER (WHERE size_bytes < {small_limit}), 0) AS small_bytes\n\
+             FROM files WHERE kind = 'data' AND reachability = 'active'\n\
+             UNION ALL\n\
+             SELECT 'row_groups', count(*), median(b), sum(b), coalesce(sum(b) FILTER (WHERE b < {rg}), 0)\n\
+             FROM (SELECT sum(compressed_bytes) AS b FROM chunks c\n      \
+             WHERE (SELECT format FROM dataset_meta) IN ('parquet', 'iceberg')\n      \
+             GROUP BY c.file_id, c.unit_ordinal)",
+            rg = cfg.r4_small_row_group_bytes
+        ),
+    };
+    if !files_hit && !rg_hit {
+        return (None, ev);
+    }
+    let (affected, base, x) = if x_files >= x_rg {
+        (
+            small.iter().map(|f| f.size_bytes).sum(),
+            c.t.active_data_bytes,
+            x_files,
+        )
+    } else {
+        (small_rg, c.t.chunk_bytes, x_rg)
+    };
+    let mut f = finding(RuleId::R4, affected, base, x);
+    f.detail = serde_json::json!({
+        "active_files": data.len(),
+        "median_file_bytes": med,
+        "small_files": small.len(),
+        "row_groups": units.len(),
+        "median_row_group_bytes": rg_med,
+        "target_file_bytes": target,
+        "files_triggered": files_hit,
+        "row_groups_triggered": rg_hit,
+    });
+    let ids: Vec<u64> = if x_files >= x_rg {
+        small.iter().map(|f| f.file_id).collect()
+    } else {
+        units
+            .iter()
+            .filter(|(_, b)| **b < cfg.r4_small_row_group_bytes)
+            .map(|((fid, _), _)| *fid)
+            .collect()
+    };
+    (Some(with_files(f, ids)), ev)
+}
+
+fn data_bytes_of_fragments(ds: &Dataset, frags: &BTreeSet<u64>) -> (u64, Vec<u64>) {
+    let mut bytes = 0;
+    let mut ids = Vec::new();
+    for f in &ds.files {
+        if f.kind == FileKind::Data
+            && f.reachability == Reachability::Active
+            && f.fragment_id.is_some_and(|x| frags.contains(&x))
+        {
+            bytes += f.size_bytes;
+            ids.push(f.file_id);
+        }
+    }
+    (bytes, ids)
+}
+
+fn r5(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let ev = EvidenceQuery {
+        id: RuleId::R5.evidence_id(),
+        title: "Fragments not covered by any index".into(),
+        sql: "SELECT fr.fragment_id, fr.row_count, sum(fi.size_bytes) AS data_bytes\n\
+              FROM fragments fr JOIN files fi ON fi.fragment_id = fr.fragment_id\n  \
+              AND fi.kind = 'data' AND fi.reachability = 'active'\n\
+              WHERE fr.has_index_coverage = false\n\
+              GROUP BY fr.fragment_id, fr.row_count\n\
+              ORDER BY fr.fragment_id"
+            .into(),
+    };
+    if c.ds.indices.is_empty() {
+        return (None, ev);
+    }
+    let uncovered: BTreeSet<u64> =
+        c.ds.fragments
+            .iter()
+            .filter(|f| f.has_index_coverage == Some(false))
+            .map(|f| f.fragment_id)
+            .collect();
+    let rows_unc: u64 =
+        c.ds.fragments
+            .iter()
+            .filter(|f| uncovered.contains(&f.fragment_id))
+            .map(|f| f.row_count)
+            .sum();
+    if uncovered.is_empty() || (rows_unc as f64) < c.cfg.r5_uncovered_row_ratio * c.t.rows as f64 {
+        return (None, ev);
+    }
+    let (bytes, ids) = data_bytes_of_fragments(c.ds, &uncovered);
+    let mut f = finding(
+        RuleId::R5,
+        bytes,
+        c.t.active_data_bytes,
+        ratio(bytes, c.t.active_data_bytes),
+    );
+    f.detail = serde_json::json!({ "uncovered_fragments": uncovered.len(), "uncovered_rows": rows_unc, "rows": c.t.rows });
+    (Some(with_files(f, ids)), ev)
+}
+
+fn r6(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let attributed: u64 = c.ds.fragments.iter().map(|f| f.deleted_rows).sum();
+    let unattributed: u64 = c
+        .ds
+        .files
+        .iter()
+        .filter(|f| {
+            is_delete(f.kind) && f.reachability == Reachability::Active && f.fragment_id.is_none()
+        })
+        .filter_map(|f| f.row_count)
+        .sum();
+    let deleted = attributed + unattributed;
+    let ev = EvidenceQuery {
+        id: RuleId::R6.evidence_id(),
+        title: "Deleted rows relative to live rows".into(),
+        sql: format!(
+            "SELECT coalesce((SELECT sum(deleted_rows) FROM fragments), 0) AS attributed_deleted_rows,\n       \
+             coalesce((SELECT sum(row_count) FROM files WHERE reachability = 'active'\n                 \
+             AND kind IN {DELETE_KINDS_SQL} AND fragment_id IS NULL), 0) AS unattributed_delete_rows,\n       \
+             (SELECT sum(row_count) FROM fragments) AS rows,\n       \
+             (SELECT count(*) FROM files WHERE reachability = 'active' AND kind IN {DELETE_KINDS_SQL}) AS delete_files"
+        ),
+    };
+    if c.t.rows == 0 || (deleted as f64) < c.cfg.r6_delete_ratio * c.t.rows as f64 {
+        return (None, ev);
+    }
+    let frags: BTreeSet<u64> =
+        c.ds.fragments
+            .iter()
+            .filter(|f| f.deleted_rows > 0)
+            .map(|f| f.fragment_id)
+            .collect();
+    let (bytes, ids) = data_bytes_of_fragments(c.ds, &frags);
+    let share = unattributed as f64 / c.t.rows as f64 * c.t.active_data_bytes as f64;
+    let affected = (bytes as f64 + share).min(c.t.active_data_bytes as f64) as u64;
+    let mut f = finding(
+        RuleId::R6,
+        affected,
+        c.t.active_data_bytes,
+        ratio(affected, c.t.active_data_bytes),
+    );
+    f.reclaimable_bytes = Some(c.t.delete_bytes);
+    f.detail = serde_json::json!({
+        "deleted_rows": deleted,
+        "attributed_deleted_rows": attributed,
+        "unattributed_delete_rows": unattributed,
+        "rows": c.t.rows,
+        "delete_ratio": metrics::ratio_str(deleted as f64 / c.t.rows as f64),
+    });
+    (Some(with_files(f, ids)), ev)
+}
+
+fn r7(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let dead = c.t.dead_column_bytes;
+    let ev = EvidenceQuery {
+        id: RuleId::R7.evidence_id(),
+        title: "Bytes of tombstoned or dropped columns still stored in data files".into(),
+        sql: "SELECT file_id, path, tombstoned_bytes, size_bytes\n\
+              FROM files WHERE kind = 'data' AND reachability = 'active' AND tombstoned_bytes > 0\n\
+              ORDER BY tombstoned_bytes DESC"
+            .into(),
+    };
+    let base = c.t.active_data_bytes;
+    if dead == 0 || ((dead as f64) < c.cfg.r7_min_ratio * base as f64 && dead < c.cfg.r7_min_bytes)
+    {
+        return (None, ev);
+    }
+    let mut f = finding(RuleId::R7, dead, base, ratio(dead, base));
+    f.reclaimable_bytes = Some(dead);
+    let ids =
+        c.ds.files
+            .iter()
+            .filter(|x| x.tombstoned_bytes > 0)
+            .map(|x| x.file_id);
+    f.field_ids =
+        c.ds.fields
+            .iter()
+            .filter(|x| x.is_tombstoned)
+            .map(|x| x.field_id)
+            .collect();
+    (Some(with_files(f, ids)), ev)
+}
+
+fn r8(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let hist = c.t.historical_bytes;
+    let ev = EvidenceQuery {
+        id: RuleId::R8.evidence_id(),
+        title: "Files held only by retained historical snapshots".into(),
+        sql: "SELECT kind, count(*) AS files, sum(size_bytes) AS bytes\n\
+              FROM files WHERE reachability = 'historical_only'\n\
+              GROUP BY kind ORDER BY bytes DESC"
+            .into(),
+    };
+    if hist == 0 || (hist as f64) < c.cfg.r8_min_ratio * c.t.active_data_bytes as f64 {
+        return (None, ev);
+    }
+    let base = c.t.active_data_bytes + hist;
+    let mut f = finding(RuleId::R8, hist, base, ratio(hist, base));
+    f.reclaimable_bytes = Some(hist);
+    f.detail = serde_json::json!({ "snapshots": c.ds.snapshots.len() });
+    let ids =
+        c.ds.files
+            .iter()
+            .filter(|x| x.reachability == Reachability::HistoricalOnly)
+            .map(|x| x.file_id);
+    (Some(with_files(f, ids)), ev)
+}
+
+fn r9(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let orphan = c.t.orphan_bytes;
+    let ev = EvidenceQuery {
+        id: RuleId::R9.evidence_id(),
+        title: "Unreferenced files past the grace period (and recent ones, protected)".into(),
+        sql: "SELECT reachability, kind, count(*) AS files, sum(size_bytes) AS bytes\n\
+              FROM files WHERE reachability IN ('unreferenced_orphan', 'unreferenced_recent')\n\
+              GROUP BY reachability, kind ORDER BY reachability, bytes DESC"
+            .into(),
+    };
+    if c.ds.meta.orphan_analysis != OrphanAnalysis::Enabled || orphan == 0 {
+        return (None, ev);
+    }
+    let base = c.t.active_data_bytes + orphan;
+    let mut f = finding(RuleId::R9, orphan, base, ratio(orphan, base));
+    f.reclaimable_bytes = Some(orphan);
+    f.detail = serde_json::json!({
+        "grace_hours": c.ds.meta.orphan_grace_hours,
+        "recent_unreferenced_bytes": c.t.recent_unreferenced_bytes,
+    });
+    let ids =
+        c.ds.files
+            .iter()
+            .filter(|x| x.reachability == Reachability::UnreferencedOrphan)
+            .map(|x| x.file_id);
+    (Some(with_files(f, ids)), ev)
+}
+
+/// Standard queries present in every archive.
+fn base_evidence() -> Vec<EvidenceQuery> {
+    vec![
+        EvidenceQuery {
+            id: "ev.overview".into(),
+            title: "Bytes and files by kind and reachability".into(),
+            sql: "SELECT kind, reachability, count(*) AS files, sum(size_bytes) AS bytes,\n       \
+                  sum(row_count) AS rows, sum(tombstoned_bytes) AS dead_column_bytes\n\
+                  FROM files GROUP BY kind, reachability ORDER BY bytes DESC"
+                .into(),
+        },
+        EvidenceQuery {
+            id: "ev.columns".into(),
+            title: "Compressed bytes, codecs and PLAIN share per column".into(),
+            sql: "SELECT f.path AS column_path, f.key_kind, count(*) AS chunks,\n       \
+                  sum(c.compressed_bytes) AS compressed_bytes, sum(c.uncompressed_bytes) AS uncompressed_bytes,\n       \
+                  list(DISTINCT c.codec) AS codecs, avg(c.data_page_plain_ratio) AS avg_plain_ratio\n\
+                  FROM chunks c JOIN fields f USING (field_id)\n\
+                  GROUP BY f.path, f.key_kind ORDER BY compressed_bytes DESC"
+                .into(),
+        },
+    ]
+}
+
+/// Run all rules.
+pub fn assess(ds: &Dataset, cfg: &RuleConfig) -> Assessment {
+    let t = totals(ds);
+    let cols = column_stats(ds);
+    let ctx = Ctx {
+        ds,
+        cfg,
+        t: &t,
+        cols: &cols,
+    };
+    let mut findings = Vec::new();
+    let mut evidence = base_evidence();
+    for (f, ev) in [
+        r1(&ctx),
+        r2(&ctx),
+        r3(&ctx),
+        r4(&ctx),
+        r5(&ctx),
+        r6(&ctx),
+        r7(&ctx),
+        r8(&ctx),
+        r9(&ctx),
+    ] {
+        evidence.push(ev);
+        if let Some(f) = f {
+            findings.push(f);
+        }
+    }
+    let score = findings
+        .iter()
+        .fold(1.0f64, |acc, f| acc * (1.0 - f.rule.weight() * f.ratio));
+    findings.sort_by(|a, b| {
+        (b.rule.weight() * b.ratio)
+            .total_cmp(&(a.rule.weight() * a.ratio))
+            .then(a.rule.cmp(&b.rule))
+    });
+    Assessment {
+        health_score: (100.0 * score).round().clamp(0.0, 100.0) as u32,
+        findings,
+        columns: cols,
+        evidence,
+        totals: t,
+        config: cfg.clone(),
+    }
+}
+
+/// Dense rank of each sort key within its field: `(min_rank, max_rank)` per
+/// chunk, in chunk order. Ranks preserve ordering without revealing values.
+pub fn chunk_ranks(ds: &Dataset) -> Vec<(Option<u64>, Option<u64>)> {
+    let mut keys: BTreeMap<i32, BTreeSet<&[u8]>> = BTreeMap::new();
+    for c in &ds.chunks {
+        let e = keys.entry(c.field_id).or_default();
+        if let Some(k) = &c.min_sort_key {
+            e.insert(k);
+        }
+        if let Some(k) = &c.max_sort_key {
+            e.insert(k);
+        }
+    }
+    let index: BTreeMap<i32, BTreeMap<&[u8], u64>> = keys
+        .into_iter()
+        .map(|(f, set)| {
+            (
+                f,
+                set.into_iter()
+                    .enumerate()
+                    .map(|(i, k)| (k, i as u64))
+                    .collect(),
+            )
+        })
+        .collect();
+    ds.chunks
+        .iter()
+        .map(|c| {
+            let m = &index[&c.field_id];
+            (
+                c.min_sort_key.as_deref().and_then(|k| m.get(k).copied()),
+                c.max_sort_key.as_deref().and_then(|k| m.get(k).copied()),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn severity_and_median() {
+        assert_eq!(Severity::from_impact(0.25), Severity::Critical);
+        assert_eq!(Severity::from_impact(0.01), Severity::Low);
+        assert_eq!(median(vec![4, 1, 3, 2]), Some(2.5));
+        assert_eq!(median(vec![]), None);
+        assert_eq!(RuleId::R7.evidence_id(), "ev.r7");
+    }
+}

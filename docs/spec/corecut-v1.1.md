@@ -347,8 +347,8 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
 |---|---|---|---|---|
 | R1 | 字典退化 | 列块存在 `encoding_stats` 且数据页 `PLAIN` 占比 ≥ 0.5，同时该列在其他列块使用字典编码 | 退化列块字节 / 总字节 | 无 `encoding_stats` 时**不判定**（Parquet 1.0 字典页本身就是 PLAIN）；只看数据页 |
 | R2 | 未压缩高熵列 | codec = UNCOMPRESSED 且列字节 ≥ 64 MiB；或压缩比 < 1.05 且列字节 ≥ 64 MiB | 命中列字节 / 总字节 | 布尔与 dictionary-only 列豁免 |
-| R3 | 乱序重叠 | $\mathrm{EBSF}_j > \max(0.25,\ 4/N_j)$ 且 $\bar d_j \ge 2$ | 被判定列字节 / 总字节 | 豁免：布尔列；`distinct_count` ≤ 16 或区间端点去重数 ≤ 16 的列；块数 ≤ 2 的表；`keycodec_unsupported` 列 |
-| R4 | 小文件 / 小行组风暴 | 活跃数据文件数 ≥ 8，中位数 < target/4（target 默认 512 MiB），且 $\lfloor \text{总字节}/\text{target} \rfloor \ge 2$；或行组中位数 < 16 MiB 且行组数 ≥ 32 | 小文件字节 / 总字节 | 两个数量门槛共同防误报 |
+| R3 | 乱序重叠 | $\mathrm{EBSF}_j > \max(0.25,\ 4/N_j)$ 且 $\bar d_j \ge 2$ | 被判定列字节 / 总字节 | 豁免：布尔列；`distinct_count` ≤ 16 的列；无该统计时，端点去重数 ≤ 16 且少于列块数（端点在重复）的列；块数 ≤ 2 的表；`keycodec_unsupported` 列 |
+| R4 | 小文件 / 小行组风暴 | 活跃数据文件数 ≥ 8，中位数 < target/4（target 默认 512 MiB），且 $\lfloor \text{总字节}/\text{target} \rfloor \ge 2$；或行组中位数 < 16 MiB、行组数 ≥ 32 且列块总字节 ≥ 2 × target | 小文件字节 / 总字节 | 两个数量门槛共同防误报 |
 | R5 | 索引覆盖缺口 | Lance：存在索引且未覆盖片段的行数 ≥ 5%；Parquet：被选为排序列 / Bloom 列的列缺少 page index 或 Bloom | 未覆盖片段字节 / 总字节 | 无任何索引时不触发（属于设计选择） |
 | R6 | 删除堆积 | 删除文件（位置 / 等值 / DV / Lance 删除）行数 ÷ 活跃行数 ≥ 10% | 受影响数据文件字节 / 总字节 | — |
 | R7 | 墓碑死字节 | Lance `tombstoned_bytes` ≥ 1% 或 ≥ 1 GiB | 墓碑字节 / 总字节 | 血缘列不算墓碑 |

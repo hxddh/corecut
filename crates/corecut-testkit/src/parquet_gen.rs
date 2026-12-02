@@ -167,3 +167,21 @@ pub fn encrypted_footer_file(payload: usize) -> Vec<u8> {
     out.extend_from_slice(b"PARE");
     out
 }
+
+/// One `utf8` column named `column` holding `values`, written with `compression`.
+pub fn strings_file(column: &str, values: &[String], compression: Compression) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![Field::new(column, DataType::Utf8, false)]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(StringArray::from(values.to_vec())) as ArrayRef],
+    )
+    .expect("batch");
+    write(
+        &batch,
+        WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_compression(compression)
+            .set_dictionary_enabled(false)
+            .build(),
+    )
+}

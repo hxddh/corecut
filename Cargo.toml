@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/corecut-proto", "crates/corecut-core", "crates/corecut-testkit"]
+members = ["crates/corecut-proto", "crates/corecut-core", "crates/corecut-cli", "crates/corecut-testkit"]
 
 [workspace.package]
 version = "1.0.0"
@@ -20,7 +20,15 @@ flate2 = "1"
 futures = "0.3"
 hex = "0.4"
 hmac = "0.13"
-parquet = { version = "60", default-features = false }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
+arrow-array = "60"
+arrow-schema = "60"
+# DuckDB 2.0.x: duckdb-rs encodes the engine version as 1.MAJOR_MINOR_PATCH.
+duckdb = { version = ">=1.20001, <1.20100", features = ["bundled", "appender-arrow"] }
+zip = { version = "9", default-features = false }
+rust_decimal = "1"
+toml = "1"
+clap = { version = "4", features = ["derive"] }
 apache-avro = { version = "0.23", features = ["snappy", "zstandard"] }
 percent-encoding = "2"
 prost = "0.14"
@@ -28,7 +36,7 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
 roaring = "0.12"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"

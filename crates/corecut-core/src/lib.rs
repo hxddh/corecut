@@ -3,14 +3,19 @@
 //!
 //! This crate has no UI dependencies and never writes to remote storage.
 
+pub mod archive;
 pub mod error;
 pub mod formats;
 pub mod keycodec;
 pub mod location;
+pub mod metrics;
 pub mod model;
 pub mod probe;
 pub mod redact;
+pub mod report;
+pub mod rules;
 pub mod scan;
+pub mod sql;
 pub mod thrift_lite;
 
 pub use error::{CoreError, ErrorInfo, Result, Warning};

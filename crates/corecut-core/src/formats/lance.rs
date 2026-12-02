@@ -1169,6 +1169,8 @@ fn add_data_file(
             max_display: None,
             has_bloom: false,
             has_page_index: false,
+            min_rank: None,
+            max_rank: None,
         });
     };
     if df.column_indices.is_empty() {

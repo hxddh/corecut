@@ -46,6 +46,18 @@ pub enum CoreError {
     Unsupported(String),
     #[error("credentials: {0}")]
     Credentials(String),
+    #[error("SQL rejected: {0}")]
+    SqlForbidden(String),
+    #[error("SQL query exceeded the time limit of {0} ms")]
+    SqlTimeout(u64),
+    #[error("SQL error: {0}")]
+    Sql(String),
+    #[error("archive is corrupt: {0}")]
+    ArchiveCorrupt(String),
+    #[error("archive needs {needed} bytes, above the memory budget of {budget} bytes")]
+    ArchiveTooLarge { needed: u64, budget: u64 },
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
 }
 
 impl CoreError {
@@ -66,6 +78,12 @@ impl CoreError {
             Self::Corrupt { .. } => "E_CORRUPT_METADATA",
             Self::Unsupported(_) => "E_UNSUPPORTED",
             Self::Credentials(_) => "E_CREDENTIALS",
+            Self::SqlForbidden(_) => "E_SQL_FORBIDDEN",
+            Self::SqlTimeout(_) => "E_SQL_TIMEOUT",
+            Self::Sql(_) => "E_SQL",
+            Self::ArchiveCorrupt(_) => "E_ARCHIVE_CORRUPT",
+            Self::ArchiveTooLarge { .. } => "E_ARCHIVE_TOO_LARGE",
+            Self::InvalidArgument(_) => "E_INVALID_ARGUMENT",
         }
     }
 
@@ -156,4 +174,6 @@ pub mod warn {
     pub const ANONYMOUS_S3: &str = "W_ANONYMOUS_S3";
     pub const RANGE_IGNORED: &str = "W_RANGE_IGNORED";
     pub const PARTIAL_RESULT: &str = "W_PARTIAL_RESULT";
+    pub const DIFF_UNMATCHED_IDENTIFIERS: &str = "W_DIFF_UNMATCHED_IDENTIFIERS";
+    pub const DIFF_FORMAT_CHANGED: &str = "W_DIFF_FORMAT_CHANGED";
 }

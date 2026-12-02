@@ -42,6 +42,19 @@ pub struct DatasetMeta {
     /// Grace period applied to unreferenced files, in hours.
     pub orphan_grace_hours: u64,
     pub warnings: Vec<Warning>,
+    /// Probe counters of the scan that produced this dataset.
+    #[serde(default)]
+    pub telemetry: crate::probe::ProbeTelemetry,
+    /// True when the probe budget stopped the scan early.
+    #[serde(default)]
+    pub partial: bool,
+    /// `"safe"` or `"redacted"`.
+    #[serde(default = "default_redaction")]
+    pub redaction: String,
+}
+
+fn default_redaction() -> String {
+    "safe".into()
 }
 
 /// `snapshots`.
@@ -123,9 +136,10 @@ pub enum Encryption {
     EncryptedFooter,
 }
 
-/// Outcome of probing one file.
+/// Outcome of probing one file. Serialized as a flat string:
+/// `not_probed`, `ok`, `zero_byte`, `skipped:<reason>`, `failed:<code>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "state", content = "detail", rename_all = "snake_case")]
+#[serde(into = "String", try_from = "String")]
 pub enum ProbeStatus {
     #[default]
     NotProbed,
@@ -133,6 +147,34 @@ pub enum ProbeStatus {
     ZeroByte,
     Skipped(String),
     Failed(String),
+}
+
+impl From<ProbeStatus> for String {
+    fn from(p: ProbeStatus) -> String {
+        match p {
+            ProbeStatus::NotProbed => "not_probed".into(),
+            ProbeStatus::Ok => "ok".into(),
+            ProbeStatus::ZeroByte => "zero_byte".into(),
+            ProbeStatus::Skipped(r) => format!("skipped:{r}"),
+            ProbeStatus::Failed(c) => format!("failed:{c}"),
+        }
+    }
+}
+
+impl TryFrom<String> for ProbeStatus {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        Ok(match s.as_str() {
+            "not_probed" => Self::NotProbed,
+            "ok" => Self::Ok,
+            "zero_byte" => Self::ZeroByte,
+            _ => match s.split_once(':') {
+                Some(("skipped", r)) => Self::Skipped(r.into()),
+                Some(("failed", c)) => Self::Failed(c.into()),
+                _ => return Err(format!("unknown probe status {s}")),
+            },
+        })
+    }
 }
 
 /// `files`.
@@ -187,6 +229,11 @@ pub struct ChunkRow {
     pub max_display: Option<String>,
     pub has_bloom: bool,
     pub has_page_index: bool,
+    /// Dense rank of `min_sort_key` among all keys of the field (filled when archived).
+    #[serde(default)]
+    pub min_rank: Option<u64>,
+    #[serde(default)]
+    pub max_rank: Option<u64>,
 }
 
 /// `table_indices`.

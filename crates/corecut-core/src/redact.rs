@@ -139,3 +139,190 @@ mod tests {
         assert_eq!(scrub(t), t);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Full anonymisation (`--redact`)
+// ---------------------------------------------------------------------------
+
+/// Directory names kept verbatim when redacting paths: they describe table
+/// layout, not data.
+const STRUCTURAL: &[&str] = &[
+    "data",
+    "metadata",
+    "_versions",
+    "_deletions",
+    "_indices",
+    "_transactions",
+    "_delta_log",
+    ".hoodie",
+];
+
+/// Salted BLAKE3 anonymiser.
+#[derive(Clone)]
+pub struct Redactor {
+    key: [u8; 32],
+}
+
+impl std::fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Redactor(«salt»)")
+    }
+}
+
+impl Redactor {
+    pub fn new(salt: &[u8]) -> Self {
+        Self {
+            key: *blake3::hash(salt).as_bytes(),
+        }
+    }
+
+    /// A random 32-byte salt from the OS.
+    pub fn random_salt() -> crate::Result<Vec<u8>> {
+        let mut s = vec![0u8; 32];
+        getrandom::fill(&mut s).map_err(|e| crate::CoreError::Io(e.to_string()))?;
+        Ok(s)
+    }
+
+    /// Public fingerprint of the salt: equal fingerprints mean comparable
+    /// identifiers across archives.
+    pub fn fingerprint(&self) -> String {
+        blake3::hash(&self.key).to_hex()[..16].to_string()
+    }
+
+    /// 16 hex characters of the keyed hash.
+    pub fn h(&self, s: &str) -> String {
+        blake3::keyed_hash(&self.key, s.as_bytes()).to_hex()[..16].to_string()
+    }
+
+    /// Hash every path segment except structural directory names; keep the
+    /// file extension.
+    pub fn path(&self, p: &str) -> String {
+        let segs: Vec<&str> = p.split('/').collect();
+        let n = segs.len();
+        segs.iter()
+            .enumerate()
+            .map(|(i, seg)| {
+                if seg.is_empty() || STRUCTURAL.contains(seg) {
+                    (*seg).to_string()
+                } else if i + 1 == n {
+                    match seg.rsplit_once('.') {
+                        Some((stem, ext))
+                            if !stem.is_empty()
+                                && ext.len() <= 8
+                                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+                        {
+                            format!("{}.{ext}", self.h(stem))
+                        }
+                        _ => self.h(seg),
+                    }
+                } else {
+                    self.h(seg)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// Hash each dotted component of a column path.
+    pub fn column_path(&self, p: &str) -> String {
+        p.split('.')
+            .map(|s| self.h(s))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    /// Redact a dataset in place and the column paths of its assessment.
+    ///
+    /// Sort keys become order-preserving dense ranks (so overlap analysis
+    /// still works); display values, names, paths, writers and partition
+    /// values are replaced or removed.
+    pub fn dataset(
+        &self,
+        ds: &mut crate::model::Dataset,
+        assessment: &mut crate::rules::Assessment,
+    ) {
+        use crate::keycodec::uint_key;
+        let ranks = crate::rules::chunk_ranks(ds);
+        for (c, (lo, hi)) in ds.chunks.iter_mut().zip(ranks) {
+            c.min_sort_key = lo.map(uint_key);
+            c.max_sort_key = hi.map(uint_key);
+            c.min_rank = lo;
+            c.max_rank = hi;
+            c.min_display = None;
+            c.max_display = None;
+        }
+        let m = &mut ds.meta;
+        m.dataset_id = self.h(&format!("{}{}", m.dataset_id, m.location));
+        m.location = format!("redacted://{}", self.h(&m.location));
+        for w in &mut m.warnings {
+            w.message = "(redacted)".into();
+        }
+        if let crate::model::OrphanAnalysis::Disabled(r) = &mut m.orphan_analysis {
+            *r = "(redacted)".into();
+        }
+        m.redaction = "redacted".into();
+        for s in &mut ds.snapshots {
+            s.refs = s.refs.iter().map(|r| self.h(r)).collect();
+        }
+        let mut names = std::collections::BTreeMap::new();
+        for f in &mut ds.fields {
+            f.name = self.h(&f.name);
+            f.path = self.column_path(&f.path);
+            names.insert(f.field_id, f.path.clone());
+        }
+        for fr in &mut ds.fragments {
+            if let Some(p) = &fr.partition {
+                let v: serde_json::Value =
+                    serde_json::from_str(p).unwrap_or(serde_json::Value::Null);
+                let red: serde_json::Map<String, serde_json::Value> = v
+                    .as_object()
+                    .map(|o| {
+                        o.iter()
+                            .map(|(k, v)| {
+                                (self.h(k), serde_json::Value::String(self.h(&v.to_string())))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                fr.partition = Some(serde_json::Value::Object(red).to_string());
+            }
+        }
+        for f in &mut ds.files {
+            f.path = self.path(&f.path);
+            f.writer = f.writer.as_ref().map(|w| self.h(w));
+            if let crate::model::ProbeStatus::Skipped(r) = &mut f.probe {
+                *r = "(redacted)".into();
+            }
+        }
+        for i in &mut ds.indices {
+            i.index_id = self.h(&i.index_id);
+            i.name = self.h(&i.name);
+        }
+        for c in &mut assessment.columns {
+            c.path = names
+                .get(&c.field_id)
+                .cloned()
+                .unwrap_or_else(|| self.h(&c.path));
+        }
+    }
+}
+
+#[cfg(test)]
+mod redactor_tests {
+    use super::*;
+
+    #[test]
+    fn paths_keep_structure_and_extension() {
+        let r = Redactor::new(b"salt");
+        let p = r.path("data/customer_id=42/part-0001.parquet");
+        assert!(p.starts_with("data/"), "{p}");
+        assert!(p.ends_with(".parquet"));
+        assert!(!p.contains("customer") && !p.contains("42/") && !p.contains("part-0001"));
+        assert_eq!(r.path("x/y"), r.path("x/y"));
+        assert_ne!(Redactor::new(b"a").h("x"), Redactor::new(b"b").h("x"));
+        assert_eq!(
+            Redactor::new(b"a").fingerprint(),
+            Redactor::new(b"a").fingerprint()
+        );
+    }
+}

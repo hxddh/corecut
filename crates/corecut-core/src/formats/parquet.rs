@@ -417,6 +417,8 @@ pub fn chunk_rows(md: &ParquetMetaData, file_id: u64, field_ids: &[i32]) -> Vec<
                 has_bloom: c.bloom_filter_offset().is_some(),
                 has_page_index: c.column_index_offset().is_some()
                     && c.offset_index_offset().is_some(),
+                min_rank: None,
+                max_rank: None,
             });
         }
     }
@@ -572,7 +574,10 @@ pub async fn scan_files(ctx: &ScanCtx<'_>, b: &mut Builder, files: &[ListEntry])
     b.format_version = "1".into();
     let mut ids = Vec::with_capacity(files.len());
     for e in files {
-        let rel = ctx.rel(&e.key).unwrap_or(&e.key).to_string();
+        let rel = match ctx.rel(&e.key) {
+            Some(r) if !r.is_empty() => r.to_string(),
+            _ => e.key.rsplit('/').next().unwrap_or(&e.key).to_string(),
+        };
         let id = b.add_file(FileRow {
             file_id: 0,
             fragment_id: None,
