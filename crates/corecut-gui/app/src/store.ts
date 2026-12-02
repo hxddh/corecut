@@ -10,6 +10,20 @@ export const state = signal<State>(JSON.parse(Corecut.state()));
 export const toast = signal<string | null>(null);
 export const drawerOpen = signal(false);
 
+/** How long a toast stays before it dismisses itself. */
+export const TOAST_MS = 6000;
+let toastTimer: number | undefined;
+
+/** Shows `message` as a toast that dismisses itself after `TOAST_MS`. */
+export function notify(message: string) {
+  toast.set(message);
+  if (toastTimer !== undefined) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastTimer = undefined;
+    toast.set(null);
+  }, TOAST_MS);
+}
+
 export function refresh() {
   const next: State = JSON.parse(Corecut.state());
   if (next.revision !== state().revision || next.busy.length > 0 || state().busy.length > 0) state.set(next);
@@ -34,9 +48,9 @@ export async function run(request: Promise<string>): Promise<void> {
   ensurePolling();
   try {
     const outcome = JSON.parse(await request);
-    if (outcome.outcome === "failed") toast.set(`${outcome.error.code}: ${outcome.error.message}`);
+    if (outcome.outcome === "failed") notify(`${outcome.error.code}: ${outcome.error.message}`);
   } catch (e) {
-    toast.set(String((e as Error)?.message ?? e));
+    notify(String((e as Error)?.message ?? e));
   } finally {
     refresh();
   }
@@ -47,7 +61,7 @@ export function act(f: () => void) {
   try {
     f();
   } catch (e) {
-    toast.set(String((e as Error)?.message ?? e));
+    notify(String((e as Error)?.message ?? e));
   }
   refresh();
 }
