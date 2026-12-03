@@ -103,7 +103,7 @@
 | 扫描选项面板 | 标题栏菜单 File → Scan Options…（mod+,）或空白页「Options…」打开侧栏，所有扫描入口共用（地址栏、Scan Folder…、拖入的目录）：最大请求数 / 最大传输 MiB（达到即生成部分快照）、凭证（默认链 / 指定 profile / 免签名）、endpoint、region、path-style、Iceberg metadata 文件、前缀改写、孤儿宽限小时、脱敏盐文件 |
 | Dry run | 地址栏「Estimate」只列举并估算（文件数、元数据对象数、请求数、字节数），不替换当前数据集；估算卡片上「Scan now」以同样选项正式扫描 |
 | 部分快照 | 预算截停时顶部显示警示条，说明指标仅覆盖已读取的文件 |
-| AWS profile | core 的 `StoreOptions.profile` / `CredentialChain::with_profile`：显式 profile 优先于 `AWS_ACCESS_KEY_ID` 与 `AWS_PROFILE`（与 AWS CLI 的 `--profile` 一致）；profile 不存在或没有静态密钥时报 `E_INVALID_ARGUMENT`，不静默回退到实例凭证。`CredentialChain::profiles()` 从 credentials 与 config 两个文件列出 profile。CLI 同步新增 `--profile`（与 `--no-sign` 互斥） |
+| AWS profile | core 的 `StoreOptions.profile` / `CredentialChain::with_profile`：显式 profile 优先于 `AWS_ACCESS_KEY_ID` 与 `AWS_PROFILE`（与 AWS CLI 的 `--profile` 一致）；profile 不存在、既无静态密钥也无登录配置时报 `E_INVALID_ARGUMENT`，不静默回退到实例凭证。`CredentialChain::profiles()` 从 credentials 与 config 两个文件列出 profile。CLI 同步新增 `--profile`（与 `--no-sign` 互斥） |
 | 连接沿用 | 扫描成功后其连接参数保存在状态中，第二阶段抽样沿用同一连接 |
 | 脱敏盐 | 选定盐文件后，同一盐导出的脱敏快照指纹相同，可互相对比（等价于 `--redact-salt-file`） |
 | 仍仅 CLI | MCP 服务（`corecut mcp`）与价格配置（`--price-profile`） |
@@ -160,7 +160,7 @@ corecut/
 
 - 判定顺序：`s3://bucket/prefix` → `https://`（仅单对象，无 LIST） → `file://` → 其余一律按本地路径处理。
 - Windows 盘符（`C:\x`、`C:/x`）、UNC（`\\server\share`）、`\\?\` 前缀**不得**进入 `Url::parse`；用 `std::path` 判定绝对路径后再转为内部 `Location::Local(PathBuf)`。
-- S3 配置来源：环境变量（`AWS_ACCESS_KEY_ID` 等）→ `AWS_PROFILE` 指定的共享凭据/配置文件 → IMDSv2 / ECS 容器凭据。自定义端点用 `--endpoint` 或 `AWS_ENDPOINT_URL`；支持 path-style（`--path-style`）。Web Identity / SSO 视为 v1.1 范围内但实现时须核实凭据链细节。
+- S3 配置来源：环境变量（`AWS_ACCESS_KEY_ID` 等）→ `AWS_PROFILE`（或显式 `--profile`）指定的 profile → ECS 容器凭据 → IMDSv2。profile 先取 credentials 文件 `[name]`、再取 config 文件 `[profile name]` 中的静态密钥；只配置了登录方式（`sso_session` / `sso_start_url` / `role_arn` / `credential_process`）的 profile 调用一次 `aws configure export-credentials --profile <name> --format process`（30 秒超时，按 `Expiration` 缓存），不解析 SSO 私有缓存、不实现 STS；本机没有 AWS CLI v2 或登录过期时给出一句可操作的错误。region：显式 profile 的 region 优先于 `AWS_REGION` / `AWS_DEFAULT_REGION`，否则环境变量优先。自定义端点用 `--endpoint` 或 `AWS_ENDPOINT_URL`；支持 path-style（`--path-style`）。
 
 ### 3.2 只读接口与自适应尾部探针
 
