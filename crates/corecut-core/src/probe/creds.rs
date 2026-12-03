@@ -1,4 +1,6 @@
-//! AWS credential chain: environment → shared credentials file → ECS container
+//! AWS credential chain: environment → profile (static keys from the
+//! credentials or config file; SSO, assumed-role and `credential_process`
+//! profiles through `aws configure export-credentials`) → ECS container
 //! endpoint → EC2 IMDSv2. Secrets never appear in `Debug` output.
 
 use std::collections::HashMap;
@@ -96,10 +98,10 @@ impl CredentialChain {
     async fn resolve(&self) -> Result<Option<Credentials>> {
         let env = self.env;
         if let Some(name) = &self.profile {
-            return match self.load_profile()? {
+            return match self.load_profile().await? {
                 Some(c) => Ok(Some(c)),
                 None => Err(CoreError::InvalidArgument(format!(
-                    "AWS profile `{name}` has no access keys in the shared credentials file"
+                    "AWS profile `{name}` has no access keys and no SSO, role or credential_process login in the AWS credentials or config file"
                 ))),
             };
         }
@@ -111,7 +113,7 @@ impl CredentialChain {
                 expires_at_ms: None,
             }));
         }
-        if let Some(c) = self.load_profile()? {
+        if let Some(c) = self.load_profile().await? {
             return Ok(Some(c));
         }
         if let Some(c) = self.load_ecs().await? {
@@ -160,48 +162,74 @@ impl CredentialChain {
             .map(PathBuf::from)
     }
 
-    fn load_profile(&self) -> Result<Option<Credentials>> {
-        let path = (self.env)("AWS_SHARED_CREDENTIALS_FILE")
+    fn credentials_file(&self) -> Option<PathBuf> {
+        (self.env)("AWS_SHARED_CREDENTIALS_FILE")
             .map(PathBuf::from)
-            .or_else(|| self.home().map(|h| h.join(".aws").join("credentials")));
-        let Some(path) = path else { return Ok(None) };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Ok(None);
-        };
-        let ini = parse_ini(&text);
-        let Some(sec) = ini.get(&self.profile_name()) else {
-            return Ok(None);
-        };
-        match (
-            sec.get("aws_access_key_id"),
-            sec.get("aws_secret_access_key"),
-        ) {
-            (Some(a), Some(s)) => Ok(Some(Credentials {
-                access_key: a.clone(),
-                secret_key: s.clone(),
-                session_token: sec.get("aws_session_token").cloned(),
-                expires_at_ms: None,
-            })),
-            _ => Ok(None),
+            .or_else(|| self.home().map(|h| h.join(".aws").join("credentials")))
+    }
+
+    fn config_file(&self) -> Option<PathBuf> {
+        (self.env)("AWS_CONFIG_FILE")
+            .map(PathBuf::from)
+            .or_else(|| self.home().map(|h| h.join(".aws").join("config")))
+    }
+
+    /// The profile's section in the config file (`[default]` / `[profile name]`).
+    fn config_section(&self, name: &str) -> Option<HashMap<String, String>> {
+        let mut ini = parse_ini(&std::fs::read_to_string(self.config_file()?).ok()?);
+        if name == "default" {
+            ini.remove("default")
+        } else {
+            ini.remove(&format!("profile {name}"))
         }
     }
 
-    /// Region from env or the shared config file.
-    pub fn region(&self) -> Option<String> {
-        if let Some(r) = (self.env)("AWS_REGION").or_else(|| (self.env)("AWS_DEFAULT_REGION")) {
-            return Some(r);
-        }
-        let path = (self.env)("AWS_CONFIG_FILE")
-            .map(PathBuf::from)
-            .or_else(|| self.home().map(|h| h.join(".aws").join("config")))?;
-        let ini = parse_ini(&std::fs::read_to_string(path).ok()?);
+    /// Static keys from the credentials file, then the config file; for a
+    /// profile that only names a login (SSO, assumed role, credential
+    /// process), the AWS CLI's `configure export-credentials`.
+    async fn load_profile(&self) -> Result<Option<Credentials>> {
         let name = self.profile_name();
-        let sec = if name == "default" {
-            ini.get("default")
+        let creds = self
+            .credentials_file()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| parse_ini(&t).remove(&name));
+        if let Some(c) = creds.as_ref().and_then(static_keys) {
+            return Ok(Some(c));
+        }
+        let config = self.config_section(&name);
+        if let Some(c) = config.as_ref().and_then(static_keys) {
+            return Ok(Some(c));
+        }
+        let delegated = config.as_ref().is_some_and(|sec| {
+            [
+                "sso_session",
+                "sso_start_url",
+                "role_arn",
+                "credential_process",
+            ]
+            .iter()
+            .any(|k| sec.contains_key(*k))
+        });
+        if !delegated {
+            return Ok(None);
+        }
+        let program = (self.env)("CORECUT_AWS_CLI").unwrap_or_else(|| "aws".into());
+        export_credentials(program, name).await.map(Some)
+    }
+
+    /// Region: an explicitly chosen profile's own region first, then
+    /// `AWS_REGION` / `AWS_DEFAULT_REGION`, then the active profile's region.
+    pub fn region(&self) -> Option<String> {
+        let from_profile = || {
+            self.config_section(&self.profile_name())
+                .and_then(|mut s| s.remove("region"))
+        };
+        let from_env = || (self.env)("AWS_REGION").or_else(|| (self.env)("AWS_DEFAULT_REGION"));
+        if self.profile.is_some() {
+            from_profile().or_else(from_env)
         } else {
-            ini.get(&format!("profile {name}"))
-        }?;
-        sec.get("region").cloned()
+            from_env().or_else(from_profile)
+        }
     }
 
     async fn load_ecs(&self) -> Result<Option<Credentials>> {
@@ -292,6 +320,101 @@ fn parse_json_creds(body: &str) -> Result<Credentials> {
     })
 }
 
+fn static_keys(sec: &HashMap<String, String>) -> Option<Credentials> {
+    Some(Credentials {
+        access_key: sec.get("aws_access_key_id")?.clone(),
+        secret_key: sec.get("aws_secret_access_key")?.clone(),
+        session_token: sec.get("aws_session_token").cloned(),
+        expires_at_ms: None,
+    })
+}
+
+/// How long `aws configure export-credentials` may take (an SSO token refresh
+/// is a network round trip; an expired login fails fast).
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Credentials of a login-based profile (SSO, assumed role, credential
+/// process) from the AWS CLI, which resolves and refreshes them:
+/// `aws configure export-credentials --profile NAME --format process`.
+async fn export_credentials(program: String, profile: String) -> Result<Credentials> {
+    let shown = profile.clone();
+    let out = tokio::task::spawn_blocking(move || run_with_timeout(&program, &profile))
+        .await
+        .map_err(|e| CoreError::Credentials(format!("AWS CLI: {e}")))?;
+    let fail = |why: String| {
+        CoreError::Credentials(format!(
+            "AWS profile `{shown}` needs a login: {why}. Run `aws sso login --profile {shown}` (or fix the profile) and try again"
+        ))
+    };
+    let out = match out {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::Credentials(format!(
+                "AWS profile `{shown}` uses SSO, a role or credential_process, which needs the AWS CLI v2 (`aws`) on PATH; install it or use a profile with access keys"
+            )));
+        }
+        Err(e) => return Err(fail(e.to_string())),
+    };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("the AWS CLI failed");
+        return Err(fail(line.to_string()));
+    }
+    parse_process_creds(&String::from_utf8_lossy(&out.stdout))
+        .map_err(|_| fail("the AWS CLI returned no credentials".into()))
+}
+
+fn run_with_timeout(program: &str, profile: &str) -> std::io::Result<std::process::Output> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args([
+            "configure",
+            "export-credentials",
+            "--profile",
+            profile,
+            "--format",
+            "process",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + EXPORT_TIMEOUT;
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output();
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the AWS CLI did not answer within 30 s",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// `credential_process` JSON (`Version`, `AccessKeyId`, `SecretAccessKey`,
+/// `SessionToken`, `Expiration`).
+fn parse_process_creds(body: &str) -> Result<Credentials> {
+    let mut c = parse_json_creds(body)?;
+    if c.session_token.is_none() {
+        let v: serde_json::Value = serde_json::from_str(body)
+            .map_err(|_| CoreError::Credentials("malformed credential response".into()))?;
+        c.session_token = v
+            .get("SessionToken")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+    }
+    Ok(c)
+}
+
 /// Minimal INI parser for AWS config files.
 pub fn parse_ini(text: &str) -> HashMap<String, HashMap<String, String>> {
     let mut out: HashMap<String, HashMap<String, String>> = HashMap::new();
@@ -354,9 +477,24 @@ mod tests {
                 std::fs::write(
                     d.path().join("config"),
                     "[default]\nregion = us-west-2\n[profile work]\nregion = eu-central-1\n\
-                     [profile sso-only]\nsso_start_url = https://example.invalid\n",
+                     [profile sso-only]\nsso_start_url = https://example.invalid\nregion = ap-east-1\n\
+                     [profile in-config]\naws_access_key_id = CFG\naws_secret_access_key = c\n\
+                     [profile region-less]\nsso_session = corp\n",
                 )
                 .unwrap();
+                // A stand-in for `aws configure export-credentials`.
+                let cli = d.path().join("fake-aws");
+                std::fs::write(
+                    &cli,
+                    "#!/bin/sh\n[ \"$4\" = sso-only ] || { echo 'Error: SSO session expired' >&2; exit 255; }\n\
+                     echo '{\"Version\": 1, \"AccessKeyId\": \"SSO\", \"SecretAccessKey\": \"s\", \"SessionToken\": \"t\", \"Expiration\": \"2099-01-01T00:00:00+00:00\"}'\n",
+                )
+                .unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
                 d
             })
             .path()
@@ -369,7 +507,22 @@ mod tests {
             }
             "AWS_CONFIG_FILE" => Some(aws_dir().join("config").display().to_string()),
             "AWS_EC2_METADATA_DISABLED" => Some("true".into()),
+            "CORECUT_AWS_CLI" => Some(aws_dir().join("fake-aws").display().to_string()),
             other => env_keys(other),
+        }
+    }
+
+    fn env_with_region(k: &str) -> Option<String> {
+        match k {
+            "AWS_REGION" => Some("sa-east-1".into()),
+            other => env_files_and_keys(other),
+        }
+    }
+
+    fn env_without_cli(k: &str) -> Option<String> {
+        match k {
+            "CORECUT_AWS_CLI" => Some(aws_dir().join("no-such-aws").display().to_string()),
+            other => env_files_and_keys(other),
         }
     }
 
@@ -391,19 +544,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_or_keyless_profile_is_an_error_not_a_fallback() {
-        for name in ["nope", "sso-only"] {
-            let chain =
-                CredentialChain::with_env(env_files_and_keys).with_profile(Some(name.into()));
-            let e = chain.get().await.unwrap_err();
-            assert_eq!(e.code(), "E_INVALID_ARGUMENT", "{name}: {e}");
-        }
+    async fn a_missing_profile_is_an_error_not_a_fallback() {
+        let chain = CredentialChain::with_env(env_files_and_keys).with_profile(Some("nope".into()));
+        let e = chain.get().await.unwrap_err();
+        assert_eq!(e.code(), "E_INVALID_ARGUMENT", "{e}");
+    }
+
+    #[tokio::test]
+    async fn keys_in_the_config_file_count() {
+        let chain =
+            CredentialChain::with_env(env_files_and_keys).with_profile(Some("in-config".into()));
+        assert_eq!(chain.get().await.unwrap().unwrap().access_key, "CFG");
+    }
+
+    #[test]
+    fn an_explicit_profile_region_wins_over_the_environment() {
+        let p = CredentialChain::with_env(env_with_region).with_profile(Some("work".into()));
+        assert_eq!(p.region().as_deref(), Some("eu-central-1"));
+        // A profile without a region falls back to the environment.
+        let p = CredentialChain::with_env(env_with_region).with_profile(Some("region-less".into()));
+        assert_eq!(p.region().as_deref(), Some("sa-east-1"));
+        // No explicit profile: the environment comes first.
+        assert_eq!(
+            CredentialChain::with_env(env_with_region)
+                .region()
+                .as_deref(),
+            Some("sa-east-1")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn login_profiles_are_exported_by_the_aws_cli() {
+        let chain =
+            CredentialChain::with_env(env_files_and_keys).with_profile(Some("sso-only".into()));
+        let c = chain.get().await.unwrap().unwrap();
+        assert_eq!(c.access_key, "SSO");
+        assert_eq!(c.session_token.as_deref(), Some("t"));
+        assert!(c.expires_at_ms.is_some());
+        assert_eq!(chain.region().as_deref(), Some("ap-east-1"));
+        // An expired login says how to fix it.
+        let e = CredentialChain::with_env(env_files_and_keys)
+            .with_profile(Some("region-less".into()))
+            .get()
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("aws sso login --profile region-less"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("SSO session expired"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn login_profiles_without_the_aws_cli_say_so() {
+        let e = CredentialChain::with_env(env_without_cli)
+            .with_profile(Some("sso-only".into()))
+            .get()
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("AWS CLI v2"), "{e}");
     }
 
     #[test]
     fn profiles_are_listed_from_both_files() {
         let names = CredentialChain::with_env(env_files_and_keys).profiles();
-        assert_eq!(names, ["default", "sso-only", "work"]);
+        assert_eq!(
+            names,
+            ["default", "in-config", "region-less", "sso-only", "work"]
+        );
     }
 
     #[test]

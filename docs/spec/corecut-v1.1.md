@@ -76,7 +76,7 @@
 | 编解码器 | 抽样要解码真实数据页，core 新增 `sample` feature 打开 parquet 的 snap/lz4/flate2(rust)/brotli（均为纯 Rust）；CLI 启用，core 默认构建仍只有 zstd（D4 照常审计默认构建） |
 | 稀疏读取 | 每个被抽中的文件 1 次 Footer 读取 + 每个行组 1 次范围读取，交给自实现的稀疏 `ChunkReader` 解码 |
 | Lance | 第二阶段不支持（需要 Lance 编码解码器，与 D1 冲突），返回 `E_UNSUPPORTED`；第一阶段与维护脚本可用 |
-| 第一阶段公式 | 合并后行组数 N' = ⌈数据字节 / min(target, 128 MiB)⌉；字典序首列 EBSF' = 1/N'，后续列保守视为不变；曲线 k 列各为 N'^(-1/k)；未参与排序的列不变；第二阶段改用实测比例 EBSF_before × (样本 opt/base)，下限 1/N' |
+| 第一阶段公式 | 合并后行组数 N' = ⌈数据字节 / min(target, 128 MiB)⌉；字典序首列 EBSF' = 1/N'，后续列保守视为不变；曲线 k 列各为 N'^(-1/k)；未参与排序的列不变；第二阶段：样本按 G 个行组写出，其 EBSF 下限是 G^(-1/k)，因此只取样本超出自身理想值的倍数 η = max(EBSF_opt · G^(1/k), 1)，首列（或曲线各列）投射为 η · N'^(-1/k)；字典序后续列沿用实测比例 EBSF_before × (样本 opt/base)；结果钳制在 [1/N', EBSF_before] |
 | 回本次数 | 扫描字节含 Footer 字节，因此小表合并文件即使排序无收益也可能回本（元数据读取减少），这是有意为之 |
 | 性能 | 1 万文件 × 200 列的第一阶段测得：调试构建 < 300 ms 的门槛内通过；发布构建门槛 30 ms |
 | 脚本 | duckdb/spark（Parquet 目录）、iceberg/spark（Iceberg，Spark SQL 存储过程）、trino（Iceberg 连接器）、lance-maintenance（pylance 15 API 已核实：`compact_files`、`optimize_indices`、`cleanup_old_versions`）。方言不适用时返回 `E_INVALID_ARGUMENT`；Iceberg/Trino 需 `--table`；不支持的曲线会降级并在脚本注释中说明 |
@@ -103,10 +103,26 @@
 | 扫描选项面板 | 标题栏菜单 File → Scan Options…（mod+,）或空白页「Options…」打开侧栏，所有扫描入口共用（地址栏、Scan Folder…、拖入的目录）：最大请求数 / 最大传输 MiB（达到即生成部分快照）、凭证（默认链 / 指定 profile / 免签名）、endpoint、region、path-style、Iceberg metadata 文件、前缀改写、孤儿宽限小时、脱敏盐文件 |
 | Dry run | 地址栏「Estimate」只列举并估算（文件数、元数据对象数、请求数、字节数），不替换当前数据集；估算卡片上「Scan now」以同样选项正式扫描 |
 | 部分快照 | 预算截停时顶部显示警示条，说明指标仅覆盖已读取的文件 |
-| AWS profile | core 的 `StoreOptions.profile` / `CredentialChain::with_profile`：显式 profile 优先于 `AWS_ACCESS_KEY_ID` 与 `AWS_PROFILE`（与 AWS CLI 的 `--profile` 一致）；profile 不存在或没有静态密钥时报 `E_INVALID_ARGUMENT`，不静默回退到实例凭证。`CredentialChain::profiles()` 从 credentials 与 config 两个文件列出 profile。CLI 同步新增 `--profile`（与 `--no-sign` 互斥） |
+| AWS profile | core 的 `StoreOptions.profile` / `CredentialChain::with_profile`：显式 profile 优先于 `AWS_ACCESS_KEY_ID` 与 `AWS_PROFILE`（与 AWS CLI 的 `--profile` 一致）；profile 不存在、既无静态密钥也无登录配置时报 `E_INVALID_ARGUMENT`，不静默回退到实例凭证。`CredentialChain::profiles()` 从 credentials 与 config 两个文件列出 profile。CLI 同步新增 `--profile`（与 `--no-sign` 互斥） |
 | 连接沿用 | 扫描成功后其连接参数保存在状态中，第二阶段抽样沿用同一连接 |
 | 脱敏盐 | 选定盐文件后，同一盐导出的脱敏快照指纹相同，可互相对比（等价于 `--redact-salt-file`） |
 | 仍仅 CLI | MCP 服务（`corecut mcp`）与价格配置（`--price-profile`） |
+
+### 0.8 v1.2：算法修正、会话闭环与中文界面（2026-12-03）
+
+| 项 | 结论 |
+|---|---|
+| 数轴 | 坐标取全列端点键最长公共前缀之后的 8 字节（§4 距离近似）。此前 Decimal 与共享 ≥ 8 字节前缀的字符串整列塌缩为一点：有序列 EBSF = 1.0、Skyline 退化，乱序列又被 R3 的低基数守卫放过 |
+| Decimal scale | 同一字段跨文件 scale 不同时重标定到最大 scale，溢出丢弃边界（§4） |
+| 第二阶段投射 | 样本只有 G 个行组，EBSF 下限为 G^(-1/k)；改为投射样本超出自身理想值的倍数（§0.5 第一阶段公式一行） |
+| Lance | 无元数据提示的数据文件也读取全局缓冲区 0（行数与 schema），偏移越界或不可解码时忽略；单文件按描述符叶子字段映射列；`lance-maintenance` 有 ORDER BY 时只做排序重写，不再二次 `compact_files`，并提示重建索引 |
+| 凭证 | config 文件中的静态密钥；SSO / role / `credential_process` profile 经 `aws configure export-credentials`；显式 profile 的 region 优先（§3） |
+| MCP | `scan_dataset`、`simulate_relayout` 接受 S3 连接参数 |
+| GUI 会话 | File → Close Snapshot（mod+w）回到空白页并保留扫描选项；File → Re-scan（mod+r）以当前选项重扫；拖入目录与命令行路径沿用扫描选项；普通路径不再按 URI 解码；复现命令对已打开的归档做 shell 引号，对未保存的扫描用 `<snapshot.corecut>` 占位 |
+| GUI 视图 | 总览列行显示 EBSF，可排序列点击后在 Skyline 打开；模拟器只列出当前格式可用的脚本方言并随数据集切换；复制提示自动消失 |
+| 中文 | 全部界面文字经 `nsh/i18n`（`locales/en.json`、`locales/zh-CN.json`），View → Language 在跟随系统、English、简体中文之间切换；规则标题与严重度在 GUI 内翻译；`nsh.json` 声明 `locales`，系统菜单随之本地化。core 与 CLI 的输出、错误信息保持英文 |
+| 原生细节 | 快捷键提示按平台书写（macOS 为 ⇧⌘O，其他为 Ctrl+Shift+O）；分节标题改为句首大写；数值用等宽数字 |
+| 发行 | release profile `strip = "symbols"`；Linux CLI 在 AlmaLinux 9 容器（glibc 2.34，gcc 11）内构建，CI 校验 glibc 依赖 ≤ 2.34（Debian 11 已于 2026-08 停止支持，其安全源已下线）；Tag 推送直接发布正式 Release |
 
 ---
 
@@ -160,7 +176,7 @@ corecut/
 
 - 判定顺序：`s3://bucket/prefix` → `https://`（仅单对象，无 LIST） → `file://` → 其余一律按本地路径处理。
 - Windows 盘符（`C:\x`、`C:/x`）、UNC（`\\server\share`）、`\\?\` 前缀**不得**进入 `Url::parse`；用 `std::path` 判定绝对路径后再转为内部 `Location::Local(PathBuf)`。
-- S3 配置来源：环境变量（`AWS_ACCESS_KEY_ID` 等）→ `AWS_PROFILE` 指定的共享凭据/配置文件 → IMDSv2 / ECS 容器凭据。自定义端点用 `--endpoint` 或 `AWS_ENDPOINT_URL`；支持 path-style（`--path-style`）。Web Identity / SSO 视为 v1.1 范围内但实现时须核实凭据链细节。
+- S3 配置来源：环境变量（`AWS_ACCESS_KEY_ID` 等）→ `AWS_PROFILE`（或显式 `--profile`）指定的 profile → ECS 容器凭据 → IMDSv2。profile 先取 credentials 文件 `[name]`、再取 config 文件 `[profile name]` 中的静态密钥；只配置了登录方式（`sso_session` / `sso_start_url` / `role_arn` / `credential_process`）的 profile 调用一次 `aws configure export-credentials --profile <name> --format process`（30 秒超时，按 `Expiration` 缓存），不解析 SSO 私有缓存、不实现 STS；本机没有 AWS CLI v2 或登录过期时给出一句可操作的错误。region：显式 profile 的 region 优先于 `AWS_REGION` / `AWS_DEFAULT_REGION`，否则环境变量优先。自定义端点用 `--endpoint` 或 `AWS_ENDPOINT_URL`；支持 path-style（`--path-style`）。
 
 ### 3.2 只读接口与自适应尾部探针
 
@@ -257,7 +273,7 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 - Manifest 文件尾部 16 字节为 `[manifest_pos u64 LE][major u16][minor u16]["LANC"]`；`manifest_pos` 处是 `u32 LE` 长度前缀 + `Manifest` protobuf；index section 位置由 `Manifest.index_section` 给出。
 
 **单次命中**：对 `DataFile`，若 `file_size_bytes > 0` 且 `file_metadata_size_bytes > 0`，直接发
-`Range: bytes=(size - meta)-(size - 1)`，一次取齐全局缓冲区 0、列元数据与 Footer。该字段只是建议值：若解析发现不足，按 §3.2 缺口补读一次，并记 `lance_meta_hint_miss` 遥测。
+`Range: bytes=(size - meta)-(size - 1)`，一次取齐全局缓冲区 0、列元数据与 Footer。该字段只是建议值：若解析发现不足，按 §3.2 缺口补读（列元数据一次，全局缓冲区 0 至多再一次），并记 `lance_meta_hint_miss` 遥测。没有提示时同样补读到全局缓冲区 0，以取得每个文件的行数与 schema；缓冲区 0 的偏移越界或无法解码时忽略它，不计入元数据字节。
 
 **字段映射**：
 
@@ -328,7 +344,9 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 - UTF-8 / 二进制：取前 32 字节原样保存。若被截断，`max` 键在末尾追加 `0xFF`，保证区间仍包含真实值。
 - 布尔：0/1。
 
-距离近似：重叠计算需要「区间长度」，取 `sort_key` 去掉标签后的前 8 字节，按大端 `u64` 转 `f64` 作为数轴坐标。同一列内所有区间共享该映射。这是近似值，报告中必须注明。
+距离近似：重叠计算需要「区间长度」。对一列的全部端点键（去掉标签），先求最长公共前缀长度 `lcp`，取 `lcp` 之后的 8 字节（不足补 0）按大端 `u64` 作为坐标，再减去该列最小坐标后转 `f64`。同一列内所有区间共享该映射，单调保序；只有全列端点键完全相同时才退化为单点。Decimal（16 字节）与共享长前缀的字符串（ISO 时间戳、URL）因此不会塌缩。这是近似值，报告中必须注明。
+
+Parquet 的 Decimal 列若在不同文件中 scale 不同，扫描结束时按该字段的最大 scale 重标定排序键；重标定溢出 `i128` 的边界丢弃（计入 `unknown_bytes`），不产出错序键。
 
 ### 4.2 统计值显示与脱敏
 
@@ -517,6 +535,7 @@ corecut mcp [--allow-root <path|uri>]...
 
 - 使用 stdio JSON-RPC，协议版本按实现时的最新稳定版。优先使用官方 Rust SDK `rmcp`，实现时核实其 API；若不合适，手写 JSON-RPC 也可接受。
 - 工具：`scan_dataset`、`get_overview_and_findings`、`inspect_column_physics`、`simulate_relayout`（只做第一阶段；第二阶段需显式传 `sample_mb`）、`diff_snapshots`、`run_evidence_sql`。
+- `scan_dataset` 与 `simulate_relayout` 接受可选的 S3 连接参数 `profile`、`endpoint`、`region`、`path_style`、`anonymous`（`anonymous` 与 `profile` 互斥），与 CLI 的同名选项一致；第二阶段抽样用调用时给出的连接读取原始数据。
 - `scan_dataset` 的本地路径必须位于 `--allow-root` 白名单之内；没有配置白名单时只允许扫描远端 URI。
 - MCP 的 DuckDB 会话不注册 `min_display`、`max_display`、`min_sort_key`、`max_sort_key` 原值列，只暴露秩与派生指标。工具返回结果中不含任何业务行数据。
 

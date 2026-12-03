@@ -1,75 +1,127 @@
 # Corecut
 
-Local-first physical inspector for columnar data and lakehouse tables
-(Parquet, Apache Iceberg v1–v3, Lance). Corecut reads only footers and table
-metadata with suffix `Range` requests, never writes to storage, and
-normalises every format into one physical model.
+A read-only physical inspector for columnar data and lakehouse tables:
+Parquet, Apache Iceberg v1–v3 and Lance. Corecut reads footers and table
+metadata with suffix `Range` requests, never writes to storage, and reduces
+every format to one model of files, row groups (fragments) and column chunks.
 
-The specification is [docs/spec/corecut-v1.1.md](docs/spec/corecut-v1.1.md).
+## What it measures
 
-## Status
+- **Zone-map overlap.** Every column chunk's `[min, max]` is an interval on
+  the column's value axis. The **EBSF** (expected byte scan fraction) is the
+  share of the column's bytes a random equality predicate has to read after
+  pruning: `1/N` for `N` disjoint chunks, `1.0` when every chunk spans the
+  whole range. The **skyline** is the overlap depth along the axis.
+- **Encoding and bytes.** Compressed bytes per column, codecs, dictionary
+  pages that fell back to PLAIN, dead (dropped or tombstoned) columns,
+  deleted rows, orphan and historical files.
+- **Rules R1–R9.** Dictionary degradation, uncompressed columns, out-of-order
+  data, small files, index gaps, accumulated deletes, dead columns, snapshot
+  retention and orphans. Each finding links to the SQL that proves it.
+- **Relayout simulation.** Projects a rewrite (ORDER BY, Z-order or Hilbert,
+  codec, Bloom filters, target file size): stage 1 from statistics alone,
+  stage 2 calibrated on sampled row groups. Emits DuckDB, Spark, Iceberg,
+  Trino or Lance maintenance scripts.
 
-| Milestone | Scope | State |
+Snapshots are `.corecut` archives: deterministic, optionally redacted with
+a salt, comparable with `corecut diff` or in the app.
+
+## Install
+
+Download from [Releases](https://github.com/hxddh/corecut/releases) and
+check against `SHA256SUMS`.
+
+| Platform | CLI | Desktop app |
 |---|---|---|
-| M1 | `corecut-proto`, probing layer, Parquet / Iceberg / Lance parsers, golden corpus | done |
-| M2 | model tables, metrics, rules R1–R9, `.corecut` archive, SQL sandbox, CLI, MCP | done |
-| M3 | relayout simulator (both stages) and script export | done |
-| M4 | Native Shell desktop app, packaging, canary | done |
-| v1.1 | GUI scan options: budget, dry run, S3 connection, AWS profile, Iceberg metadata, redaction salt | done |
+| Linux x86_64 | `corecut-<v>-x86_64-unknown-linux-gnu.tar.gz` | `corecut-app-<v>-linux-amd64.deb`, `…-linux-x86_64.tar.gz` |
+| Linux arm64 | `corecut-<v>-aarch64-unknown-linux-gnu.tar.gz` | — |
+| macOS (Apple silicon) | `corecut-<v>-aarch64-apple-darwin.tar.gz` | `corecut-app-<v>-macos-arm64.dmg` |
+| Windows x86_64 | `corecut-<v>-x86_64-pc-windows-msvc.zip` | `corecut-app-<v>-windows-x86_64-setup.exe`, `….zip` |
 
-## Layout
+The Linux CLI needs glibc 2.34 or later (Ubuntu 22.04+, Debian 12+, RHEL 9
+and its rebuilds, Amazon Linux 2023). The macOS app is not notarized; after copying it
+to Applications, run once:
 
-```
-crates/corecut-proto    Lance protobuf messages (hand-written prost, no protoc)
-crates/corecut-core     probing, parsers, model, rules, archive, SQL sandbox (no UI)
-crates/corecut-cli      the `corecut` binary: scan, inspect, diff, sql, mcp
-crates/corecut-gui      the desktop workbench: Rust bridge (src/) + Native Shell TSX (app/)
-crates/corecut-testkit  golden corpus generators and a mock S3 server (tests only)
-crates/corecut-core/tests/fixtures  datasets written by pylance / pyiceberg + truth JSON
-scripts/deps-audit.sh   dependency rules D1–D6
-scripts/package-cli.sh, checksums.sh   release packaging
+```sh
+xattr -cr /Applications/Corecut.app
 ```
 
-## Usage
+## CLI
 
 ```sh
 corecut scan s3://bucket/warehouse/events -o events.corecut
+corecut scan s3://bucket/t --profile analytics --max-requests 2000 --dry-run
 corecut inspect events.corecut --column event_time
 corecut sql events.corecut "SELECT kind, reachability, sum(size_bytes) FROM files GROUP BY ALL"
-corecut sim events.corecut --order-by event_time,user_id --curve zorder --codec zstd:3 --sample-mb 256 --emit-sql iceberg --table prod.db.events
+corecut sim events.corecut --order-by event_time --curve zorder --codec zstd:3 \
+  --sample-mb 256 --emit-sql iceberg --table prod.db.events
 corecut diff before.corecut after.corecut
-corecut scan s3://bucket/t --profile analytics --max-requests 2000 --dry-run
-corecut mcp --allow-root ~/data
 ```
 
-Every command accepts `--json` and prints a `corecut.report/v1` envelope.
-Exit codes: 0 ok, 1 error, 2 usage, 3 partial (budget), 4 cancelled, 5 SQL rejected.
+Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
+0 ok, 1 error, 2 usage, 3 partial (budget reached), 4 cancelled, 5 SQL
+rejected.
+
+S3 credentials follow the AWS chain: environment, profile (static keys in
+`~/.aws/credentials` or `~/.aws/config`; SSO, role and `credential_process`
+profiles through `aws configure export-credentials`), ECS, IMDSv2.
+`--profile`, `--endpoint`, `--region`, `--path-style` and `--no-sign`
+override it.
 
 ## Desktop app
 
-`crates/corecut-gui` is a Native Shell 0.8 app (Rust 1.97+): overview, skyline,
-simulator and diff views plus an evidence drawer with read-only SQL. Open
-`.corecut` files by dropping them on the window (two at once compare them, in
-drop order), from the File menu, or with `CORECUT_OPEN`. Its tests run
-headless with plain cargo (`cargo test -p corecut-gui`); packages are built
-in the release workflow with `nsh package` (`cargo install nsh-cli`).
+Overview, skyline, simulator and before/after views, an evidence drawer with
+read-only SQL, and every scan option (File → Scan Options…). Drop a folder
+to scan it, one `.corecut` to open it, two to compare them in drop order.
+English and Simplified Chinese (View → Language; follows the system by
+default).
 
-Every scan option is in the app too (File → Scan Options…, ⌘/Ctrl+,): request
-and transfer budgets (a partial snapshot when reached), Estimate (dry run),
-AWS profile or unsigned requests, endpoint, region, path-style, an explicit
-Iceberg metadata file, prefix rewrites, the orphan grace period and a salt
-file for comparable redacted exports. Only `corecut mcp` and price profiles
-need the CLI.
+| Action | macOS | Windows / Linux |
+|---|---|---|
+| Open snapshot | ⌘O | Ctrl+O |
+| Scan folder | ⇧⌘O | Ctrl+Shift+O |
+| Compare snapshots | ⌘D | Ctrl+D |
+| Re-scan | ⌘R | Ctrl+R |
+| Close snapshot | ⌘W | Ctrl+W |
+| Scan options | ⌘, | Ctrl+, |
+| Views | ⌘1 – ⌘4 | Ctrl+1 – Ctrl+4 |
+| Evidence drawer | ⌘E | Ctrl+E |
+| Cancel / close panel | Esc | Esc |
 
-## Development
+## MCP
+
+`corecut mcp` serves the tools `scan_dataset`, `get_overview_and_findings`,
+`inspect_column_physics`, `simulate_relayout`, `diff_snapshots` and
+`run_evidence_sql` over stdio. Local paths are limited to `--allow-root`
+directories; statistic values never leave the server.
+
+```json
+{
+  "mcpServers": {
+    "corecut": {
+      "command": "corecut",
+      "args": ["mcp", "--allow-root", "/data/lake"]
+    }
+  }
+}
+```
+
+`scan_dataset` and `simulate_relayout` take `profile`, `endpoint`, `region`,
+`path_style` and `anonymous` for S3.
+
+## Build
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --locked
 ./scripts/deps-audit.sh
 ```
 
-The external fixtures are regenerated with
-`crates/corecut-core/tests/fixtures/generate.py` (see the script header);
-CI only reads the committed output.
+The CLI and core build with Rust 1.90; the desktop app (`crates/corecut-gui`,
+Native Shell 0.8) needs Rust 1.97 and is packaged with `nsh package`. The
+specification is [docs/spec/corecut-v1.1.md](docs/spec/corecut-v1.1.md).
+
+## License
+
+[Apache-2.0](LICENSE)

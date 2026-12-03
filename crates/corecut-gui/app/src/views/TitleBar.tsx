@@ -2,15 +2,11 @@
 import { Text, View } from "nsh";
 import { MenuBar } from "nsh/base";
 import { currentWindow } from "nsh/desktop";
+import { t } from "nsh/i18n";
 import { cancelAll, busy, show, state } from "../store";
 import type { ViewName } from "../types";
 
-const VIEWS: [ViewName, string][] = [
-  ["overview", "X-Ray"],
-  ["skyline", "Skyline"],
-  ["simulator", "Simulator"],
-  ["diff", "Diff"],
-];
+const VIEWS: ViewName[] = ["overview", "skyline", "simulator", "diff"];
 
 export function TitleBar() {
   const win = currentWindow();
@@ -28,13 +24,13 @@ export function TitleBar() {
           {(v, i) => (
             <View
               role="tab"
-              testID={`tab-${v()[0]}`}
-              accessibilityLabel={v()[1]}
-              aria-selected={state().view === v()[0]}
-              onPress={() => show(v()[0])}
-              class={`h-7 flex-row items-center gap-1.5 rounded-md px-2.5 ${state().view === v()[0] ? "bg-accent" : "hover:bg-accent"}`}
+              testID={`tab-${v()}`}
+              accessibilityLabel={t(`tab.${v()}`)}
+              aria-selected={state().view === v()}
+              onPress={() => show(v())}
+              class={`h-7 flex-row items-center gap-1.5 rounded-md px-2.5 ${state().view === v() ? "bg-accent" : "hover:bg-accent"}`}
             >
-              <Text class="text-[12px] text-foreground">{v()[1]}</Text>
+              <Text class={`text-[12px] ${state().view === v() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{t(`tab.${v()}`)}</Text>
               <Text class="text-[10px] text-muted-foreground">{`${i() + 1}`}</Text>
             </View>
           )}
@@ -43,9 +39,9 @@ export function TitleBar() {
       <View class="flex-1" />
       <If when={busy().length > 0}>
         <View testID="busy" class="flex-row items-center gap-2">
-          <Text class="text-[12px] text-muted-foreground" numberOfLines={1}>{busy().map((b) => `${b.label} · ${b.requests} req`).join(" · ")}</Text>
-          <View role="button" testID="cancel" accessibilityLabel="Cancel" onPress={cancelAll} class="h-6 justify-center rounded-md border border-border px-2 hover:bg-accent">
-            <Text class="text-[11px] text-foreground">Cancel</Text>
+          <Text class="text-[12px] text-muted-foreground" numberOfLines={1}>{busy().map((b) => t("busy.requests", { label: t(`busy.${b.kind}`), n: b.requests })).join(" · ")}</Text>
+          <View role="button" testID="cancel" accessibilityLabel={t("common.cancel")} onPress={cancelAll} class="h-6 justify-center rounded-md border border-border px-2 hover:bg-accent">
+            <Text class="text-[11px] text-foreground">{t("common.cancel")}</Text>
           </View>
         </View>
       </If>

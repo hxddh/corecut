@@ -553,3 +553,72 @@ fn a_missing_profile_fails_instead_of_falling_back() {
     assert_eq!(env["error"]["code"], "E_INVALID_ARGUMENT", "{env}");
     assert!(env["error"]["message"].as_str().unwrap().contains("nope"));
 }
+
+#[test]
+fn mcp_reads_s3_with_the_connection_it_is_given() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let s3 = rt.block_on(corecut_testkit::mock_s3::MockS3::start());
+    let t = tempfile::tempdir().unwrap();
+    let local = t.path().join("data");
+    shuffled(&local);
+    let files: Vec<GenFile> = std::fs::read_dir(&local)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            GenFile::new(
+                e.file_name().to_str().unwrap(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    corecut_testkit::upload(&s3, "bkt", "tbl", &files);
+
+    let mut m = Mcp::start(t.path());
+    m.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    let tools = m.request("tools/list", json!({}));
+    for name in ["scan_dataset", "simulate_relayout"] {
+        let tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        for k in ["profile", "endpoint", "region", "path_style", "anonymous"] {
+            assert!(
+                tool["inputSchema"]["properties"][k].is_object(),
+                "{name}.{k}"
+            );
+        }
+    }
+    let conn = json!({"endpoint": s3.endpoint(), "path_style": true, "anonymous": true, "region": "us-east-1"});
+    let with = |mut v: Value| {
+        v.as_object_mut()
+            .unwrap()
+            .extend(conn.as_object().unwrap().clone());
+        v
+    };
+    let r = m.tool("scan_dataset", with(json!({"uri": "s3://bkt/tbl"})));
+    assert_eq!(r["isError"], false, "{r}");
+    let handle = r["structuredContent"]["archive"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Stage 2 reads the same bucket through the same connection.
+    let r = m.tool(
+        "simulate_relayout",
+        with(json!({"archive": handle, "order_by": ["id"], "sample_mb": 2})),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"]["projection"]["basis"], "measured");
+    // Contradictory options are refused.
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": "s3://bkt/tbl", "anonymous": true, "profile": "work"}),
+    );
+    assert_eq!(r["isError"], true);
+    assert_eq!(
+        r["structuredContent"]["error"]["code"],
+        "E_INVALID_ARGUMENT"
+    );
+    drop(rt);
+}

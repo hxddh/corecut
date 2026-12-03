@@ -185,3 +185,35 @@ pub fn strings_file(column: &str, values: &[String], compression: Compression) -
             .build(),
     )
 }
+
+/// One column `name` holding `array`, row groups of `rows_per_group` rows,
+/// chunk statistics and no dictionary (so string bounds are exact prefixes).
+pub fn column_file(name: &str, array: ArrayRef, rows_per_group: usize) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        name,
+        array.data_type().clone(),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![array]).expect("batch");
+    write(
+        &batch,
+        base_props()
+            .set_dictionary_enabled(false)
+            .set_max_row_group_row_count(Some(rows_per_group))
+            .build(),
+    )
+}
+
+/// `DECIMAL(precision, scale)` values (unscaled), see [`column_file`].
+pub fn decimal_file(
+    name: &str,
+    unscaled: &[i128],
+    precision: u8,
+    scale: i8,
+    rows_per_group: usize,
+) -> Vec<u8> {
+    let a = arrow_array::Decimal128Array::from(unscaled.to_vec())
+        .with_precision_and_scale(precision, scale)
+        .expect("decimal type");
+    column_file(name, Arc::new(a), rows_per_group)
+}

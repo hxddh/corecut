@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use corecut_core::archive::{self, Archive, DEFAULT_MEM_BUDGET};
 use corecut_core::error::{CoreError, Result};
+use corecut_core::probe::StoreOptions;
 use corecut_core::report;
 use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{ScanOptions, scan};
@@ -33,18 +34,32 @@ struct Server {
 
 fn tools() -> Value {
     let archive = json!({"type": "string", "description": "Archive handle returned by scan_dataset (mem:N) or a .corecut path under an allowed root"});
+    // S3 connection, shared by every tool that reads the dataset.
+    let s3 = json!({
+        "profile": {"type": "string", "description": "AWS profile (wins over AWS_ACCESS_KEY_ID and AWS_PROFILE)"},
+        "endpoint": {"type": "string", "description": "S3-compatible endpoint URL"},
+        "region": {"type": "string"},
+        "path_style": {"type": "boolean"},
+        "anonymous": {"type": "boolean", "description": "Unsigned requests (public buckets); excludes profile"}
+    });
+    let with_s3 = |mut props: Value| {
+        if let (Some(p), Some(extra)) = (props.as_object_mut(), s3.as_object()) {
+            p.extend(extra.clone());
+        }
+        props
+    };
     json!([
         {
             "name": "scan_dataset",
             "description": "Probe a Parquet/Iceberg/Lance dataset (footers and metadata only, read-only) and return an archive handle with the overview and findings.",
-            "inputSchema": {"type": "object", "properties": {
+            "inputSchema": {"type": "object", "properties": with_s3(json!({
                 "uri": {"type": "string", "description": "s3://, https:// or a local path under an allowed root"},
                 "output": {"type": "string", "description": "Optional .corecut path under an allowed root"},
                 "metadata": {"type": "string", "description": "Explicit Iceberg metadata file"},
                 "max_requests": {"type": "integer", "minimum": 1},
                 "max_transfer_mb": {"type": "integer", "minimum": 1},
                 "redact": {"type": "boolean"}
-            }, "required": ["uri"]}
+            })), "required": ["uri"]}
         },
         {
             "name": "get_overview_and_findings",
@@ -68,7 +83,7 @@ fn tools() -> Value {
         {
             "name": "simulate_relayout",
             "description": "Project the effect of a rewrite (sort/curve, codec, Bloom filters, file size, cleanup). Stage 1 reads nothing; pass sample_mb to calibrate on sampled row groups (Parquet/Iceberg). Optionally emit a maintenance script.",
-            "inputSchema": {"type": "object", "properties": {
+            "inputSchema": {"type": "object", "properties": with_s3(json!({
                 "archive": archive,
                 "order_by": {"type": "array", "items": {"type": "string"}},
                 "curve": {"type": "string", "enum": ["none", "zorder", "hilbert"]},
@@ -78,7 +93,7 @@ fn tools() -> Value {
                 "sample_mb": {"type": "integer", "minimum": 1},
                 "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "trino", "lance-maintenance"]},
                 "table": {"type": "string", "description": "catalog.namespace.table for iceberg/trino scripts"}
-            }, "required": ["archive"]}
+            })), "required": ["archive"]}
         },
         {
             "name": "run_evidence_sql",
@@ -90,6 +105,30 @@ fn tools() -> Value {
             }, "required": ["archive"]}
         }
     ])
+}
+
+/// S3 connection options from a tool call.
+fn store_opts(args: &Value) -> Result<StoreOptions> {
+    let text = |k: &str| {
+        str_arg(args, k)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let flag = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let o = StoreOptions {
+        endpoint: text("endpoint"),
+        region: text("region"),
+        path_style: flag("path_style"),
+        anonymous: flag("anonymous"),
+        profile: text("profile"),
+    };
+    if o.anonymous && o.profile.is_some() {
+        return Err(CoreError::InvalidArgument(
+            "`anonymous` and `profile` are mutually exclusive".into(),
+        ));
+    }
+    Ok(o)
 }
 
 fn str_arg<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
@@ -166,6 +205,7 @@ impl Server {
                         .and_then(Value::as_u64)
                         .map(|m| m << 20),
                     metadata: str_arg(args, "metadata").map(str::to_string),
+                    store: store_opts(args)?,
                     ..ScanOptions::default()
                 };
                 let out = scan(&loc, &opts, self.cancel.child_token()).await?;
@@ -238,7 +278,7 @@ impl Server {
                         if let Location::Local(p) = &loc {
                             self.allowed(p)?;
                         }
-                        let reader = corecut_core::probe::reader_for(&loc, &Default::default())?;
+                        let reader = corecut_core::probe::reader_for(&loc, &store_opts(args)?)?;
                         let cx = corecut_core::probe::ProbeCx::new(
                             corecut_core::probe::Budget::unlimited(),
                             self.cancel.child_token(),

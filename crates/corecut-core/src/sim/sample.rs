@@ -25,7 +25,7 @@ use parquet::file::reader::{ChunkReader, Length};
 use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
 
-use super::{CodecSpec, Curve, Measured, Projection, SimPlan, curve, project};
+use super::{CodecSpec, Curve, Measured, Projection, SampleEbsf, SimPlan, curve, project};
 use crate::archive::Snapshot;
 use crate::error::{CoreError, Result};
 use crate::formats::{self, FieldRegistry};
@@ -521,7 +521,14 @@ pub async fn run(
         if let (Some(b), Some(o)) = (eb, eo)
             && b > 0.0
         {
-            measured.ebsf_factor.insert(path.clone(), o / b);
+            measured.ebsf_sample.insert(
+                path.clone(),
+                SampleEbsf {
+                    base: b,
+                    opt: o,
+                    groups: opt_md.row_groups().len() as u64,
+                },
+            );
         }
         sort.push(SampleSort {
             path,

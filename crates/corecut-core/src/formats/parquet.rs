@@ -695,6 +695,11 @@ pub fn add_footer(b: &mut Builder, file_id: u64, size: u64, footer: ParquetFoote
         frag.row_count = facts.row_count;
     }
     let ids = register_fields(&md, &mut b.fields, &|_| None);
+    for (d, id) in md.file_metadata().schema_descr().columns().iter().zip(&ids) {
+        if key_kind(d) == KeyKind::Decimal {
+            b.decimal_scales.insert((file_id, *id), d.type_scale());
+        }
+    }
     b.chunks.extend(chunk_rows(&md, file_id, &ids));
     facts.format_version
 }

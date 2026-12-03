@@ -24,21 +24,37 @@ jobs:
   cli:
     name: corecut CLI (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    # Linux builds run in AlmaLinux 9 (glibc 2.34, gcc 11) so the binaries run
+    # on Ubuntu 22.04+, Debian 12+, RHEL 9 and its rebuilds, Amazon Linux 2023.
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, exe: corecut }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, exe: corecut }
-          - { os: macos-latest, target: aarch64-apple-darwin, exe: corecut }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, exe: corecut.exe }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, exe: corecut, container: 'almalinux:9' }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, exe: corecut, container: 'almalinux:9' }
+          - { os: macos-latest, target: aarch64-apple-darwin, exe: corecut, container: '' }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, exe: corecut.exe, container: '' }
     steps:
+      - name: Container build dependencies
+        if: matrix.container != ''
+        run: |
+          dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make perl git binutils tar gzip
+          dnf clean all
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p corecut-cli --release --locked --target ${{ matrix.target }}
+      - name: glibc baseline
+        if: matrix.container != ''
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+          echo "requires glibc $need"
+          [[ "$(printf '%s\n' "$need" 2.34 | sort -V | tail -1)" == "2.34" ]] || { echo "::error::needs glibc $need (> 2.34)"; exit 1; }
       - name: Archive
         shell: bash
         run: ./scripts/package-cli.sh "${{ matrix.target }}" "${{ matrix.exe }}"
@@ -107,7 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            tag="$GITHUB_REF_NAME"; draft=(--draft)
+            tag="$GITHUB_REF_NAME"; draft=()
           else
             tag="$INPUT_TAG"; draft=()
             [[ "$INPUT_DRAFT" == "true" ]] && draft=(--draft)

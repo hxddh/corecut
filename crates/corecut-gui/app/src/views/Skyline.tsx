@@ -1,5 +1,6 @@
 // View 2 · Zone-map skyline: per-chunk [min, max] spans above, overlap depth below.
 import { computed, Scroll, signal, Text, View } from "nsh";
+import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { bytes, count, fixed } from "../format";
 import { act, physics, state } from "../store";
@@ -38,17 +39,17 @@ export function Skyline() {
       </Scroll>
       <If
         when={p()}
-        else={<Text class="text-[13px] text-muted-foreground">This dataset has no column with zone-map statistics.</Text>}
+        else={<Text class="text-[13px] text-muted-foreground">{t("sky.noStats")}</Text>}
       >
         <View class="flex-row items-end gap-8 px-1">
           <Text testID="skyline-column" class="text-[16px] font-semibold text-foreground">{p()!.column.path}</Text>
-          <Text class="text-[12px] text-muted-foreground">{`${count(p()!.overlap.intervals)} intervals`}</Text>
-          <Text testID="skyline-ebsf" class="text-[12px] text-muted-foreground">{`EBSF ${fixed(p()!.overlap.ebsf)}`}</Text>
-          <Text class="text-[12px] text-muted-foreground">{`mean depth ${fixed(p()!.overlap.mean_overlap_depth, 2)}`}</Text>
-          <Text testID="skyline-shape" class="text-[12px] text-muted-foreground">{p()!.skyline.degenerate ? "single value" : p()!.skyline.empty ? "no bounds" : "value range"}</Text>
+          <Text class="text-[12px] text-muted-foreground">{t("sky.intervals", { n: count(p()!.overlap.intervals) })}</Text>
+          <Text testID="skyline-ebsf" class="text-[12px] text-muted-foreground">{t("sky.ebsf", { v: fixed(p()!.overlap.ebsf) })}</Text>
+          <Text class="text-[12px] text-muted-foreground">{t("sky.depth", { v: fixed(p()!.overlap.mean_overlap_depth, 2) })}</Text>
+          <Text testID="skyline-shape" class="text-[12px] text-muted-foreground">{p()!.skyline.degenerate ? t("sky.single") : p()!.skyline.empty ? t("sky.noBounds") : t("sky.range")}</Text>
         </View>
         <View class="flex-1 flex-row gap-3">
-          <Card title="Zone-map spans (file order)" class="flex-[3]">
+          <Card title={t("sky.spans")} class="flex-[3]">
             <Scroll class="flex-1">
               <View testID="zone-strip" class="gap-px">
                 <Each of={rows()}>
@@ -60,7 +61,7 @@ export function Skyline() {
                       <View
                         role="button"
                         testID={`span-${c().file_id}-${c().unit_ordinal}`}
-                        accessibilityLabel={`file ${c().file_id} unit ${c().unit_ordinal}`}
+                        accessibilityLabel={t("sky.spanLabel", { file: c().file_id, unit: c().unit_ordinal })}
                         onPress={() => picked.set(c())}
                         class="h-[4px] flex-row"
                       >
@@ -73,7 +74,7 @@ export function Skyline() {
                 </Each>
               </View>
             </Scroll>
-            <Text class="text-[11px] text-muted-foreground">Overlap skyline (depth of overlapping intervals per value bucket)</Text>
+            <Text class="text-[11px] text-muted-foreground">{t("sky.caption")}</Text>
             <View testID="skyline" class="flex-row items-end gap-px" style={{ height: SKY_HEIGHT }}>
               <Each of={p()!.skyline.buckets}>
                 {(v) => <View class="rounded-t-sm bg-chart-2" style={{ flex: 1, height: Math.max(1, (v() / maxDepth()) * SKY_HEIGHT) }} />}
@@ -81,24 +82,24 @@ export function Skyline() {
             </View>
           </Card>
           <View class="flex-[2] gap-3">
-            <Card title="Selected interval">
-              <If when={picked()} else={<Text class="text-[12px] text-muted-foreground">Press a span to see its file.</Text>}>
+            <Card title={t("sky.selected")}>
+              <If when={picked()} else={<Text class="text-[12px] text-muted-foreground">{t("sky.pressSpan")}</Text>}>
                 {(c) => (
                   <View testID="picked" class="gap-1">
                     <Text class="text-[13px] text-foreground" numberOfLines={2}>{c().path}</Text>
-                    <Text class="text-[12px] text-muted-foreground">{`file ${c().file_id} · row group ${c().unit_ordinal} · ${count(c().row_count)} rows · ${bytes(c().compressed_bytes)}`}</Text>
-                    <Text class="text-[12px] text-muted-foreground">{`writer ${c().writer ?? "unknown"}`}</Text>
-                    <Text class="text-[12px] text-muted-foreground">{c().min_display !== undefined ? `range ${c().min_display} … ${c().max_display}` : `rank ${c().min_rank} … ${c().max_rank}`}</Text>
+                    <Text class="text-[12px] text-muted-foreground">{t("sky.picked", { file: c().file_id, unit: c().unit_ordinal, rows: count(c().row_count), bytes: bytes(c().compressed_bytes) })}</Text>
+                    <Text class="text-[12px] text-muted-foreground">{t("sky.writer", { w: c().writer ?? t("sky.unknown") })}</Text>
+                    <Text class="text-[12px] text-muted-foreground">{c().min_display !== undefined ? t("sky.valueRange", { lo: String(c().min_display), hi: String(c().max_display) }) : t("sky.rankRange", { lo: String(c().min_rank), hi: String(c().max_rank) })}</Text>
                   </View>
                 )}
               </If>
             </Card>
-            <Card title="Widest intervals" class="flex-1">
+            <Card title={t("sky.widest")} class="flex-1">
               <Scroll class="flex-1">
                 <Each of={p()!.widest}>
                   {(c) => (
-                    <View role="button" onPress={() => picked.set(c())} class="flex-row gap-2 py-1 hover:bg-accent">
-                      <Text class="w-[64px] text-[12px] text-high">{fixed((c().x1 ?? 0) - (c().x0 ?? 0), 3)}</Text>
+                    <View role="button" onPress={() => picked.set(c())} class="flex-row gap-2 rounded-md px-1 py-1 hover:bg-accent">
+                      <Text class="w-[64px] text-[12px] tabular-nums text-high">{fixed((c().x1 ?? 0) - (c().x0 ?? 0), 3)}</Text>
                       <Text class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{c().path}</Text>
                       <Text class="text-[12px] text-muted-foreground">{bytes(c().compressed_bytes)}</Text>
                     </View>

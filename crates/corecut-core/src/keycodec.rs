@@ -94,6 +94,19 @@ pub fn decimal_key(unscaled: i128, scale: i32, target_scale: i32) -> Option<Vec<
     Some(out)
 }
 
+/// Re-encode a [`decimal_key`] written at `scale` for `target_scale`, so
+/// keys from files whose decimal scale evolved compare by value. `None` if
+/// the key is not a decimal key or rescaling overflows `i128`.
+pub fn rescale_decimal_key(key: &[u8], scale: i32, target_scale: i32) -> Option<Vec<u8>> {
+    if key.len() != 17 || key[0] != KeyKind::Decimal.tag() {
+        return None;
+    }
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&key[1..]);
+    let v = (u128::from_be_bytes(b) ^ (1 << 127)) as i128;
+    decimal_key(v, scale, target_scale)
+}
+
 /// String/binary prefix. A truncated upper bound gets a trailing `0xFF` so the
 /// interval still contains the real value.
 pub fn bytes_key(v: &[u8], is_max: bool) -> Vec<u8> {
@@ -119,18 +132,6 @@ pub fn be_twos_complement_to_i128(b: &[u8]) -> Option<i128> {
     let mut buf = if neg { [0xffu8; 16] } else { [0u8; 16] };
     buf[16 - b.len()..].copy_from_slice(b);
     Some(i128::from_be_bytes(buf))
-}
-
-/// Number axis used for interval lengths: the first 8 value bytes after the
-/// tag, big-endian, as `u64` (spec §4.1). Order-preserving; callers subtract a
-/// per-column origin before converting to `f64` so that nearby values keep
-/// full precision.
-pub fn axis_u64(key: &[u8]) -> u64 {
-    let mut b = [0u8; 8];
-    let body = key.get(1..).unwrap_or(&[]);
-    let n = body.len().min(8);
-    b[..n].copy_from_slice(&body[..n]);
-    u64::from_be_bytes(b)
 }
 
 /// Shorten a display value for `safe` mode: 16 characters plus an ellipsis.
