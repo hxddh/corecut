@@ -53,7 +53,7 @@ fn drop_rescan_close_and_chinese() {
     app.wait_for("text:数据乱序：Zone Map 区间重叠").unwrap();
     app.wait_for("text:文件").unwrap(); // the File menu
     assert_finite_layout(&app);
-    app.press_key("mod+3").unwrap();
+    app.press_key("mod+4").unwrap();
     app.wait_for("text:方案").unwrap();
     app.wait_for("text:复制脚本").unwrap();
 

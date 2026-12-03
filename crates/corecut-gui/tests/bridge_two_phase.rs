@@ -47,9 +47,15 @@ fn metadata_first_then_orphans() {
         ..ScanRequest::default()
     };
     let b = AppBridge::new();
+    let c = s3.counters();
+    let (get0, list0) = (
+        c.get_object.load(Ordering::SeqCst),
+        c.list.load(Ordering::SeqCst),
+    );
 
-    // Slow object reads: the first phase is on screen while the second runs.
-    s3.modes().delay_ms.store(40, Ordering::SeqCst);
+    // Slow listings: the first phase is on screen while the second (one
+    // listing, no object read) runs.
+    s3.modes().list_delay_ms.store(400, Ordering::SeqCst);
     let rx = b.scan("s3://bkt/wh/tbl".into(), req.clone());
     until(&b, "first phase", |s| s.reconciling);
     let s = b.state();
@@ -65,7 +71,7 @@ fn metadata_first_then_orphans() {
     assert!(b.forensics().is_some());
     b.set_scope(corecut_core::scope::Scope::All).unwrap();
 
-    s3.modes().delay_ms.store(0, Ordering::SeqCst);
+    s3.modes().list_delay_ms.store(0, Ordering::SeqCst);
     assert_eq!(wait(rx), Outcome::Applied);
     let s = b.state();
     assert!(!s.reconciling);
@@ -73,10 +79,46 @@ fn metadata_first_then_orphans() {
     let d = s.dataset.as_ref().unwrap();
     assert!(d.reclaimable.orphan_bytes > 0);
     // metadata/ once, the table root once.
-    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 2);
+    assert_eq!(c.list.load(Ordering::SeqCst) - list0, 2);
+    let two_phase_gets = c.get_object.load(Ordering::SeqCst) - get0;
+    let two_phase = s.dataset.clone().unwrap();
+
+    // A single full scan reads exactly as many objects: the second phase
+    // read none again.
+    let get1 = c.get_object.load(Ordering::SeqCst);
+    let single = rt
+        .block_on(corecut_core::scan::scan(
+            &corecut_core::Location::parse("s3://bkt/wh/tbl").unwrap(),
+            &corecut_core::scan::ScanOptions {
+                store: corecut_core::probe::StoreOptions {
+                    endpoint: Some(s3.endpoint()),
+                    path_style: true,
+                    anonymous: true,
+                    region: Some("us-east-1".into()),
+                    profile: None,
+                },
+                ..Default::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+        ))
+        .unwrap();
+    assert_eq!(c.get_object.load(Ordering::SeqCst) - get1, two_phase_gets);
+    assert_eq!(
+        single.dataset.meta.orphan_analysis,
+        corecut_core::model::OrphanAnalysis::Enabled
+    );
+    // The same findings and reclaimable bytes as the single scan.
+    let one = corecut_core::report::overview(
+        &corecut_core::report::snapshot(single.dataset, &Default::default(), None),
+        None,
+    );
+    let rules =
+        |o: &corecut_core::report::Overview| o.findings.iter().map(|f| f.rule).collect::<Vec<_>>();
+    assert_eq!(rules(&two_phase), rules(&one));
+    assert_eq!(two_phase.reclaimable, one.reclaimable);
 
     // Esc during the second phase keeps the first phase's dataset.
-    s3.modes().delay_ms.store(40, Ordering::SeqCst);
+    s3.modes().list_delay_ms.store(1000, Ordering::SeqCst);
     let rx = b.scan("s3://bkt/wh/tbl".into(), req.clone());
     until(&b, "first phase again", |s| s.reconciling);
     b.cancel(Some(JobKind::Load));
@@ -85,7 +127,7 @@ fn metadata_first_then_orphans() {
     assert!(s.dataset.is_some() && skipped(&s) && !s.reconciling);
 
     // Skip orphans asked for: one phase only.
-    s3.modes().delay_ms.store(0, Ordering::SeqCst);
+    s3.modes().list_delay_ms.store(0, Ordering::SeqCst);
     let quick = ScanRequest {
         skip_orphans: true,
         ..req

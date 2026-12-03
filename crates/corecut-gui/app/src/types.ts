@@ -106,6 +106,9 @@ export interface Surgical {
   share: Ratio;
   overlap_removed: Ratio;
   deleted_rows_removed: Ratio;
+  /** The sort column picked when the plan names none. */
+  auto_order_by?: string[];
+  files_after?: number;
 }
 
 export interface Funnel { column: string; query: QueryShape; stages: { stage: string; before: number; after: number }[]; notes: string[] }
@@ -122,6 +125,8 @@ export interface ColumnProjection {
   ebsf_after: Ratio | null;
   sort_position: number | null;
   bloom: boolean;
+  intra_ebsf_before?: Ratio | null;
+  intra_ebsf_after?: Ratio | null;
 }
 
 export interface Projection {
@@ -151,6 +156,10 @@ export interface ColumnDiff {
   before_ebsf: Ratio | null;
   after_ebsf: Ratio | null;
   ebsf_delta: Ratio | null;
+  /** EBSF inside partitions, when either side is partitioned. */
+  before_intra_ebsf?: Ratio | null;
+  after_intra_ebsf?: Ratio | null;
+  intra_ebsf_delta?: Ratio | null;
 }
 
 export interface DiffReport {

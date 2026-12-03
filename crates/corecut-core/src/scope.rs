@@ -33,6 +33,9 @@ pub enum Scope {
     Dirty,
 }
 
+/// Most partitions [`choices`] lists, dirtiest and largest first.
+pub const MAX_PARTITION_CHOICES: usize = 1000;
+
 /// The writer label of files without one.
 pub const UNKNOWN_WRITER: &str = "<unknown>";
 
@@ -199,21 +202,93 @@ pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<Dirty
         }
     }
 
-    // R3: chunks that overlap another chunk of their partition.
-    let parts = rules::file_partitions(ds);
-    for fid in field_set(RuleId::R3) {
-        let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
-        for c in ds
-            .chunks
-            .iter()
-            .filter(|c| c.field_id == fid && active.contains_key(&c.file_id))
-        {
-            let p = parts.get(&c.file_id).map_or("", String::as_str);
-            groups.entry(p).or_default().push(c);
+    // R3: chunks that overlap another chunk of their partition — in every
+    // partition when the rule fired on the table, and in a partition whose
+    // own disorder meets the rule's thresholds otherwise.
+    let table_r3 = field_set(RuleId::R3);
+    let groups = partition_groups(ds, a);
+    let local: BTreeSet<(&str, i32)> = local_in(&groups, a)
+        .iter()
+        .map(|l| (l.partition, l.field_id))
+        .collect();
+    for (fid, by_part) in &groups {
+        for (p, g) in by_part {
+            if table_r3.contains(fid) || local.contains(&(*p, *fid)) {
+                for id in overlapping(g) {
+                    mark(id, DirtyReason::Overlap);
+                }
+            }
         }
-        for g in groups.values() {
-            for id in overlapping(g) {
-                mark(id, DirtyReason::Overlap);
+    }
+    out
+}
+
+/// A column out of order inside one partition by R3's thresholds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalOverlap<'a> {
+    pub partition: &'a str,
+    pub field_id: i32,
+    pub ebsf: f64,
+    /// Compressed bytes of the column in the partition.
+    pub bytes: u64,
+}
+
+/// The active chunks of each R3-eligible column, by partition.
+fn partition_groups<'a>(ds: &'a Dataset, a: &Assessment) -> Groups<'a> {
+    let frag: BTreeMap<u64, &'a str> = ds
+        .fragments
+        .iter()
+        .map(|f| (f.fragment_id, f.partition.as_deref().unwrap_or("")))
+        .collect();
+    let parts: BTreeMap<u64, &'a str> = active_data(ds)
+        .map(|f| {
+            let p = f.fragment_id.and_then(|i| frag.get(&i)).copied();
+            (f.file_id, p.unwrap_or(""))
+        })
+        .collect();
+    let eligible: BTreeSet<i32> = a
+        .columns
+        .iter()
+        .filter(|c| rules::r3_eligible(c))
+        .map(|c| c.field_id)
+        .collect();
+    let mut out: Groups<'a> = BTreeMap::new();
+    for c in &ds.chunks {
+        if let Some(p) = parts.get(&c.file_id)
+            && eligible.contains(&c.field_id)
+        {
+            out.entry(c.field_id)
+                .or_default()
+                .entry(p)
+                .or_default()
+                .push(c);
+        }
+    }
+    out
+}
+
+/// Columns out of order inside a partition, judged partition by partition
+/// (only on a table of two or more partitions).
+pub fn local_overlap<'a>(ds: &'a Dataset, a: &Assessment) -> Vec<LocalOverlap<'a>> {
+    local_in(&partition_groups(ds, a), a)
+}
+
+type Groups<'a> = BTreeMap<i32, BTreeMap<&'a str, Vec<&'a ChunkRow>>>;
+
+fn local_in<'a>(groups: &Groups<'a>, a: &Assessment) -> Vec<LocalOverlap<'a>> {
+    let mut out = Vec::new();
+    for (fid, by_part) in groups {
+        if by_part.len() < 2 {
+            continue;
+        }
+        for (p, g) in by_part {
+            if let Some(e) = rules::r3_local(&a.config, g) {
+                out.push(LocalOverlap {
+                    partition: p,
+                    field_id: *fid,
+                    ebsf: e,
+                    bytes: g.iter().map(|c| c.compressed_bytes).sum(),
+                });
             }
         }
     }
@@ -378,7 +453,8 @@ pub struct ScopeChoice {
 pub struct ScopeChoices {
     pub dirty: Option<ScopeChoice>,
     pub partitions: Vec<ScopeChoice>,
-    /// Number of partitions in the dataset (the list holds at most 50).
+    /// Number of partitions in the dataset (the list holds at most
+    /// [`MAX_PARTITION_CHOICES`]).
     pub partition_count: usize,
     pub writers: Vec<ScopeChoice>,
     pub recent: Vec<ScopeChoice>,
@@ -488,7 +564,7 @@ pub fn choices(s: &Snapshot) -> ScopeChoices {
             .then(b.bytes.cmp(&a.bytes))
             .then(a.label.cmp(&b.label))
     });
-    partitions.truncate(50);
+    partitions.truncate(MAX_PARTITION_CHOICES);
     let mut writers: Vec<ScopeChoice> = by_writer
         .iter()
         .map(|(w, a)| choice(Scope::Writer(w.clone()), w.clone(), a))

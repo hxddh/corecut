@@ -68,9 +68,9 @@ function menus() {
         submenu: [
           { label: t("view.overview"), shortcut: "mod+1", checked: state().view === "overview", onSelect: () => show("overview") },
           { label: t("view.skyline"), shortcut: "mod+2", checked: state().view === "skyline", onSelect: () => show("skyline") },
-          { label: t("view.simulator"), shortcut: "mod+3", checked: state().view === "simulator", onSelect: () => show("simulator") },
-          { label: t("view.diff"), shortcut: "mod+4", checked: state().view === "diff", onSelect: () => show("diff") },
-          { label: t("view.forensics"), shortcut: "mod+5", checked: state().view === "forensics", onSelect: () => show("forensics") },
+          { label: t("view.forensics"), shortcut: "mod+3", checked: state().view === "forensics", onSelect: () => show("forensics") },
+          { label: t("view.simulator"), shortcut: "mod+4", checked: state().view === "simulator", onSelect: () => show("simulator") },
+          { label: t("view.diff"), shortcut: "mod+5", checked: state().view === "diff", onSelect: () => show("diff") },
           { type: "separator" },
           { label: t("menu.drawer"), shortcut: "mod+e", checked: drawerOpen(), onSelect: () => drawerOpen.update((o) => !o) },
           {
@@ -104,9 +104,9 @@ function shortcuts() {
     {
       "mod+1": () => show("overview"),
       "mod+2": () => show("skyline"),
-      "mod+3": () => show("simulator"),
-      "mod+4": () => show("diff"),
-      "mod+5": () => show("forensics"),
+      "mod+3": () => show("forensics"),
+      "mod+4": () => show("simulator"),
+      "mod+5": () => show("diff"),
       "mod+e": () => drawerOpen.update((o) => !o),
       "mod+,": () => optionsOpen.update((v) => !v),
       "mod+r": () => state().can_rescan && rescan(),

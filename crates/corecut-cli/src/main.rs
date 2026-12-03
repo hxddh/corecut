@@ -189,6 +189,9 @@ pub enum Command {
         /// Query time limit, e.g. 10s, 500ms.
         #[arg(long, default_value = "10s")]
         timeout: String,
+        /// Query part of the dataset (see inspect --scope).
+        #[arg(long)]
+        scope: Option<String>,
         #[arg(long)]
         json: bool,
     },

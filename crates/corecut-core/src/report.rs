@@ -375,6 +375,14 @@ pub struct ColumnDiff {
     /// `after − before`; negative means fewer bytes scanned.
     #[serde(with = "fixed6::opt")]
     pub ebsf_delta: Option<f64>,
+    /// EBSF inside partitions, when either side is partitioned (an
+    /// unpartitioned side counts as one partition).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fixed6::opt")]
+    pub before_intra_ebsf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fixed6::opt")]
+    pub after_intra_ebsf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fixed6::opt")]
+    pub intra_ebsf_delta: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -435,6 +443,16 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
             let (x, y) = (bm.get(n), am.get(n));
             let be = x.and_then(|c| c.overlap.ebsf);
             let ae = y.and_then(|c| c.overlap.ebsf);
+            let partitioned =
+                x.is_some_and(|c| c.intra.is_some()) || y.is_some_and(|c| c.intra.is_some());
+            let intra = |c: Option<&&ColumnStats>| {
+                c.and_then(|c| c.intra.as_ref().map_or(c.overlap.ebsf, |p| p.ebsf))
+            };
+            let (bi, ai) = if partitioned {
+                (intra(x), intra(y))
+            } else {
+                (None, None)
+            };
             columns.push(ColumnDiff {
                 path: n.to_string(),
                 before_bytes: x.map(|c| c.compressed_bytes),
@@ -448,6 +466,9 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
                 before_ebsf: be,
                 after_ebsf: ae,
                 ebsf_delta: be.zip(ae).map(|(p, q)| q - p),
+                before_intra_ebsf: bi,
+                after_intra_ebsf: ai,
+                intra_ebsf_delta: bi.zip(ai).map(|(p, q)| q - p),
             });
         }
         columns.sort_by(|p, q| p.delta_bytes.cmp(&q.delta_bytes).then(p.path.cmp(&q.path)));

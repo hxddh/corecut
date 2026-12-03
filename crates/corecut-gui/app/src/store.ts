@@ -135,6 +135,24 @@ export function sameScope(a: Scope, b: Scope): boolean {
   return a.kind === b.kind && ("value" in a ? a.value : null) === ("value" in b ? b.value : null);
 }
 
+/** The scope as `--scope` spells it, with a partition's `k=v` label. */
+export function scopeLabel(sc: Scope): string {
+  switch (sc.kind) {
+    case "all":
+      return "all";
+    case "dirty":
+      return "dirty";
+    case "partition": {
+      const c = state().scope_choices?.partitions.find((p) => sameScope(p.scope, sc));
+      return `partition=${c ? c.label : sc.value}`;
+    }
+    case "writer":
+      return `writer=${sc.value}`;
+    case "recent_hours":
+      return `recent=${sc.value}h`;
+  }
+}
+
 export function openEvidence(id: string) {
   drawerOpen.set(true);
   void run(Corecut.evidence(id));

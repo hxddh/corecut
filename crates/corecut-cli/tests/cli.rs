@@ -745,3 +745,78 @@ fn mcp_reads_s3_with_the_connection_it_is_given() {
     );
     drop(rt);
 }
+
+/// Four partitions; the first `shuffled` of them out of order inside.
+fn partitioned(dir: &Path, shuffled: usize) {
+    let files: Vec<GenFile> = (0..4)
+        .map(|p| {
+            let v: Vec<i64> = (0..800)
+                .map(|i| {
+                    let (g, j) = (i / 100, i % 100);
+                    (if p < shuffled { j * 8 + g } else { g * 100 + j }) as i64
+                })
+                .collect();
+            GenFile::new(
+                &format!("dt=2026-01-0{}/part-0.parquet", p + 1),
+                parquet_gen::int_file(&v, 4, 100),
+            )
+        })
+        .collect();
+    write_dir(dir, &files);
+}
+
+#[test]
+fn sql_scopes_and_diff_inside_partitions() {
+    let t = tempfile::tempdir().unwrap();
+    let (before, after) = (t.path().join("before"), t.path().join("after"));
+    partitioned(&before, 2);
+    partitioned(&after, 1);
+    let (a, b) = (t.path().join("a.corecut"), t.path().join("b.corecut"));
+    assert_eq!(scan_to(&before, &a, &[]).status.code(), Some(0));
+    assert_eq!(scan_to(&after, &b, &[]).status.code(), Some(0));
+
+    let q = "SELECT count(*) AS n FROM files WHERE kind = 'data'";
+    let o = run(&["sql", &p(&a), q, "--json"]);
+    assert_eq!(json_of(&o)["data"]["rows"][0][0], 4);
+    let o = run(&[
+        "sql",
+        &p(&a),
+        q,
+        "--scope",
+        "partition=dt=2026-01-02",
+        "--json",
+    ]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(json_of(&o)["data"]["rows"][0][0], 1);
+    let o = run(&["sql", &p(&a), q, "--scope", "dirty", "--json"]);
+    assert_eq!(json_of(&o)["data"]["rows"][0][0], 2);
+    let o = run(&[
+        "sql",
+        &p(&a),
+        q,
+        "--scope",
+        "partition=dt=2030-01-01",
+        "--json",
+    ]);
+    assert_ne!(o.status.code(), Some(0));
+
+    // One partition sorted: EBSF inside partitions drops.
+    let o = run(&["diff", &p(&a), &p(&b), "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let env = json_of(&o);
+    let id = env["data"]["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["path"] == "id")
+        .unwrap()
+        .clone();
+    let delta: f64 = id["intra_ebsf_delta"].as_str().unwrap().parse().unwrap();
+    assert!(delta < 0.0, "{id}");
+    let o = run(&["diff", &p(&a), &p(&b)]);
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("intra-partition"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+}

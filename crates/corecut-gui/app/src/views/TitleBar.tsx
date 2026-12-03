@@ -6,7 +6,9 @@ import { t } from "nsh/i18n";
 import { cancelAll, busy, show, state } from "../store";
 import type { ViewName } from "../types";
 
-const VIEWS: ViewName[] = ["overview", "skyline", "simulator", "diff", "forensics"];
+// The order of an investigation: what is wrong, where, who wrote it, what a
+// rewrite buys, then the before/after check.
+const VIEWS: ViewName[] = ["overview", "skyline", "forensics", "simulator", "diff"];
 
 export function TitleBar() {
   const win = currentWindow();

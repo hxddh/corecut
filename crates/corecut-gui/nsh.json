@@ -1,7 +1,7 @@
 {
   "name": "Corecut",
   "id": "dev.corecut.workbench",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "build": 5,
   "nsh": ">=0.8, <0.9",
   "entry": "app/App.tsx",

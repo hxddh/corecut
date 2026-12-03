@@ -90,7 +90,7 @@ fn partitions_findings_picks_options_and_lance() {
     app.wait_for("id:matrix").unwrap();
     app.wait_for("id:mx-fragments").unwrap();
     assert_eq!(app.screen().count("id:mx-no-index"), Ok(0));
-    app.press_key("mod+3").unwrap();
+    app.press_key("mod+4").unwrap();
     app.wait_for("id:lance-note").unwrap();
     assert_eq!(app.screen().count("id:codec-keep"), Ok(0));
     assert_eq!(app.screen().count("id:sample"), Ok(0));

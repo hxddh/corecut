@@ -289,6 +289,12 @@ pub fn emit(
     proj: &Projection,
     opts: &ScriptOptions,
 ) -> Result<String> {
+    let plan = &super::effective_plan(plan, proj.surgical.as_ref());
+    // Files the rewritten part ends up in.
+    let files_after = proj
+        .surgical
+        .as_ref()
+        .map_or(proj.after.files, |g| g.files_after.max(1));
     let fmt = s.dataset.meta.format;
     let target = plan.target_file_mb.max(1) << 20;
     let retention = opts.retention_hours.unwrap_or(168);
@@ -380,7 +386,7 @@ pub fn emit(
                 }
                 out.push_str(&format!(
                     "df = df.repartitionByRange({}, {cols}).sortWithinPartitions({cols})\n",
-                    proj.after.files.max(1)
+                    files_after.max(1)
                 ));
             }
             out.push_str(&format!(
@@ -407,6 +413,11 @@ pub fn emit(
                 "writer.mode(\"errorifexists\").parquet({})\n",
                 py_str(&format!("{loc}_relayout"))
             ));
+            if !part_rows.is_empty() {
+                out.push_str(
+                    "# Then replace each listed partition directory with its rewritten copy.\n",
+                );
+            }
         }
         (Dialect::Iceberg | Dialect::Spark, Format::Iceberg) => {
             let table = need_table(opts)?;
@@ -562,13 +573,7 @@ pub fn emit(
                     plan.order_by.iter().map(|c| format!("({}, \"ascending\")", py_str(c))).collect::<Vec<_>>().join(", "),
                     py_str(&loc)
                 ));
-                if !s.dataset.indices.is_empty() {
-                    out.push_str(&format!(
-                        "# The overwrite does not carry the {} existing index(es) over: re-create them\n\
-                         # (ds.create_index / ds.create_scalar_index) before relying on them.\n",
-                        s.dataset.indices.len()
-                    ));
-                }
+                out.push_str(&lance_reindex(s));
             }
             out.push_str(&format!(
                 "ds.cleanup_old_versions(older_than=timedelta(hours={retention}))\n"
@@ -581,6 +586,47 @@ pub fn emit(
         }
     }
     Ok(out)
+}
+
+/// Statements re-creating a Lance dataset's indexes after a sorted
+/// overwrite, which does not carry them over: scalar indexes by type,
+/// vector indexes (which need their training parameters) as a comment.
+fn lance_reindex(s: &Snapshot) -> String {
+    let mut out = String::new();
+    let path = |id: &i32| {
+        s.dataset
+            .fields
+            .iter()
+            .find(|f| f.field_id == *id)
+            .map(|f| f.path.clone())
+    };
+    let mut vector = 0;
+    for i in &s.dataset.indices {
+        let (Some(t), [f]) = (
+            super::funnel::scalar_index_type(&i.kind),
+            i.fields.as_slice(),
+        ) else {
+            vector += 1;
+            continue;
+        };
+        let Some(col) = path(f) else {
+            vector += 1;
+            continue;
+        };
+        out.push_str(&format!(
+            "ds.create_scalar_index({}, index_type={}, name={})\n",
+            py_str(&col),
+            py_str(t),
+            py_str(&i.name)
+        ));
+    }
+    if vector > 0 {
+        out.push_str(&format!(
+            "# The overwrite does not carry the {vector} other index(es) over (vector or\n\
+             # multi-column): re-create them with ds.create_index and their parameters.\n"
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

@@ -222,6 +222,11 @@ pub struct ColumnProjection {
     pub ebsf_after: Option<f64>,
     pub sort_position: Option<usize>,
     pub bloom: bool,
+    /// EBSF inside partitions (row-weighted), on a partitioned table.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fixed6::opt")]
+    pub intra_ebsf_before: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fixed6::opt")]
+    pub intra_ebsf_after: Option<f64>,
 }
 
 /// Where the projection's coefficients come from.
@@ -343,15 +348,23 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
             Ok(p)
         }
         Rewrite::Dirty => {
-            let sg = surgical::surgical(s, plan);
+            let mut sg = surgical::surgical(s, plan);
             if sg.file_ids.is_empty() {
                 return Err(CoreError::InvalidArgument(
                     "no partition or file has a finding to fix: nothing to rewrite surgically"
                         .into(),
                 ));
             }
+            let plan = &effective_plan(plan, Some(&sg));
             let part = crate::scope::subset(s, &sg.file_ids);
-            let mut p = project_layout(&part, plan, measured)?;
+            let rewritten = project_layout(&part, plan, measured)?;
+            sg.files_after = rewritten.after.files;
+            let mut p = compose(s, &part, rewritten, plan, measured)?;
+            if let Some(c) = sg.auto_order_by.first() {
+                p.notes.push(format!(
+                    "no --order-by: the selected partitions are sorted by `{c}`, the column most out of order in them"
+                ));
+            }
             p.notes.push(format!(
                 "surgical rewrite: {} {} ({} files, {:.1}% of the bytes) remove {:.0}% of the excess scan and {:.0}% of the deleted rows",
                 sg.selected.len(),
@@ -361,11 +374,128 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
                 sg.overlap_removed * 100.0,
                 sg.deleted_rows_removed * 100.0
             ));
-            p.funnel = funnel::funnel(&part, &p, plan);
+            p.funnel = funnel::funnel(s, &p, plan);
             p.surgical = Some(sg);
             Ok(p)
         }
     }
+}
+
+/// The plan a projection and its scripts follow: a surgical selection's
+/// automatic sort column fills an empty `order_by`.
+pub fn effective_plan(plan: &SimPlan, sg: Option<&Surgical>) -> SimPlan {
+    let mut p = plan.clone();
+    if p.order_by.is_empty()
+        && let Some(sg) = sg
+    {
+        p.order_by = sg.auto_order_by.clone();
+    }
+    p
+}
+
+/// A surgical projection over the whole table: the untouched files as they
+/// are, plus the rewritten selection (`rewritten`, projected on `part`).
+/// Rewrite bytes and freed bytes are the selection's alone.
+fn compose(
+    s: &Snapshot,
+    part: &Snapshot,
+    rewritten: Projection,
+    plan: &SimPlan,
+    measured: Option<&Measured>,
+) -> Result<Projection> {
+    let whole = project_layout(s, plan, measured)?;
+    let (b, pb, pa) = (&whole.before, &rewritten.before, &rewritten.after);
+    let keep = |w: u64, x: u64, y: u64| w.saturating_sub(x) + y;
+    let after = Layout {
+        files: keep(b.files, pb.files, pa.files),
+        units: keep(b.units, pb.units, pa.units),
+        data_bytes: keep(b.data_bytes, pb.data_bytes, pa.data_bytes),
+        metadata_bytes: keep(b.metadata_bytes, pb.metadata_bytes, pa.metadata_bytes),
+        footer_requests: keep(b.footer_requests, pb.footer_requests, pa.footer_requests),
+    };
+    // Share of the table's rows rewritten: the weight of the selection in
+    // a row-weighted EBSF.
+    let rows = s.assessment.totals.rows;
+    let r = if rows > 0 {
+        (part.assessment.totals.rows as f64 / rows as f64).min(1.0)
+    } else {
+        pb.data_bytes as f64 / b.data_bytes.max(1) as f64
+    };
+    let columns = whole
+        .columns
+        .iter()
+        .map(|w| {
+            let Some(x) = rewritten.columns.iter().find(|x| x.field_id == w.field_id) else {
+                return w.clone();
+            };
+            let mut c = w.clone();
+            c.bytes_after = keep(w.bytes_before, x.bytes_before, x.bytes_after);
+            c.gamma = if c.bytes_before > 0 {
+                c.bytes_after as f64 / c.bytes_before as f64
+            } else {
+                1.0
+            };
+            // The selection's own EBSF inside its partitions, before and after.
+            let sel = |intra: Option<f64>, global: Option<f64>| intra.or(global);
+            let (sb, sa) = (
+                sel(x.intra_ebsf_before, x.ebsf_before),
+                sel(x.intra_ebsf_after, x.ebsf_after),
+            );
+            match (w.intra_ebsf_before, sb, sa) {
+                (Some(ib), Some(sb), Some(sa)) => {
+                    let ia = (ib + r * (sa - sb)).clamp(0.0, ib);
+                    c.intra_ebsf_after = Some(ia);
+                    c.ebsf_after = w.ebsf_before.map(|g| {
+                        if ib > 0.0 {
+                            (g * ia / ib).clamp(0.0, g)
+                        } else {
+                            g
+                        }
+                    });
+                }
+                (None, Some(sb), Some(sa)) => {
+                    c.ebsf_after = w.ebsf_before.map(|g| (g + r * (sa - sb)).clamp(0.0, g));
+                }
+                _ => c.ebsf_after = w.ebsf_before,
+            }
+            c
+        })
+        .collect::<Vec<_>>();
+    let lead = columns.iter().find(|c| c.sort_position == Some(0));
+    let (scan_before, scan_after, payback, note) = match lead {
+        None => (
+            None,
+            None,
+            None,
+            Some("no --order-by column: scans do not change".to_string()),
+        ),
+        Some(c) => {
+            let sb = c.ebsf_before.unwrap_or(1.0) * c.bytes_before as f64 + b.metadata_bytes as f64;
+            let sa =
+                c.ebsf_after.unwrap_or(1.0) * c.bytes_after as f64 + after.metadata_bytes as f64;
+            if sb <= sa {
+                (
+                    Some(sb as u64),
+                    Some(sa as u64),
+                    None,
+                    Some("the target layout scans no fewer bytes".into()),
+                )
+            } else {
+                let q = (rewritten.rewrite_bytes as f64 / (sb - sa).max(1.0)).ceil() as u64;
+                (Some(sb as u64), Some(sa as u64), Some(q), None)
+            }
+        }
+    };
+    Ok(Projection {
+        before: whole.before,
+        after,
+        columns,
+        scan_bytes_before: scan_before,
+        scan_bytes_after: scan_after,
+        payback_queries: payback,
+        payback_note: note,
+        ..rewritten
+    })
 }
 
 fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Result<Projection> {
@@ -440,6 +570,8 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
             ebsf_after: c.overlap.ebsf,
             sort_position: sort_ids.iter().position(|id| *id == c.field_id),
             bloom: bloom_ids.contains(&c.field_id),
+            intra_ebsf_before: c.intra.as_ref().and_then(|p| p.ebsf),
+            intra_ebsf_after: c.intra.as_ref().and_then(|p| p.ebsf),
         });
     }
     // Footers, page indexes and other non-chunk bytes scale with the file count.
@@ -455,6 +587,11 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
 
     // Sort effect: the leading column reaches ~1/N'; curves share it across k columns.
     let k = plan.order_by.len();
+    let partitions = s
+        .assessment
+        .columns
+        .iter()
+        .find_map(|c| c.intra.as_ref().map(|p| p.partitions));
     for c in &mut cols {
         let Some(pos) = c.sort_position else { continue };
         let ideal = match plan.curve {
@@ -473,6 +610,17 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
             None => ideal,
         };
         c.ebsf_after = Some(projected.min(c.ebsf_before.unwrap_or(1.0)).clamp(0.0, 1.0));
+        // Inside partitions each one holds ~units/partitions units after the
+        // rewrite.
+        if let (Some(ib), Some(n)) = (c.intra_ebsf_before, partitions) {
+            let per = (units_after as f64 / n as f64).max(1.0);
+            let ideal = match plan.curve {
+                Curve::None if pos == 0 => 1.0 / per,
+                Curve::None => ib,
+                _ => per.powf(-1.0 / k as f64),
+            };
+            c.intra_ebsf_after = Some(ideal.clamp(0.0, ib));
+        }
     }
     if plan.curve == Curve::None && k > 1 {
         notes.push("secondary ORDER BY columns are assumed unchanged (conservative)".into());

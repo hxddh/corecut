@@ -371,12 +371,15 @@ pub async fn run(cli: Cli) -> u8 {
             archive: path,
             query,
             timeout,
+            scope,
             json,
         } => {
             let r: Result<u8> = (|| {
                 let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
-                let session = SandboxSession::open(
+                let sc: corecut_core::scope::Scope = scope.as_deref().unwrap_or("all").parse()?;
+                let session = SandboxSession::open_scoped(
                     &a,
+                    &sc,
                     SandboxOptions {
                         timeout: parse_duration(&timeout, 1)?,
                         ..SandboxOptions::default()

@@ -1,9 +1,9 @@
-// View 5 · Forensics: who wrote the data (writer cohorts) and how the table
+// View 3 · Forensics: who wrote the data (writer cohorts) and how the table
 // evolved (commit timeline, refs pinning old snapshots).
 import { Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { bytes, count, fixed, num, pct } from "../format";
-import { forensics, setScope } from "../store";
+import { forensics, setScope, state } from "../store";
 import type { WriterCohort } from "../types";
 import { Bar, Card, Stat } from "../ui";
 
@@ -24,13 +24,20 @@ function span(ms: number | null): string {
 function CohortRow(props: { c: WriterCohort }) {
   const c = props.c;
   const ebsf = num(c.ebsf);
+  // Every writer stays listed; the one in scope is marked, and pressing it
+  // again returns to the whole dataset.
+  const active = () => {
+    const sc = state().scope;
+    return sc.kind === "writer" && sc.value === c.writer;
+  };
   return (
     <View
       role="button"
       testID={`cohort-${c.writer}`}
       accessibilityLabel={t("fx.scopeTo", { writer: c.writer })}
-      onPress={() => setScope({ kind: "writer", value: c.writer })}
-      class="gap-1 rounded-md px-1.5 py-1.5 hover:bg-accent"
+      aria-selected={active()}
+      onPress={() => setScope(active() ? { kind: "all" } : { kind: "writer", value: c.writer })}
+      class={`gap-1 rounded-md px-1.5 py-1.5 ${active() ? "bg-accent" : "hover:bg-accent"}`}
     >
       <View class="flex-row items-center gap-2">
         <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{c.writer}</Text>
@@ -77,7 +84,9 @@ export function Forensics() {
                   <Stat label={t("fx.snapshots")} value={count(c().snapshots)} testID="fx-snapshots" />
                   <Stat label={t("fx.interval")} value={span(c().median_interval_ms)} />
                   <Stat label={t("fx.peak")} value={count(c().peak_commits_per_hour)} tone={c().micro_commit_storm ? "text-high" : undefined} />
-                  <Text class="flex-1 text-[12px] text-muted-foreground" numberOfLines={2}>{Object.entries(c().operations).map(([k, v]) => `${k} ${v}`).join(" · ")}</Text>
+                  <If when={Object.keys(c().operations).length > 0}>
+                    <Text testID="fx-operations" class="flex-1 text-[12px] text-muted-foreground" numberOfLines={2}>{Object.entries(c().operations).map(([k, v]) => `${k} ${v}`).join(" · ")}</Text>
+                  </If>
                 </View>
               )}
             </If>

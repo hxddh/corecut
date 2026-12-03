@@ -54,7 +54,7 @@ fn four_views_drawer_and_shortcuts() {
     assert_finite_layout(&app);
 
     // View 3: choose a sort column; stage 1 answers at once.
-    app.press_key("mod+3").unwrap();
+    app.press_key("mod+4").unwrap();
     app.wait_for("id:order-id").unwrap();
     app.press("id:order-id").unwrap();
     app.wait_for("id:cmp-scan").unwrap();
@@ -77,7 +77,7 @@ fn four_views_drawer_and_shortcuts() {
     assert_eq!(app.screen().count("id:dialect-lance-maintenance"), Ok(0));
 
     // View 4 without snapshots shows how to start.
-    app.press_key("mod+4").unwrap();
+    app.press_key("mod+5").unwrap();
     app.wait_for("id:pick-diff").unwrap();
 
     // Back to view 1 by the title bar.
@@ -102,7 +102,7 @@ fn four_views_drawer_and_shortcuts() {
         wait(corecut_gui::bridge().open(ice_arc)),
         corecut_gui::bridge::Outcome::Applied
     );
-    app.press_key("mod+3").unwrap();
+    app.press_key("mod+4").unwrap();
     app.wait_for("id:dialect-iceberg").unwrap();
     app.wait_for("id:dialect-trino").unwrap();
     assert_eq!(app.screen().count("id:dialect-duckdb"), Ok(0));

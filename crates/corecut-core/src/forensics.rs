@@ -247,6 +247,10 @@ pub fn forensics(s: &Snapshot) -> Forensics {
     let mut snaps: Vec<&crate::model::SnapshotRow> = ds.snapshots.iter().collect();
     snaps.sort_by_key(|s| (s.timestamp_ms, s.snapshot_id));
     let times: Vec<i64> = snaps.iter().filter_map(|s| s.timestamp_ms).collect();
+    // Operations only when the format records some (Lance manifests do not).
+    let ops_known = snaps
+        .iter()
+        .any(|s| s.operation.as_deref().is_some_and(|o| o != "unknown"));
     let commits = (!snaps.is_empty()).then(|| {
         let mut gaps: Vec<i64> = times.windows(2).map(|w| (w[1] - w[0]).max(0)).collect();
         gaps.sort_unstable();
@@ -266,11 +270,14 @@ pub fn forensics(s: &Snapshot) -> Forensics {
             snapshots: snaps.len() as u64,
             first_ms: times.first().copied(),
             last_ms: times.last().copied(),
-            operations: snaps.iter().fold(BTreeMap::new(), |mut m, s| {
-                *m.entry(s.operation.clone().unwrap_or_else(|| "unknown".into()))
-                    .or_insert(0) += 1;
-                m
-            }),
+            operations: snaps
+                .iter()
+                .filter(|_| ops_known)
+                .fold(BTreeMap::new(), |mut m, s| {
+                    *m.entry(s.operation.clone().unwrap_or_else(|| "unknown".into()))
+                        .or_insert(0) += 1;
+                    m
+                }),
             median_interval_ms: median,
             p10_interval_ms: pick(0.1),
             peak_commits_per_hour: peak,
@@ -286,10 +293,12 @@ pub fn forensics(s: &Snapshot) -> Forensics {
             if let Some(t) = s.timestamp_ms {
                 let k = slot(&out, t);
                 out[k].commits += 1;
-                *out[k]
-                    .operations
-                    .entry(s.operation.clone().unwrap_or_else(|| "unknown".into()))
-                    .or_insert(0) += 1;
+                if ops_known {
+                    *out[k]
+                        .operations
+                        .entry(s.operation.clone().unwrap_or_else(|| "unknown".into()))
+                        .or_insert(0) += 1;
+                }
             }
         }
         (out, "snapshots")

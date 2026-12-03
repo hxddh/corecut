@@ -18,12 +18,11 @@ use std::time::Instant;
 use corecut_core::archive::{self, Archive, DEFAULT_MEM_BUDGET, Snapshot};
 use corecut_core::error::{CoreError, ErrorInfo, Result};
 use corecut_core::forensics::{self, Forensics, FragmentMatrix};
-use corecut_core::model::Format;
 use corecut_core::probe::{Budget, ProbeCx, ProbeTelemetry, StoreOptions, reader_for};
 use corecut_core::redact::Redactor;
 use corecut_core::report::{self, ColumnPhysics};
 use corecut_core::rules::RuleConfig;
-use corecut_core::scan::{DryRunEstimate, ScanOptions, scan_with};
+use corecut_core::scan::{DryRunEstimate, ScanOptions, reconcile, scan_with};
 use corecut_core::scope::{self, Scope, ScopeChoices, ScopeSummary};
 use corecut_core::sim::sample::{SampleOptions, SampleReport};
 use corecut_core::sim::scripts::{Dialect, ScriptOptions};
@@ -333,10 +332,16 @@ impl State {
                 .current
                 .as_ref()
                 .and_then(|a| scope::summary(&a.snapshot, &self.scope).ok());
+            // A writer's slice keeps the comparison of every writer: the
+            // forensics of the whole dataset, the writer's row marked.
+            let fx = match (&self.scope, &self.current) {
+                (Scope::Writer(_), Some(a)) => forensics::forensics(&a.snapshot),
+                _ => forensics::forensics(&snap),
+            };
             Arc::new(Derived {
                 overview: report::overview(&snap, None),
                 summary,
-                forensics: forensics::forensics(&snap),
+                forensics: fx,
                 matrix: forensics::fragment_matrix(&snap),
             })
         });
@@ -607,8 +612,8 @@ impl AppBridge {
                     };
                     let first = scan_with(&loc, Arc::clone(&reader), &fast, &cx).await?;
                     let partial = first.partial;
-                    let table = first.dataset.meta.format != Format::Parquet;
-                    let archive = archive_of(first.dataset)?;
+                    let table = first.resume.is_some();
+                    let archive = archive_of(first.dataset.clone())?;
                     if !table {
                         return Ok(Scanned::Dataset { archive, partial });
                     }
@@ -623,10 +628,13 @@ impl AppBridge {
                         }
                         s.revision += 1;
                     }
-                    let full = scan_with(&loc, reader, &opts, &cx).await?;
-                    if full.partial && !partial {
-                        return Ok(Scanned::KeptFirst);
-                    }
+                    // Only the listing: every object the first phase read
+                    // is reused, none is read again.
+                    let full = match reconcile(&loc, reader, &first, &cx).await {
+                        Ok(f) => f,
+                        Err(CoreError::BudgetExceeded(_)) => return Ok(Scanned::KeptFirst),
+                        Err(e) => return Err(e),
+                    };
                     return Ok(Scanned::Reconciled {
                         partial: full.partial,
                         archive: archive_of(full.dataset)?,
@@ -955,13 +963,13 @@ impl AppBridge {
         id: Option<String>,
         sql: Option<String>,
     ) -> Result<oneshot::Receiver<Outcome>> {
-        let a = self
-            .current()
+        // The snapshot in view: a scope's queries see the scope's rows.
+        let snap = lock(&self.state)
+            .snapshot()
             .ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
         let (title, text) = match (&id, sql) {
             (Some(i), _) => {
-                let ev = a
-                    .snapshot
+                let ev = snap
                     .assessment
                     .evidence
                     .iter()
@@ -994,7 +1002,12 @@ impl AppBridge {
             None,
             move |_| async move {
                 tokio::task::spawn_blocking(move || {
-                    let s = SandboxSession::open(&a, SandboxOptions::default())?;
+                    let s = match &snap {
+                        SnapRef::Whole(a) => SandboxSession::open(a, SandboxOptions::default())?,
+                        SnapRef::Slice(x) => {
+                            SandboxSession::from_snapshot(x, SandboxOptions::default())?
+                        }
+                    };
                     s.query(&q2)
                 })
                 .await

@@ -186,7 +186,12 @@ async fn surgical_rewrites_select_dirty_partitions() {
     assert_eq!(sg.selected_files, 2);
     assert!((sg.share - 0.5).abs() < 0.05);
     assert!(sg.overlap_removed > 0.9, "{}", sg.overlap_removed);
-    assert_eq!(p.before.files, 2);
+    // The projection covers the whole table: the two clean partitions stay.
+    assert_eq!(p.before.files, 4);
+    assert_eq!(p.after.files, 2 + sg.files_after);
+    let id = p.columns.iter().find(|c| c.path == "id").unwrap();
+    // Tiny partitions rewrite into one row group each: no better, no worse.
+    assert!(id.intra_ebsf_after.unwrap() <= id.intra_ebsf_before.unwrap());
     assert!(
         p.notes
             .iter()
@@ -273,4 +278,137 @@ async fn the_funnel_narrows_stage_by_stage() {
             .partition_filter
     );
     assert!("range:0".parse::<QueryShape>().is_err());
+}
+
+/// Ten sorted tenants and one shuffled tenant written in two files: the
+/// clean history dilutes the table's EBSF inside partitions below R3's
+/// floor.
+fn diluted(dir: &Path) {
+    let mut files: Vec<GenFile> = (0..10)
+        .map(|t| {
+            GenFile::new(
+                &format!("tenant=t{t:02}/part-0.parquet"),
+                parquet_gen::int_file_by(&values(true), 4, ROWS, "duckdb 1.4"),
+            )
+        })
+        .collect();
+    for k in 0..2 {
+        let v: Vec<i64> = (0..4 * ROWS)
+            .map(|i| ((i % ROWS) * GROUPS + (i / ROWS) * 2 + k) as i64)
+            .collect();
+        files.push(GenFile::new(
+            &format!("tenant=t_hot/part-{k}.parquet"),
+            parquet_gen::int_file_by(&v, 4, ROWS, "spark 3.5"),
+        ));
+    }
+    write_dir(dir, &files);
+}
+
+#[tokio::test]
+async fn a_hot_partition_stays_dirty_under_clean_history() {
+    let d = tempfile::tempdir().unwrap();
+    diluted(d.path());
+    let s = snapshot(d.path()).await;
+    // Table-wide, the disorder is diluted away …
+    assert!(!s.assessment.findings.iter().any(|f| f.rule == RuleId::R3));
+    // … but the partition on its own is out of order.
+    let hot = Scope::Partition(r#"{"tenant":"t_hot"}"#.into());
+    let alone = scope::slice(&s, &hot).unwrap();
+    assert!(
+        alone
+            .assessment
+            .findings
+            .iter()
+            .any(|f| f.rule == RuleId::R3)
+    );
+
+    let local = scope::local_overlap(&s.dataset, &s.assessment);
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].partition, r#"{"tenant":"t_hot"}"#);
+
+    let c = scope::choices(&s);
+    assert_eq!(c.partition_count, 11);
+    assert_eq!(c.partitions.len(), 11);
+    assert_eq!(c.partitions[0].label, "tenant=t_hot");
+    assert!(c.partitions[0].dirty_bytes > 0);
+    assert!(c.partitions[1..].iter().all(|p| p.dirty_bytes == 0));
+    let dirty = scope::slice(&s, &Scope::Dirty).unwrap();
+    assert_eq!(dirty.assessment.totals.active_data_files, 2);
+
+    // A surgical plan without --order-by picks the shuffled column.
+    let plan = SimPlan {
+        rewrite: Rewrite::Dirty,
+        query: QueryShape {
+            op: QueryOp::Point,
+            range_pct: 5,
+            partition_filter: true,
+        },
+        ..SimPlan::default()
+    };
+    let p = sim::project(&s, &plan, None).unwrap();
+    let sg = p.surgical.as_ref().unwrap();
+    assert_eq!(sg.auto_order_by, ["id"]);
+    assert_eq!(sg.selected.len(), 1);
+    assert_eq!(sg.selected[0].label, "tenant=t_hot");
+    assert_eq!(p.plan.order_by, ["id"]);
+    assert!(p.notes.iter().any(|n| n.contains("sorted by `id`")));
+    // Whole-table projection: 10 untouched files plus the rewritten ones;
+    // the rewrite reads and writes the hot partition only.
+    assert_eq!(p.before.files, 12);
+    assert_eq!(p.after.files, 10 + sg.files_after);
+    assert!(p.rewrite_bytes <= sg.selected_bytes * 2 + 4096, "{p:?}");
+    assert!(p.rewrite_bytes < p.before.data_bytes / 2);
+    // The funnel sees all 11 partitions.
+    let f = p.funnel.as_ref().unwrap();
+    assert!(
+        !f.notes.iter().any(|n| n.contains("not partitioned")),
+        "{f:?}"
+    );
+    let r = f.stages[1].before as f64 / f.stages[0].before as f64;
+    assert!(r < 0.15, "{r}");
+    let sql = scripts::emit(Dialect::Spark, &s, &plan, &p, &ScriptOptions::default()).unwrap();
+    assert!(sql.contains("sortWithinPartitions"), "{sql}");
+    assert!(
+        sql.contains("# Then replace each listed partition directory"),
+        "{sql}"
+    );
+}
+
+#[tokio::test]
+async fn lance_scalar_indexes_prune_pages_after_compaction() {
+    let d = tempfile::tempdir().unwrap();
+    let (files, _) = lance_gen::reference_dataset(lance_gen::DatasetOpts::default());
+    write_dir(d.path(), &files);
+    let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
+    // Scale the rows so the dataset spans many pages.
+    let mut ds = out.dataset;
+    for f in &mut ds.fragments {
+        f.row_count *= 100_000;
+        f.deleted_rows = 0;
+    }
+    for f in &mut ds.files {
+        f.row_count = f.row_count.map(|r| r * 100_000);
+    }
+    let s = report::snapshot(ds, &RuleConfig::default(), None);
+    assert!(s.dataset.fragments.len() >= 2);
+    let p = sim::project(&s, &SimPlan::default(), None).unwrap();
+    let f = p.funnel.as_ref().unwrap();
+    let ix = s.dataset.indices[0].fields[0];
+    let col = s.dataset.fields.iter().find(|x| x.field_id == ix).unwrap();
+    assert_eq!(f.column, col.path);
+    let (zone, idx) = (&f.stages[2], &f.stages[3]);
+    assert!(idx.after <= idx.before, "{f:?}");
+    assert!(idx.after < zone.after, "{f:?}");
+    assert!(f.notes.iter().any(|n| n.contains("page granularity")));
+}
+
+#[test]
+fn column_diffs_from_before_2_1_still_read() {
+    let old = r#"{"path":"id","before_bytes":10,"after_bytes":8,"delta_bytes":-2,
+        "before_compression_ratio":null,"after_compression_ratio":null,
+        "before_ebsf":"0.500000","after_ebsf":"0.250000","ebsf_delta":"-0.250000"}"#;
+    let c: report::ColumnDiff = serde_json::from_str(old).unwrap();
+    assert_eq!(c.intra_ebsf_delta, None);
+    let back = serde_json::to_string(&c).unwrap();
+    assert!(!back.contains("intra"), "{back}");
 }
