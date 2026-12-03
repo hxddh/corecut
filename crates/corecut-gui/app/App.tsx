@@ -2,12 +2,13 @@
 import { effect, keymap, mount, setColorScheme, setTheme, signal, Text, View } from "nsh";
 import { Menu } from "nsh/desktop";
 import { Corecut } from "corecut-native";
-import { cancelAll, drawerOpen, refresh, run, show, state, toast } from "./src/store";
+import { cancelAll, drawerOpen, optionsOpen, refresh, run, saltPath, scanOptionsJson, show, state, toast } from "./src/store";
 import { PAPER } from "./src/themes";
 import { Diff } from "./src/views/Diff";
 import { Drawer } from "./src/views/Drawer";
 import { Empty } from "./src/views/Empty";
 import { Overview } from "./src/views/Overview";
+import { ScanOptionsPanel } from "./src/views/ScanOptions";
 import { Simulator } from "./src/views/Simulator";
 import { Skyline } from "./src/views/Skyline";
 import { TitleBar } from "./src/views/TitleBar";
@@ -22,7 +23,7 @@ function setAppearance(a: Appearance) {
 }
 
 const open = () => void run(Corecut.pickArchive());
-const scanFolder = () => void run(Corecut.pickFolder());
+const scanFolder = () => void run(Corecut.pickFolder(scanOptionsJson()));
 const compare = () => void run(Corecut.pickDiff());
 
 function menus() {
@@ -35,9 +36,10 @@ function menus() {
           { label: "Open Snapshot…", shortcut: "mod+o", onSelect: open },
           { label: "Scan Folder…", shortcut: "mod+shift+o", onSelect: scanFolder },
           { label: "Compare Snapshots…", shortcut: "mod+d", onSelect: compare },
+          { label: "Scan Options…", shortcut: "mod+,", checked: optionsOpen(), onSelect: () => optionsOpen.update((v) => !v) },
           { type: "separator" },
-          { label: "Export Snapshot…", disabled: !has, onSelect: () => void run(Corecut.export(false)) },
-          { label: "Export Redacted Snapshot…", disabled: !has, onSelect: () => void run(Corecut.export(true)) },
+          { label: "Export Snapshot…", disabled: !has, onSelect: () => void run(Corecut.export(false, "")) },
+          { label: "Export Redacted Snapshot…", disabled: !has, onSelect: () => void run(Corecut.export(true, saltPath())) },
         ],
       },
       {
@@ -72,6 +74,7 @@ function shortcuts() {
       "mod+3": () => show("simulator"),
       "mod+4": () => show("diff"),
       "mod+e": () => drawerOpen.update((o) => !o),
+      "mod+,": () => optionsOpen.update((v) => !v),
     },
     { scope: "app" },
   );
@@ -80,6 +83,7 @@ function shortcuts() {
     "escape",
     () => {
       if (state().busy.length > 0) cancelAll();
+      else if (optionsOpen()) optionsOpen.set(false);
       else drawerOpen.set(false);
     },
     { scope: "app", when: "notEditing" },
@@ -110,6 +114,16 @@ function Workbench() {
           <Text class="flex-1 text-[12px] text-background">{`${state().last_error?.code}: ${state().last_error?.message}`}</Text>
         </View>
       </If>
+      <If when={state().partial && state().dataset}>
+        <View testID="partial" class="flex-row items-center gap-2 bg-medium px-4 py-1.5">
+          <Text class="flex-1 text-[12px] text-background">Partial snapshot: the scan budget stopped probing early, so metrics and findings cover only the files that were read.</Text>
+        </View>
+      </If>
+      <If when={state().dry_run && state().dataset}>
+        <View testID="dry-run-banner" class="flex-row items-center gap-2 bg-secondary px-4 py-1.5">
+          <Text class="flex-1 text-[12px] text-secondary-foreground" numberOfLines={1}>{`Estimate for ${state().dry_run?.source}: ${state().dry_run?.estimate.files_to_probe} files, ~${state().dry_run?.estimate.estimated_requests} requests`}</Text>
+        </View>
+      </If>
       <View class="flex-1">
         <If when={state().dataset || state().view === "diff"} else={<Empty dragging={dragging()} />}>
           <If when={state().view === "overview"}><Overview /></If>
@@ -126,6 +140,7 @@ function Workbench() {
         )}
       </If>
       <Drawer />
+      <ScanOptionsPanel />
     </View>
   );
 }

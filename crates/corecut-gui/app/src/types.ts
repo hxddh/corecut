@@ -162,6 +162,32 @@ export interface State {
   busy: Busy[];
   last_error: ErrorInfo | null;
   drawer: Drawer | null;
+  partial: boolean;
+  dry_run: { source: string; estimate: DryRunEstimate } | null;
+  scan_options: ScanRequest;
+}
+
+export interface DryRunEstimate {
+  objects_listed: number;
+  files_to_probe: number;
+  metadata_objects: number;
+  estimated_requests: number;
+  estimated_wire_bytes: number;
+}
+
+/** The advanced scan options (Rust `ScanRequest`). */
+export interface ScanRequest {
+  max_requests: number | null;
+  max_transfer_mb: number | null;
+  dry_run: boolean;
+  metadata: string | null;
+  rewrite_prefixes: string[];
+  orphan_grace_hours: number | null;
+  endpoint: string | null;
+  path_style: boolean;
+  anonymous: boolean;
+  region: string | null;
+  profile: string | null;
 }
 
 export interface ChunkView {

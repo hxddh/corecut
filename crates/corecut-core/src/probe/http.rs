@@ -55,7 +55,7 @@ fn build_client() -> Result<reqwest::Client> {
 impl HttpReader {
     /// Reader for `s3://bucket/...`.
     pub fn s3(bucket: &str, opts: &StoreOptions) -> Result<Self> {
-        let chain = CredentialChain::default();
+        let chain = CredentialChain::default().with_profile(opts.profile.clone());
         let region = opts
             .region
             .clone()
