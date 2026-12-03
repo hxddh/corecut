@@ -1,6 +1,6 @@
 // The advanced scan options: budget, dry run, S3 connection, AWS profile,
 // Iceberg metadata and redaction salt. A side panel over any view.
-import { signal, Text, View } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
@@ -58,12 +58,16 @@ export function ScanOptionsPanel() {
   const textOrNull = (t: string) => (t.trim() === "" ? null : t);
   return (
     <If when={optionsOpen()}>
-      <View testID="scan-options" class="absolute bottom-0 right-0 top-10 w-[380px] gap-3 border-l border-border bg-background p-4 shadow-lg">
+      <View class="absolute bottom-0 left-0 right-0 top-10 flex-row">
+      <View testID="options-backdrop" role="button" accessibilityLabel={t("opt.done")} class="flex-1" onPress={() => optionsOpen.set(false)} />
+      <View testID="scan-options" class="w-[380px] gap-3 border-l border-border bg-background p-4 shadow-lg">
         <View class="flex-row items-center">
           <Text class="flex-1 text-[15px] font-semibold text-foreground">{t("opt.title")}</Text>
           <Btn label={t("opt.done")} testID="options-close" onPress={() => optionsOpen.set(false)} />
         </View>
         <Text class="text-[12px] text-muted-foreground">{t("opt.usedBy")}</Text>
+        <Scroll testID="options-scroll" class="flex-1">
+        <View class="gap-3 pb-2">
 
         <Section title={t("opt.budget")}>
           <View class="flex-row gap-2">
@@ -111,6 +115,10 @@ export function ScanOptionsPanel() {
             hint={t("opt.rewritesHint")}
           />
           <Field label={t("opt.grace")} testID="opt-grace" placeholder="72" value={o().orphan_grace_hours?.toString() ?? ""} onChange={(v) => set("orphan_grace_hours", wholeOrNull(v))} />
+          <View class="flex-row items-center gap-2">
+            <Chip label={t("opt.skipOrphans")} testID="opt-skip-orphans" on={o().skip_orphans} onPress={() => set("skip_orphans", !o().skip_orphans)} />
+          </View>
+          <Text class="text-[11px] text-muted-foreground">{t("opt.skipOrphansHint")}</Text>
         </Section>
 
         <Section title={t("opt.redacted")}>
@@ -131,16 +139,19 @@ export function ScanOptionsPanel() {
           </View>
           <Text class="text-[11px] text-muted-foreground">{t("opt.saltHint")}</Text>
         </Section>
+        </View>
+        </Scroll>
 
         <Btn
           label={t("opt.reset")}
           testID="opt-reset"
           onPress={() => {
-            scanOptions.set({ max_requests: null, max_transfer_mb: null, dry_run: false, metadata: null, rewrite_prefixes: [], orphan_grace_hours: null, endpoint: null, path_style: false, anonymous: false, region: null, profile: null });
+            scanOptions.set({ max_requests: null, max_transfer_mb: null, dry_run: false, metadata: null, rewrite_prefixes: [], orphan_grace_hours: null, skip_orphans: false, endpoint: null, path_style: false, anonymous: false, region: null, profile: null });
             saltPath.set("");
             loadProfiles();
           }}
         />
+      </View>
       </View>
     </If>
   );

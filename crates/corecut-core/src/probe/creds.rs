@@ -200,16 +200,19 @@ impl CredentialChain {
         if let Some(c) = config.as_ref().and_then(static_keys) {
             return Ok(Some(c));
         }
-        let delegated = config.as_ref().is_some_and(|sec| {
-            [
-                "sso_session",
-                "sso_start_url",
-                "role_arn",
-                "credential_process",
-            ]
-            .iter()
-            .any(|k| sec.contains_key(*k))
-        });
+        let delegated = [creds.as_ref(), config.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|sec| {
+                [
+                    "sso_session",
+                    "sso_start_url",
+                    "role_arn",
+                    "credential_process",
+                ]
+                .iter()
+                .any(|k| sec.contains_key(*k))
+            });
         if !delegated {
             return Ok(None);
         }
@@ -471,7 +474,8 @@ mod tests {
                 std::fs::write(
                     d.path().join("credentials"),
                     "[default]\naws_access_key_id = DEF\naws_secret_access_key = d\n\
-                     [work]\naws_access_key_id = WORK\naws_secret_access_key = w\n",
+                     [work]\naws_access_key_id = WORK\naws_secret_access_key = w\n\
+                     [role-creds]\ncredential_process = /opt/bin/get-creds\n",
                 )
                 .unwrap();
                 std::fs::write(
@@ -486,7 +490,7 @@ mod tests {
                 let cli = d.path().join("fake-aws");
                 std::fs::write(
                     &cli,
-                    "#!/bin/sh\n[ \"$4\" = sso-only ] || { echo 'Error: SSO session expired' >&2; exit 255; }\n\
+                    "#!/bin/sh\n[ \"$4\" = sso-only ] || [ \"$4\" = role-creds ] || { echo 'Error: SSO session expired' >&2; exit 255; }\n\
                      echo '{\"Version\": 1, \"AccessKeyId\": \"SSO\", \"SecretAccessKey\": \"s\", \"SessionToken\": \"t\", \"Expiration\": \"2099-01-01T00:00:00+00:00\"}'\n",
                 )
                 .unwrap();
@@ -597,6 +601,14 @@ mod tests {
         assert!(e.to_string().contains("SSO session expired"), "{e}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_in_the_credentials_file_is_exported_too() {
+        let chain =
+            CredentialChain::with_env(env_files_and_keys).with_profile(Some("role-creds".into()));
+        assert_eq!(chain.get().await.unwrap().unwrap().access_key, "SSO");
+    }
+
     #[tokio::test]
     async fn login_profiles_without_the_aws_cli_say_so() {
         let e = CredentialChain::with_env(env_without_cli)
@@ -612,7 +624,14 @@ mod tests {
         let names = CredentialChain::with_env(env_files_and_keys).profiles();
         assert_eq!(
             names,
-            ["default", "in-config", "region-less", "sso-only", "work"]
+            [
+                "default",
+                "in-config",
+                "region-less",
+                "role-creds",
+                "sso-only",
+                "work"
+            ]
         );
     }
 

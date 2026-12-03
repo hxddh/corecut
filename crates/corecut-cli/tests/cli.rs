@@ -85,6 +85,39 @@ fn scan_inspect_sql_contract() {
         6
     );
     assert!(arc.exists());
+    // Findings name their columns.
+    assert_eq!(r3["columns"], serde_json::json!(["id"]));
+    let o = run(&["inspect", &p(&arc)]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("           on id"), "{text}");
+
+    // --curve takes every spelling the app's command may print.
+    for curve in ["zorder", "z_order", "z-order"] {
+        let o = run(&[
+            "sim",
+            &p(&arc),
+            "--order-by",
+            "id,tag",
+            "--curve",
+            curve,
+            "--json",
+        ]);
+        assert_eq!(o.status.code(), Some(0), "{curve}");
+    }
+
+    // --no-orphans: orphan analysis off, the same data files.
+    let quick = t.path().join("q.corecut");
+    let o = scan_to(&data, &quick, &["--no-orphans"]);
+    assert_eq!(o.status.code(), Some(0));
+    let env = json_of(&o);
+    assert_eq!(env["data"]["totals"]["active_data_files"], 8);
+    assert!(
+        env["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "W_ORPHAN_ANALYSIS_DISABLED")
+    );
 
     let o = run(&["inspect", &p(&arc), "--column", "id", "--json"]);
     assert_eq!(o.status.code(), Some(0));
@@ -458,6 +491,26 @@ fn mcp_session() {
         .as_str()
         .unwrap()
         .to_string();
+    // skip_orphans and the z_order spelling.
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": p(&root.join("ice")), "skip_orphans": true}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    assert!(
+        r["structuredContent"]["overview"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "W_ORPHAN_ANALYSIS_DISABLED"),
+        "{r}"
+    );
+    let r = m.tool(
+        "simulate_relayout",
+        json!({"archive": handle, "order_by": ["id", "tag"], "curve": "z_order"}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+
     let r = m.tool("diff_snapshots", json!({"before": handle, "after": ice}));
     assert_eq!(r["isError"], false);
     assert!(

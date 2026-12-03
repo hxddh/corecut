@@ -102,6 +102,8 @@ pub struct ScanRequest {
     pub rewrite_prefixes: Vec<String>,
     /// Grace period for unreferenced files, in hours (default 72).
     pub orphan_grace_hours: Option<u64>,
+    /// Skip orphan analysis (lists Iceberg and Lance metadata only).
+    pub skip_orphans: bool,
     /// A custom S3 endpoint (MinIO, R2, …).
     pub endpoint: Option<String>,
     pub path_style: bool,
@@ -166,6 +168,7 @@ impl ScanRequest {
             metadata: non_blank(&self.metadata),
             store: self.store()?,
             rewrite_prefixes,
+            skip_orphans: self.skip_orphans,
             ..defaults
         })
     }
@@ -701,13 +704,7 @@ impl AppBridge {
             cmd.push_str(&format!(" --order-by {}", list(&p.order_by)));
         }
         if p.curve != sim::Curve::None {
-            cmd.push_str(&format!(
-                " --curve {}",
-                serde_json::to_value(p.curve)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_default()
-            ));
+            cmd.push_str(&format!(" --curve {}", p.curve));
         }
         if let Some(c) = &p.codec {
             cmd.push_str(&format!(
@@ -1015,7 +1012,7 @@ mod tests {
     fn scan_requests_map_to_scan_options() {
         let req: ScanRequest = serde_json::from_str(
             r#"{"max_requests":3,"max_transfer_mb":2,"metadata":"  ","rewrite_prefixes":["s3://a = s3://b",""],
-                "endpoint":" http://localhost:9000 ","path_style":true,"profile":"work","region":""}"#,
+                "endpoint":" http://localhost:9000 ","path_style":true,"profile":"work","region":"","skip_orphans":true}"#,
         )
         .unwrap();
         let o = req.options().unwrap();
@@ -1028,6 +1025,7 @@ mod tests {
         assert_eq!(o.store.region, None);
         assert_eq!(o.store.profile.as_deref(), Some("work"));
         assert!(o.store.path_style);
+        assert!(o.skip_orphans);
         // Zero limits are no limits; `{}` is the defaults.
         let z: ScanRequest = serde_json::from_str(r#"{"max_requests":0}"#).unwrap();
         assert_eq!(z.options().unwrap().max_requests, None);

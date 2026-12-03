@@ -11,7 +11,9 @@ every format to one model of files, row groups (fragments) and column chunks.
   the column's value axis. The **EBSF** (expected byte scan fraction) is the
   share of the column's bytes a random equality predicate has to read after
   pruning: `1/N` for `N` disjoint chunks, `1.0` when every chunk spans the
-  whole range. The **skyline** is the overlap depth along the axis.
+  whole range. On partitioned tables EBSF is also measured inside each
+  partition, which is what R3 judges. The **skyline** is the overlap depth
+  along the axis.
 - **Encoding and bytes.** Compressed bytes per column, codecs, dictionary
   pages that fell back to PLAIN, dead (dropped or tombstoned) columns,
   deleted rows, orphan and historical files.
@@ -51,12 +53,17 @@ xattr -cr /Applications/Corecut.app
 ```sh
 corecut scan s3://bucket/warehouse/events -o events.corecut
 corecut scan s3://bucket/t --profile analytics --max-requests 2000 --dry-run
+corecut scan s3://bucket/warehouse/big_table --no-orphans   # metadata directories only
 corecut inspect events.corecut --column event_time
 corecut sql events.corecut "SELECT kind, reachability, sum(size_bytes) FROM files GROUP BY ALL"
 corecut sim events.corecut --order-by event_time --curve zorder --codec zstd:3 \
   --sample-mb 256 --emit-sql iceberg --table prod.db.events
 corecut diff before.corecut after.corecut
 ```
+
+`--no-orphans` skips orphan analysis: Iceberg and Lance tables are then
+listed by their metadata directories only, never `data/`, which is much
+faster on tables with millions of objects.
 
 Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
 0 ok, 1 error, 2 usage, 3 partial (budget reached), 4 cancelled, 5 SQL
@@ -107,7 +114,8 @@ directories; statistic values never leave the server.
 ```
 
 `scan_dataset` and `simulate_relayout` take `profile`, `endpoint`, `region`,
-`path_style` and `anonymous` for S3.
+`path_style` and `anonymous` for S3; `scan_dataset` also takes
+`skip_orphans`.
 
 ## Build
 

@@ -1,6 +1,7 @@
 //! Overlap metrics on columns whose sort keys share long byte prefixes:
 //! decimals (16 value bytes), timestamp-like strings and decimal scales
-//! that differ between files.
+//! that differ between files; decimals on both sides of zero and strings
+//! with an outlier bound.
 
 mod common;
 
@@ -158,4 +159,80 @@ async fn decimal_scales_align_across_files() {
     keys.dedup();
     assert_eq!(keys.len(), n);
     assert!(!r3_fires(&s));
+}
+
+async fn signed_decimal_case(sorted: bool) -> Snapshot {
+    let d = tempfile::tempdir().unwrap();
+    // -8.00 ‥ 7.99: negative and positive keys differ in their first byte.
+    let v: Vec<i128> = values(sorted).iter().map(|x| x - 800).collect();
+    write_dir(
+        d.path(),
+        &[GenFile::new(
+            "d.parquet",
+            parquet_gen::decimal_file("amount", &v, 18, 2, ROWS as usize),
+        )],
+    );
+    snapshot_of(d.path()).await
+}
+
+#[tokio::test]
+async fn decimals_across_zero() {
+    assert_sorted(&signed_decimal_case(true).await, "amount");
+    assert_shuffled(&signed_decimal_case(false).await, "amount");
+}
+
+/// Row group 0 holds empty strings; groups 1‥15 hold long URLs.
+async fn outlier_string_case(sorted: bool) -> Snapshot {
+    let d = tempfile::tempdir().unwrap();
+    let v: Vec<String> = (0..GROUPS)
+        .flat_map(|g| {
+            (0..ROWS).map(move |j| {
+                if g == 0 {
+                    String::new()
+                } else {
+                    let x = if sorted { g * ROWS + j } else { j * GROUPS + g };
+                    format!("https://cdn.example.com/i/{x:06}")
+                }
+            })
+        })
+        .collect();
+    let a = Arc::new(arrow_array::StringArray::from(v));
+    write_dir(
+        d.path(),
+        &[GenFile::new(
+            "u.parquet",
+            parquet_gen::column_file("url", a, ROWS as usize),
+        )],
+    );
+    snapshot_of(d.path()).await
+}
+
+#[tokio::test]
+async fn an_empty_string_does_not_collapse_long_urls() {
+    // Sorted: 16 disjoint row groups, one of them a point at "".
+    let s = outlier_string_case(true).await;
+    let (ebsf, ends, _) = column(&s, "url");
+    let ebsf = ebsf.unwrap();
+    assert!((ebsf - 1.0 / GROUPS as f64).abs() < 0.01, "{ebsf}");
+    assert_eq!(ends, 1 + 2 * (GROUPS as usize - 1));
+    assert!(!r3_fires(&s), "R3 on sorted URLs");
+
+    // Shuffled: the 15 URL groups span the same range.
+    let s = outlier_string_case(false).await;
+    let (ebsf, ends, _) = column(&s, "url");
+    let ebsf = ebsf.unwrap();
+    assert!(ebsf > 0.8, "{ebsf}");
+    assert!(ends > 2, "{ends}");
+    assert!(r3_fires(&s), "R3 missed on shuffled URLs");
+}
+
+#[test]
+fn byte_gaps_are_measured_after_the_shared_prefix() {
+    use corecut_core::keycodec::bytes_key;
+    let k = |s: &str| bytes_key(s.as_bytes(), false);
+    let near = metrics::byte_gap(&k("https://a/0001"), &k("https://a/0002"));
+    let far = metrics::byte_gap(&k(""), &k("https://a/0001"));
+    assert!(near > 0.0 && far > near * 1e20, "{near} {far}");
+    // A trailing zero byte still separates two keys.
+    assert!(metrics::byte_gap(&k("a"), &k("a\0")) > 0.0);
 }

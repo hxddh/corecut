@@ -134,6 +134,7 @@ pub async fn run(cli: Cli) -> u8 {
             redact_salt_file,
             orphan_grace,
             rewrite_prefix,
+            no_orphans,
             price_profile,
             store,
             json,
@@ -149,6 +150,7 @@ pub async fn run(cli: Cli) -> u8 {
                     metadata,
                     store: store.options(),
                     rewrite_prefixes: parse_rewrites(&rewrite_prefix)?,
+                    skip_orphans: no_orphans,
                     ..ScanOptions::default()
                 };
                 let prices = load_prices(price_profile.as_deref())?;

@@ -45,6 +45,8 @@ export interface ColumnStats {
   is_dead: boolean;
   is_system_lineage: boolean;
   overlap: Overlap;
+  /** Overlap inside partitions, on tables with two or more. */
+  intra?: { partitions: number; ebsf: number | null; mean_overlap_depth: number | null; ideal_ebsf: number | null };
 }
 
 export interface Finding {
@@ -56,6 +58,7 @@ export interface Finding {
   ratio: Ratio;
   reclaimable_bytes: number | null;
   field_ids: number[];
+  columns?: string[];
   file_count: number;
   evidence_sql_id: string;
 }
@@ -185,6 +188,7 @@ export interface ScanRequest {
   metadata: string | null;
   rewrite_prefixes: string[];
   orphan_grace_hours: number | null;
+  skip_orphans: boolean;
   endpoint: string | null;
   path_style: boolean;
   anonymous: boolean;
@@ -213,4 +217,6 @@ export interface ColumnPhysics {
   skyline: { buckets: number[]; x_min: number; x_max: number; empty: boolean; degenerate: boolean };
   chunks: ChunkView[];
   widest: ChunkView[];
+  page_index_ratio: Ratio | null;
+  bloom_ratio: Ratio | null;
 }

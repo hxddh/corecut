@@ -82,6 +82,10 @@ pub enum Command {
         /// Rewrite metadata path prefixes, FROM=TO (repeatable).
         #[arg(long = "rewrite-prefix", value_name = "FROM=TO")]
         rewrite_prefix: Vec<String>,
+        /// Skip orphan analysis: Iceberg and Lance tables are listed by their
+        /// metadata directories only, never data/.
+        #[arg(long)]
+        no_orphans: bool,
         /// TOML price profile for cost estimates.
         #[arg(long)]
         price_profile: Option<PathBuf>,

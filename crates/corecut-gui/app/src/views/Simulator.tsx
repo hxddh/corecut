@@ -45,6 +45,16 @@ function Compare(props: { label: string; before: number; after: number; fmt: (n:
   );
 }
 
+/** The projection's notes, translated where known. */
+const NOTES: Record<string, string> = {
+  "secondary ORDER BY columns are assumed unchanged (conservative)": "sim.n.secondary",
+  "Lance compaction does not sort; the script re-writes the dataset sorted": "sim.n.lanceSort",
+  "the target layout is a single row group: every lookup reads it, so EBSF is 1.000 whatever the order; sorting pays off once the table spans several row groups": "sim.n.single",
+  "no --order-by column: scans do not change": "sim.n.noOrder",
+  "the target layout scans no fewer bytes": "sim.n.noGain",
+};
+const note = (n: string) => (NOTES[n] ? t(NOTES[n]) : n);
+
 export function Simulator() {
   const dialects = computed(() => dialectsOf(state().dataset?.dataset.format));
   const dialect = signal(dialects()[0]);
@@ -53,6 +63,8 @@ export function Simulator() {
     if (!dialects().includes(dialect())) dialect.set(dialects()[0]);
   });
   const table = signal("");
+  // Codecs, Bloom filters and sampling are Parquet's; Lance compacts.
+  const lance = () => state().dataset?.dataset.format === "lance";
   const plan = () => state().plan;
   const proj = () => state().projection;
   const sampling = computed(() => busy().find((b) => b.kind === "sample"));
@@ -102,6 +114,7 @@ export function Simulator() {
                   )}
                 </Each>
               </View>
+              <If when={!lance()}>
               <Text class="text-[12px] text-muted-foreground">{t("sim.codec")}</Text>
               <View class="flex-row flex-wrap gap-1.5">
                 <Each of={CODECS}>
@@ -120,18 +133,21 @@ export function Simulator() {
                   )}
                 </Each>
               </View>
+              </If>
               <Text class="text-[12px] text-muted-foreground">{t("sim.size")}</Text>
               <View class="flex-row gap-1.5">
                 <Each of={SIZES}>
                   {(m) => <Chip label={`${m()} MiB`} testID={`size-${m()}`} on={plan().target_file_mb === m()} onPress={() => setPlan((p) => ({ ...p, target_file_mb: m() }))} />}
                 </Each>
               </View>
+              <If when={!lance()} else={<Text testID="lance-note" class="text-[12px] text-muted-foreground">{t("sim.lanceNote")}</Text>}>
               <Text class="text-[12px] text-muted-foreground">{t("sim.bloom")}</Text>
               <View class="flex-row flex-wrap gap-1.5">
                 <Each of={state().sortable_columns}>
                   {(c) => <Chip label={c()} testID={`bloom-${c()}`} on={plan().bloom.includes(c())} onPress={() => setPlan((p) => ({ ...p, bloom: toggle(p.bloom, c()) }))} />}
                 </Each>
               </View>
+              </If>
             </View>
           </Scroll>
         </Card>
@@ -146,7 +162,7 @@ export function Simulator() {
                   <View class="flex-1" />
                   <If
                     when={sampling()}
-                    else={<Btn label={t("sim.calibrate")} hint="64 MiB" testID="sample" onPress={() => void run(Corecut.sample(64))} />}
+                    else={lance() ? null : <Btn label={t("sim.calibrate")} hint="64 MiB" testID="sample" onPress={() => void run(Corecut.sample(64))} />}
                   >
                     {(b) => (
                       <View class="flex-row items-center gap-2">
@@ -163,7 +179,7 @@ export function Simulator() {
                   <Compare testID="cmp-scan" label={t("sim.scan")} before={p().scan_bytes_before ?? 0} after={p().scan_bytes_after ?? 0} fmt={bytes} />
                 </If>
                 <Text testID="payback" class="text-[13px] text-foreground">
-                  {p().payback_queries !== null ? t("sim.payback", { n: count(p().payback_queries), bytes: bytes(p().rewrite_bytes) }) : (p().payback_note ?? "")}
+                  {p().payback_queries !== null ? t("sim.payback", { n: count(p().payback_queries), bytes: bytes(p().rewrite_bytes) }) : note(p().payback_note ?? "")}
                 </Text>
                 <Text class="text-[12px] text-muted-foreground">{t("sim.freed", { total: bytes(p().freed.total_bytes), dead: bytes(p().freed.dead_column_bytes), deleted: bytes(p().freed.deleted_row_bytes), orphans: bytes(p().freed.orphan_bytes), historical: bytes(p().freed.historical_bytes) })}</Text>
                 <Each of={p().columns.filter((c) => c.sort_position !== null || c.bloom)}>
@@ -172,7 +188,7 @@ export function Simulator() {
                 <If when={state().sample}>
                   {(s) => <Text testID="sample-report" class="text-[12px] text-muted-foreground">{t("sim.sampled", { rgs: s().sampled_row_groups, files: s().sampled_files, rows: count(s().sample_rows), bytes: bytes(s().sample_wire_bytes) })}</Text>}
                 </If>
-                <Each of={p().notes}>{(n) => <Text class="text-[11px] text-muted-foreground">{t("sim.note", { text: n() })}</Text>}</Each>
+                <Each of={p().notes}>{(n) => <Text class="text-[11px] text-muted-foreground">{t("sim.note", { text: note(n()) })}</Text>}</Each>
                 <Text class="text-[11px] text-muted-foreground">{t("sim.changes", { n: signed(p().after.files - p().before.files) })}</Text>
               </View>
             )}

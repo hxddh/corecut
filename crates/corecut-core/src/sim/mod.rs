@@ -22,6 +22,9 @@ pub mod scripts;
 
 const MIB: u64 = 1 << 20;
 
+/// Why a one-row-group layout scores EBSF 1.000 whatever its order.
+pub const SINGLE_UNIT_NOTE: &str = "the target layout is a single row group: every lookup reads it, so EBSF is 1.000 whatever the order; sorting pays off once the table spans several row groups";
+
 /// Clustering strategy for the sort columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,7 +39,7 @@ pub enum Curve {
 impl std::str::FromStr for Curve {
     type Err = CoreError;
     fn from_str(s: &str) -> Result<Self> {
-        match s.to_ascii_lowercase().replace('-', "").as_str() {
+        match s.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
             "" | "none" | "lex" | "lexicographic" => Ok(Self::None),
             "zorder" | "z" | "morton" => Ok(Self::ZOrder),
             "hilbert" => Ok(Self::Hilbert),
@@ -44,6 +47,17 @@ impl std::str::FromStr for Curve {
                 "unknown curve `{s}` (zorder|hilbert)"
             ))),
         }
+    }
+}
+
+/// The CLI spelling (`none`, `zorder`, `hilbert`).
+impl std::fmt::Display for Curve {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::ZOrder => "zorder",
+            Self::Hilbert => "hilbert",
+        })
     }
 }
 
@@ -387,6 +401,9 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
     if plan.curve == Curve::None && k > 1 {
         notes.push("secondary ORDER BY columns are assumed unchanged (conservative)".into());
     }
+    if units_after == 1 && k > 0 {
+        notes.push(SINGLE_UNIT_NOTE.into());
+    }
     if ds.meta.format == Format::Lance && k > 0 {
         notes
             .push("Lance compaction does not sort; the script re-writes the dataset sorted".into());
@@ -466,6 +483,24 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curves_parse_every_spelling_and_print_the_cli_one() {
+        for s in ["zorder", "z-order", "z_order", "Z_ORDER"] {
+            assert_eq!(s.parse::<Curve>().unwrap(), Curve::ZOrder, "{s}");
+        }
+        // What the plan serializes to parses back.
+        let json = serde_json::to_value(Curve::ZOrder).unwrap();
+        assert_eq!(
+            json.as_str().unwrap().parse::<Curve>().unwrap(),
+            Curve::ZOrder
+        );
+        assert_eq!(Curve::ZOrder.to_string(), "zorder");
+        assert_eq!(
+            Curve::Hilbert.to_string().parse::<Curve>().unwrap(),
+            Curve::Hilbert
+        );
+    }
 
     #[test]
     fn small_samples_do_not_floor_large_tables() {

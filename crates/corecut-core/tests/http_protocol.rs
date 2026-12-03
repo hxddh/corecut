@@ -373,3 +373,83 @@ async fn iceberg_over_s3_resolves_s3_paths() {
         Reachability::HistoricalOnly
     );
 }
+
+#[tokio::test]
+async fn no_orphans_lists_only_the_metadata_directories() {
+    use corecut_core::model::{Dataset, OrphanAnalysis};
+    use std::collections::BTreeSet;
+    let active = |d: &Dataset| {
+        d.files
+            .iter()
+            .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
+            .map(|f| f.path.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let s3 = MockS3::start().await;
+    let quick = ScanOptions {
+        skip_orphans: true,
+        ..s3_opts(&s3.endpoint())
+    };
+
+    // Iceberg: one LIST of metadata/, the same active files and chunks.
+    let (files, truth) = iceberg_gen::reference_table_v2("s3://bkt/wh/tbl");
+    upload(&s3, "bkt", "wh/tbl", &files);
+    let full = run(
+        &s3,
+        "s3://bkt/wh/tbl",
+        &s3_opts(&s3.endpoint()),
+        &ProbeCx::unlimited(),
+    )
+    .await
+    .unwrap();
+    s3.reset_counters();
+    let out = run(&s3, "s3://bkt/wh/tbl", &quick, &ProbeCx::unlimited())
+        .await
+        .unwrap();
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 1);
+    assert_eq!(active(&out.dataset), active(&full.dataset));
+    assert_eq!(active(&out.dataset).len(), truth.active_data.len());
+    assert_eq!(out.dataset.chunks.len(), full.dataset.chunks.len());
+    assert!(matches!(
+        &out.dataset.meta.orphan_analysis,
+        OrphanAnalysis::Disabled(r) if r.contains("skipped")
+    ));
+    assert!(
+        out.dataset
+            .files
+            .iter()
+            .all(|f| f.reachability != Reachability::UnreferencedOrphan)
+    );
+    assert!(has_warning(&out.dataset, "W_ORPHAN_ANALYSIS_DISABLED"));
+
+    // Lance: _versions/, _indices/ and _deletions/; never data/.
+    let (files, truth) = lance_gen::reference_dataset(lance_gen::DatasetOpts::default());
+    upload(&s3, "bkt", "lance/ds", &files);
+    s3.reset_counters();
+    let out = run(&s3, "s3://bkt/lance/ds", &quick, &ProbeCx::unlimited())
+        .await
+        .unwrap();
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 4); // metadata/ too
+    assert_eq!(active(&out.dataset).len(), truth.data_files);
+    assert!(
+        out.dataset
+            .files
+            .iter()
+            .filter(|f| f.kind == FileKind::Data)
+            .all(|f| f.probe == ProbeStatus::Ok),
+        "{:?}",
+        out.dataset.files
+    );
+
+    // A Parquet directory has no metadata tree: it is listed whole.
+    let pq: Vec<GenFile> = (0..3)
+        .map(|i| GenFile::new(&format!("p{i}.parquet"), parquet_gen::dictionary_file(50)))
+        .collect();
+    upload(&s3, "bkt", "pq", &pq);
+    s3.reset_counters();
+    let out = run(&s3, "s3://bkt/pq", &quick, &ProbeCx::unlimited())
+        .await
+        .unwrap();
+    assert_eq!(out.dataset.files.len(), 3);
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 3);
+}

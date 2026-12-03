@@ -19,7 +19,18 @@ function openColumn(path: string) {
   });
 }
 
-function ColumnRow(props: { c: ColumnStats; max: number }) {
+/** Up to three column names, then how many more. */
+function columnList(cols: string[]): string {
+  return cols.length > 3 ? `${cols.slice(0, 3).join(", ")} +${cols.length - 3}` : cols.join(", ");
+}
+
+/** Known warning codes get a translated headline; the detail stays as sent. */
+const WARNINGS = new Set(["W_DIFF_FORMAT_CHANGED", "W_DIFF_UNMATCHED_IDENTIFIERS", "W_ENCRYPTED_FILE", "W_EXTERNAL_DATA_LOCATION", "W_FILE_PROBE_FAILED", "W_FOREIGN_TABLE_FORMAT", "W_LANCE_FEATURE_FUSE", "W_LANCE_UNKNOWN_FEATURE", "W_METADATA_HEURISTIC", "W_ORPHAN_ANALYSIS_DISABLED", "W_PARTIAL_RESULT", "W_RANGE_IGNORED", "W_UNSUPPORTED_DATA_FILE_FORMAT"]);
+export function warningTitle(code: string): string {
+  return WARNINGS.has(code) ? t(`warn.${code}`) : code;
+}
+
+function ColumnRow(props: { c: ColumnStats; max: number; partitioned: boolean }) {
   const c = props.c;
   const share = (num(c.share) ?? 0) / (props.max || 1);
   const plain = num(c.plain_ratio);
@@ -44,7 +55,10 @@ function ColumnRow(props: { c: ColumnStats; max: number }) {
         <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(c.compressed_bytes)}</Text>
         <Text class="w-[52px] text-right text-[12px] tabular-nums text-muted-foreground">{pct(c.share)}</Text>
         <Text class="w-[52px] text-right text-[12px] tabular-nums text-muted-foreground">{`${fixed(c.compression_ratio, 2)}×`}</Text>
-        <Text testID={`ebsf-${c.path}`} class={`w-[56px] text-right text-[12px] tabular-nums ${(num(c.overlap.ebsf) ?? 0) > 0.5 ? "text-high" : "text-muted-foreground"}`}>{fixed(c.overlap.ebsf)}</Text>
+        <Text testID={`ebsf-${c.path}`} class={`w-[56px] text-right text-[12px] tabular-nums ${!props.partitioned && (num(c.overlap.ebsf) ?? 0) > 0.5 ? "text-high" : "text-muted-foreground"}`}>{fixed(c.overlap.ebsf)}</Text>
+        <If when={props.partitioned}>
+          <Text testID={`intra-${c.path}`} class={`w-[64px] text-right text-[12px] tabular-nums ${(num(c.intra?.ebsf) ?? 0) > 0.5 ? "text-high" : "text-muted-foreground"}`}>{fixed(c.intra?.ebsf ?? null)}</Text>
+        </If>
       </View>
       <Bar value={share} tone={c.is_dead ? "bg-dead" : plain !== null && plain >= 0.5 ? "bg-high" : "bg-chart-1"} />
     </View>
@@ -68,6 +82,7 @@ function FindingCard(props: { f: Finding }) {
         <Text class="text-[11px] text-muted-foreground">{f.evidence_sql_id}</Text>
       </View>
       <Text class="text-[14px] font-medium text-foreground">{t(`rule.${f.rule}`)}</Text>
+      {f.columns?.length ? <Text testID={`finding-columns-${f.rule}`} class="font-mono text-[12px] text-foreground" numberOfLines={1}>{columnList(f.columns)}</Text> : null}
       <Text class="text-[12px] tabular-nums text-muted-foreground">
         {f.file_count
           ? t("ov.affectedFiles", { affected: bytes(f.affected_bytes), base: bytes(f.base_bytes), pct: pct(f.ratio), n: count(f.file_count) })
@@ -83,6 +98,7 @@ export function Overview() {
   const o = () => state().dataset!;
   const totals = () => o().totals;
   const maxShare = () => Math.max(0.0001, ...o().columns.map((c) => num(c.share) ?? 0));
+  const partitioned = () => o().columns.some((c) => c.intra);
   return (
     <View class="flex-1 gap-3 p-4">
       <View testID="telemetry" class="flex-row flex-wrap items-end gap-8 rounded-lg border border-border bg-card px-4 py-3">
@@ -102,10 +118,13 @@ export function Overview() {
             <Text class="w-[72px] text-right text-[11px] text-muted-foreground">{t("ov.col.bytes")}</Text>
             <Text class="w-[52px] text-right text-[11px] text-muted-foreground">{t("ov.col.share")}</Text>
             <Text class="w-[52px] text-right text-[11px] text-muted-foreground">{t("ov.col.ratio")}</Text>
-            <Text class="w-[56px] text-right text-[11px] text-muted-foreground">{t("ov.col.ebsf")}</Text>
+            <Text class="w-[56px] text-right text-[11px] text-muted-foreground">{partitioned() ? t("ov.col.globalEbsf") : t("ov.col.ebsf")}</Text>
+            <If when={partitioned()}>
+              <Text class="w-[64px] text-right text-[11px] text-muted-foreground">{t("ov.col.intraEbsf")}</Text>
+            </If>
           </View>
           <Scroll class="flex-1">
-            <Each of={o().columns}>{(c) => <ColumnRow c={c()} max={maxShare()} />}</Each>
+            <Each of={o().columns}>{(c) => <ColumnRow c={c()} max={maxShare()} partitioned={partitioned()} />}</Each>
           </Scroll>
         </Card>
         <View class="flex-[2] gap-3">
@@ -120,7 +139,7 @@ export function Overview() {
               <If when={o().findings.length > 0} else={<Text class="text-[13px] text-muted-foreground">{t("ov.noFindings")}</Text>}>
                 <Each of={o().findings}>{(f) => <FindingCard f={f()} />}</Each>
               </If>
-              <Each of={o().warnings}>{(w) => <Text class="text-[11px] text-muted-foreground">{`${w().code}: ${w().message}`}</Text>}</Each>
+              <Each of={o().warnings}>{(w) => <Text class="text-[11px] text-muted-foreground" selectable>{`${warningTitle(w().code)} · ${w().message}`}</Text>}</Each>
             </View>
           </Scroll>
         </View>

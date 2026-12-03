@@ -32,13 +32,14 @@ fn a_session_scans_rescans_saves_and_closes() {
     assert!(s.can_rescan);
     // Not saved yet: `corecut sim` needs a snapshot, so the command says so.
     b.set_plan(corecut_core::sim::SimPlan {
-        order_by: vec!["id".into()],
+        order_by: vec!["id".into(), "tag".into()],
+        curve: corecut_core::sim::Curve::ZOrder,
         ..corecut_core::sim::SimPlan::default()
     })
     .unwrap();
     let cmd = b.repro_command();
     assert!(
-        cmd.starts_with("corecut sim <snapshot.corecut> --order-by id"),
+        cmd.starts_with("corecut sim <snapshot.corecut> --order-by id,tag --curve zorder"),
         "{cmd}"
     );
 
