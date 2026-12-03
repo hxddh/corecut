@@ -4,6 +4,15 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag to create and release at this commit (e.g. v1.0.0); empty builds only'
+        required: false
+        default: ''
+      draft:
+        description: 'Keep the release as a draft'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -79,7 +88,9 @@ jobs:
 
   publish:
     needs: [cli, gui]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A pushed v* tag, or a manual run that names the tag to create. Runs only
+    # after every CLI and app build has succeeded.
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,4 +102,19 @@ jobs:
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --draft --title "Corecut $GITHUB_REF_NAME" --notes-file docs/spec/corecut-v1.1.md
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"; draft=(--draft)
+          else
+            tag="$INPUT_TAG"; draft=()
+            [[ "$INPUT_DRAFT" == "true" ]] && draft=(--draft)
+          fi
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [[ "$tag" == "v$version" ]] || { echo "::error::tag $tag does not match the workspace version $version"; exit 1; }
+          notes="docs/releases/$tag.md"
+          [[ -f "$notes" ]] || { echo "::error::missing release notes $notes"; exit 1; }
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" "${draft[@]}" \
+            --title "Corecut ${tag#v}" --notes-file "$notes"
