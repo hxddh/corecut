@@ -200,13 +200,13 @@ pub fn column_physics(
     let overlap = metrics::column_overlap(&chunks);
     let files: BTreeMap<u64, &FileRow> = ds.files.iter().map(|f| (f.file_id, f)).collect();
     let span = (sky.x_max - sky.x_min).max(f64::MIN_POSITIVE);
-    let origin = metrics::axis_origin(&chunks);
+    let axis = metrics::Axis::of(&chunks);
     let pos = |k: &Option<Vec<u8>>| {
         k.as_ref().map(|k| {
             if sky.degenerate {
                 0.5
             } else {
-                ((metrics::axis_pos(k, origin) - sky.x_min) / span).clamp(0.0, 1.0)
+                ((axis.pos(k) - sky.x_min) / span).clamp(0.0, 1.0)
             }
         })
     };

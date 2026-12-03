@@ -1,14 +1,13 @@
 //! Interval metrics over zone maps (spec §5.1–§5.2).
 //!
 //! Every chunk with both sort keys is an interval `[l, h]` on the column's
-//! number axis ([`crate::keycodec::axis_u64`], relative to the column's
-//! smallest bound) carrying `b` compressed bytes and
+//! number axis ([`Axis`]: 8 value bytes after the column's common prefix,
+//! relative to its smallest bound) carrying `b` compressed bytes and
 //! `r` rows. Rows are assumed uniform over an interval; a point interval
 //! (`l == h`) puts all its rows on an atom.
 
 use serde::{Deserialize, Serialize};
 
-use crate::keycodec::axis_u64;
 use crate::model::ChunkRow;
 
 /// One interval on the axis.
@@ -20,33 +19,71 @@ pub struct Interval {
     pub rows: u64,
 }
 
-/// Smallest axis value over the chunks' bounds: the column's origin.
-pub fn axis_origin(chunks: &[&ChunkRow]) -> u64 {
-    chunks
-        .iter()
-        .filter(|c| c.min_sort_key.is_some() && c.max_sort_key.is_some())
-        .flat_map(|c| [c.min_sort_key.as_deref(), c.max_sort_key.as_deref()])
-        .flatten()
-        .map(axis_u64)
-        .min()
-        .unwrap_or(0)
+/// A column's number axis: 8 value bytes taken after the bytes every bound
+/// shares, relative to the smallest bound.
+///
+/// Decimal keys carry 16 value bytes and strings up to 32, so the first 8
+/// bytes are often identical for a whole column (small decimals, ISO
+/// timestamps, URLs). Skipping the common prefix keeps the axis
+/// order-preserving while giving it resolution where the bounds differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Axis {
+    /// Value bytes shared by every bound.
+    pub lcp: usize,
+    pub origin: u64,
 }
 
-/// Position of a key on the column axis, relative to `origin`.
-pub fn axis_pos(key: &[u8], origin: u64) -> f64 {
-    axis_u64(key).wrapping_sub(origin) as f64
+impl Axis {
+    /// Axis of the chunks that have both bounds.
+    pub fn of(chunks: &[&ChunkRow]) -> Self {
+        let keys: Vec<&[u8]> = chunks
+            .iter()
+            .filter(|c| c.min_sort_key.is_some() && c.max_sort_key.is_some())
+            .flat_map(|c| [c.min_sort_key.as_deref(), c.max_sort_key.as_deref()])
+            .flatten()
+            .map(|k| k.get(1..).unwrap_or(&[]))
+            .collect();
+        let Some(first) = keys.first() else {
+            return Self::default();
+        };
+        let lcp = keys.iter().skip(1).fold(first.len(), |n, k| {
+            n.min(
+                first
+                    .iter()
+                    .zip(k.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count(),
+            )
+        });
+        let origin = keys.iter().map(|k| window(k, lcp)).min().unwrap_or(0);
+        Self { lcp, origin }
+    }
+
+    /// Position of a key relative to the origin.
+    pub fn pos(&self, key: &[u8]) -> f64 {
+        window(key.get(1..).unwrap_or(&[]), self.lcp).wrapping_sub(self.origin) as f64
+    }
+}
+
+/// The 8 bytes of `body` from `lcp`, zero-padded, big-endian.
+fn window(body: &[u8], lcp: usize) -> u64 {
+    let mut b = [0u8; 8];
+    let rest = body.get(lcp..).unwrap_or(&[]);
+    let n = rest.len().min(8);
+    b[..n].copy_from_slice(&rest[..n]);
+    u64::from_be_bytes(b)
 }
 
 /// Intervals of the given chunks; chunks without both keys are reported as
 /// unknown bytes.
 pub fn intervals(chunks: &[&ChunkRow]) -> (Vec<Interval>, u64) {
-    let origin = axis_origin(chunks);
+    let axis = Axis::of(chunks);
     let mut out = Vec::with_capacity(chunks.len());
     let mut unknown = 0u64;
     for c in chunks {
         match (&c.min_sort_key, &c.max_sort_key) {
             (Some(lo), Some(hi)) => {
-                let (a, b) = (axis_pos(lo, origin), axis_pos(hi, origin));
+                let (a, b) = (axis.pos(lo), axis.pos(hi));
                 if a.is_finite() && b.is_finite() {
                     out.push(Interval {
                         lo: a.min(b),

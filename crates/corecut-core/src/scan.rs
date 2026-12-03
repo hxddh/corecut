@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{CoreError, Result, Warning, warn};
 use crate::formats::{self, FieldRegistry};
+use crate::keycodec;
 use crate::location::{Location, join_key, strip_key_prefix};
 use crate::model::{
     ChunkRow, Dataset, DatasetMeta, FileRow, Format, FragmentRow, OrphanAnalysis, ProbeStatus,
@@ -274,6 +275,41 @@ impl ScanCtx<'_> {
     }
 }
 
+/// Rescale decimal sort keys of a field to the largest scale any file uses,
+/// so keys compare by value across files. A bound that overflows `i128` at the
+/// larger scale is dropped (unknown bytes) rather than kept out of order.
+pub fn align_decimal_scales(chunks: &mut [ChunkRow], scales: &BTreeMap<(u64, i32), i32>) {
+    let mut max: BTreeMap<i32, (i32, i32)> = BTreeMap::new();
+    for ((_, field), s) in scales {
+        let e = max.entry(*field).or_insert((*s, *s));
+        e.0 = e.0.min(*s);
+        e.1 = e.1.max(*s);
+    }
+    for c in chunks {
+        let Some(&(lo, hi)) = max.get(&c.field_id) else {
+            continue;
+        };
+        let Some(&s) = scales.get(&(c.file_id, c.field_id)) else {
+            continue;
+        };
+        if lo == hi || s == hi {
+            continue;
+        }
+        let min = c
+            .min_sort_key
+            .as_deref()
+            .and_then(|k| keycodec::rescale_decimal_key(k, s, hi));
+        let max = c
+            .max_sort_key
+            .as_deref()
+            .and_then(|k| keycodec::rescale_decimal_key(k, s, hi));
+        (c.min_sort_key, c.max_sort_key) = match (min, max) {
+            (Some(a), Some(b)) => (Some(a), Some(b)),
+            _ => (None, None),
+        };
+    }
+}
+
 /// Accumulates model rows during a scan.
 #[derive(Debug)]
 pub struct Builder {
@@ -295,6 +331,8 @@ pub struct Builder {
     /// Set when historical-only classification cannot be trusted (R8 fused).
     pub retention_fused: bool,
     pub dry_run: Option<DryRunEstimate>,
+    /// Decimal scale per (file, field), for aligning keys across files.
+    pub decimal_scales: BTreeMap<(u64, i32), i32>,
     failures: BTreeMap<String, u64>,
 }
 
@@ -319,6 +357,7 @@ impl Builder {
             partial: false,
             retention_fused: false,
             dry_run: None,
+            decimal_scales: BTreeMap::new(),
             failures: BTreeMap::new(),
         }
     }
@@ -367,6 +406,7 @@ impl Builder {
     }
 
     fn finish(mut self, ctx: &ScanCtx<'_>) -> ScanOutput {
+        align_decimal_scales(&mut self.chunks, &self.decimal_scales);
         for (code, n) in std::mem::take(&mut self.failures) {
             self.warn(
                 warn::FILE_PROBE_FAILED,
