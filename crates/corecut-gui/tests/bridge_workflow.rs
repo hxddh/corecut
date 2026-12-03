@@ -91,6 +91,15 @@ fn dropped_items_become_paths() {
     );
     // file: URIs are decoded.
     assert_eq!(dropped_path("file:///tmp/a%20b"), PathBuf::from("/tmp/a b"));
+    assert_eq!(
+        dropped_path("file:///C:/data/a%20b"),
+        PathBuf::from("C:/data/a b")
+    );
+    // A malformed file URI keeps its path.
+    assert_eq!(
+        dropped_path("file://C:\\data\\x"),
+        PathBuf::from("C:\\data\\x")
+    );
     assert_eq!(sh_quote("plain/path-1.corecut"), "plain/path-1.corecut");
     assert_eq!(sh_quote("a b"), "'a b'");
     assert_eq!(sh_quote("it's"), "'it'\\''s'");

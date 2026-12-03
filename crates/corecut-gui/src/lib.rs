@@ -45,7 +45,13 @@ fn scan_request(json: &str) -> Result<ScanRequest, String> {
 /// is a path as it is (`C:/data` and a literal `%2F` stay what they are).
 pub fn dropped_path(p: &str) -> PathBuf {
     if p.starts_with("file:") {
-        corecut_core::location::file_uri_to_path(p).unwrap_or_else(|_| PathBuf::from(p))
+        // Not a well-formed URI (`file://C:\data`): the rest is a path.
+        corecut_core::location::file_uri_to_path(p).unwrap_or_else(|_| {
+            let rest = p
+                .strip_prefix("file://")
+                .or_else(|| p.strip_prefix("file:"));
+            PathBuf::from(rest.unwrap_or(p))
+        })
     } else {
         PathBuf::from(p)
     }
