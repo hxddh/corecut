@@ -24,23 +24,23 @@ jobs:
   cli:
     name: corecut CLI (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    # Linux builds run in Debian 11 (glibc 2.31) so the binaries also run on
-    # Ubuntu 22.04, Debian 12, RHEL 9 and Amazon Linux 2023 (glibc 2.34).
+    # Linux builds run in AlmaLinux 9 (glibc 2.34, gcc 11) so the binaries run
+    # on Ubuntu 22.04+, Debian 12+, RHEL 9 and its rebuilds, Amazon Linux 2023.
     container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, exe: corecut, container: 'debian:bullseye' }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, exe: corecut, container: 'debian:bullseye' }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, exe: corecut, container: 'almalinux:9' }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, exe: corecut, container: 'almalinux:9' }
           - { os: macos-latest, target: aarch64-apple-darwin, exe: corecut, container: '' }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, exe: corecut.exe, container: '' }
     steps:
       - name: Container build dependencies
         if: matrix.container != ''
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential ca-certificates curl git perl pkg-config
+          dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make perl git binutils tar gzip
+          dnf clean all
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -54,7 +54,7 @@ jobs:
           bin="target/${{ matrix.target }}/release/${{ matrix.exe }}"
           need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
           echo "requires glibc $need"
-          [[ "$(printf '%s\n' "$need" 2.31 | sort -V | tail -1)" == "2.31" ]] || { echo "::error::needs glibc $need (> 2.31)"; exit 1; }
+          [[ "$(printf '%s\n' "$need" 2.34 | sort -V | tail -1)" == "2.34" ]] || { echo "::error::needs glibc $need (> 2.34)"; exit 1; }
       - name: Archive
         shell: bash
         run: ./scripts/package-cli.sh "${{ matrix.target }}" "${{ matrix.exe }}"

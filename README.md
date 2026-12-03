@@ -38,8 +38,8 @@ check against `SHA256SUMS`.
 | macOS (Apple silicon) | `corecut-<v>-aarch64-apple-darwin.tar.gz` | `corecut-app-<v>-macos-arm64.dmg` |
 | Windows x86_64 | `corecut-<v>-x86_64-pc-windows-msvc.zip` | `corecut-app-<v>-windows-x86_64-setup.exe`, `….zip` |
 
-The Linux CLI needs glibc 2.31 or later (Debian 11+, Ubuntu 20.04+,
-RHEL 9, Amazon Linux 2023). The macOS app is not notarized; after copying it
+The Linux CLI needs glibc 2.34 or later (Ubuntu 22.04+, Debian 12+, RHEL 9
+and its rebuilds, Amazon Linux 2023). The macOS app is not notarized; after copying it
 to Applications, run once:
 
 ```sh

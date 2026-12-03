@@ -122,7 +122,7 @@
 | GUI 视图 | 总览列行显示 EBSF，可排序列点击后在 Skyline 打开；模拟器只列出当前格式可用的脚本方言并随数据集切换；复制提示自动消失 |
 | 中文 | 全部界面文字经 `nsh/i18n`（`locales/en.json`、`locales/zh-CN.json`），View → Language 在跟随系统、English、简体中文之间切换；规则标题与严重度在 GUI 内翻译；`nsh.json` 声明 `locales`，系统菜单随之本地化。core 与 CLI 的输出、错误信息保持英文 |
 | 原生细节 | 快捷键提示按平台书写（macOS 为 ⇧⌘O，其他为 Ctrl+Shift+O）；分节标题改为句首大写；数值用等宽数字 |
-| 发行 | release profile `strip = "symbols"`；Linux CLI 在 Debian 11 容器内构建，CI 校验 glibc 依赖 ≤ 2.31；Tag 推送直接发布正式 Release |
+| 发行 | release profile `strip = "symbols"`；Linux CLI 在 AlmaLinux 9 容器（glibc 2.34，gcc 11）内构建，CI 校验 glibc 依赖 ≤ 2.34（Debian 11 已于 2026-08 停止支持，其安全源已下线）；Tag 推送直接发布正式 Release |
 
 ---
 
