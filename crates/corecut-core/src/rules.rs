@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::keycodec::KeyKind;
-use crate::metrics::{self, ColumnOverlap, fixed6};
+use crate::metrics::{self, ColumnOverlap, PartitionOverlap, fixed6};
 use crate::model::{ChunkRow, Dataset, FileKind, Format, OrphanAnalysis, Reachability};
 
 const MIB: u64 = 1 << 20;
@@ -163,6 +163,9 @@ pub struct Finding {
     /// Bytes a maintenance action could free.
     pub reclaimable_bytes: Option<u64>,
     pub field_ids: Vec<i32>,
+    /// Paths of `field_ids`, filled for reports (not stored in archives).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<String>,
     pub file_count: u64,
     /// Up to 20 example file ids.
     pub sample_file_ids: Vec<u64>,
@@ -201,6 +204,9 @@ pub struct ColumnStats {
     pub is_dead: bool,
     pub is_system_lineage: bool,
     pub overlap: ColumnOverlap,
+    /// Overlap inside partitions, when the dataset has two or more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intra: Option<PartitionOverlap>,
 }
 
 /// Everything derived from a dataset.
@@ -303,6 +309,27 @@ pub fn totals(ds: &Dataset) -> Totals {
     t
 }
 
+/// The partition of each data file's fragment (`""` when unknown).
+pub fn file_partitions(ds: &Dataset) -> BTreeMap<u64, String> {
+    let parts: BTreeMap<u64, &str> = ds
+        .fragments
+        .iter()
+        .map(|f| (f.fragment_id, f.partition.as_deref().unwrap_or("")))
+        .collect();
+    ds.files
+        .iter()
+        .filter(|f| f.kind == FileKind::Data)
+        .map(|f| {
+            let p = f
+                .fragment_id
+                .and_then(|id| parts.get(&id))
+                .copied()
+                .unwrap_or("");
+            (f.file_id, p.to_string())
+        })
+        .collect()
+}
+
 /// Per-column statistics, ordered by compressed bytes (largest first).
 pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
     let total: u64 = ds.chunks.iter().map(|c| c.compressed_bytes).sum();
@@ -312,6 +339,8 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
     }
     let fields: BTreeMap<i32, &crate::model::FieldRow> =
         ds.fields.iter().map(|f| (f.field_id, f)).collect();
+    let partition_of = file_partitions(ds);
+    let partitioned = partition_of.values().collect::<BTreeSet<_>>().len() >= 2;
     let mut out: Vec<ColumnStats> = by_field
         .into_iter()
         .map(|(fid, cs)| {
@@ -351,6 +380,16 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
                 } else {
                     metrics::column_overlap(&[])
                 },
+                intra: (sortable && partitioned)
+                    .then(|| {
+                        let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
+                        for c in &cs {
+                            let p = partition_of.get(&c.file_id).map_or("", String::as_str);
+                            groups.entry(p).or_default().push(c);
+                        }
+                        metrics::partition_overlap(&groups.into_values().collect::<Vec<_>>())
+                    })
+                    .flatten(),
             }
         })
         .collect();
@@ -379,6 +418,7 @@ fn finding(rule: RuleId, affected: u64, base: u64, x: f64) -> Finding {
         ratio: x.clamp(0.0, 1.0),
         reclaimable_bytes: None,
         field_ids: Vec::new(),
+        columns: Vec::new(),
         file_count: 0,
         sample_file_ids: Vec::new(),
         detail: serde_json::Value::Null,
@@ -526,8 +566,14 @@ fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         // Low-cardinality guard: few endpoints only mean few values when
         // they repeat across chunks (an enum column), not when a handful of
         // chunks each have distinct bounds.
-        let repeated_few =
-            o.distinct_endpoints as u64 <= cfg.r3_low_cardinality && o.distinct_endpoints < n;
+        let repeated_few = match &col.intra {
+            Some(p) => {
+                p.max_distinct_endpoints as u64 <= cfg.r3_low_cardinality && p.endpoints_repeat
+            }
+            None => {
+                o.distinct_endpoints as u64 <= cfg.r3_low_cardinality && o.distinct_endpoints < n
+            }
+        };
         if n < cfg.r3_min_chunks || repeated_few {
             continue;
         }
@@ -541,19 +587,34 @@ fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         if max_distinct.is_some_and(|d| d <= cfg.r3_low_cardinality) {
             continue;
         }
-        let (Some(e), Some(d)) = (o.ebsf, o.mean_overlap_depth) else {
+        // On a partitioned table, order is judged inside partitions: ranges
+        // that overlap only across partitions are pruned by the partition
+        // filter, not by zone maps.
+        let (e, d, ideal) = match &col.intra {
+            Some(p) => (p.ebsf, p.mean_overlap_depth, p.ideal_ebsf),
+            None => (o.ebsf, o.mean_overlap_depth, Some(1.0 / n as f64)),
+        };
+        let (Some(e), Some(d), Some(ideal)) = (e, d, ideal) else {
             continue;
         };
-        let threshold = cfg.r3_ebsf_floor.max(cfg.r3_ebsf_chunk_factor / n as f64);
+        let threshold = cfg.r3_ebsf_floor.max(cfg.r3_ebsf_chunk_factor * ideal);
         if e > threshold && d >= cfg.r3_min_depth {
             hits.push(col);
-            detail.push(serde_json::json!({
+            let mut item = serde_json::json!({
                 "field_id": col.field_id,
                 "ebsf": metrics::ratio_str(e),
                 "mean_overlap_depth": metrics::ratio_str(d),
                 "intervals": n,
                 "threshold": metrics::ratio_str(threshold),
-            }));
+            });
+            if let Some(p) = &col.intra {
+                item["scope"] = "partition".into();
+                item["partitions"] = p.partitions.into();
+                if let Some(g) = o.ebsf {
+                    item["global_ebsf"] = metrics::ratio_str(g).into();
+                }
+            }
+            detail.push(item);
         }
     }
     let ids: Vec<i32> = hits.iter().map(|h| h.field_id).collect();

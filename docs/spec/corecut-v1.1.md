@@ -124,6 +124,21 @@
 | 原生细节 | 快捷键提示按平台书写（macOS 为 ⇧⌘O，其他为 Ctrl+Shift+O）；分节标题改为句首大写；数值用等宽数字 |
 | 发行 | release profile `strip = "symbols"`；Linux CLI 在 AlmaLinux 9 容器（glibc 2.34，gcc 11）内构建，CI 校验 glibc 依赖 ≤ 2.34（Debian 11 已于 2026-08 停止支持，其安全源已下线）；Tag 推送直接发布正式 Release |
 
+### 0.9 v1.3：数轴、分区与快速扫描（2026-12-03）
+
+| 项 | 结论 |
+|---|---|
+| 数轴 | v1.2 的「全列公共前缀之后 8 字节」仍会塌缩：负 Decimal 与非负 Decimal 首字节不同，`lcp = 0` 后只剩高 8 字节，而 Decimal(18,2) 的有效值全在低 8 字节；一个空串与一批长 URL 并存时同理。改为按类型取轴（§4.1）；`distinct_endpoints` 改按原始键计数 |
+| 分区内指标 | 新增 `columns[].intra`（分区内 EBSF、平均深度、有序理想值、分区数）；R3 在分区表上按分区内指标判定，分区之间的自然重叠不再误报（§5.1、§6） |
+| 发现 | 报告中的 `findings[].columns` 给出 `field_ids` 对应的列路径（不写入归档）；CLI 与 GUI 显示前 3 个 |
+| `--no-orphans` | `ScanOptions.skip_orphans`（CLI `--no-orphans`、MCP `skip_orphans`、GUI 扫描选项）：关闭孤儿分析；Iceberg 只列 `metadata/`，Lance 只列 `_versions/`、`_indices/`、`_deletions/`，不再列举 `data/` 与表根目录。数据文件大小取自 manifest，修改时间缺失。其他目录照常整体列举 |
+| `--curve` | 接受 `zorder`、`z-order`、`z_order`；复现命令输出 `zorder` |
+| 凭证 | SSO / role / `credential_process` 写在 credentials 文件里也会经 AWS CLI 导出 |
+| 列物理 | `inspect --column` 与 GUI 给出按字节计的 Page Index、Bloom 覆盖率（Parquet / Iceberg） |
+| 模拟器 | 目标布局只有一个行组时给出说明（EBSF 必为 1.000）；GUI 在 Lance 数据集上隐藏 codec、Bloom 与抽样 |
+| GUI | Skyline 微条加高并有选中态，切换列或重扫后选中自动清空；扫描选项面板可滚动、点击外侧关闭；证据抽屉按内容定列宽、可横向滚动和选择复制；告警标题、模拟器说明本地化 |
+| 旧归档 | `findings.json` 是扫描时的记录，打开旧归档不重算；新的分区内指标只出现在 1.3 生成的归档中，`findings[].columns` 对旧归档同样生效 |
+
 ---
 
 ## 1. 产品定义
@@ -344,7 +359,13 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 - UTF-8 / 二进制：取前 32 字节原样保存。若被截断，`max` 键在末尾追加 `0xFF`，保证区间仍包含真实值。
 - 布尔：0/1。
 
-距离近似：重叠计算需要「区间长度」。对一列的全部端点键（去掉标签），先求最长公共前缀长度 `lcp`，取 `lcp` 之后的 8 字节（不足补 0）按大端 `u64` 作为坐标，再减去该列最小坐标后转 `f64`。同一列内所有区间共享该映射，单调保序；只有全列端点键完全相同时才退化为单点。Decimal（16 字节）与共享长前缀的字符串（ISO 时间戳、URL）因此不会塌缩。这是近似值，报告中必须注明。
+距离近似：重叠计算需要「区间长度」。同一列内所有区间共享一个单调保序的映射，按端点键的类型选择：
+
+- **Decimal**（标签 `0x05`，16 字节）：把 16 字节按大端 `u128` 读出，减去该列最小端点后转 `f64`。符号位翻转后的编码在 `0x7fff…` 与 `0x8000…` 之间连续，跨零的正负值保持真实距离。
+- **字符串 / 二进制**（标签 `0x07`）：端点键去重排序后，相邻两键的间距按它们**自己的**公共前缀之后 8 字节的差值、乘以 $256^{-	ext{lcp}}$ 计（8 字节内相同时记为下一字节的 1 个单位）。若最大间距与最小间距之比超过 $2^{44}$（一个空串或孤立的 `http://` 前缀与一批长 URL 并存），按水位线截平最宽的间距，使最小间距仍可分辨。不同的端点键因此总有不同坐标，不会因为一个离群端点整列塌缩。
+- **其他类型**（至多 8 字节）：求全列端点键（去掉标签）的最长公共前缀 `lcp`，取其后 8 字节（不足补 0）按大端 `u64` 作为坐标，减去该列最小坐标后转 `f64`。
+
+只有全列端点键完全相同时才退化为单点。这是近似值，报告中必须注明。
 
 Parquet 的 Decimal 列若在不同文件中 scale 不同，扫描结束时按该字段的最大 scale 重标定排序键；重标定溢出 `i128` 的边界丢弃（计入 `unknown_bytes`），不产出错序键。
 
@@ -380,6 +401,14 @@ Parquet 的 Decimal 列若在不同文件中 scale 不同，扫描结束时按�
 - **边界情形**：$|I| = 0$ 时两者皆为 `null`；$M = 0$ 时 $\bar d = 1$、$\mathrm{EBSF} = 1$。
 
 复杂度为 $O(M \log M)$，使用差分数组 + 排序。
+
+`distinct_endpoints` 按原始端点键（`min_sort_key` / `max_sort_key`）去重计数，不按坐标。
+
+**分区内指标**：数据集的分区（`fragments.partition`；Parquet 取 Hive 目录 `k=v/…`，Iceberg 取分区值）有 ≥ 2 个不同取值时，把列块按所属分区分组，每组在自己的数轴上计算 $\mathrm{EBSF}_p$、$\bar d_p$，再按各组有边界的行数 $r_p$ 加权：
+
+$$\mathrm{EBSF}^{P} = \sum_p \frac{r_p}{R}\,\mathrm{EBSF}_p,\qquad \bar d^{P} = \sum_p \frac{r_p}{R}\,\bar d_p,\qquad \mathrm{ideal}^{P} = \sum_p \frac{r_p}{R}\cdot\frac{1}{N_p}$$
+
+含义：带分区过滤的等值查询需要扫描的分区内字节比例。`ideal` 为每个分区完全有序时的值。报告同时给出全局 EBSF 与分区内 EBSF（`columns[].intra`）。
 
 ### 5.2 Overlap Skyline
 
@@ -419,7 +448,7 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
 |---|---|---|---|---|
 | R1 | 字典退化 | 列块存在 `encoding_stats` 且数据页 `PLAIN` 占比 ≥ 0.5，同时该列在其他列块使用字典编码 | 退化列块字节 / 总字节 | 无 `encoding_stats` 时**不判定**（Parquet 1.0 字典页本身就是 PLAIN）；只看数据页 |
 | R2 | 未压缩高熵列 | codec = UNCOMPRESSED 且列字节 ≥ 64 MiB；或压缩比 < 1.05 且列字节 ≥ 64 MiB | 命中列字节 / 总字节 | 布尔与 dictionary-only 列豁免 |
-| R3 | 乱序重叠 | $\mathrm{EBSF}_j > \max(0.25,\ 4/N_j)$ 且 $\bar d_j \ge 2$ | 被判定列字节 / 总字节 | 豁免：布尔列；`distinct_count` ≤ 16 的列；无该统计时，端点去重数 ≤ 16 且少于列块数（端点在重复）的列；块数 ≤ 2 的表；`keycodec_unsupported` 列 |
+| R3 | 乱序重叠 | 未分区：$\mathrm{EBSF}_j > \max(0.25,\ 4/N_j)$ 且 $\bar d_j \ge 2$；有 ≥ 2 个分区时改用分区内指标（§5.1）：$\mathrm{EBSF}^{P}_j > \max(0.25,\ 4 \cdot \mathrm{ideal}^{P}_j)$ 且 $\bar d^{P}_j \ge 2$ | 被判定列字节 / 总字节 | 豁免：布尔列；`distinct_count` ≤ 16 的列；无该统计时，端点去重数（按原始键计）≤ 16 且少于列块数（端点在重复）的列，分区表按每个分区判断；块数 ≤ 2 的表；`keycodec_unsupported` 列。只在分区之间重叠的有序分区表不触发 |
 | R4 | 小文件 / 小行组风暴 | 活跃数据文件数 ≥ 8，中位数 < target/4（target 默认 512 MiB），且 $\lfloor \text{总字节}/\text{target} \rfloor \ge 2$；或行组中位数 < 16 MiB、行组数 ≥ 32 且列块总字节 ≥ 2 × target | 小文件字节 / 总字节 | 两个数量门槛共同防误报 |
 | R5 | 索引覆盖缺口 | Lance：存在索引且未覆盖片段的行数 ≥ 5%；Parquet：被选为排序列 / Bloom 列的列缺少 page index 或 Bloom | 未覆盖片段字节 / 总字节 | 无任何索引时不触发（属于设计选择） |
 | R6 | 删除堆积 | 删除文件（位置 / 等值 / DV / Lance 删除）行数 ÷ 活跃行数 ≥ 10% | 受影响数据文件字节 / 总字节 | — |
@@ -499,7 +528,7 @@ SET lock_configuration = true;
 
 ```
 corecut scan <uri> [-o out.corecut] [--metadata <uri>] [--max-requests N] [--max-transfer-mb M]
-             [--dry-run] [--redact] [--redact-salt-file F] [--orphan-grace 72h]
+             [--dry-run] [--redact] [--redact-salt-file F] [--orphan-grace 72h] [--no-orphans]
              [--endpoint URL] [--path-style] [--rewrite-prefix FROM=TO]... [--price-profile F] [--json]
 corecut inspect <in.corecut> [--column <name>] [--file-id <id>] [--skyline-buckets N] [--json]
 corecut sim <in.corecut> [--order-by c1,c2] [--curve zorder|hilbert] [--codec zstd:3]
@@ -535,6 +564,7 @@ corecut mcp [--allow-root <path|uri>]...
 
 - 使用 stdio JSON-RPC，协议版本按实现时的最新稳定版。优先使用官方 Rust SDK `rmcp`，实现时核实其 API；若不合适，手写 JSON-RPC 也可接受。
 - 工具：`scan_dataset`、`get_overview_and_findings`、`inspect_column_physics`、`simulate_relayout`（只做第一阶段；第二阶段需显式传 `sample_mb`）、`diff_snapshots`、`run_evidence_sql`。
+- `scan_dataset` 接受 `skip_orphans`（同 CLI `--no-orphans`）。
 - `scan_dataset` 与 `simulate_relayout` 接受可选的 S3 连接参数 `profile`、`endpoint`、`region`、`path_style`、`anonymous`（`anonymous` 与 `profile` 互斥），与 CLI 的同名选项一致；第二阶段抽样用调用时给出的连接读取原始数据。
 - `scan_dataset` 的本地路径必须位于 `--allow-root` 白名单之内；没有配置白名单时只允许扫描远端 URI。
 - MCP 的 DuckDB 会话不注册 `min_display`、`max_display`、`min_sort_key`、`max_sort_key` 原值列，只暴露秩与派生指标。工具返回结果中不含任何业务行数据。

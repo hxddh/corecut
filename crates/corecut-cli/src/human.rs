@@ -98,12 +98,18 @@ pub fn overview(o: &Overview) -> String {
                 .unwrap_or_default(),
             f.evidence_sql_id
         );
+        if !f.columns.is_empty() {
+            let _ = writeln!(s, "           on {}", column_list(&f.columns));
+        }
     }
     let _ = writeln!(s, "\nColumns (largest {})", o.columns.len().min(20));
+    if o.columns.iter().any(|c| c.intra.is_some()) {
+        let _ = writeln!(s, "  p.ebsf: EBSF inside partitions, which R3 judges");
+    }
     let _ = writeln!(
         s,
-        "  {:<32} {:>10} {:>7} {:>7} {:>7} {:>7} {:>7}",
-        "column", "bytes", "share", "ratio", "plain", "ebsf", "depth"
+        "  {:<32} {:>10} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
+        "column", "bytes", "share", "ratio", "plain", "ebsf", "depth", "p.ebsf"
     );
     for c in o.columns.iter().take(20) {
         let mut name = c.path.clone();
@@ -112,14 +118,15 @@ pub fn overview(o: &Overview) -> String {
         }
         let _ = writeln!(
             s,
-            "  {:<32} {:>10} {:>7} {:>7} {:>7} {:>7} {:>7}",
+            "  {:<32} {:>10} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
             truncate(&name, 32),
             bytes(c.compressed_bytes),
             pct(c.share),
             opt(c.compression_ratio),
             c.plain_ratio.map(pct).unwrap_or_else(|| "–".into()),
             opt(c.overlap.ebsf),
-            opt(c.overlap.mean_overlap_depth)
+            opt(c.overlap.mean_overlap_depth),
+            opt(c.intra.as_ref().and_then(|p| p.ebsf))
         );
     }
     for w in &o.warnings {
@@ -149,6 +156,16 @@ pub fn column(p: &ColumnPhysics) -> String {
         opt(p.overlap.ebsf),
         opt(p.overlap.mean_overlap_depth)
     );
+    if let Some(i) = &c.intra {
+        let _ = writeln!(
+            s,
+            "within {} partitions: EBSF {}  mean depth {}  (sorted: {})",
+            i.partitions,
+            opt(i.ebsf),
+            opt(i.mean_overlap_depth),
+            opt(i.ideal_ebsf)
+        );
+    }
     let max = p.skyline.buckets.iter().copied().fold(1.0f32, f32::max);
     let bars = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let line: String = p
@@ -396,4 +413,13 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
         let _ = writeln!(s, "  note: {n}");
     }
     s
+}
+
+/// Up to three column names, then how many more.
+pub fn column_list(cols: &[String]) -> String {
+    let mut out = cols.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    if cols.len() > 3 {
+        out.push_str(&format!(" +{}", cols.len() - 3));
+    }
+    out
 }

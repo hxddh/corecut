@@ -4,12 +4,21 @@ import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { busy, drawerOpen, run, state } from "../store";
+import type { QueryResult } from "../types";
 import { Btn } from "../ui";
 
 function cell(v: unknown): string {
   if (v === null || v === undefined) return "NULL";
   if (typeof v === "object") return JSON.stringify(v);
   return String(v);
+}
+
+/** Column widths from the longest value in the first rows: 72‥480 px. */
+function widths(r: QueryResult): number[] {
+  return r.columns.map((c, i) => {
+    const longest = r.rows.slice(0, 200).reduce((n, row) => Math.max(n, cell(row[i]).length), c.length);
+    return Math.min(480, Math.max(72, longest * 7 + 8));
+  });
 }
 
 export function Drawer() {
@@ -44,19 +53,21 @@ export function Drawer() {
           <If when={d()?.result}>
             {(r) => (
               <Scroll class="flex-1">
+                <Scroll horizontal>
                 <View testID="drawer-result" class="gap-px">
                   <View class="flex-row gap-3 border-b border-border pb-1">
-                    <Each of={r().columns}>{(c) => <Text class="w-[140px] text-[11px] font-semibold text-muted-foreground" numberOfLines={1}>{c()}</Text>}</Each>
+                    <Each of={r().columns}>{(c, i) => <Text class="text-[11px] font-semibold text-muted-foreground" style={{ width: widths(r())[i()] }} numberOfLines={1}>{c()}</Text>}</Each>
                   </View>
                   <Each of={r().rows.slice(0, 200)}>
                     {(row) => (
                       <View class="flex-row gap-3">
-                        <Each of={row()}>{(v) => <Text class="w-[140px] font-mono text-[11px] text-foreground" numberOfLines={1}>{cell(v())}</Text>}</Each>
+                        <Each of={row()}>{(v, i) => <Text selectable class="font-mono text-[11px] text-foreground" style={{ width: widths(r())[i()] }} numberOfLines={1}>{cell(v())}</Text>}</Each>
                       </View>
                     )}
                   </Each>
                   <If when={r().truncated || r().rows.length > 200}><Text class="text-[11px] text-muted-foreground">{t("drawer.truncated")}</Text></If>
                 </View>
+                </Scroll>
               </Scroll>
             )}
           </If>

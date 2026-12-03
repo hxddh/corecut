@@ -58,6 +58,7 @@ fn tools() -> Value {
                 "metadata": {"type": "string", "description": "Explicit Iceberg metadata file"},
                 "max_requests": {"type": "integer", "minimum": 1},
                 "max_transfer_mb": {"type": "integer", "minimum": 1},
+                "skip_orphans": {"type": "boolean", "description": "Skip orphan analysis; Iceberg and Lance tables are listed by their metadata directories only (much faster on large tables)"},
                 "redact": {"type": "boolean"}
             })), "required": ["uri"]}
         },
@@ -86,7 +87,7 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": with_s3(json!({
                 "archive": archive,
                 "order_by": {"type": "array", "items": {"type": "string"}},
-                "curve": {"type": "string", "enum": ["none", "zorder", "hilbert"]},
+                "curve": {"type": "string", "enum": ["none", "zorder", "z-order", "z_order", "hilbert"]},
                 "codec": {"type": "string", "description": "e.g. zstd:3"},
                 "bloom": {"type": "array", "items": {"type": "string"}},
                 "target_file_mb": {"type": "integer", "minimum": 1},
@@ -206,6 +207,7 @@ impl Server {
                         .map(|m| m << 20),
                     metadata: str_arg(args, "metadata").map(str::to_string),
                     store: store_opts(args)?,
+                    skip_orphans: args.get("skip_orphans").and_then(Value::as_bool) == Some(true),
                     ..ScanOptions::default()
                 };
                 let out = scan(&loc, &opts, self.cancel.child_token()).await?;

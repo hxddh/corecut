@@ -119,12 +119,32 @@ pub fn overview(s: &Snapshot, prices: Option<&PriceProfile>) -> Overview {
         dataset: summary(&s.dataset),
         health_score: a.health_score,
         totals: t.clone(),
-        findings: a.findings.clone(),
+        findings: a
+            .findings
+            .iter()
+            .map(|f| with_columns(f, &s.dataset))
+            .collect(),
         columns: a.columns.clone(),
         cost: prices.map(|p| p.estimate(t, &s.dataset.meta.telemetry)),
         reclaimable: r,
         warnings: s.dataset.meta.warnings.clone(),
     }
+}
+
+/// A finding with the paths of the columns it names.
+pub fn with_columns(f: &Finding, ds: &Dataset) -> Finding {
+    let mut f = f.clone();
+    f.columns = f
+        .field_ids
+        .iter()
+        .map(|id| {
+            ds.fields
+                .iter()
+                .find(|x| x.field_id == *id)
+                .map_or_else(|| format!("<field {id}>"), |x| x.path.clone())
+        })
+        .collect();
+    f
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +181,12 @@ pub struct ColumnPhysics {
     pub chunks: Vec<ChunkView>,
     /// The widest intervals (by rank span), most suspicious first.
     pub widest: Vec<ChunkView>,
+    /// Share of the column's bytes in chunks with a Parquet page index and
+    /// with a Bloom filter (Parquet and Iceberg only).
+    #[serde(default, with = "fixed6::opt")]
+    pub page_index_ratio: Option<f64>,
+    #[serde(default, with = "fixed6::opt")]
+    pub bloom_ratio: Option<f64>,
 }
 
 /// `(file_id, unit_ordinal, field_id)`.
@@ -255,12 +281,24 @@ pub fn column_physics(
         w(b).total_cmp(&w(a)).then(a.file_id.cmp(&b.file_id))
     });
     widest.truncate(10);
+    let parquet = matches!(ds.meta.format, Format::Parquet | Format::Iceberg);
+    let total: u64 = chunks.iter().map(|c| c.compressed_bytes).sum();
+    let share = |has: fn(&ChunkRow) -> bool| {
+        let b: u64 = chunks
+            .iter()
+            .filter(|c| has(c))
+            .map(|c| c.compressed_bytes)
+            .sum();
+        (parquet && total > 0).then(|| b as f64 / total as f64)
+    };
     Ok(ColumnPhysics {
         column: col,
         overlap,
         skyline: sky,
         chunks: views,
         widest,
+        page_index_ratio: share(|c| c.has_page_index),
+        bloom_ratio: share(|c| c.has_bloom),
     })
 }
 

@@ -216,3 +216,28 @@ async fn dry_run_lists_without_reading_data() {
     assert_eq!(est.objects_listed, files.len() as u64);
     assert!(out.dataset.files.iter().all(|f| f.probe != ProbeStatus::Ok));
 }
+
+#[tokio::test]
+async fn no_orphans_reads_the_same_table_from_its_metadata_directory() {
+    let d = tempfile::tempdir().unwrap();
+    let (files, truth) = iceberg_gen::reference_table_v2(&base_uri(d.path()));
+    write_dir(d.path(), &files);
+    let opts = ScanOptions {
+        skip_orphans: true,
+        ..ScanOptions::default()
+    };
+    let (out, _) = scan_local(d.path(), &opts).await;
+    let ds = &out.dataset;
+    assert_eq!(ds.meta.current_snapshot_id, Some(truth.current_snapshot));
+    for p in &truth.active_data {
+        assert_eq!(file(ds, p).reachability, Reachability::Active, "{p}");
+    }
+    // Orphans were never listed.
+    for p in &truth.orphans {
+        assert!(ds.files.iter().all(|f| &f.path != p), "{p}");
+    }
+    assert!(matches!(
+        ds.meta.orphan_analysis,
+        OrphanAnalysis::Disabled(_)
+    ));
+}

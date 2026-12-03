@@ -40,6 +40,10 @@ pub struct ScanOptions {
     /// `(from, to)` URI prefix rewrites applied to paths found in table
     /// metadata before they are resolved (relocated or copied tables).
     pub rewrite_prefixes: Vec<(String, String)>,
+    /// Skip orphan analysis. Iceberg and Lance tables are then listed by
+    /// their metadata directories only (`metadata/`; `_versions/`,
+    /// `_indices/`, `_deletions/`), never `data/`.
+    pub skip_orphans: bool,
 }
 
 impl Default for ScanOptions {
@@ -54,6 +58,7 @@ impl Default for ScanOptions {
             initial_window: W_INITIAL,
             max_pending: 1024,
             rewrite_prefixes: Vec::new(),
+            skip_orphans: false,
         }
     }
 }
@@ -101,7 +106,15 @@ pub async fn scan_with(
 ) -> Result<ScanOutput> {
     let calib = WindowCalibrator::new(opts.initial_window);
     let root_key = loc.root_key();
-    let (single, listing) = discover(loc, reader.as_ref(), &root_key, cx).await?;
+    let tree = if opts.skip_orphans {
+        metadata_listing(loc, reader.as_ref(), &root_key, opts.metadata.is_some(), cx).await?
+    } else {
+        None
+    };
+    let (single, listing) = match tree {
+        Some(l) => (None, l),
+        None => discover(loc, reader.as_ref(), &root_key, cx).await?,
+    };
     let ctx = ScanCtx {
         loc,
         reader: reader.as_ref(),
@@ -122,6 +135,9 @@ pub async fn scan_with(
         detect_format(&ctx)
     };
     let mut b = Builder::new(&ctx, format);
+    if opts.skip_orphans {
+        b.disable_orphans(SKIPPED_ORPHANS);
+    }
     match (format, &single) {
         (Format::Lance, Some(e)) => formats::lance::scan_single_file(&ctx, &mut b, e).await?,
         (Format::Parquet, Some(e)) => {
@@ -135,6 +151,59 @@ pub async fn scan_with(
         }
     }
     Ok(b.finish(&ctx))
+}
+
+/// Why orphan analysis is off under [`ScanOptions::skip_orphans`].
+pub const SKIPPED_ORPHANS: &str = "orphan listing skipped (--no-orphans)";
+
+/// The metadata directories of an Iceberg or Lance table at a directory
+/// location, or `None` when it is neither (or not a directory): the scan
+/// then lists the whole location. A missing directory lists as empty.
+async fn metadata_listing(
+    loc: &Location,
+    reader: &dyn RangeReader,
+    root_key: &str,
+    explicit_iceberg: bool,
+    cx: &ProbeCx,
+) -> Result<Option<Vec<ListEntry>>> {
+    let dir = match loc {
+        Location::S3 { key, .. } if key.is_empty() || key.ends_with('/') => key.clone(),
+        Location::S3 { key, .. } => format!("{key}/"),
+        Location::Local(p) if p.is_dir() => format!("{}/", root_key.trim_end_matches('/')),
+        _ => return Ok(None),
+    };
+    let list = |name: &'static str| {
+        let prefix = format!("{dir}{name}/");
+        async move {
+            match reader.list_prefix(&prefix, cx).await {
+                Ok(v) => Ok(v),
+                Err(e @ (CoreError::Cancelled | CoreError::BudgetExceeded(_))) => Err(e),
+                Err(_) => Ok(Vec::new()),
+            }
+        }
+    };
+    let rel = |e: &ListEntry| e.key.strip_prefix(&dir).map(str::to_string);
+    let meta = list("metadata").await?;
+    let iceberg = meta.iter().filter_map(rel).any(|r| {
+        r.ends_with(".metadata.json")
+            || r.ends_with(".metadata.json.gz")
+            || r == "metadata/version-hint.text"
+    });
+    if iceberg || explicit_iceberg {
+        return Ok(Some(meta));
+    }
+    let mut versions = list("_versions").await?;
+    if !versions
+        .iter()
+        .filter_map(rel)
+        .any(|r| r.ends_with(".manifest"))
+    {
+        return Ok(None);
+    }
+    versions.extend(list("_indices").await?);
+    versions.extend(list("_deletions").await?);
+    versions.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(Some(versions))
 }
 
 /// List the location. Returns the single object when the location names one.

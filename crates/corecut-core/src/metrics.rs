@@ -1,8 +1,7 @@
 //! Interval metrics over zone maps (spec §5.1–§5.2).
 //!
 //! Every chunk with both sort keys is an interval `[l, h]` on the column's
-//! number axis ([`Axis`]: 8 value bytes after the column's common prefix,
-//! relative to its smallest bound) carrying `b` compressed bytes and
+//! number axis ([`Axis`]) carrying `b` compressed bytes and
 //! `r` rows. Rows are assumed uniform over an interval; a point interval
 //! (`l == h`) puts all its rows on an atom.
 
@@ -19,19 +18,42 @@ pub struct Interval {
     pub rows: u64,
 }
 
-/// A column's number axis: 8 value bytes taken after the bytes every bound
-/// shares, relative to the smallest bound.
+/// A column's number axis, chosen by the key encoding of its bounds.
 ///
-/// Decimal keys carry 16 value bytes and strings up to 32, so the first 8
-/// bytes are often identical for a whole column (small decimals, ISO
-/// timestamps, URLs). Skipping the common prefix keeps the axis
-/// order-preserving while giving it resolution where the bounds differ.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Axis {
-    /// Value bytes shared by every bound.
-    pub lcp: usize,
-    pub origin: u64,
+/// - **Decimal** keys (16 value bytes) are positions relative to the
+///   smallest bound, so values on both sides of zero keep their distance.
+/// - **Bytes** keys (strings, binary) are laid out by their gaps: sorted
+///   distinct bounds, each gap measured after the bytes that pair shares
+///   ([`byte_gap`]). When the gaps span more than [`BYTES_RANGE`] (an empty
+///   string next to long URLs), the widest are capped so the smallest stays
+///   resolvable: every distinct bound keeps a distinct position.
+/// - Every other key has at most 8 value bytes and is read as a big-endian
+///   integer after the bytes every bound shares, relative to the smallest.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Axis {
+    Window {
+        /// Value bytes shared by every bound.
+        lcp: usize,
+        origin: u64,
+    },
+    Decimal {
+        origin: u128,
+    },
+    Bytes {
+        /// Distinct bounds, sorted, and their positions.
+        keys: Vec<Vec<u8>>,
+        pos: Vec<f64>,
+    },
 }
+
+impl Default for Axis {
+    fn default() -> Self {
+        Self::Window { lcp: 0, origin: 0 }
+    }
+}
+
+/// Ratio between the widest span and the smallest gap of a bytes axis.
+pub const BYTES_RANGE: f64 = (1u64 << 44) as f64;
 
 impl Axis {
     /// Axis of the chunks that have both bounds.
@@ -41,28 +63,115 @@ impl Axis {
             .filter(|c| c.min_sort_key.is_some() && c.max_sort_key.is_some())
             .flat_map(|c| [c.min_sort_key.as_deref(), c.max_sort_key.as_deref()])
             .flatten()
-            .map(|k| k.get(1..).unwrap_or(&[]))
             .collect();
         let Some(first) = keys.first() else {
             return Self::default();
         };
-        let lcp = keys.iter().skip(1).fold(first.len(), |n, k| {
-            n.min(
-                first
-                    .iter()
-                    .zip(k.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count(),
-            )
-        });
-        let origin = keys.iter().map(|k| window(k, lcp)).min().unwrap_or(0);
-        Self { lcp, origin }
+        let tag = first.first().copied();
+        let same_tag = keys.iter().all(|k| k.first().copied() == tag);
+        if same_tag && tag == Some(DECIMAL) && keys.iter().all(|k| k.len() == 17) {
+            let origin = keys.iter().map(|k| decimal(k)).min().unwrap_or(0);
+            return Self::Decimal { origin };
+        }
+        if same_tag && tag == Some(BYTES) {
+            return bytes_axis(keys);
+        }
+        let bodies: Vec<&[u8]> = keys.iter().map(|k| k.get(1..).unwrap_or(&[])).collect();
+        let first = bodies[0];
+        let lcp = bodies
+            .iter()
+            .skip(1)
+            .fold(first.len(), |n, k| n.min(common(first, k)));
+        let origin = bodies.iter().map(|k| window(k, lcp)).min().unwrap_or(0);
+        Self::Window { lcp, origin }
     }
 
-    /// Position of a key relative to the origin.
+    /// Position of a key on the axis. A bytes key that is not a bound sits
+    /// half-way between its neighbours.
     pub fn pos(&self, key: &[u8]) -> f64 {
-        window(key.get(1..).unwrap_or(&[]), self.lcp).wrapping_sub(self.origin) as f64
+        match self {
+            Self::Window { lcp, origin } => {
+                window(key.get(1..).unwrap_or(&[]), *lcp).wrapping_sub(*origin) as f64
+            }
+            Self::Decimal { origin } => decimal(key).wrapping_sub(*origin) as f64,
+            Self::Bytes { keys, pos } => match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
+                Ok(i) => pos[i],
+                Err(0) => pos.first().copied().unwrap_or(0.0),
+                Err(i) if i >= pos.len() => pos.last().copied().unwrap_or(0.0),
+                Err(i) => (pos[i - 1] + pos[i]) / 2.0,
+            },
+        }
     }
+}
+
+fn bytes_axis(keys: Vec<&[u8]>) -> Axis {
+    let mut keys: Vec<Vec<u8>> = keys.into_iter().map(<[u8]>::to_vec).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let gaps: Vec<f64> = keys.windows(2).map(|w| byte_gap(&w[0], &w[1])).collect();
+    let smallest = gaps.iter().copied().fold(f64::INFINITY, f64::min);
+    let gaps: Vec<f64> = gaps.iter().map(|g| g / smallest).collect();
+    let cap = water_level(&gaps, BYTES_RANGE);
+    let mut pos = Vec::with_capacity(keys.len());
+    let mut x = 0.0;
+    pos.push(x);
+    for g in gaps {
+        x += g.min(cap);
+        pos.push(x);
+    }
+    Axis::Bytes { keys, pos }
+}
+
+/// Distance between two sorted byte keys `a < b`: the 8 bytes after their
+/// common prefix as a fraction of the prefix's unit (`256^-lcp`). Keys
+/// equal on those 8 bytes (a trailing zero, a difference past them) are one
+/// unit of the next byte apart.
+pub fn byte_gap(a: &[u8], b: &[u8]) -> f64 {
+    let (a, b) = (a.get(1..).unwrap_or(&[]), b.get(1..).unwrap_or(&[]));
+    let l = common(a, b);
+    let d = window(b, l).saturating_sub(window(a, l));
+    let unit = (-8.0 * l as f64).exp2();
+    if d == 0 {
+        unit * (-64f64).exp2()
+    } else {
+        d as f64 * unit * (-64f64).exp2()
+    }
+}
+
+/// Largest cap with `Σ min(g, cap) ≤ total`; infinite when the gaps already
+/// fit.
+fn water_level(gaps: &[f64], total: f64) -> f64 {
+    if gaps.iter().sum::<f64>() <= total {
+        return f64::INFINITY;
+    }
+    let mut sorted = gaps.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mut below = 0.0;
+    for (k, g) in sorted.iter().enumerate() {
+        let cap = (total - below) / (sorted.len() - k) as f64;
+        if cap <= *g {
+            return cap.max(1.0);
+        }
+        below += g;
+    }
+    f64::INFINITY
+}
+
+fn common(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+const DECIMAL: u8 = 0x05;
+const BYTES: u8 = 0x07;
+
+/// The 16 value bytes of a decimal key as an unsigned integer (the key's
+/// sign-flipped encoding keeps the order).
+fn decimal(key: &[u8]) -> u128 {
+    let mut b = [0u8; 16];
+    let body = key.get(1..).unwrap_or(&[]);
+    let n = body.len().min(16);
+    b[..n].copy_from_slice(&body[..n]);
+    u128::from_be_bytes(b)
 }
 
 /// The 8 bytes of `body` from `lcp`, zero-padded, big-endian.
@@ -230,8 +339,14 @@ pub struct ColumnOverlap {
 pub fn column_overlap(chunks: &[&ChunkRow]) -> ColumnOverlap {
     let (iv, unknown) = intervals(chunks);
     let total: u64 = iv.iter().map(|i| i.bytes).sum();
-    let mut ends: Vec<f64> = iv.iter().flat_map(|i| [i.lo, i.hi]).collect();
-    ends.sort_by(f64::total_cmp);
+    // Distinct bounds by their keys, not their positions on the axis.
+    let mut ends: Vec<&[u8]> = chunks
+        .iter()
+        .filter(|c| c.min_sort_key.is_some() && c.max_sort_key.is_some())
+        .flat_map(|c| [c.min_sort_key.as_deref(), c.max_sort_key.as_deref()])
+        .flatten()
+        .collect();
+    ends.sort_unstable();
     ends.dedup();
     let base = ColumnOverlap {
         intervals: iv.len(),
@@ -261,6 +376,62 @@ pub fn column_overlap(chunks: &[&ChunkRow]) -> ColumnOverlap {
         mean_overlap_depth: Some(depth.max(0.0)),
         ..base
     }
+}
+
+/// Overlap inside partitions (spec §5.1): the column's chunks grouped by
+/// the partition of their fragment, each group measured on its own axis,
+/// averaged by rows. A table whose partitions are each sorted scores like a
+/// sorted table even though partition ranges overlap one another.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartitionOverlap {
+    /// Partitions with at least one chunk of the column.
+    pub partitions: usize,
+    pub ebsf: Option<f64>,
+    pub mean_overlap_depth: Option<f64>,
+    /// The fraction a fully sorted layout would score: the row-weighted mean
+    /// of `1 / chunks` over the partitions.
+    pub ideal_ebsf: Option<f64>,
+    /// Most distinct bounds in one partition.
+    pub max_distinct_endpoints: usize,
+    /// Every partition has fewer distinct bounds than chunks: its bounds
+    /// repeat, as a low-cardinality column's do.
+    pub endpoints_repeat: bool,
+}
+
+/// Overlap inside each group of chunks; `None` for fewer than two groups.
+pub fn partition_overlap(groups: &[Vec<&ChunkRow>]) -> Option<PartitionOverlap> {
+    if groups.len() < 2 {
+        return None;
+    }
+    let (mut w, mut e, mut d, mut ideal) = (0f64, 0f64, 0f64, 0f64);
+    let (mut max_ends, mut repeat) = (0, true);
+    for g in groups {
+        let o = column_overlap(g);
+        max_ends = max_ends.max(o.distinct_endpoints);
+        repeat &= o.distinct_endpoints < o.intervals;
+        let (Some(ge), Some(gd)) = (o.ebsf, o.mean_overlap_depth) else {
+            continue;
+        };
+        let rows: u64 = g
+            .iter()
+            .filter(|c| c.min_sort_key.is_some() && c.max_sort_key.is_some())
+            .map(|c| c.row_count)
+            .sum();
+        let rows = (rows as f64).max(f64::MIN_POSITIVE);
+        w += rows;
+        e += rows * ge;
+        d += rows * gd;
+        ideal += rows / o.intervals.max(1) as f64;
+    }
+    let mean = |x: f64| (w > 0.0).then(|| x / w);
+    Some(PartitionOverlap {
+        partitions: groups.len(),
+        ebsf: mean(e).map(|x| x.clamp(0.0, 1.0)),
+        mean_overlap_depth: mean(d),
+        ideal_ebsf: mean(ideal),
+        max_distinct_endpoints: max_ends,
+        endpoints_repeat: repeat,
+    })
 }
 
 /// Down-sampled overlap depth (spec §5.2).

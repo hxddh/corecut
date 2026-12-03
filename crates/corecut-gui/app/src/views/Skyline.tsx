@@ -2,16 +2,26 @@
 import { computed, Scroll, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
-import { bytes, count, fixed } from "../format";
+import { bytes, count, fixed, num, pct } from "../format";
 import { act, physics, state } from "../store";
 import type { ChunkView } from "../types";
 import { Card, Chip } from "../ui";
 
-const STRIP_ROWS = 160;
+const STRIP_ROWS = 120;
 const SKY_HEIGHT = 120;
 
 export function Skyline() {
-  const picked = signal<ChunkView | null>(null);
+  // The pick belongs to one column of one scan: switching either drops it.
+  const pick = signal<{ chunk: ChunkView; column: string | null; revision: number } | null>(null);
+  const picked = () => {
+    const x = pick();
+    return x && x.column === state().column && x.revision === state().revision ? x.chunk : null;
+  };
+  const choose = (c: ChunkView) => pick.set({ chunk: c, column: state().column, revision: state().revision });
+  const isPicked = (c: ChunkView) => {
+    const x = picked();
+    return x !== null && x.file_id === c.file_id && x.unit_ordinal === c.unit_ordinal;
+  };
   const p = () => physics();
   // Spread the strip over at most STRIP_ROWS rows, in file order.
   const rows = computed(() => {
@@ -46,12 +56,24 @@ export function Skyline() {
           <Text class="text-[12px] text-muted-foreground">{t("sky.intervals", { n: count(p()!.overlap.intervals) })}</Text>
           <Text testID="skyline-ebsf" class="text-[12px] text-muted-foreground">{t("sky.ebsf", { v: fixed(p()!.overlap.ebsf) })}</Text>
           <Text class="text-[12px] text-muted-foreground">{t("sky.depth", { v: fixed(p()!.overlap.mean_overlap_depth, 2) })}</Text>
+          <If when={p()!.column.intra}>
+            {(i) => <Text testID="skyline-intra" class="text-[12px] text-muted-foreground">{t("sky.intra", { n: count(i().partitions), v: fixed(i().ebsf), ideal: fixed(i().ideal_ebsf) })}</Text>}
+          </If>
           <Text testID="skyline-shape" class="text-[12px] text-muted-foreground">{p()!.skyline.degenerate ? t("sky.single") : p()!.skyline.empty ? t("sky.noBounds") : t("sky.range")}</Text>
         </View>
+        <If when={p()!.page_index_ratio !== null && p()!.page_index_ratio !== undefined}>
+          <View class="flex-row items-center gap-6 px-1">
+            <Text testID="skyline-page-index" class={`text-[12px] tabular-nums ${(num(p()!.page_index_ratio) ?? 1) < 1 ? "text-medium" : "text-muted-foreground"}`}>{t("sky.pageIndex", { v: pct(p()!.page_index_ratio, 0) })}</Text>
+            <Text testID="skyline-bloom" class="text-[12px] tabular-nums text-muted-foreground">{t("sky.bloomCover", { v: pct(p()!.bloom_ratio, 0) })}</Text>
+            <If when={(num(p()!.page_index_ratio) ?? 1) < 1}>
+              <Text class="flex-1 text-[12px] text-muted-foreground" numberOfLines={1}>{t("sky.pageIndexHint")}</Text>
+            </If>
+          </View>
+        </If>
         <View class="flex-1 flex-row gap-3">
           <Card title={t("sky.spans")} class="flex-[3]">
             <Scroll class="flex-1">
-              <View testID="zone-strip" class="gap-px">
+              <View testID="zone-strip" class="gap-0.5">
                 <Each of={rows()}>
                   {(c) => {
                     const lo = () => c().x0 ?? 0;
@@ -62,11 +84,11 @@ export function Skyline() {
                         role="button"
                         testID={`span-${c().file_id}-${c().unit_ordinal}`}
                         accessibilityLabel={t("sky.spanLabel", { file: c().file_id, unit: c().unit_ordinal })}
-                        onPress={() => picked.set(c())}
-                        class="h-[4px] flex-row"
+                        onPress={() => choose(c())}
+                        class={`h-[10px] flex-row items-center rounded-sm px-0.5 hover:bg-accent ${isPicked(c()) ? "bg-accent" : ""}`}
                       >
                         <View style={{ flex: lo() }} />
-                        <View class={wide() ? "rounded-sm bg-high" : "rounded-sm bg-chart-1"} style={{ flex: Math.max(hi() - lo(), 0.004) }} />
+                        <View class={`h-[6px] rounded-sm ${isPicked(c()) ? "bg-foreground" : wide() ? "bg-high" : "bg-chart-1"}`} style={{ flex: Math.max(hi() - lo(), 0.004) }} />
                         <View style={{ flex: Math.max(1 - hi(), 0) }} />
                       </View>
                     );
@@ -98,7 +120,7 @@ export function Skyline() {
               <Scroll class="flex-1">
                 <Each of={p()!.widest}>
                   {(c) => (
-                    <View role="button" onPress={() => picked.set(c())} class="flex-row gap-2 rounded-md px-1 py-1 hover:bg-accent">
+                    <View role="button" onPress={() => choose(c())} class={`flex-row gap-2 rounded-md px-1 py-1 hover:bg-accent ${isPicked(c()) ? "bg-accent" : ""}`}>
                       <Text class="w-[64px] text-[12px] tabular-nums text-high">{fixed((c().x1 ?? 0) - (c().x0 ?? 0), 3)}</Text>
                       <Text class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{c().path}</Text>
                       <Text class="text-[12px] text-muted-foreground">{bytes(c().compressed_bytes)}</Text>
