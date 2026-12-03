@@ -7,6 +7,7 @@
   "entry": "app/App.tsx",
   "rust": ".",
   "theme": "app/theme.json",
+  "icon": { "macos": "assets/icon-mac.png", "windows": "assets/icon.png", "linux": "assets/icon.png" },
   "appearance": "system",
   "singleInstance": false,
   "fileTypes": [{ "name": "Corecut snapshot", "extensions": ["corecut"], "mimeTypes": ["application/vnd.corecut+zip"] }],

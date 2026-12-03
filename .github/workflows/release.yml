@@ -41,13 +41,17 @@ jobs:
   gui:
     name: Corecut app (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: linux, format: appimage }
-          - { os: macos-latest, target: macos, format: dmg }
-          - { os: windows-latest, target: windows, format: msix }
+          # Linux: AppImage + .tar.gz. macOS: an ad hoc signed .app, wrapped in a
+          # dmg below. Windows: a directory and .zip (an unsigned MSIX cannot be
+          # installed, so it waits for a signing certificate).
+          - { os: ubuntu-latest, target: linux, args: '--format appimage' }
+          - { os: macos-latest, target: macos, args: '' }
+          - { os: windows-latest, target: windows, args: '' }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -56,11 +60,15 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       # The nsh CLI from crates.io, at the line the app is built against.
+      # (The GUI tests run in CI on every push; this job only packages.)
       - run: cargo install nsh-cli --version '~0.8' --locked
-      - run: cargo test -p corecut-gui --locked
       - name: Package
         working-directory: crates/corecut-gui
-        run: nsh package --target ${{ matrix.target }} --format ${{ matrix.format }} --out ../../dist
+        shell: bash
+        run: nsh package --target ${{ matrix.target }} ${{ matrix.args }} --out ../../build
+      - name: Collect
+        shell: bash
+        run: ./scripts/collect-app.sh "${{ matrix.target }}" build dist
       - name: Checksums
         shell: bash
         run: ./scripts/checksums.sh dist
