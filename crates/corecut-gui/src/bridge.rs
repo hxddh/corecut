@@ -21,7 +21,7 @@ use corecut_core::probe::{Budget, ProbeCx, ProbeTelemetry, StoreOptions, reader_
 use corecut_core::redact::Redactor;
 use corecut_core::report::{self, ColumnPhysics};
 use corecut_core::rules::RuleConfig;
-use corecut_core::scan::{ScanOptions, scan_with};
+use corecut_core::scan::{DryRunEstimate, ScanOptions, scan_with};
 use corecut_core::sim::sample::{SampleOptions, SampleReport};
 use corecut_core::sim::scripts::{Dialect, ScriptOptions};
 use corecut_core::sim::{self, Projection, SimPlan};
@@ -85,6 +85,108 @@ pub enum View {
     Diff,
 }
 
+/// The scan entry's options (the advanced panel), as the TSX sends them.
+/// Blank strings mean "not set"; every field is optional in JSON.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanRequest {
+    /// Stop after this many requests (a partial snapshot).
+    pub max_requests: Option<u64>,
+    /// Stop after transferring this many MiB (a partial snapshot).
+    pub max_transfer_mb: Option<u64>,
+    /// List only and estimate the scan's cost; the current dataset stays.
+    pub dry_run: bool,
+    /// An explicit Iceberg metadata file.
+    pub metadata: Option<String>,
+    /// `FROM=TO` prefix rewrites for paths found in table metadata.
+    pub rewrite_prefixes: Vec<String>,
+    /// Grace period for unreferenced files, in hours (default 72).
+    pub orphan_grace_hours: Option<u64>,
+    /// A custom S3 endpoint (MinIO, R2, …).
+    pub endpoint: Option<String>,
+    pub path_style: bool,
+    /// Unsigned requests (public buckets).
+    pub anonymous: bool,
+    pub region: Option<String>,
+    /// The AWS profile to sign with.
+    pub profile: Option<String>,
+}
+
+fn non_blank(v: &Option<String>) -> Option<String> {
+    v.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+impl ScanRequest {
+    /// The store options this request asks for.
+    pub fn store(&self) -> Result<StoreOptions> {
+        let profile = non_blank(&self.profile);
+        if self.anonymous && profile.is_some() {
+            return Err(CoreError::InvalidArgument(
+                "unsigned requests and an AWS profile exclude each other".into(),
+            ));
+        }
+        Ok(StoreOptions {
+            endpoint: non_blank(&self.endpoint),
+            path_style: self.path_style,
+            region: non_blank(&self.region),
+            anonymous: self.anonymous,
+            profile,
+        })
+    }
+
+    /// The scan options this request asks for.
+    pub fn options(&self) -> Result<ScanOptions> {
+        let rewrite_prefixes = self
+            .rewrite_prefixes
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                r.split_once('=')
+                    .filter(|(a, _)| !a.trim().is_empty())
+                    .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+                    .ok_or_else(|| {
+                        CoreError::InvalidArgument(format!(
+                            "a prefix rewrite is FROM=TO, got `{r}`"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let defaults = ScanOptions::default();
+        Ok(ScanOptions {
+            max_requests: self.max_requests.filter(|n| *n > 0),
+            max_transfer_bytes: self.max_transfer_mb.filter(|n| *n > 0).map(|m| m << 20),
+            dry_run: self.dry_run,
+            orphan_grace_hours: self
+                .orphan_grace_hours
+                .unwrap_or(defaults.orphan_grace_hours),
+            metadata: non_blank(&self.metadata),
+            store: self.store()?,
+            rewrite_prefixes,
+            ..defaults
+        })
+    }
+}
+
+/// A dry run's estimate, kept until the next dataset loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DryRunView {
+    pub source: String,
+    pub estimate: DryRunEstimate,
+}
+
+/// What a scan produced.
+enum Scanned {
+    Dataset {
+        archive: Arc<Archive>,
+        partial: bool,
+    },
+    DryRun(DryRunEstimate),
+}
+
 /// Everything the views show, as one serialisable projection.
 #[derive(Debug, Clone, Serialize)]
 pub struct StateView {
@@ -102,6 +204,11 @@ pub struct StateView {
     pub busy: Vec<Busy>,
     pub last_error: Option<ErrorInfo>,
     pub drawer: Option<Drawer>,
+    /// The current dataset is partial: a scan budget stopped probing early.
+    pub partial: bool,
+    pub dry_run: Option<DryRunView>,
+    /// The options of the last scan (the advanced panel starts from them).
+    pub scan_options: ScanRequest,
 }
 
 /// The evidence drawer's content.
@@ -139,6 +246,11 @@ struct State {
     running: BTreeMap<JobKind, Running>,
     last_error: Option<ErrorInfo>,
     drawer: Option<Drawer>,
+    partial: bool,
+    dry_run: Option<DryRunView>,
+    scan_options: ScanRequest,
+    /// The connection of the last scan; sampling reads with it too.
+    store: StoreOptions,
 }
 
 impl Default for State {
@@ -158,6 +270,10 @@ impl Default for State {
             running: BTreeMap::new(),
             last_error: None,
             drawer: None,
+            partial: false,
+            dry_run: None,
+            scan_options: ScanRequest::default(),
+            store: StoreOptions::default(),
         }
     }
 }
@@ -167,7 +283,6 @@ pub struct AppBridge {
     rt: tokio::runtime::Runtime,
     state: Arc<Mutex<State>>,
     generation: AtomicU64,
-    store: StoreOptions,
 }
 
 impl std::fmt::Debug for AppBridge {
@@ -207,7 +322,6 @@ impl AppBridge {
             rt,
             state: Arc::new(Mutex::new(State::default())),
             generation: AtomicU64::new(0),
-            store: StoreOptions::default(),
         }
     }
 
@@ -319,33 +433,70 @@ impl AppBridge {
     }
 
     /// Scan a location and make the result the current dataset.
-    pub fn scan(&self, uri: String, max_requests: Option<u64>) -> oneshot::Receiver<Outcome> {
-        let cx_slot: Arc<Mutex<Option<ProbeCx>>> = Arc::new(Mutex::new(None));
+    /// Scan `uri` with `req`'s options. A dry run keeps the current
+    /// dataset and records the estimate; a scan replaces the dataset and
+    /// remembers its connection for sampling.
+    pub fn scan(&self, uri: String, req: ScanRequest) -> oneshot::Receiver<Outcome> {
         let telemetry = Arc::new(corecut_core::probe::Telemetry::default());
-        let store = self.store.clone();
         let u2 = uri.clone();
         let tel2 = Arc::clone(&telemetry);
+        let req2 = req.clone();
+        let label = if req.dry_run {
+            "Estimating"
+        } else {
+            "Scanning"
+        };
         self.submit(
             JobKind::Load,
-            &format!("Scanning {}", corecut_core::redact::scrub(&uri)),
+            &format!("{label} {}", corecut_core::redact::scrub(&uri)),
             Some(telemetry),
             move |cancel| async move {
+                let opts = req2.options()?;
                 let loc = Location::parse(&u2)?;
-                let reader = reader_for(&loc, &store)?;
-                let mut cx = ProbeCx::new(Budget::new(max_requests, None), cancel);
+                let reader = reader_for(&loc, &opts.store)?;
+                let mut cx = ProbeCx::new(
+                    Budget::new(opts.max_requests, opts.max_transfer_bytes),
+                    cancel,
+                );
                 cx.telemetry = tel2;
-                *cx_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.clone());
-                let out = scan_with(&loc, reader, &ScanOptions::default(), &cx).await?;
+                let out = scan_with(&loc, reader, &opts, &cx).await?;
+                if let Some(est) = out.dry_run {
+                    return Ok(Scanned::DryRun(est));
+                }
                 let snap = report::snapshot(out.dataset, &RuleConfig::default(), None);
                 let bytes = archive::write(&snap, None)?;
-                Ok(Arc::new(archive::read(bytes::Bytes::from(bytes))?))
+                Ok(Scanned::Dataset {
+                    archive: Arc::new(archive::read(bytes::Bytes::from(bytes))?),
+                    partial: out.partial,
+                })
             },
-            move |s, a| s.set_current(a, Some(corecut_core::redact::scrub(&uri))),
+            move |s, scanned| {
+                let source = corecut_core::redact::scrub(&uri);
+                let store = req.store().unwrap_or_default();
+                match scanned {
+                    Scanned::DryRun(estimate) => {
+                        s.0.dry_run = Some(DryRunView { source, estimate });
+                    }
+                    Scanned::Dataset { archive, partial } => {
+                        s.set_current(archive, Some(source));
+                        s.0.partial = partial;
+                        s.0.store = store;
+                    }
+                }
+                s.0.scan_options = req;
+            },
         )
     }
 
     /// Save the current dataset as a `.corecut` (optionally redacted).
-    pub fn export(&self, path: PathBuf, redact: bool) -> Result<oneshot::Receiver<Outcome>> {
+    /// `salt`: a salt file for redaction, so that archives redacted with the
+    /// same salt stay comparable (`--redact-salt-file`); a random one otherwise.
+    pub fn export(
+        &self,
+        path: PathBuf,
+        redact: bool,
+        salt: Option<PathBuf>,
+    ) -> Result<oneshot::Receiver<Outcome>> {
         let current = self
             .current()
             .ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
@@ -356,7 +507,12 @@ impl AppBridge {
             move |_| async move {
                 tokio::task::spawn_blocking(move || {
                     let redactor = if redact {
-                        Some(Redactor::new(&Redactor::random_salt()?))
+                        let salt = match &salt {
+                            Some(p) => std::fs::read(p)
+                                .map_err(|e| CoreError::io(&p.display().to_string(), e))?,
+                            None => Redactor::random_salt()?,
+                        };
+                        Some(Redactor::new(&salt))
                     } else {
                         None
                     };
@@ -464,7 +620,7 @@ impl AppBridge {
         let a = a.ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
         let telemetry = Arc::new(corecut_core::probe::Telemetry::default());
         let tel2 = Arc::clone(&telemetry);
-        let store = self.store.clone();
+        let store = lock(&self.state).store.clone();
         let plan2 = plan.clone();
         Ok(self.submit(
             JobKind::Sample,
@@ -716,6 +872,9 @@ impl AppBridge {
                 .collect(),
             last_error: s.last_error.clone(),
             drawer: s.drawer.clone(),
+            partial: s.partial,
+            dry_run: s.dry_run.clone(),
+            scan_options: s.scan_options.clone(),
         }
     }
 
@@ -730,7 +889,7 @@ impl AppBridge {
         match (archives.as_slice(), paths.first()) {
             ([b, a], _) => Some(self.load_diff((*b).clone(), (*a).clone())),
             ([one], _) => Some(self.open((*one).clone())),
-            ([], Some(p)) => Some(self.scan(p.display().to_string(), None)),
+            ([], Some(p)) => Some(self.scan(p.display().to_string(), ScanRequest::default())),
             _ => None,
         }
     }
@@ -766,6 +925,8 @@ impl StateHandle<'_> {
         s.projection = sim::project(&a.snapshot, &s.plan, None).ok();
         s.sample = None;
         s.drawer = None;
+        s.partial = false;
+        s.dry_run = None;
         s.source = source;
         s.current = Some(a);
         s.view = View::Overview;
@@ -784,6 +945,52 @@ mod tests {
 
     fn wait(rx: oneshot::Receiver<Outcome>) -> Outcome {
         futures::executor::block_on(rx).expect("outcome")
+    }
+
+    #[test]
+    fn scan_requests_map_to_scan_options() {
+        let req: ScanRequest = serde_json::from_str(
+            r#"{"max_requests":3,"max_transfer_mb":2,"metadata":"  ","rewrite_prefixes":["s3://a = s3://b",""],
+                "endpoint":" http://localhost:9000 ","path_style":true,"profile":"work","region":""}"#,
+        )
+        .unwrap();
+        let o = req.options().unwrap();
+        assert_eq!(o.max_requests, Some(3));
+        assert_eq!(o.max_transfer_bytes, Some(2 << 20));
+        assert_eq!(o.metadata, None);
+        assert_eq!(o.rewrite_prefixes, vec![("s3://a".into(), "s3://b".into())]);
+        assert_eq!(o.orphan_grace_hours, 72);
+        assert_eq!(o.store.endpoint.as_deref(), Some("http://localhost:9000"));
+        assert_eq!(o.store.region, None);
+        assert_eq!(o.store.profile.as_deref(), Some("work"));
+        assert!(o.store.path_style);
+        // Zero limits are no limits; `{}` is the defaults.
+        let z: ScanRequest = serde_json::from_str(r#"{"max_requests":0}"#).unwrap();
+        assert_eq!(z.options().unwrap().max_requests, None);
+        assert_eq!(
+            serde_json::from_str::<ScanRequest>("{}").unwrap(),
+            ScanRequest::default()
+        );
+    }
+
+    #[test]
+    fn invalid_scan_requests_are_rejected() {
+        let both = ScanRequest {
+            anonymous: true,
+            profile: Some("work".into()),
+            ..ScanRequest::default()
+        };
+        assert_eq!(both.options().unwrap_err().code(), "E_INVALID_ARGUMENT");
+        let bad = ScanRequest {
+            rewrite_prefixes: vec!["no-equals".into()],
+            ..ScanRequest::default()
+        };
+        assert_eq!(bad.options().unwrap_err().code(), "E_INVALID_ARGUMENT");
+        let empty_from = ScanRequest {
+            rewrite_prefixes: vec!["=s3://b".into()],
+            ..ScanRequest::default()
+        };
+        assert!(empty_from.options().is_err());
     }
 
     #[test]

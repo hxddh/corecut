@@ -42,8 +42,11 @@ pub struct StoreArgs {
     #[arg(long)]
     pub region: Option<String>,
     /// Send unsigned requests (public buckets).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "profile")]
     pub no_sign: bool,
+    /// AWS profile to sign with (wins over AWS_ACCESS_KEY_ID and AWS_PROFILE).
+    #[arg(long)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

@@ -95,6 +95,19 @@
 | 无头视口 | 无头引擎默认手机尺寸，测试先设为 nsh.json 的 1320×860，以免离屏文本缺失 |
 | 打包 | CLI：Linux x86_64/aarch64、macOS aarch64、Windows x86_64 压缩包；App：Linux `--format deb`（nsh 以纯 Rust 写出，无需 appimagetool）+ tar.gz；macOS 为 ad hoc 签名的 .app，由 `hdiutil` 封装成 dmg（nsh 无 dmg 格式）；Windows 为默认的 zip（未签名的 MSIX 无法安装，待有证书再加）；全部附 SHA256SUMS，发布为草稿 Release |
 
+### 0.7 v1.1：GUI 不再依赖 CLI 与环境变量（2026-12-03）
+
+| 项 | 结论 |
+|---|---|
+| 目标 | v1.0.0 的 GUI 扫描只用默认值，预算、dry-run、S3 连接参数、Iceberg 元数据与脱敏盐只能经 CLI 或环境变量设置；macOS 从访达启动的 App 不继承 shell 环境变量。v1.1 把这些放进 GUI |
+| 扫描选项面板 | 标题栏菜单 File → Scan Options…（mod+,）或空白页「Options…」打开侧栏，所有扫描入口共用（地址栏、Scan Folder…、拖入的目录）：最大请求数 / 最大传输 MiB（达到即生成部分快照）、凭证（默认链 / 指定 profile / 免签名）、endpoint、region、path-style、Iceberg metadata 文件、前缀改写、孤儿宽限小时、脱敏盐文件 |
+| Dry run | 地址栏「Estimate」只列举并估算（文件数、元数据对象数、请求数、字节数），不替换当前数据集；估算卡片上「Scan now」以同样选项正式扫描 |
+| 部分快照 | 预算截停时顶部显示警示条，说明指标仅覆盖已读取的文件 |
+| AWS profile | core 的 `StoreOptions.profile` / `CredentialChain::with_profile`：显式 profile 优先于 `AWS_ACCESS_KEY_ID` 与 `AWS_PROFILE`（与 AWS CLI 的 `--profile` 一致）；profile 不存在或没有静态密钥时报 `E_INVALID_ARGUMENT`，不静默回退到实例凭证。`CredentialChain::profiles()` 从 credentials 与 config 两个文件列出 profile。CLI 同步新增 `--profile`（与 `--no-sign` 互斥） |
+| 连接沿用 | 扫描成功后其连接参数保存在状态中，第二阶段抽样沿用同一连接 |
+| 脱敏盐 | 选定盐文件后，同一盐导出的脱敏快照指纹相同，可互相对比（等价于 `--redact-salt-file`） |
+| 仍仅 CLI | MCP 服务（`corecut mcp`）与价格配置（`--price-profile`） |
+
 ---
 
 ## 1. 产品定义

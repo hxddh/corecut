@@ -13,7 +13,7 @@ use nsh_core::prelude::*;
 
 pub mod bridge;
 
-use bridge::{AppBridge, JobKind, Outcome, View};
+use bridge::{AppBridge, JobKind, Outcome, ScanRequest, View};
 
 static BRIDGE: OnceLock<AppBridge> = OnceLock::new();
 
@@ -31,6 +31,18 @@ fn outcome_json(o: Result<Outcome, futures::channel::oneshot::Canceled>) -> Resu
 
 fn err(e: corecut_core::CoreError) -> String {
     format!("{} ({})", e, e.code())
+}
+
+/// The advanced panel's options; an empty string is the defaults.
+fn scan_request(json: &str) -> Result<ScanRequest, String> {
+    if json.trim().is_empty() {
+        return Ok(ScanRequest::default());
+    }
+    serde_json::from_str(json).map_err(|e| format!("invalid scan options: {e}"))
+}
+
+fn optional_path(p: &str) -> Option<PathBuf> {
+    Some(p.trim()).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
 fn kind(s: &str) -> Option<JobKind> {
@@ -96,9 +108,17 @@ impl Corecut {
         outcome_json(bridge().open(PathBuf::from(path)).await)
     }
 
-    /// Scans a location (local path, s3://, https://); resolves with the outcome as JSON.
-    pub async fn scan(uri: String) -> Result<String, String> {
-        outcome_json(bridge().scan(uri, None).await)
+    /// Scans a location (local path, s3://, https://) with the advanced
+    /// panel's options (JSON `ScanRequest`, "" for the defaults); resolves
+    /// with the outcome as JSON. A dry run only records an estimate.
+    pub async fn scan(uri: String, options: String) -> Result<String, String> {
+        let req = scan_request(&options)?;
+        outcome_json(bridge().scan(uri, req).await)
+    }
+
+    /// The AWS profiles in `~/.aws/credentials` and `~/.aws/config`.
+    pub fn aws_profiles() -> Vec<String> {
+        corecut_core::probe::creds::CredentialChain::default().profiles()
     }
 
     /// Opens dropped or chosen paths: two archives compare, one archive opens, anything else is scanned.
@@ -134,12 +154,13 @@ impl Corecut {
         }
     }
 
-    /// Asks for a dataset directory and scans it.
-    pub async fn pick_folder() -> Result<String, String> {
+    /// Asks for a dataset directory and scans it with the panel's options.
+    pub async fn pick_folder(options: String) -> Result<String, String> {
+        let req = scan_request(&options)?;
         let picked = pick_paths(OpenDialog::folders().button_label("Scan")).await;
         match picked {
             Ok(Some(paths)) if !paths.is_empty() => {
-                outcome_json(bridge().scan(paths[0].display().to_string(), None).await)
+                outcome_json(bridge().scan(paths[0].display().to_string(), req).await)
             }
             Ok(_) => Ok(r#"{"outcome":"cancelled"}"#.into()),
             Err(e) => Err(e.to_string()),
@@ -177,8 +198,21 @@ impl Corecut {
         bridge().swap_diff();
     }
 
-    /// Saves the current dataset; `redact` anonymises names, paths and statistics.
-    pub async fn export(redact: bool) -> Result<String, String> {
+    /// Asks for a file (a salt for redaction); resolves with its path, or "" when cancelled.
+    pub async fn pick_file(title: String) -> Result<String, String> {
+        match pick_paths(OpenDialog::files().button_label(title)).await {
+            Ok(Some(paths)) => Ok(paths
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()),
+            Ok(None) => Ok(String::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Saves the current dataset; `redact` anonymises names, paths and
+    /// statistics, with the salt in `salt_path` ("" for a random one).
+    pub async fn export(redact: bool, salt_path: String) -> Result<String, String> {
         let picked = pick_save_path(SaveDialog::new().file_name(if redact {
             "redacted.corecut"
         } else {
@@ -186,7 +220,7 @@ impl Corecut {
         }))
         .await;
         match picked {
-            Ok(Some(path)) => match bridge().export(path, redact) {
+            Ok(Some(path)) => match bridge().export(path, redact, optional_path(&salt_path)) {
                 Ok(rx) => outcome_json(rx.await),
                 Err(e) => Err(err(e)),
             },
@@ -195,9 +229,13 @@ impl Corecut {
         }
     }
 
-    /// Saves the current dataset to `path`.
-    pub async fn export_to(path: String, redact: bool) -> Result<String, String> {
-        match bridge().export(PathBuf::from(path), redact) {
+    /// Saves the current dataset to `path` (`salt_path` as in [`Corecut::export`]).
+    pub async fn export_to(
+        path: String,
+        redact: bool,
+        salt_path: String,
+    ) -> Result<String, String> {
+        match bridge().export(PathBuf::from(path), redact, optional_path(&salt_path)) {
             Ok(rx) => outcome_json(rx.await),
             Err(e) => Err(err(e)),
         }

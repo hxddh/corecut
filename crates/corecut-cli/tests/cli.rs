@@ -508,3 +508,48 @@ fn url_of(p: &Path) -> String {
     s.push_str(&p.to_string_lossy().replace('\\', "/"));
     s
 }
+
+#[test]
+fn profile_and_no_sign_exclude_each_other() {
+    let o = run(&["scan", "s3://bucket/t", "--profile", "work", "--no-sign"]);
+    assert_eq!(o.status.code(), Some(2), "usage error");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("--profile") || err.contains("--no-sign"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_missing_profile_fails_instead_of_falling_back() {
+    let aws = tempfile::tempdir().unwrap();
+    std::fs::write(
+        aws.path().join("credentials"),
+        "[work]\naws_access_key_id = A\naws_secret_access_key = B\n",
+    )
+    .unwrap();
+    // A local endpoint that refuses connections: the profile is checked
+    // before any request is signed.
+    let o = Command::new(BIN)
+        .args([
+            "scan",
+            "s3://bucket/t",
+            "--profile",
+            "nope",
+            "--endpoint",
+            "http://127.0.0.1:9",
+            "--json",
+        ])
+        .env(
+            "AWS_SHARED_CREDENTIALS_FILE",
+            aws.path().join("credentials"),
+        )
+        .env("AWS_CONFIG_FILE", aws.path().join("missing-config"))
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .output()
+        .unwrap();
+    let env = json_of(&o);
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["code"], "E_INVALID_ARGUMENT", "{env}");
+    assert!(env["error"]["message"].as_str().unwrap().contains("nope"));
+}

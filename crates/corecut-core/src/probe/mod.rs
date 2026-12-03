@@ -73,6 +73,8 @@ pub struct StoreOptions {
     pub region: Option<String>,
     /// Send unsigned requests (public buckets).
     pub anonymous: bool,
+    /// AWS profile to sign with, instead of the environment and `AWS_PROFILE`.
+    pub profile: Option<String>,
 }
 
 /// Build the reader for a location.

@@ -4,13 +4,30 @@
 
 import { computed, signal } from "nsh";
 import { Corecut } from "corecut-native";
-import type { ColumnPhysics, State, ViewName } from "./types";
+import type { ColumnPhysics, ScanRequest, State, ViewName } from "./types";
 
 export const state = signal<State>(JSON.parse(Corecut.state()));
 export const toast = signal<string | null>(null);
 export const drawerOpen = signal(false);
+
+/** The advanced scan options; every scan (URI, folder, menu, drop) uses them. */
+export const scanOptions = signal<ScanRequest>({ ...state().scan_options });
 /** The address bar's text; kept here so that it survives the empty view being drawn again. */
 export const address = signal("");
+/** Whether the scan options panel is open. */
+export const optionsOpen = signal(false);
+/** A salt file for redacted exports ("" for a random salt). */
+export const saltPath = signal("");
+
+/** The options as the bridge takes them, without the one-off dry run flag unless asked. */
+export function scanOptionsJson(dryRun = false): string {
+  return JSON.stringify({ ...scanOptions(), dry_run: dryRun });
+}
+
+/** Scans `uri` with the current options. */
+export function scanUri(uri: string, dryRun = false) {
+  return run(Corecut.scan(uri, scanOptionsJson(dryRun)));
+}
 
 /** How long a toast stays before it dismisses itself. */
 export const TOAST_MS = 6000;

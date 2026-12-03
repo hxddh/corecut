@@ -15,6 +15,7 @@ The specification is [docs/spec/corecut-v1.1.md](docs/spec/corecut-v1.1.md).
 | M2 | model tables, metrics, rules R1–R9, `.corecut` archive, SQL sandbox, CLI, MCP | done |
 | M3 | relayout simulator (both stages) and script export | done |
 | M4 | Native Shell desktop app, packaging, canary | done |
+| v1.1 | GUI scan options: budget, dry run, S3 connection, AWS profile, Iceberg metadata, redaction salt | done |
 
 ## Layout
 
@@ -37,6 +38,7 @@ corecut inspect events.corecut --column event_time
 corecut sql events.corecut "SELECT kind, reachability, sum(size_bytes) FROM files GROUP BY ALL"
 corecut sim events.corecut --order-by event_time,user_id --curve zorder --codec zstd:3 --sample-mb 256 --emit-sql iceberg --table prod.db.events
 corecut diff before.corecut after.corecut
+corecut scan s3://bucket/t --profile analytics --max-requests 2000 --dry-run
 corecut mcp --allow-root ~/data
 ```
 
@@ -51,6 +53,13 @@ simulator and diff views plus an evidence drawer with read-only SQL. Open
 drop order), from the File menu, or with `CORECUT_OPEN`. Its tests run
 headless with plain cargo (`cargo test -p corecut-gui`); packages are built
 in the release workflow with `nsh package` (`cargo install nsh-cli`).
+
+Every scan option is in the app too (File → Scan Options…, ⌘/Ctrl+,): request
+and transfer budgets (a partial snapshot when reached), Estimate (dry run),
+AWS profile or unsigned requests, endpoint, region, path-style, an explicit
+Iceberg metadata file, prefix rewrites, the orphan grace period and a salt
+file for comparable redacted exports. Only `corecut mcp` and price profiles
+need the CLI.
 
 ## Development
 

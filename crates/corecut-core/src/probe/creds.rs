@@ -38,6 +38,9 @@ fn real_env(k: &str) -> Option<String> {
 /// Caching credential provider.
 pub struct CredentialChain {
     env: EnvFn,
+    /// A profile chosen explicitly (GUI, `--profile`): it wins over the
+    /// environment's keys and `AWS_PROFILE`, and must exist.
+    profile: Option<String>,
     cache: Mutex<Option<Credentials>>,
     client: reqwest::Client,
 }
@@ -64,9 +67,16 @@ impl CredentialChain {
             .unwrap_or_default();
         Self {
             env,
+            profile: None,
             cache: Mutex::new(None),
             client,
         }
+    }
+
+    /// Uses `profile` (when given) instead of the environment's keys and `AWS_PROFILE`.
+    pub fn with_profile(mut self, profile: Option<String>) -> Self {
+        self.profile = profile.filter(|p| !p.trim().is_empty());
+        self
     }
 
     /// Current credentials, or `None` when no source provides any.
@@ -85,6 +95,14 @@ impl CredentialChain {
 
     async fn resolve(&self) -> Result<Option<Credentials>> {
         let env = self.env;
+        if let Some(name) = &self.profile {
+            return match self.load_profile()? {
+                Some(c) => Ok(Some(c)),
+                None => Err(CoreError::InvalidArgument(format!(
+                    "AWS profile `{name}` has no access keys in the shared credentials file"
+                ))),
+            };
+        }
         if let (Some(a), Some(s)) = (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
             return Ok(Some(Credentials {
                 access_key: a,
@@ -106,7 +124,34 @@ impl CredentialChain {
     }
 
     fn profile_name(&self) -> String {
-        (self.env)("AWS_PROFILE").unwrap_or_else(|| "default".into())
+        self.profile
+            .clone()
+            .or_else(|| (self.env)("AWS_PROFILE"))
+            .unwrap_or_else(|| "default".into())
+    }
+
+    /// Profile names found in the shared credentials and config files, sorted.
+    pub fn profiles(&self) -> Vec<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let creds = (self.env)("AWS_SHARED_CREDENTIALS_FILE")
+            .map(PathBuf::from)
+            .or_else(|| self.home().map(|h| h.join(".aws").join("credentials")));
+        if let Some(text) = creds.and_then(|p| std::fs::read_to_string(p).ok()) {
+            out.extend(parse_ini(&text).into_keys());
+        }
+        let config = (self.env)("AWS_CONFIG_FILE")
+            .map(PathBuf::from)
+            .or_else(|| self.home().map(|h| h.join(".aws").join("config")));
+        if let Some(text) = config.and_then(|p| std::fs::read_to_string(p).ok()) {
+            out.extend(parse_ini(&text).into_keys().filter_map(|k| {
+                if k == "default" {
+                    Some(k)
+                } else {
+                    k.strip_prefix("profile ").map(|n| n.trim().to_string())
+                }
+            }));
+        }
+        out.into_iter().collect()
     }
 
     fn home(&self) -> Option<PathBuf> {
@@ -292,6 +337,73 @@ mod tests {
         assert_eq!(c.access_key, "AKIDEXAMPLE");
         assert_eq!(c.session_token.as_deref(), Some("tok"));
         assert!(!format!("{c:?}").contains("secret"));
+    }
+
+    static AWS_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+
+    fn aws_dir() -> &'static std::path::Path {
+        AWS_DIR
+            .get_or_init(|| {
+                let d = tempfile::tempdir().unwrap();
+                std::fs::write(
+                    d.path().join("credentials"),
+                    "[default]\naws_access_key_id = DEF\naws_secret_access_key = d\n\
+                     [work]\naws_access_key_id = WORK\naws_secret_access_key = w\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    d.path().join("config"),
+                    "[default]\nregion = us-west-2\n[profile work]\nregion = eu-central-1\n\
+                     [profile sso-only]\nsso_start_url = https://example.invalid\n",
+                )
+                .unwrap();
+                d
+            })
+            .path()
+    }
+
+    fn env_files_and_keys(k: &str) -> Option<String> {
+        match k {
+            "AWS_SHARED_CREDENTIALS_FILE" => {
+                Some(aws_dir().join("credentials").display().to_string())
+            }
+            "AWS_CONFIG_FILE" => Some(aws_dir().join("config").display().to_string()),
+            "AWS_EC2_METADATA_DISABLED" => Some("true".into()),
+            other => env_keys(other),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_profile_wins_over_environment_keys() {
+        let chain = CredentialChain::with_env(env_files_and_keys).with_profile(Some("work".into()));
+        assert_eq!(chain.get().await.unwrap().unwrap().access_key, "WORK");
+        assert_eq!(chain.region().as_deref(), Some("eu-central-1"));
+        // Without one, the environment's keys still come first.
+        let env = CredentialChain::with_env(env_files_and_keys);
+        assert_eq!(env.get().await.unwrap().unwrap().access_key, "AKIDEXAMPLE");
+        assert_eq!(env.region().as_deref(), Some("us-west-2"));
+        // A blank profile is no profile.
+        let blank = CredentialChain::with_env(env_files_and_keys).with_profile(Some(" ".into()));
+        assert_eq!(
+            blank.get().await.unwrap().unwrap().access_key,
+            "AKIDEXAMPLE"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_keyless_profile_is_an_error_not_a_fallback() {
+        for name in ["nope", "sso-only"] {
+            let chain =
+                CredentialChain::with_env(env_files_and_keys).with_profile(Some(name.into()));
+            let e = chain.get().await.unwrap_err();
+            assert_eq!(e.code(), "E_INVALID_ARGUMENT", "{name}: {e}");
+        }
+    }
+
+    #[test]
+    fn profiles_are_listed_from_both_files() {
+        let names = CredentialChain::with_env(env_files_and_keys).profiles();
+        assert_eq!(names, ["default", "sso-only", "work"]);
     }
 
     #[test]
