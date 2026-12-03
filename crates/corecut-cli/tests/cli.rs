@@ -156,14 +156,16 @@ fn scan_inspect_sql_contract() {
     let o = run(&["sim", &p(&arc), "--order-by", "id", "--query", "range:10"]);
     assert!(String::from_utf8_lossy(&o.stdout).contains("pruning funnel for id in a 10% range"));
 
-    // --no-orphans: orphan analysis off, the same data files.
+    // --no-orphans on a plain Parquet directory: the same data files.
     let quick = t.path().join("q.corecut");
     let o = scan_to(&data, &quick, &["--no-orphans"]);
     assert_eq!(o.status.code(), Some(0));
     let env = json_of(&o);
     assert_eq!(env["data"]["totals"]["active_data_files"], 8);
+    // A plain Parquet directory is listed whole and has no orphans: the flag
+    // changes nothing and warns about nothing (Iceberg: see the MCP test).
     assert!(
-        env["warnings"]
+        !env["warnings"]
             .as_array()
             .unwrap()
             .iter()
