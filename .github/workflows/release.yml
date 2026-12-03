@@ -47,7 +47,7 @@ jobs:
       matrix:
         include:
           # Linux: .deb (written by nsh itself) + .tar.gz. macOS: an ad hoc signed .app, wrapped in a
-          # dmg below. Windows: a directory and .zip (an unsigned MSIX cannot be
+          # dmg below. Windows: a .zip and nsh's setup.exe installer (an unsigned MSIX cannot be
           # installed, so it waits for a signing certificate).
           - { os: ubuntu-latest, target: linux, args: '--format deb' }
           - { os: macos-latest, target: macos, args: '' }
