@@ -24,6 +24,7 @@ case "$target" in
     ;;
   windows)
     for f in "$build"/*.zip; do cp "$f" "$dist/${base}-x86_64.zip"; done
+    for f in "$build"/*-setup.exe; do cp "$f" "$dist/${base}-x86_64-setup.exe"; done
     ;;
 esac
 found=("$dist"/*)
