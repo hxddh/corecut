@@ -1,4 +1,4 @@
-// Corecut workbench: one window, four views, an evidence drawer.
+// Corecut workbench: one window, five views, a scope bar, an evidence drawer.
 import { effect, keymap, mount, setColorScheme, setTheme, signal, Text, View } from "nsh";
 import { Menu } from "nsh/desktop";
 import { setLocale, t } from "nsh/i18n";
@@ -8,8 +8,10 @@ import { PAPER } from "./src/themes";
 import { Diff } from "./src/views/Diff";
 import { Drawer } from "./src/views/Drawer";
 import { Empty } from "./src/views/Empty";
+import { Forensics } from "./src/views/Forensics";
 import { Overview } from "./src/views/Overview";
 import { ScanOptionsPanel } from "./src/views/ScanOptions";
+import { ScopeBar } from "./src/views/ScopeBar";
 import { Simulator } from "./src/views/Simulator";
 import { Skyline } from "./src/views/Skyline";
 import { TitleBar } from "./src/views/TitleBar";
@@ -68,6 +70,7 @@ function menus() {
           { label: t("view.skyline"), shortcut: "mod+2", checked: state().view === "skyline", onSelect: () => show("skyline") },
           { label: t("view.simulator"), shortcut: "mod+3", checked: state().view === "simulator", onSelect: () => show("simulator") },
           { label: t("view.diff"), shortcut: "mod+4", checked: state().view === "diff", onSelect: () => show("diff") },
+          { label: t("view.forensics"), shortcut: "mod+5", checked: state().view === "forensics", onSelect: () => show("forensics") },
           { type: "separator" },
           { label: t("menu.drawer"), shortcut: "mod+e", checked: drawerOpen(), onSelect: () => drawerOpen.update((o) => !o) },
           {
@@ -103,6 +106,7 @@ function shortcuts() {
       "mod+2": () => show("skyline"),
       "mod+3": () => show("simulator"),
       "mod+4": () => show("diff"),
+      "mod+5": () => show("forensics"),
       "mod+e": () => drawerOpen.update((o) => !o),
       "mod+,": () => optionsOpen.update((v) => !v),
       "mod+r": () => state().can_rescan && rescan(),
@@ -156,12 +160,16 @@ function Workbench() {
           <Text class="flex-1 text-[12px] text-secondary-foreground" numberOfLines={1}>{t("banner.dryRun", { source: state().dry_run?.source ?? "", files: state().dry_run?.estimate.files_to_probe ?? 0, requests: state().dry_run?.estimate.estimated_requests ?? 0 })}</Text>
         </View>
       </If>
+      <If when={state().dataset && state().view !== "diff"}>
+        <ScopeBar />
+      </If>
       <View class="flex-1">
         <If when={state().dataset || state().view === "diff"} else={<Empty dragging={dragging()} />}>
           <If when={state().view === "overview"}><Overview /></If>
           <If when={state().view === "skyline"}><Skyline /></If>
           <If when={state().view === "simulator"}><Simulator /></If>
           <If when={state().view === "diff"}><Diff /></If>
+          <If when={state().view === "forensics"}><Forensics /></If>
         </If>
       </View>
       <If when={toast()}>

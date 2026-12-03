@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod error;
+pub mod forensics;
 pub mod formats;
 pub mod keycodec;
 pub mod location;
@@ -15,6 +16,7 @@ pub mod redact;
 pub mod report;
 pub mod rules;
 pub mod scan;
+pub mod scope;
 pub mod sim;
 pub mod sql;
 pub mod thrift_lite;

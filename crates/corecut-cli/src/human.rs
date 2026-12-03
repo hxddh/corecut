@@ -2,9 +2,11 @@
 
 use std::fmt::Write;
 
+use corecut_core::forensics::{Forensics, FragmentMatrix};
 use corecut_core::metrics::ratio_str;
 use corecut_core::report::{ColumnPhysics, DiffReport, FileDetail, Overview};
 use corecut_core::scan::DryRunEstimate;
+use corecut_core::scope::{ScopeChoices, ScopeSummary};
 use corecut_core::sim::Projection;
 use corecut_core::sim::sample::SampleReport;
 use corecut_core::sql::QueryResult;
@@ -409,8 +411,298 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
             bytes(r.sample_wire_bytes)
         );
     }
+    if let Some(sg) = &p.surgical {
+        let _ = writeln!(
+            s,
+            "  surgical: {} of {} {} ({} files, {} of the bytes): excess scan −{}, deleted rows −{}",
+            sg.selected.len(),
+            sg.partitions,
+            if sg.partitioned {
+                "partitions"
+            } else {
+                "groups"
+            },
+            sg.selected_files,
+            pct(sg.share),
+            pct(sg.overlap_removed),
+            pct(sg.deleted_rows_removed)
+        );
+        for r in sg.selected.iter().take(10) {
+            let _ = writeln!(
+                s,
+                "    {:<36} {:>10}  return {}",
+                truncate(&r.label, 36),
+                bytes(r.bytes),
+                ratio_str(r.roi)
+            );
+        }
+    }
+    if let Some(f) = &p.funnel {
+        let q = match f.query.op {
+            corecut_core::sim::QueryOp::Point => format!("{} = ?", f.column),
+            corecut_core::sim::QueryOp::Range => {
+                format!("{} in a {}% range", f.column, f.query.range_pct)
+            }
+        };
+        let _ = writeln!(
+            s,
+            "  pruning funnel for {q}{} (before → after):",
+            if f.query.partition_filter {
+                " and one partition"
+            } else {
+                ""
+            }
+        );
+        for st in &f.stages {
+            let _ = writeln!(
+                s,
+                "    {:<11} {:>10} → {:>10}",
+                st.stage,
+                bytes(st.before),
+                bytes(st.after)
+            );
+        }
+        for n in &f.notes {
+            let _ = writeln!(s, "    ({n})");
+        }
+    }
     for n in &p.notes {
         let _ = writeln!(s, "  note: {n}");
+    }
+    s
+}
+
+pub fn scope_line(m: &ScopeSummary) -> String {
+    format!(
+        "Scope {}: {} files, {} ({} of the data), {} in dirty files\n\n",
+        m.scope,
+        m.files,
+        bytes(m.bytes),
+        pct(m.share),
+        bytes(m.dirty_bytes)
+    )
+}
+
+pub fn scopes(c: &ScopeChoices) -> String {
+    let mut s = String::new();
+    let row = |s: &mut String, x: &corecut_core::scope::ScopeChoice| {
+        let _ = writeln!(
+            s,
+            "  {:<40} {:>6} files {:>10}  dirty {:>10}",
+            truncate(&x.scope.to_string(), 40),
+            x.files,
+            bytes(x.bytes),
+            bytes(x.dirty_bytes)
+        );
+    };
+    let _ = writeln!(s, "Scopes (pass one to --scope)");
+    if let Some(d) = &c.dirty {
+        row(&mut s, d);
+    }
+    if !c.partitions.is_empty() {
+        let _ = writeln!(
+            s,
+            "Partitions ({} of {}, dirtiest first)",
+            c.partitions.len(),
+            c.partition_count
+        );
+        for x in &c.partitions {
+            row(&mut s, x);
+        }
+    }
+    let _ = writeln!(s, "Writers");
+    for x in &c.writers {
+        row(&mut s, x);
+    }
+    if !c.recent.is_empty() {
+        let _ = writeln!(s, "Recent");
+        for x in &c.recent {
+            row(&mut s, x);
+        }
+    }
+    s
+}
+
+fn when(ms: Option<i64>) -> String {
+    corecut_core::forensics::format_time(ms)
+}
+
+fn span(ms: i64) -> String {
+    let h = ms / 3_600_000;
+    if h >= 48 {
+        format!("{}d", h / 24)
+    } else if h >= 1 {
+        format!("{h}h")
+    } else {
+        format!("{}m", ms / 60_000)
+    }
+}
+
+pub fn forensics(f: &Forensics) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Writer cohorts{}",
+        f.key_column
+            .as_ref()
+            .map(|c| format!(" (EBSF on {c})"))
+            .unwrap_or_default()
+    );
+    let _ = writeln!(
+        s,
+        "  {:<32} {:>6} {:>10} {:>7} {:>9} {:>6} {:>6} {:>6} {:>7}",
+        "writer", "files", "bytes", "share", "unit", "plain", "pgidx", "ebsf", "dirty"
+    );
+    for c in &f.cohorts {
+        let _ = writeln!(
+            s,
+            "  {:<32} {:>6} {:>10} {:>7} {:>9} {:>6} {:>6} {:>6} {:>7}",
+            truncate(&c.writer, 32),
+            c.files,
+            bytes(c.bytes),
+            pct(c.share),
+            c.median_unit_bytes.map(bytes).unwrap_or_else(|| "–".into()),
+            c.plain_ratio.map(pct).unwrap_or_else(|| "–".into()),
+            c.page_index_ratio.map(pct).unwrap_or_else(|| "–".into()),
+            opt(c.ebsf),
+            bytes(c.dirty_bytes)
+        );
+        let _ = writeln!(
+            s,
+            "  {:<32} codecs {}  {} … {}",
+            "",
+            c.codecs.join(","),
+            when(c.first_mtime_ms),
+            when(c.last_mtime_ms)
+        );
+    }
+    match &f.commits {
+        Some(c) => {
+            let _ = writeln!(
+                s,
+                "\nCommits: {} snapshots, {} … {}",
+                c.snapshots,
+                when(c.first_ms),
+                when(c.last_ms)
+            );
+            let ops = c
+                .operations
+                .iter()
+                .map(|(k, v)| format!("{k} {v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(s, "  operations: {ops}");
+            let _ = writeln!(
+                s,
+                "  median interval {}, peak {} commits/hour{}",
+                c.median_interval_ms.map(span).unwrap_or_else(|| "–".into()),
+                c.peak_commits_per_hour,
+                if c.micro_commit_storm {
+                    "  — micro-commit storm"
+                } else {
+                    ""
+                }
+            );
+        }
+        None => {
+            let _ = writeln!(s, "\nNo snapshots: timeline from file modification times");
+        }
+    }
+    let max = f
+        .timeline
+        .iter()
+        .map(|b| b.commits.max(b.files))
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let bars = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let line: String = f
+        .timeline
+        .iter()
+        .map(|b| {
+            let v = b.commits.max(b.files);
+            if v == 0 {
+                ' '
+            } else {
+                bars[((v as f64 / max as f64) * 7.0).round() as usize]
+            }
+        })
+        .collect();
+    if !line.trim().is_empty() {
+        let _ = writeln!(s, "  {line}");
+    }
+    if f.pinned.is_empty() {
+        let _ = writeln!(s, "\nNo refs pin old snapshots.");
+    } else {
+        let _ = writeln!(
+            s,
+            "\nPinned refs (expiry keeps {} of historical files while they exist)",
+            bytes(f.historical_bytes)
+        );
+        for r in &f.pinned {
+            let _ = writeln!(
+                s,
+                "  {:<24} snapshot {:<20} {}  {} older than current",
+                truncate(&r.name, 24),
+                r.snapshot_id,
+                when(r.timestamp_ms),
+                r.age_ms.map(span).unwrap_or_else(|| "–".into())
+            );
+        }
+    }
+    s
+}
+
+pub fn matrix(m: &FragmentMatrix) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Fragments: {} ({} rows, {} deleted, {} dead column bytes)",
+        m.fragment_count,
+        m.rows,
+        m.deleted_rows,
+        bytes(m.tombstoned_bytes)
+    );
+    let _ = writeln!(
+        s,
+        "  {:>8} {:>10} {:>9} {:>7} {:>6} {:>10} {:>10} {:>5}",
+        "fragment", "rows", "deleted", "del%", "files", "bytes", "dead", "index"
+    );
+    for f in m.fragments.iter().take(200) {
+        let _ = writeln!(
+            s,
+            "  {:>8} {:>10} {:>9} {:>7} {:>6} {:>10} {:>10} {:>5}",
+            f.fragment_id,
+            f.rows,
+            f.deleted_rows,
+            pct(f.delete_ratio),
+            f.data_files,
+            bytes(f.data_bytes),
+            bytes(f.tombstoned_bytes),
+            match f.index_covered {
+                Some(true) => "yes",
+                Some(false) => "NO",
+                None => "–",
+            }
+        );
+    }
+    if m.fragments.len() > 200 {
+        let _ = writeln!(s, "  … {} more (use --json)", m.fragments.len() - 200);
+    }
+    if !m.indices.is_empty() {
+        let _ = writeln!(s, "Indexes");
+        for i in &m.indices {
+            let _ = writeln!(
+                s,
+                "  {:<24} {:<10} on {:<20} covers {}/{} fragments ({})",
+                truncate(&i.name, 24),
+                i.kind,
+                truncate(&i.columns.join(","), 20),
+                i.covered_fragments,
+                i.covered_fragments + i.uncovered_fragments,
+                pct(i.coverage)
+            );
+        }
     }
     s
 }

@@ -108,6 +108,19 @@ pub enum Command {
         pages: bool,
         #[arg(long, default_value_t = 256)]
         skyline_buckets: usize,
+        /// Look at part of the dataset: dirty, partition=dt=2026-01-01,
+        /// writer=<created_by>, recent=24h.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Writer cohorts, commit timeline and pinned refs.
+        #[arg(long, conflicts_with_all = ["column", "file_id", "matrix", "scopes"])]
+        forensics: bool,
+        /// Fragments, deletes, dead bytes and index coverage.
+        #[arg(long, conflicts_with_all = ["column", "file_id", "scopes"])]
+        matrix: bool,
+        /// The scopes this dataset offers.
+        #[arg(long, conflicts_with_all = ["column", "file_id"])]
+        scopes: bool,
         #[arg(long)]
         price_profile: Option<PathBuf>,
         #[command(flatten)]
@@ -132,6 +145,16 @@ pub enum Command {
         bloom: Vec<String>,
         #[arg(long, default_value_t = 512)]
         target_file_mb: u64,
+        /// Simulate on part of the dataset (see inspect --scope).
+        #[arg(long)]
+        scope: Option<String>,
+        /// full, or dirty: only the partitions (files) a finding points at.
+        #[arg(long, default_value = "full")]
+        rewrite: String,
+        /// The query the pruning funnel follows: point, range:5, with
+        /// +partition for a partition filter.
+        #[arg(long, default_value = "point")]
+        query: String,
         /// Stage 2: read up to this many MiB of row groups and measure.
         #[arg(long)]
         sample_mb: Option<u64>,

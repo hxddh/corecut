@@ -431,6 +431,7 @@ async fn stage1_is_interactive_at_scale() {
         codec: Some("zstd:3".parse().unwrap()),
         bloom: vec!["c1".into()],
         target_file_mb: 512,
+        ..SimPlan::default()
     };
     project(&s, &pl, None).unwrap();
     let t = Instant::now();

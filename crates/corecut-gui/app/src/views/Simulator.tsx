@@ -4,7 +4,7 @@ import { Clipboard, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
-import { bytes, count, fixed, signed } from "../format";
+import { bytes, count, fixed, pct, signed } from "../format";
 import { act, busy, notify, run, state } from "../store";
 import type { SimPlan } from "../types";
 import { Btn, Card, Chip } from "../ui";
@@ -52,8 +52,22 @@ const NOTES: Record<string, string> = {
   "the target layout is a single row group: every lookup reads it, so EBSF is 1.000 whatever the order; sorting pays off once the table spans several row groups": "sim.n.single",
   "no --order-by column: scans do not change": "sim.n.noOrder",
   "the target layout scans no fewer bytes": "sim.n.noGain",
+  "the table is not partitioned: the partition filter prunes nothing": "sim.n.unpartitioned",
+  "Bloom filters and scalar indexes do not prune ranges": "sim.n.ranges",
+  "Bloom filters are assumed to have a 1% false-positive rate": "sim.n.bloomFpp",
 };
-const note = (n: string) => (NOTES[n] ? t(NOTES[n]) : n);
+const note = (n: string) => {
+  if (NOTES[n]) return t(NOTES[n]);
+  const page = /^page indexes cover (\d+)% of the key column's bytes/.exec(n);
+  return page ? t("sim.n.pageIndex", { pct: page[1] }) : n;
+};
+
+const QUERIES: { op: "point" | "range"; pct: number }[] = [
+  { op: "point", pct: 5 },
+  { op: "range", pct: 1 },
+  { op: "range", pct: 5 },
+  { op: "range", pct: 10 },
+];
 
 export function Simulator() {
   const dialects = computed(() => dialectsOf(state().dataset?.dataset.format));
@@ -148,13 +162,33 @@ export function Simulator() {
                 </Each>
               </View>
               </If>
+              <Text class="text-[12px] text-muted-foreground">{t("sim.rewrite")}</Text>
+              <View class="flex-row gap-1.5">
+                <Chip label={t("sim.rewriteFull")} testID="rewrite-full" on={plan().rewrite !== "dirty"} onPress={() => setPlan((p) => ({ ...p, rewrite: "full" }))} />
+                <Chip label={t("sim.rewriteDirty")} testID="rewrite-dirty" on={plan().rewrite === "dirty"} onPress={() => setPlan((p) => ({ ...p, rewrite: "dirty" }))} />
+              </View>
+              <Text class="text-[12px] text-muted-foreground">{t("sim.query")}</Text>
+              <View class="flex-row flex-wrap gap-1.5">
+                <Each of={QUERIES}>
+                  {(q) => (
+                    <Chip
+                      label={q().op === "point" ? t("sim.queryPoint") : t("sim.queryRange", { pct: q().pct })}
+                      testID={`query-${q().op}-${q().pct}`}
+                      on={plan().query.op === q().op && (q().op === "point" || plan().query.range_pct === q().pct)}
+                      onPress={() => setPlan((p) => ({ ...p, query: { ...p.query, op: q().op, range_pct: q().pct } }))}
+                    />
+                  )}
+                </Each>
+                <Chip label={t("sim.queryPartition")} testID="query-partition" on={plan().query.partition_filter} onPress={() => setPlan((p) => ({ ...p, query: { ...p.query, partition_filter: !p.query.partition_filter } }))} />
+              </View>
             </View>
           </Scroll>
         </Card>
         <Card title={t("sim.projection")} class="flex-1">
           <If when={proj()} else={<Text class="text-[13px] text-muted-foreground">{t("sim.choose")}</Text>}>
             {(p) => (
-              <View class="flex-1 gap-3">
+              <Scroll class="flex-1">
+              <View class="gap-3">
                 <View class="flex-row items-center gap-2">
                   <Text testID="basis" class={`rounded px-2 py-0.5 text-[11px] font-semibold ${p().basis === "measured" ? "bg-good text-background" : "bg-muted text-muted-foreground"}`}>
                     {p().basis === "measured" ? t("sim.measured") : t("sim.estimated")}
@@ -182,15 +216,59 @@ export function Simulator() {
                   {p().payback_queries !== null ? t("sim.payback", { n: count(p().payback_queries), bytes: bytes(p().rewrite_bytes) }) : note(p().payback_note ?? "")}
                 </Text>
                 <Text class="text-[12px] text-muted-foreground">{t("sim.freed", { total: bytes(p().freed.total_bytes), dead: bytes(p().freed.dead_column_bytes), deleted: bytes(p().freed.deleted_row_bytes), orphans: bytes(p().freed.orphan_bytes), historical: bytes(p().freed.historical_bytes) })}</Text>
+                <If when={p().surgical}>
+                  {(sg) => (
+                    <View testID="surgical" class="gap-1 rounded-md bg-muted p-2">
+                      <Text class="text-[13px] font-medium text-foreground">
+                        {t(sg().partitioned ? "sim.surgicalParts" : "sim.surgicalFiles", { n: count(sg().selected.length), of: count(sg().partitions), files: count(sg().selected_files), share: pct(sg().share), overlap: pct(sg().overlap_removed, 0), deleted: pct(sg().deleted_rows_removed, 0) })}
+                      </Text>
+                      <Each of={sg().selected.slice(0, 5)}>
+                        {(r) => (
+                          <View class="flex-row gap-2">
+                            <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{r().label}</Text>
+                            <Text class="text-[12px] tabular-nums text-muted-foreground">{bytes(r().bytes)}</Text>
+                            <Text class="w-[72px] text-right text-[12px] tabular-nums text-good">{t("sim.roi", { v: fixed(r().roi, 2) })}</Text>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  )}
+                </If>
+                <If when={p().funnel}>
+                  {(f) => (
+                    <View testID="funnel" class="gap-1.5">
+                      <Text class="text-[12px] font-semibold text-muted-foreground">
+                        {t("sim.funnel", { query: f().query.op === "point" ? t("sim.funnelPoint", { column: f().column }) : t("sim.funnelRange", { column: f().column, pct: f().query.range_pct }) })}
+                      </Text>
+                      <Each of={f().stages}>
+                        {(st) => {
+                          const max = () => Math.max(1, f().stages[0].before, f().stages[0].after);
+                          return (
+                            <View testID={`funnel-${st().stage}`} class="gap-0.5">
+                              <View class="flex-row">
+                                <Text class="flex-1 text-[12px] text-foreground">{t(`sim.stage.${st().stage}`)}</Text>
+                                <Text class="text-[12px] tabular-nums text-muted-foreground">{`${bytes(st().before)} → ${bytes(st().after)}`}</Text>
+                              </View>
+                              <View class="h-1.5 flex-row rounded-sm bg-muted"><View class="rounded-sm bg-chart-5" style={{ flex: st().before / max() }} /><View style={{ flex: 1 - st().before / max() }} /></View>
+                              <View class="h-1.5 flex-row rounded-sm bg-muted"><View class="rounded-sm bg-chart-2" style={{ flex: st().after / max() }} /><View style={{ flex: 1 - st().after / max() }} /></View>
+                            </View>
+                          );
+                        }}
+                      </Each>
+                      <Each of={f().notes}>{(n) => <Text class="text-[11px] text-muted-foreground">{note(n())}</Text>}</Each>
+                    </View>
+                  )}
+                </If>
                 <Each of={p().columns.filter((c) => c.sort_position !== null || c.bloom)}>
                   {(c) => <Text class="text-[12px] tabular-nums text-muted-foreground">{t(c().bloom ? "sim.columnBloom" : "sim.column", { path: c().path, before: fixed(c().ebsf_before), after: fixed(c().ebsf_after), gamma: fixed(c().gamma, 2) })}</Text>}
                 </Each>
                 <If when={state().sample}>
                   {(s) => <Text testID="sample-report" class="text-[12px] text-muted-foreground">{t("sim.sampled", { rgs: s().sampled_row_groups, files: s().sampled_files, rows: count(s().sample_rows), bytes: bytes(s().sample_wire_bytes) })}</Text>}
                 </If>
-                <Each of={p().notes}>{(n) => <Text class="text-[11px] text-muted-foreground">{t("sim.note", { text: note(n()) })}</Text>}</Each>
+                <Each of={p().notes.filter((n) => !n.startsWith("surgical rewrite:"))}>{(n) => <Text class="text-[11px] text-muted-foreground">{t("sim.note", { text: note(n()) })}</Text>}</Each>
                 <Text class="text-[11px] text-muted-foreground">{t("sim.changes", { n: signed(p().after.files - p().before.files) })}</Text>
               </View>
+              </Scroll>
             )}
           </If>
         </Card>

@@ -105,14 +105,67 @@ fn scan_inspect_sql_contract() {
         assert_eq!(o.status.code(), Some(0), "{curve}");
     }
 
-    // --no-orphans: orphan analysis off, the same data files.
+    // Scopes, forensics, the fragment matrix.
+    let o = run(&["inspect", &p(&arc), "--scopes", "--json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let env = json_of(&o);
+    assert!(!env["data"]["writers"].as_array().unwrap().is_empty());
+    assert_eq!(env["data"]["dirty"]["scope"]["kind"], "dirty");
+    let o = run(&["inspect", &p(&arc), "--forensics"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Writer cohorts (EBSF on id)"));
+    let o = run(&["inspect", &p(&arc), "--matrix", "--json"]);
+    assert_eq!(json_of(&o)["data"]["fragment_count"], 8);
+    let o = run(&["inspect", &p(&arc), "--scope", "dirty"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&o.stdout).starts_with("Scope dirty: 8 files"));
+    let o = run(&["inspect", &p(&arc), "--scope", "partition=dt=x", "--json"]);
+    assert_eq!(o.status.code(), Some(2), "a scope that matches nothing");
+    // A surgical rewrite and the funnel of a range query.
+    let o = run(&[
+        "sim",
+        &p(&arc),
+        "--order-by",
+        "id",
+        "--rewrite",
+        "dirty",
+        "--query",
+        "range:10",
+        "--json",
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let env = json_of(&o);
+    assert_eq!(env["data"]["projection"]["surgical"]["selected_files"], 8);
+    assert_eq!(
+        env["data"]["projection"]["funnel"]["stages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let o = run(&["sim", &p(&arc), "--order-by", "id", "--query", "range:10"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("pruning funnel for id in a 10% range"));
+
+    // --no-orphans on a plain Parquet directory: the same data files.
     let quick = t.path().join("q.corecut");
     let o = scan_to(&data, &quick, &["--no-orphans"]);
     assert_eq!(o.status.code(), Some(0));
     let env = json_of(&o);
     assert_eq!(env["data"]["totals"]["active_data_files"], 8);
+    // A plain Parquet directory is listed whole and has no orphans: the flag
+    // changes nothing and warns about nothing (Iceberg: see the MCP test).
     assert!(
-        env["warnings"]
+        !env["warnings"]
             .as_array()
             .unwrap()
             .iter()
@@ -412,6 +465,7 @@ fn mcp_session() {
     for n in [
         "scan_dataset",
         "get_overview_and_findings",
+        "inspect_forensics",
         "inspect_column_physics",
         "diff_snapshots",
         "run_evidence_sql",
@@ -491,6 +545,22 @@ fn mcp_session() {
         .as_str()
         .unwrap()
         .to_string();
+    // Forensics and scopes.
+    let r = m.tool("inspect_forensics", json!({"archive": handle}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert!(
+        !r["structuredContent"]["forensics"]["cohorts"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let r = m.tool(
+        "get_overview_and_findings",
+        json!({"archive": handle, "scope": "dirty"}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"]["scope"]["scope"]["kind"], "dirty");
+
     // skip_orphans and the z_order spelling.
     let r = m.tool(
         "scan_dataset",

@@ -106,13 +106,14 @@ impl Corecut {
         out
     }
 
-    /// Shows view `name`: overview, skyline, simulator or diff.
+    /// Shows view `name`: overview, skyline, simulator, diff or forensics.
     pub fn set_view(name: String) -> Result<(), String> {
         let v = match name.as_str() {
             "overview" => View::Overview,
             "skyline" => View::Skyline,
             "simulator" => View::Simulator,
             "diff" => View::Diff,
+            "forensics" => View::Forensics,
             _ => return Err(format!("unknown view `{name}`")),
         };
         bridge().set_view(v);
@@ -326,6 +327,23 @@ impl Corecut {
     /// Closes the evidence drawer.
     pub fn close_drawer() {
         bridge().close_drawer();
+    }
+
+    /// Shows part of the dataset: a JSON `Scope` (`{"kind":"dirty"}`,
+    /// `{"kind":"partition","value":"{…}"}`, `{"kind":"all"}`, …).
+    pub fn set_scope(scope: String) -> Result<(), String> {
+        let sc = serde_json::from_str(&scope).map_err(|e| format!("invalid scope: {e}"))?;
+        bridge().set_scope(sc).map_err(err)
+    }
+
+    /// Writer cohorts, commits and pinned refs of the snapshot in view (JSON, `null` without one).
+    pub fn forensics() -> String {
+        serde_json::to_string(&bridge().forensics()).unwrap_or_else(|_| "null".into())
+    }
+
+    /// Fragments, deletes, dead bytes and index coverage of the snapshot in view (JSON, `null` without one).
+    pub fn matrix() -> String {
+        serde_json::to_string(&bridge().matrix()).unwrap_or_else(|_| "null".into())
     }
 }
 

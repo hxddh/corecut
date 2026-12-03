@@ -135,7 +135,8 @@ pub async fn scan_with(
         detect_format(&ctx)
     };
     let mut b = Builder::new(&ctx, format);
-    if opts.skip_orphans {
+    // Plain Parquet directories are listed whole and have no orphans.
+    if opts.skip_orphans && format != Format::Parquet {
         b.disable_orphans(SKIPPED_ORPHANS);
     }
     match (format, &single) {

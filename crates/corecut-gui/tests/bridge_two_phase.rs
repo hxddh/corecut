@@ -1,0 +1,98 @@
+//! A remote table opens from its metadata tree first; its full listing
+//! (orphans) follows in the background, and cancelling it keeps the first
+//! results.
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use corecut_gui::bridge::{AppBridge, JobKind, Outcome, ScanRequest};
+use corecut_testkit::mock_s3::MockS3;
+use corecut_testkit::{iceberg_gen, upload};
+
+fn wait(rx: futures::channel::oneshot::Receiver<Outcome>) -> Outcome {
+    futures::executor::block_on(rx).unwrap()
+}
+
+fn until(b: &AppBridge, what: &str, f: impl Fn(&corecut_gui::bridge::StateView) -> bool) {
+    let start = Instant::now();
+    while !f(&b.state()) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "timed out: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn skipped(s: &corecut_gui::bridge::StateView) -> bool {
+    s.dataset.as_ref().is_some_and(|d| {
+        d.warnings
+            .iter()
+            .any(|w| w.message.contains("orphan listing skipped"))
+    })
+}
+
+#[test]
+fn metadata_first_then_orphans() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let s3 = rt.block_on(MockS3::start());
+    let (files, truth) = iceberg_gen::reference_table_v2("s3://bkt/wh/tbl");
+    upload(&s3, "bkt", "wh/tbl", &files);
+    assert!(!truth.orphans.is_empty());
+    let req = ScanRequest {
+        endpoint: Some(s3.endpoint()),
+        path_style: true,
+        anonymous: true,
+        region: Some("us-east-1".into()),
+        ..ScanRequest::default()
+    };
+    let b = AppBridge::new();
+
+    // Slow object reads: the first phase is on screen while the second runs.
+    s3.modes().delay_ms.store(40, Ordering::SeqCst);
+    let rx = b.scan("s3://bkt/wh/tbl".into(), req.clone());
+    until(&b, "first phase", |s| s.reconciling);
+    let s = b.state();
+    assert!(skipped(&s), "the first phase skips orphans");
+    assert!(s.scope_choices.is_some());
+    assert!(
+        s.busy
+            .iter()
+            .any(|x| x.phase.as_deref() == Some("reconcile"))
+    );
+    // The views work on the first phase: a scope, the forensics.
+    b.set_scope(corecut_core::scope::Scope::Dirty).ok();
+    assert!(b.forensics().is_some());
+    b.set_scope(corecut_core::scope::Scope::All).unwrap();
+
+    s3.modes().delay_ms.store(0, Ordering::SeqCst);
+    assert_eq!(wait(rx), Outcome::Applied);
+    let s = b.state();
+    assert!(!s.reconciling);
+    assert!(!skipped(&s), "the second phase lists orphans");
+    let d = s.dataset.as_ref().unwrap();
+    assert!(d.reclaimable.orphan_bytes > 0);
+    // metadata/ once, the table root once.
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 2);
+
+    // Esc during the second phase keeps the first phase's dataset.
+    s3.modes().delay_ms.store(40, Ordering::SeqCst);
+    let rx = b.scan("s3://bkt/wh/tbl".into(), req.clone());
+    until(&b, "first phase again", |s| s.reconciling);
+    b.cancel(Some(JobKind::Load));
+    assert_eq!(wait(rx), Outcome::Cancelled);
+    let s = b.state();
+    assert!(s.dataset.is_some() && skipped(&s) && !s.reconciling);
+
+    // Skip orphans asked for: one phase only.
+    s3.modes().delay_ms.store(0, Ordering::SeqCst);
+    let quick = ScanRequest {
+        skip_orphans: true,
+        ..req
+    };
+    assert_eq!(
+        wait(b.scan("s3://bkt/wh/tbl".into(), quick)),
+        Outcome::Applied
+    );
+    assert!(skipped(&b.state()));
+}

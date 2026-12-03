@@ -25,9 +25,36 @@ fn base_props() -> WriterPropertiesBuilder {
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).expect("level")))
 }
 
+/// [`int_file`] written by `created_by` (the footer's writer string).
+pub fn int_file_by(
+    values: &[i64],
+    tags: usize,
+    rows_per_group: usize,
+    created_by: &str,
+) -> Vec<u8> {
+    int_file_props(
+        values,
+        tags,
+        base_props()
+            .set_max_row_group_row_count(Some(rows_per_group))
+            .set_created_by(created_by.to_string())
+            .build(),
+    )
+}
+
 /// Two columns: `id: int64` with the given values and `tag: utf8` drawn from
 /// `tags` distinct strings. Row groups of `rows_per_group` rows.
 pub fn int_file(values: &[i64], tags: usize, rows_per_group: usize) -> Vec<u8> {
+    int_file_props(
+        values,
+        tags,
+        base_props()
+            .set_max_row_group_row_count(Some(rows_per_group))
+            .build(),
+    )
+}
+
+fn int_file_props(values: &[i64], tags: usize, props: WriterProperties) -> Vec<u8> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("tag", DataType::Utf8, false),
@@ -45,12 +72,7 @@ pub fn int_file(values: &[i64], tags: usize, rows_per_group: usize) -> Vec<u8> {
         ],
     )
     .expect("batch");
-    write(
-        &batch,
-        base_props()
-            .set_max_row_group_row_count(Some(rows_per_group))
-            .build(),
-    )
+    write(&batch, props)
 }
 
 /// Low-cardinality strings: every data page stays dictionary encoded.

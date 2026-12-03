@@ -1,0 +1,565 @@
+//! Scopes (spec §5.5): a slice of a loaded dataset — one partition, one
+//! writer, the files written recently, or only the files a finding points
+//! at — re-assessed in memory. Nothing is read again; the slice keeps the
+//! active data files in scope, their fragments, their delete files and
+//! their chunks, and drops everything else (historical files, orphans,
+//! table metadata), so maintenance totals describe the slice alone.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::archive::Snapshot;
+use crate::error::{CoreError, Result};
+use crate::metrics::{self, fixed6};
+use crate::model::{ChunkRow, Dataset, FileKind, Reachability};
+use crate::rules::{self, Assessment, RuleId};
+
+/// Which part of a dataset to look at.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Scope {
+    #[default]
+    All,
+    /// One partition, by its JSON (`fragments.partition`).
+    Partition(String),
+    /// Files whose `writer` is this string (`<unknown>` for none).
+    Writer(String),
+    /// Files modified within this many hours of the newest data file.
+    RecentHours(u64),
+    /// Files a finding points at ([`dirty_files`]).
+    Dirty,
+}
+
+/// The writer label of files without one.
+pub const UNKNOWN_WRITER: &str = "<unknown>";
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("all"),
+            Self::Partition(p) => write!(f, "partition={p}"),
+            Self::Writer(w) => write!(f, "writer={w}"),
+            Self::RecentHours(h) => write!(f, "recent={h}h"),
+            Self::Dirty => f.write_str("dirty"),
+        }
+    }
+}
+
+impl FromStr for Scope {
+    type Err = CoreError;
+    /// `all`, `dirty`, `writer=<s>`, `recent=<hours>[h|d]`, `partition=<json>`
+    /// or `partition=k=v[/k=v…]` (Hive spelling, values as strings).
+    fn from_str(s: &str) -> Result<Self> {
+        let s = s.trim();
+        let bad = || {
+            CoreError::InvalidArgument(format!(
+                "unknown scope `{s}` (all|dirty|partition=…|writer=…|recent=24h)"
+            ))
+        };
+        match s {
+            "" | "all" => return Ok(Self::All),
+            "dirty" => return Ok(Self::Dirty),
+            _ => {}
+        }
+        let (k, v) = s.split_once('=').ok_or_else(bad)?;
+        match k.trim() {
+            "writer" => Ok(Self::Writer(v.to_string())),
+            "recent" => {
+                let v = v.trim();
+                let (n, mult) = match v.strip_suffix('d') {
+                    Some(n) => (n, 24),
+                    None => (v.strip_suffix('h').unwrap_or(v), 1),
+                };
+                let n: u64 = n.trim().parse().map_err(|_| bad())?;
+                Ok(Self::RecentHours(n * mult))
+            }
+            "partition" => {
+                let v = v.trim();
+                if v.starts_with('{') {
+                    let j: serde_json::Value = serde_json::from_str(v).map_err(|_| bad())?;
+                    Ok(Self::Partition(j.to_string()))
+                } else {
+                    let mut m = serde_json::Map::new();
+                    for seg in v.split('/').filter(|x| !x.is_empty()) {
+                        let (a, b) = seg.split_once('=').ok_or_else(bad)?;
+                        m.insert(a.to_string(), serde_json::Value::String(b.to_string()));
+                    }
+                    if m.is_empty() {
+                        return Err(bad());
+                    }
+                    Ok(Self::Partition(serde_json::Value::Object(m).to_string()))
+                }
+            }
+            _ => Err(bad()),
+        }
+    }
+}
+
+/// Why a data file is dirty: the finding that points at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirtyReason {
+    /// R1: a chunk's dictionary fell back to PLAIN.
+    PlainFallback,
+    /// R2: a chunk of an uncompressed column.
+    Uncompressed,
+    /// R3: a chunk of an out-of-order column overlaps another one in its
+    /// partition.
+    Overlap,
+    /// R4: a small file.
+    SmallFile,
+    /// R5: a fragment no index covers.
+    IndexGap,
+    /// R6: a fragment with accumulated deletes.
+    Deletes,
+    /// R7: dead column bytes.
+    DeadColumns,
+}
+
+impl DirtyReason {
+    pub fn rule(self) -> RuleId {
+        match self {
+            Self::PlainFallback => RuleId::R1,
+            Self::Uncompressed => RuleId::R2,
+            Self::Overlap => RuleId::R3,
+            Self::SmallFile => RuleId::R4,
+            Self::IndexGap => RuleId::R5,
+            Self::Deletes => RuleId::R6,
+            Self::DeadColumns => RuleId::R7,
+        }
+    }
+}
+
+fn active_data(ds: &Dataset) -> impl Iterator<Item = &crate::model::FileRow> {
+    ds.files
+        .iter()
+        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
+}
+
+/// Active data files a finding of `a` points at, with the reasons. Each
+/// reason counts only when its rule fired.
+pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<DirtyReason>> {
+    let cfg = &a.config;
+    let fired: BTreeMap<RuleId, &rules::Finding> = a.findings.iter().map(|f| (f.rule, f)).collect();
+    let mut out: BTreeMap<u64, BTreeSet<DirtyReason>> = BTreeMap::new();
+    let mut mark = |id: u64, r: DirtyReason| {
+        out.entry(id).or_default().insert(r);
+    };
+    let active: BTreeMap<u64, &crate::model::FileRow> =
+        active_data(ds).map(|f| (f.file_id, f)).collect();
+    let frags: BTreeMap<u64, &crate::model::FragmentRow> =
+        ds.fragments.iter().map(|f| (f.fragment_id, f)).collect();
+
+    for f in active.values() {
+        let frag = f.fragment_id.and_then(|i| frags.get(&i));
+        if fired.contains_key(&RuleId::R4) && f.size_bytes < cfg.r4_target_file_bytes / 4 {
+            mark(f.file_id, DirtyReason::SmallFile);
+        }
+        if fired.contains_key(&RuleId::R7) && f.tombstoned_bytes > 0 {
+            mark(f.file_id, DirtyReason::DeadColumns);
+        }
+        if let Some(fr) = frag {
+            if fired.contains_key(&RuleId::R6)
+                && fr.row_count > 0
+                && fr.deleted_rows as f64 / fr.row_count as f64 >= cfg.r6_delete_ratio
+            {
+                mark(f.file_id, DirtyReason::Deletes);
+            }
+            if fired.contains_key(&RuleId::R5) && fr.has_index_coverage == Some(false) {
+                mark(f.file_id, DirtyReason::IndexGap);
+            }
+        }
+    }
+
+    let field_set = |r: RuleId| -> BTreeSet<i32> {
+        fired
+            .get(&r)
+            .map(|f| f.field_ids.iter().copied().collect())
+            .unwrap_or_default()
+    };
+    let r1 = field_set(RuleId::R1);
+    let r2 = field_set(RuleId::R2);
+    for c in ds.chunks.iter().filter(|c| active.contains_key(&c.file_id)) {
+        if r1.contains(&c.field_id)
+            && c.data_page_plain_ratio
+                .is_some_and(|r| r >= cfg.r1_plain_ratio)
+        {
+            mark(c.file_id, DirtyReason::PlainFallback);
+        }
+        if r2.contains(&c.field_id) {
+            let low_ratio = c.uncompressed_bytes.is_some_and(|u| {
+                (u as f64) < c.compressed_bytes as f64 * cfg.r2_min_compression_ratio
+            });
+            if c.codec.as_deref() == Some("UNCOMPRESSED") || low_ratio {
+                mark(c.file_id, DirtyReason::Uncompressed);
+            }
+        }
+    }
+
+    // R3: chunks that overlap another chunk of their partition.
+    let parts = rules::file_partitions(ds);
+    for fid in field_set(RuleId::R3) {
+        let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
+        for c in ds
+            .chunks
+            .iter()
+            .filter(|c| c.field_id == fid && active.contains_key(&c.file_id))
+        {
+            let p = parts.get(&c.file_id).map_or("", String::as_str);
+            groups.entry(p).or_default().push(c);
+        }
+        for g in groups.values() {
+            for id in overlapping(g) {
+                mark(id, DirtyReason::Overlap);
+            }
+        }
+    }
+    out
+}
+
+/// Files holding a chunk whose interval overlaps another chunk's.
+fn overlapping(chunks: &[&ChunkRow]) -> BTreeSet<u64> {
+    let axis = metrics::Axis::of(chunks);
+    let mut iv: Vec<(f64, f64, u64)> = chunks
+        .iter()
+        .filter_map(|c| {
+            let (lo, hi) = (c.min_sort_key.as_ref()?, c.max_sort_key.as_ref()?);
+            let (a, b) = (axis.pos(lo), axis.pos(hi));
+            Some((a.min(b), a.max(b), c.file_id))
+        })
+        .collect();
+    iv.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut out = BTreeSet::new();
+    let mut reach: Option<(f64, u64)> = None;
+    for (lo, hi, id) in iv {
+        if let Some((h, owner)) = reach
+            && lo < h
+        {
+            out.insert(id);
+            out.insert(owner);
+        }
+        if reach.is_none_or(|(h, _)| hi > h) {
+            reach = Some((hi, id));
+        }
+    }
+    out
+}
+
+/// The active data files in `scope`.
+pub fn file_ids(s: &Snapshot, scope: &Scope) -> Result<BTreeSet<u64>> {
+    let ds = &s.dataset;
+    Ok(match scope {
+        Scope::All => active_data(ds).map(|f| f.file_id).collect(),
+        Scope::Partition(p) => {
+            let parts = rules::file_partitions(ds);
+            active_data(ds)
+                .filter(|f| parts.get(&f.file_id).is_some_and(|x| x == p))
+                .map(|f| f.file_id)
+                .collect()
+        }
+        Scope::Writer(w) => active_data(ds)
+            .filter(|f| f.writer.as_deref().unwrap_or(UNKNOWN_WRITER) == w)
+            .map(|f| f.file_id)
+            .collect(),
+        Scope::RecentHours(h) => {
+            let newest = active_data(ds)
+                .filter_map(|f| f.mtime_ms)
+                .max()
+                .ok_or_else(|| {
+                    CoreError::InvalidArgument(
+                        "this dataset records no file modification times".into(),
+                    )
+                })?;
+            let since = newest - (*h as i64) * 3_600_000;
+            active_data(ds)
+                .filter(|f| f.mtime_ms.is_some_and(|t| t >= since))
+                .map(|f| f.file_id)
+                .collect()
+        }
+        Scope::Dirty => dirty_files(ds, &s.assessment).into_keys().collect(),
+    })
+}
+
+/// The snapshot of `scope`: the slice's dataset, assessed with the
+/// archive's rule configuration. `Scope::All` is the snapshot itself.
+pub fn slice(s: &Snapshot, scope: &Scope) -> Result<Snapshot> {
+    if *scope == Scope::All {
+        return Ok(s.clone());
+    }
+    let keep = file_ids(s, scope)?;
+    if keep.is_empty() {
+        return Err(CoreError::InvalidArgument(format!(
+            "scope `{scope}` matches no active data file"
+        )));
+    }
+    Ok(subset(s, &keep))
+}
+
+/// The snapshot of the given active data files.
+pub fn subset(s: &Snapshot, keep: &BTreeSet<u64>) -> Snapshot {
+    let src = &s.dataset;
+    let frag_ids: BTreeSet<u64> = src
+        .files
+        .iter()
+        .filter(|f| keep.contains(&f.file_id))
+        .filter_map(|f| f.fragment_id)
+        .collect();
+    let files = src
+        .files
+        .iter()
+        .filter(|f| {
+            keep.contains(&f.file_id)
+                || (f.kind != FileKind::Data
+                    && f.reachability == Reachability::Active
+                    && f.fragment_id.is_some_and(|id| frag_ids.contains(&id)))
+        })
+        .cloned()
+        .collect();
+    let mut ds = Dataset {
+        meta: src.meta.clone(),
+        snapshots: src.snapshots.clone(),
+        fields: src.fields.clone(),
+        fragments: src
+            .fragments
+            .iter()
+            .filter(|f| frag_ids.contains(&f.fragment_id))
+            .cloned()
+            .collect(),
+        files,
+        chunks: src
+            .chunks
+            .iter()
+            .filter(|c| keep.contains(&c.file_id))
+            .cloned()
+            .collect(),
+        indices: src.indices.clone(),
+    };
+    // Probe counters belong to the whole scan.
+    ds.meta.telemetry = Default::default();
+    let assessment = rules::assess(&ds, &s.assessment.config);
+    Snapshot {
+        dataset: ds,
+        assessment,
+    }
+}
+
+/// How much of the dataset a scope holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScopeSummary {
+    pub scope: Scope,
+    pub files: u64,
+    pub bytes: u64,
+    pub rows: u64,
+    /// Share of the dataset's active data bytes.
+    #[serde(with = "fixed6")]
+    pub share: f64,
+    /// Files and bytes a finding points at, within the scope.
+    pub dirty_files: u64,
+    pub dirty_bytes: u64,
+}
+
+/// One scope the dataset offers, with its size.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScopeChoice {
+    pub scope: Scope,
+    /// Display label: the partition's `k=v/…`, the writer, `24h`, `dirty`.
+    pub label: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub dirty_bytes: u64,
+}
+
+/// The scopes worth offering: dirty files, the dirtiest partitions, the
+/// writers, recent windows (when files have modification times).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScopeChoices {
+    pub dirty: Option<ScopeChoice>,
+    pub partitions: Vec<ScopeChoice>,
+    /// Number of partitions in the dataset (the list holds at most 50).
+    pub partition_count: usize,
+    pub writers: Vec<ScopeChoice>,
+    pub recent: Vec<ScopeChoice>,
+}
+
+/// `k=v/…` for a partition's JSON object; the JSON itself otherwise.
+pub fn partition_label(json: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Object(m)) if !m.is_empty() => m
+            .iter()
+            .map(|(k, v)| match v {
+                serde_json::Value::String(s) => format!("{k}={s}"),
+                other => format!("{k}={other}"),
+            })
+            .collect::<Vec<_>>()
+            .join("/"),
+        _ if json.is_empty() => "<none>".into(),
+        _ => json.to_string(),
+    }
+}
+
+/// Summary of a scope over the whole snapshot `s`.
+pub fn summary(s: &Snapshot, scope: &Scope) -> Result<ScopeSummary> {
+    let ids = file_ids(s, scope)?;
+    let dirty = dirty_files(&s.dataset, &s.assessment);
+    let total: u64 = active_data(&s.dataset).map(|f| f.size_bytes).sum();
+    let (mut bytes, mut rows, mut dirty_files, mut dirty_bytes) = (0, 0, 0, 0);
+    for f in active_data(&s.dataset).filter(|f| ids.contains(&f.file_id)) {
+        bytes += f.size_bytes;
+        rows += f.row_count.unwrap_or(0);
+        if dirty.contains_key(&f.file_id) {
+            dirty_files += 1;
+            dirty_bytes += f.size_bytes;
+        }
+    }
+    Ok(ScopeSummary {
+        scope: scope.clone(),
+        files: ids.len() as u64,
+        bytes,
+        rows,
+        share: if total > 0 {
+            bytes as f64 / total as f64
+        } else {
+            0.0
+        },
+        dirty_files,
+        dirty_bytes,
+    })
+}
+
+/// The scopes `s` offers.
+pub fn choices(s: &Snapshot) -> ScopeChoices {
+    let ds = &s.dataset;
+    let dirty = dirty_files(ds, &s.assessment);
+    let parts = rules::file_partitions(ds);
+    #[derive(Default)]
+    struct Acc {
+        files: u64,
+        bytes: u64,
+        dirty: u64,
+    }
+    let mut by_part: BTreeMap<String, Acc> = BTreeMap::new();
+    let mut by_writer: BTreeMap<String, Acc> = BTreeMap::new();
+    let mut all_dirty = Acc::default();
+    for f in active_data(ds) {
+        let d = if dirty.contains_key(&f.file_id) {
+            f.size_bytes
+        } else {
+            0
+        };
+        for acc in [
+            by_part
+                .entry(parts.get(&f.file_id).cloned().unwrap_or_default())
+                .or_default(),
+            by_writer
+                .entry(f.writer.clone().unwrap_or_else(|| UNKNOWN_WRITER.into()))
+                .or_default(),
+        ] {
+            acc.files += 1;
+            acc.bytes += f.size_bytes;
+            acc.dirty += d;
+        }
+        if d > 0 {
+            all_dirty.files += 1;
+            all_dirty.bytes += d;
+        }
+    }
+    let choice = |scope: Scope, label: String, a: &Acc| ScopeChoice {
+        scope,
+        label,
+        files: a.files,
+        bytes: a.bytes,
+        dirty_bytes: a.dirty,
+    };
+    let partition_count = by_part.len();
+    let mut partitions: Vec<ScopeChoice> = if partition_count >= 2 {
+        by_part
+            .iter()
+            .map(|(p, a)| choice(Scope::Partition(p.clone()), partition_label(p), a))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    partitions.sort_by(|a, b| {
+        b.dirty_bytes
+            .cmp(&a.dirty_bytes)
+            .then(b.bytes.cmp(&a.bytes))
+            .then(a.label.cmp(&b.label))
+    });
+    partitions.truncate(50);
+    let mut writers: Vec<ScopeChoice> = by_writer
+        .iter()
+        .map(|(w, a)| choice(Scope::Writer(w.clone()), w.clone(), a))
+        .collect();
+    writers.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.label.cmp(&b.label)));
+    let mut recent = Vec::new();
+    if active_data(ds).any(|f| f.mtime_ms.is_some()) {
+        for h in [24, 168] {
+            if let Ok(sum) = summary(s, &Scope::RecentHours(h))
+                && sum.files > 0
+            {
+                recent.push(ScopeChoice {
+                    scope: Scope::RecentHours(h),
+                    label: format!("{h}h"),
+                    files: sum.files,
+                    bytes: sum.bytes,
+                    dirty_bytes: sum.dirty_bytes,
+                });
+            }
+        }
+    }
+    ScopeChoices {
+        dirty: (all_dirty.files > 0).then(|| choice(Scope::Dirty, "dirty".into(), &all_dirty)),
+        partitions,
+        partition_count,
+        writers,
+        recent,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scopes_parse_and_print() {
+        for (s, want) in [
+            ("all", Scope::All),
+            ("dirty", Scope::Dirty),
+            (
+                "writer=parquet-mr 1.13",
+                Scope::Writer("parquet-mr 1.13".into()),
+            ),
+            ("recent=24h", Scope::RecentHours(24)),
+            ("recent=2d", Scope::RecentHours(48)),
+            ("recent=6", Scope::RecentHours(6)),
+            (
+                "partition=dt=2026-01-01/region=eu",
+                Scope::Partition(r#"{"dt":"2026-01-01","region":"eu"}"#.into()),
+            ),
+            (
+                r#"partition={"day": 19000}"#,
+                Scope::Partition(r#"{"day":19000}"#.into()),
+            ),
+        ] {
+            assert_eq!(s.parse::<Scope>().unwrap(), want, "{s}");
+        }
+        assert!("partition=".parse::<Scope>().is_err());
+        assert!("bogus".parse::<Scope>().is_err());
+        assert_eq!(Scope::RecentHours(24).to_string(), "recent=24h");
+        assert_eq!(
+            serde_json::to_string(&Scope::Writer("w".into())).unwrap(),
+            r#"{"kind":"writer","value":"w"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Scope::All).unwrap(),
+            r#"{"kind":"all"}"#
+        );
+        assert_eq!(
+            partition_label(r#"{"dt":"2026-01-01","n":3}"#),
+            "dt=2026-01-01/n=3"
+        );
+    }
+}

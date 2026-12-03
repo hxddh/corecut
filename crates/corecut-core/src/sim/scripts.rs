@@ -45,6 +45,9 @@ pub struct ScriptOptions {
     pub retention_hours: Option<u64>,
     /// The CLI command that reproduces this script (scrubbed again here).
     pub repro: Option<String>,
+    /// Partitions (JSON) the statements are limited to when the plan is not
+    /// surgical: the partition a scope selects.
+    pub partitions: Vec<String>,
 }
 
 /// `'…'` with quotes doubled.
@@ -126,6 +129,158 @@ fn need_table(opts: &ScriptOptions) -> Result<&str> {
         })
 }
 
+/// The partitions a surgical rewrite names in a `WHERE` clause.
+enum Selection {
+    /// Full rewrite.
+    All,
+    /// Each selected partition as `(column, value)` pairs.
+    Partitions {
+        keys: Vec<String>,
+        /// `(column, SQL literal)`; a `None` literal is `IS NULL`.
+        rows: Vec<Vec<(String, Option<String>)>>,
+    },
+    /// The selection exists but no predicate can name it: dirty files of an
+    /// unpartitioned table, or partitions on transformed values.
+    Unnamed(String),
+}
+
+fn selection(s: &Snapshot, proj: &Projection, opts: &ScriptOptions) -> Selection {
+    let chosen: Vec<String> = match &proj.surgical {
+        Some(sg) if !sg.partitioned => {
+            return Selection::Unnamed(format!(
+                "the {} dirty files are not partition-aligned, so no WHERE clause names them",
+                sg.selected_files
+            ));
+        }
+        Some(sg) => sg.selected.iter().map(|r| r.partition.clone()).collect(),
+        None if opts.partitions.iter().any(|p| !p.is_empty()) => opts.partitions.clone(),
+        None => return Selection::All,
+    };
+    let labels = chosen
+        .iter()
+        .map(|p| crate::scope::partition_label(p))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Hive directories are partition columns; Iceberg partition fields
+    // name a column only for identity transforms.
+    let hive = s.dataset.meta.format == Format::Parquet;
+    let mut keys: Vec<String> = Vec::new();
+    let mut rows = Vec::new();
+    for p in &chosen {
+        let Ok(serde_json::Value::Object(m)) = serde_json::from_str(p) else {
+            return Selection::Unnamed(format!("partitions {labels}"));
+        };
+        let mut row = Vec::new();
+        for (k, v) in m {
+            let field = s.dataset.field_by_name(&k);
+            let unnamed = || {
+                Selection::Unnamed(format!(
+                    "partitions {labels} (field `{k}` is not an identity partition column)"
+                ))
+            };
+            if !(hive || field.is_some()) || v.is_array() || v.is_object() {
+                return unnamed();
+            }
+            let logical = field
+                .and_then(|f| f.logical_type.as_deref())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let lit = match &v {
+                serde_json::Value::Null => None,
+                // Iceberg stores identity dates as days since the epoch.
+                serde_json::Value::Number(n) if !hive && logical.contains("date") => {
+                    let d = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).and_then(|e| {
+                        e.checked_add_signed(chrono::Duration::days(n.as_i64().unwrap_or(0)))
+                    });
+                    match d {
+                        Some(d) => Some(format!("DATE '{}'", d.format("%Y-%m-%d"))),
+                        None => return unnamed(),
+                    }
+                }
+                serde_json::Value::Number(_) if !hive && logical.contains("timestamp") => {
+                    return unnamed();
+                }
+                other => Some(literal(other)),
+            };
+            if !keys.contains(&k) {
+                keys.push(k.clone());
+            }
+            row.push((k, lit));
+        }
+        rows.push(row);
+    }
+    Selection::Partitions { keys, rows }
+}
+
+fn literal(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => sql_str(s),
+        serde_json::Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+        other => other.to_string(),
+    }
+}
+
+/// `(k = v AND …) OR (…)` with identifiers quoted by `quote`.
+fn predicate(rows: &[Vec<(String, Option<String>)>], quote: fn(&str) -> String) -> String {
+    rows.iter()
+        .map(|row| {
+            let terms = row
+                .iter()
+                .map(|(k, v)| match v {
+                    None => format!("{} IS NULL", quote(k)),
+                    Some(l) => format!("{} = {l}", quote(k)),
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            format!("({terms})")
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+fn surgical_note(c: &str, proj: &Projection, sel: &Selection) -> String {
+    let Some(sg) = &proj.surgical else {
+        return match sel {
+            Selection::Partitions { rows, .. } => {
+                format!("{c} Limited to {} partition(s) of the scope.\n", rows.len())
+            }
+            Selection::Unnamed(why) => {
+                format!("{c} {why}: the statements below rewrite the whole table.\n")
+            }
+            Selection::All => String::new(),
+        };
+    };
+    let mut h = format!(
+        "{c} Surgical rewrite: {} of {} {} ({} files, {:.1}% of the bytes), best return first:\n",
+        sg.selected.len(),
+        sg.partitions,
+        if sg.partitioned {
+            "partitions"
+        } else {
+            "groups"
+        },
+        sg.selected_files,
+        sg.share * 100.0
+    );
+    for r in sg.selected.iter().take(20) {
+        h.push_str(&format!(
+            "{c}   {}  {} bytes, return {:.3}\n",
+            scrub(&r.label),
+            r.bytes,
+            r.roi
+        ));
+    }
+    if sg.selected.len() > 20 {
+        h.push_str(&format!("{c}   … and {} more\n", sg.selected.len() - 20));
+    }
+    if let Selection::Unnamed(why) = sel {
+        h.push_str(&format!(
+            "{c} {why}: the statements below rewrite the whole table.\n"
+        ));
+    }
+    h
+}
+
 /// Render the script.
 pub fn emit(
     dialect: Dialect,
@@ -145,10 +300,16 @@ pub fn emit(
         level: Some(3),
     });
     let mut out = String::new();
+    let sel = selection(s, proj, opts);
+    let (part_keys, part_rows) = match &sel {
+        Selection::Partitions { keys, rows } => (keys.clone(), rows.clone()),
+        _ => (Vec::new(), Vec::new()),
+    };
     match (dialect, fmt) {
         (Dialect::Duckdb, Format::Parquet) => {
             let loc = location(s)?;
             out.push_str(&header("--", s, proj, opts));
+            out.push_str(&surgical_note("--", proj, &sel));
             if plan.curve != Curve::None {
                 out.push_str("-- DuckDB has no Z-order/Hilbert function in core: ordering lexicographically.\n");
             }
@@ -164,20 +325,49 @@ pub fn emit(
                         .join(", ")
                 )
             };
+            let filter = if part_rows.is_empty() {
+                String::new()
+            } else {
+                format!("\n  WHERE {}", predicate(&part_rows, ident_dq))
+            };
+            let partition_by = if part_keys.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "  PARTITION_BY ({}),\n",
+                    part_keys
+                        .iter()
+                        .map(|k| ident_dq(k))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
             out.push_str(&format!(
-                "COPY (\n  SELECT * FROM read_parquet({}, hive_partitioning = true){order}\n) TO {} (\n  FORMAT parquet,\n  COMPRESSION {},\n{}  ROW_GROUP_SIZE 1048576,\n  FILE_SIZE_BYTES {}\n);\n",
+                "COPY (\n  SELECT * FROM read_parquet({}, hive_partitioning = true){filter}{order}\n) TO {} (\n  FORMAT parquet,\n{partition_by}  COMPRESSION {},\n{}  ROW_GROUP_SIZE 1048576,\n  FILE_SIZE_BYTES {}\n);\n",
                 sql_str(&format!("{loc}/**/*.parquet")),
                 sql_str(&format!("{loc}_relayout")),
                 codec.name.to_ascii_lowercase(),
                 codec.level.map(|l| format!("  COMPRESSION_LEVEL {l},\n")).unwrap_or_default(),
                 sql_str(&format!("{}MB", plan.target_file_mb))
             ));
+            if !part_rows.is_empty() {
+                out.push_str(
+                    "-- Then replace each listed partition directory with its rewritten copy.\n",
+                );
+            }
         }
         (Dialect::Spark, Format::Parquet) => {
             let loc = location(s)?;
             out.push_str(&header("#", s, proj, opts));
             out.push_str("from pyspark.sql import SparkSession, functions as F\n\nspark = SparkSession.builder.getOrCreate()\n");
+            out.push_str(&surgical_note("#", proj, &sel));
             out.push_str(&format!("df = spark.read.parquet({})\n", py_str(&loc)));
+            if !part_rows.is_empty() {
+                out.push_str(&format!(
+                    "df = df.where({})\n",
+                    py_str(&predicate(&part_rows, ident_bt))
+                ));
+            }
             if !plan.order_by.is_empty() {
                 let cols = plan
                     .order_by
@@ -203,6 +393,16 @@ pub fn emit(
                     py_str(&format!("parquet.bloom.filter.enabled#{b}"))
                 ));
             }
+            if !part_keys.is_empty() {
+                out.push_str(&format!(
+                    "writer = writer.partitionBy({})\n",
+                    part_keys
+                        .iter()
+                        .map(|k| py_str(k))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             out.push_str(&format!(
                 "writer.mode(\"errorifexists\").parquet({})\n",
                 py_str(&format!("{loc}_relayout"))
@@ -218,6 +418,7 @@ pub fn emit(
             };
             let tq = dotted(table, ident_bt);
             out.push_str(&header("--", s, proj, opts));
+            out.push_str(&surgical_note("--", proj, &sel));
             let mut props = vec![
                 (
                     "write.parquet.compression-codec".to_string(),
@@ -262,6 +463,12 @@ pub fn emit(
                 }
                 args.push(format!("sort_order => {}", sql_str(&order)));
             }
+            if !part_rows.is_empty() {
+                args.push(format!(
+                    "where => {}",
+                    sql_str(&predicate(&part_rows, ident_bt))
+                ));
+            }
             args.push(format!(
                 "options => map('target-file-size-bytes', {}, 'rewrite-all', 'true')",
                 sql_str(&target.to_string())
@@ -292,6 +499,7 @@ pub fn emit(
             let tq = dotted(table, ident_dq);
             let catalog = table.split('.').next().unwrap_or_default();
             out.push_str(&header("--", s, proj, opts));
+            out.push_str(&surgical_note("--", proj, &sel));
             out.push_str(&format!(
                 "SET SESSION {}.compression_codec = {};\n",
                 ident_dq(catalog),
@@ -313,8 +521,13 @@ pub fn emit(
                 ));
             }
             out.push_str(&format!(
-                "ALTER TABLE {tq} EXECUTE optimize(file_size_threshold => {});\n",
-                sql_str(&format!("{}MB", plan.target_file_mb))
+                "ALTER TABLE {tq} EXECUTE optimize(file_size_threshold => {}){};\n",
+                sql_str(&format!("{}MB", plan.target_file_mb)),
+                if part_rows.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n  WHERE {}", predicate(&part_rows, ident_dq))
+                }
             ));
             out.push_str(&format!(
                 "ALTER TABLE {tq} EXECUTE expire_snapshots(retention_threshold => {});\n",
@@ -328,6 +541,7 @@ pub fn emit(
         (Dialect::LanceMaintenance, Format::Lance) => {
             let loc = location(s)?;
             out.push_str(&header("#", s, proj, opts));
+            out.push_str(&surgical_note("#", proj, &sel));
             let rows_per_fragment = (t.rows / proj.after.files.max(1)).max(1);
             out.push_str("from datetime import timedelta\n\nimport lance\n\n");
             out.push_str(&format!("ds = lance.dataset({})\n", py_str(&loc)));
