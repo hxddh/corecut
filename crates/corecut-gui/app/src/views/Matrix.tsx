@@ -1,0 +1,90 @@
+// View 2, matrix mode: each fragment's rows, deletes and dead bytes, and how
+// much of the dataset each index covers. Lance's default; one press away
+// for Parquet and Iceberg (one fragment per data file).
+import { Scroll, Text, View } from "nsh";
+import { t } from "nsh/i18n";
+import { bytes, count, num, pct } from "../format";
+import { matrix } from "../store";
+import type { FragmentCell } from "../types";
+import { Bar, Card, Stat } from "../ui";
+
+const ROWS = 300;
+
+function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
+  const f = props.f;
+  const del = num(f.delete_ratio) ?? 0;
+  return (
+    <View testID={`fragment-${f.fragment_id}`} class="flex-row items-center gap-2 px-1.5 py-0.5">
+      <Text class="w-[64px] text-[12px] tabular-nums text-muted-foreground">{`#${f.fragment_id}`}</Text>
+      <View class="flex-1 flex-row overflow-hidden rounded-sm bg-muted" style={{ height: 10 }}>
+        <View class="bg-chart-1" style={{ flex: Math.max(0, 1 - del) * (f.data_bytes / props.maxBytes) }} />
+        <View class="bg-high" style={{ flex: del * (f.data_bytes / props.maxBytes) }} />
+        <View style={{ flex: Math.max(0, 1 - f.data_bytes / props.maxBytes) }} />
+      </View>
+      <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{count(f.rows)}</Text>
+      <Text class={`w-[56px] text-right text-[12px] tabular-nums ${del >= 0.1 ? "text-high" : "text-muted-foreground"}`}>{pct(f.delete_ratio, 0)}</Text>
+      <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(f.data_bytes)}</Text>
+      <Text class={`w-[72px] text-right text-[12px] tabular-nums ${f.tombstoned_bytes > 0 ? "text-dead" : "text-muted-foreground"}`}>{f.tombstoned_bytes > 0 ? bytes(f.tombstoned_bytes) : "–"}</Text>
+      <View class={`size-2 rounded-full ${f.index_covered === null ? "bg-muted" : f.index_covered ? "bg-good" : "bg-critical"}`} />
+    </View>
+  );
+}
+
+export function Matrix() {
+  const m = () => matrix();
+  const maxBytes = () => Math.max(1, ...(m()?.fragments ?? []).map((f) => f.data_bytes));
+  return (
+    <View testID="matrix" class="flex-1 gap-3">
+      <If when={m()}>
+        <View class="flex-row flex-wrap items-end gap-8 px-1">
+          <Stat label={t("mx.fragments")} value={count(m()!.fragment_count)} testID="mx-fragments" />
+          <Stat label={t("mx.rows")} value={count(m()!.rows)} />
+          <Stat label={t("mx.deleted")} value={`${count(m()!.deleted_rows)} (${pct(m()!.rows ? m()!.deleted_rows / m()!.rows : 0)})`} tone={m()!.rows && m()!.deleted_rows / m()!.rows >= 0.1 ? "text-high" : undefined} />
+          <Stat label={t("mx.dead")} value={bytes(m()!.tombstoned_bytes)} tone={m()!.tombstoned_bytes > 0 ? "text-dead" : undefined} />
+        </View>
+        <View class="flex-1 flex-row gap-3">
+          <Card title={t("mx.title")} class="flex-[3]">
+            <View class="flex-row items-center gap-2 px-1.5">
+              <Text class="w-[64px] text-[11px] text-muted-foreground">{t("mx.fragment")}</Text>
+              <Text class="flex-1 text-[11px] text-muted-foreground">{t("mx.bar")}</Text>
+              <Text class="w-[72px] text-right text-[11px] text-muted-foreground">{t("mx.rows")}</Text>
+              <Text class="w-[56px] text-right text-[11px] text-muted-foreground">{t("mx.del")}</Text>
+              <Text class="w-[72px] text-right text-[11px] text-muted-foreground">{t("mx.bytes")}</Text>
+              <Text class="w-[72px] text-right text-[11px] text-muted-foreground">{t("mx.dead")}</Text>
+              <View class="size-2" />
+            </View>
+            <Scroll class="flex-1">
+              <Each of={m()!.fragments.slice(0, ROWS)}>{(f) => <FragmentRow f={f()} maxBytes={maxBytes()} />}</Each>
+              <If when={m()!.fragment_count > ROWS}>
+                <Text class="px-1.5 py-1 text-[11px] text-muted-foreground">{t("mx.more", { n: count(m()!.fragment_count - ROWS) })}</Text>
+              </If>
+            </Scroll>
+          </Card>
+          <Card title={t("mx.indexes")} class="flex-[2]">
+            <If when={m()!.indices.length > 0} else={<Text testID="mx-no-index" class="text-[12px] text-muted-foreground">{t("mx.noIndex")}</Text>}>
+              <Scroll class="flex-1">
+                <View class="gap-3">
+                  <Each of={m()!.indices}>
+                    {(i) => (
+                      <View testID={`index-${i().name}`} class="gap-1">
+                        <View class="flex-row items-center gap-2">
+                          <Text class="flex-1 text-[13px] font-medium text-foreground" numberOfLines={1}>{i().name}</Text>
+                          <Text class="rounded bg-muted px-1.5 text-[10px] text-muted-foreground">{i().kind}</Text>
+                        </View>
+                        <Text class="text-[12px] text-muted-foreground" numberOfLines={1}>{i().columns.join(", ")}</Text>
+                        <Bar value={num(i().coverage) ?? 0} tone={(num(i().coverage) ?? 0) < 1 ? "bg-medium" : "bg-good"} />
+                        <Text class={`text-[12px] tabular-nums ${i().uncovered_fragments > 0 ? "text-medium" : "text-muted-foreground"}`}>
+                          {t("mx.coverage", { covered: count(i().covered_fragments), total: count(i().covered_fragments + i().uncovered_fragments), gap: count(i().uncovered_fragments) })}
+                        </Text>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </Scroll>
+            </If>
+          </Card>
+        </View>
+      </If>
+    </View>
+  );
+}

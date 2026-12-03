@@ -1,0 +1,504 @@
+//! Forensics (spec §5.6): who wrote the data and how the table evolved,
+//! from what a scan already recorded — `files.writer`, `files.mtime_ms`,
+//! the chunks' page-index and Bloom flags, and `snapshots` (operation,
+//! parent, timestamp, refs). Also the fragment × column × index matrix of
+//! view 2. Nothing here reads storage.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::archive::Snapshot;
+use crate::keycodec::KeyKind;
+use crate::metrics::{self, fixed6};
+use crate::model::{ChunkRow, Dataset, FileKind, Format, Reachability};
+use crate::scope::{self, UNKNOWN_WRITER};
+
+/// Active data files written by one writer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WriterCohort {
+    pub writer: String,
+    pub files: u64,
+    pub bytes: u64,
+    /// Share of active data bytes.
+    #[serde(with = "fixed6")]
+    pub share: f64,
+    pub rows: u64,
+    /// Median bytes of a storage unit (row group; a Lance file's column).
+    pub median_unit_bytes: Option<u64>,
+    pub codecs: Vec<String>,
+    pub encodings: Vec<String>,
+    /// Bytes-weighted PLAIN data-page share, where encoding stats exist.
+    #[serde(with = "fixed6::opt")]
+    pub plain_ratio: Option<f64>,
+    /// Share of chunk bytes with a page index / Bloom filter (Parquet).
+    #[serde(with = "fixed6::opt")]
+    pub page_index_ratio: Option<f64>,
+    #[serde(with = "fixed6::opt")]
+    pub bloom_ratio: Option<f64>,
+    /// EBSF of the key column inside the cohort.
+    #[serde(with = "fixed6::opt")]
+    pub ebsf: Option<f64>,
+    pub first_mtime_ms: Option<i64>,
+    pub last_mtime_ms: Option<i64>,
+    /// Bytes a finding points at.
+    pub dirty_bytes: u64,
+}
+
+/// A slice of time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimeBucket {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// Commits in the bucket, by operation (snapshot timelines).
+    pub commits: u64,
+    pub operations: BTreeMap<String, u64>,
+    /// Active data files last modified in the bucket (file timelines).
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Commit rate of a table with snapshots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Commits {
+    pub snapshots: u64,
+    pub first_ms: Option<i64>,
+    pub last_ms: Option<i64>,
+    pub operations: BTreeMap<String, u64>,
+    /// Median and 10th percentile of the time between consecutive commits.
+    pub median_interval_ms: Option<i64>,
+    pub p10_interval_ms: Option<i64>,
+    /// Most commits within any one hour.
+    pub peak_commits_per_hour: u64,
+    /// Twenty or more commits less than a minute apart (median): a
+    /// streaming writer committing small batches.
+    pub micro_commit_storm: bool,
+}
+
+/// A branch or tag holding an old snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PinnedRef {
+    pub name: String,
+    pub snapshot_id: i64,
+    pub timestamp_ms: Option<i64>,
+    /// How much older than the current snapshot.
+    pub age_ms: Option<i64>,
+}
+
+/// Writer attribution and snapshot anatomy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Forensics {
+    /// The column cohort EBSF is measured on: the largest sortable one.
+    pub key_column: Option<String>,
+    pub cohorts: Vec<WriterCohort>,
+    /// `None` for datasets without snapshots (plain Parquet).
+    pub commits: Option<Commits>,
+    /// Up to 48 buckets over the snapshots' timestamps, or over the data
+    /// files' modification times when there are no snapshots.
+    pub timeline: Vec<TimeBucket>,
+    /// `"snapshots"` or `"file_mtime"` (empty without times).
+    pub timeline_basis: String,
+    pub pinned: Vec<PinnedRef>,
+    /// Historical bytes that snapshot expiry cannot free while refs pin
+    /// old snapshots (all historical bytes when any ref is pinned).
+    pub historical_bytes: u64,
+}
+
+const BUCKETS: i64 = 48;
+
+/// `YYYY-MM-DD HH:MM` (UTC) for a millisecond timestamp, `–` without one.
+pub fn format_time(ms: Option<i64>) -> String {
+    ms.and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "–".into())
+}
+
+fn active_data(ds: &Dataset) -> impl Iterator<Item = &crate::model::FileRow> {
+    ds.files
+        .iter()
+        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
+}
+
+/// The largest sortable column (not Boolean, not a lineage column).
+fn key_column(s: &Snapshot) -> Option<(i32, String)> {
+    s.assessment
+        .columns
+        .iter()
+        .filter(|c| {
+            !matches!(c.key_kind, KeyKind::Bool | KeyKind::Unsupported)
+                && !c.is_dead
+                && !c.is_system_lineage
+                && c.overlap.intervals > 0
+        })
+        .max_by(|a, b| {
+            a.compressed_bytes
+                .cmp(&b.compressed_bytes)
+                .then(b.field_id.cmp(&a.field_id))
+        })
+        .map(|c| (c.field_id, c.path.clone()))
+}
+
+fn median_u64(mut v: Vec<u64>) -> Option<u64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    Some(v[v.len() / 2])
+}
+
+fn share(part: u64, whole: u64) -> Option<f64> {
+    (whole > 0).then(|| part as f64 / whole as f64)
+}
+
+/// Writer cohorts and snapshot anatomy of `s`.
+pub fn forensics(s: &Snapshot) -> Forensics {
+    let ds = &s.dataset;
+    let key = key_column(s);
+    let dirty = scope::dirty_files(ds, &s.assessment);
+    let total: u64 = active_data(ds).map(|f| f.size_bytes).sum();
+    let parquet = matches!(ds.meta.format, Format::Parquet | Format::Iceberg);
+
+    let mut by_writer: BTreeMap<String, Vec<&crate::model::FileRow>> = BTreeMap::new();
+    for f in active_data(ds) {
+        by_writer
+            .entry(f.writer.clone().unwrap_or_else(|| UNKNOWN_WRITER.into()))
+            .or_default()
+            .push(f);
+    }
+    let mut chunks_of: BTreeMap<u64, Vec<&ChunkRow>> = BTreeMap::new();
+    for c in &ds.chunks {
+        chunks_of.entry(c.file_id).or_default().push(c);
+    }
+    let mut cohorts: Vec<WriterCohort> = by_writer
+        .into_iter()
+        .map(|(writer, files)| {
+            let chunks: Vec<&ChunkRow> = files
+                .iter()
+                .flat_map(|f| chunks_of.get(&f.file_id).into_iter().flatten().copied())
+                .collect();
+            let mut units: BTreeMap<(u64, u32), u64> = BTreeMap::new();
+            for c in &chunks {
+                *units.entry((c.file_id, c.unit_ordinal)).or_default() += c.compressed_bytes;
+            }
+            let chunk_bytes: u64 = chunks.iter().map(|c| c.compressed_bytes).sum();
+            let with = |p: fn(&ChunkRow) -> bool| {
+                chunks
+                    .iter()
+                    .filter(|c| p(c))
+                    .map(|c| c.compressed_bytes)
+                    .sum::<u64>()
+            };
+            let (mut pn, mut pd) = (0f64, 0f64);
+            for c in &chunks {
+                if let Some(r) = c.data_page_plain_ratio {
+                    pn += r * c.compressed_bytes as f64;
+                    pd += c.compressed_bytes as f64;
+                }
+            }
+            let ebsf = key.as_ref().and_then(|(fid, _)| {
+                let cs: Vec<&ChunkRow> = chunks
+                    .iter()
+                    .filter(|c| c.field_id == *fid)
+                    .copied()
+                    .collect();
+                metrics::column_overlap(&cs).ebsf
+            });
+            let bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+            WriterCohort {
+                writer,
+                files: files.len() as u64,
+                bytes,
+                share: share(bytes, total).unwrap_or(0.0),
+                rows: files.iter().map(|f| f.row_count.unwrap_or(0)).sum(),
+                median_unit_bytes: median_u64(units.into_values().collect()),
+                codecs: chunks
+                    .iter()
+                    .filter_map(|c| c.codec.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                encodings: chunks
+                    .iter()
+                    .flat_map(|c| c.encodings.iter().cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                plain_ratio: (pd > 0.0).then(|| pn / pd),
+                page_index_ratio: parquet
+                    .then(|| share(with(|c| c.has_page_index), chunk_bytes))
+                    .flatten(),
+                bloom_ratio: parquet
+                    .then(|| share(with(|c| c.has_bloom), chunk_bytes))
+                    .flatten(),
+                ebsf,
+                first_mtime_ms: files.iter().filter_map(|f| f.mtime_ms).min(),
+                last_mtime_ms: files.iter().filter_map(|f| f.mtime_ms).max(),
+                dirty_bytes: files
+                    .iter()
+                    .filter(|f| dirty.contains_key(&f.file_id))
+                    .map(|f| f.size_bytes)
+                    .sum(),
+            }
+        })
+        .collect();
+    cohorts.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.writer.cmp(&b.writer)));
+
+    // Commits.
+    let mut snaps: Vec<&crate::model::SnapshotRow> = ds.snapshots.iter().collect();
+    snaps.sort_by_key(|s| (s.timestamp_ms, s.snapshot_id));
+    let times: Vec<i64> = snaps.iter().filter_map(|s| s.timestamp_ms).collect();
+    let commits = (!snaps.is_empty()).then(|| {
+        let mut gaps: Vec<i64> = times.windows(2).map(|w| (w[1] - w[0]).max(0)).collect();
+        gaps.sort_unstable();
+        let pick = |q: f64| {
+            (!gaps.is_empty()).then(|| gaps[((gaps.len() - 1) as f64 * q).round() as usize])
+        };
+        let mut peak = 0u64;
+        let mut j = 0;
+        for i in 0..times.len() {
+            while times[i] - times[j] >= 3_600_000 {
+                j += 1;
+            }
+            peak = peak.max((i - j + 1) as u64);
+        }
+        let median = pick(0.5);
+        Commits {
+            snapshots: snaps.len() as u64,
+            first_ms: times.first().copied(),
+            last_ms: times.last().copied(),
+            operations: snaps.iter().fold(BTreeMap::new(), |mut m, s| {
+                *m.entry(s.operation.clone().unwrap_or_else(|| "unknown".into()))
+                    .or_insert(0) += 1;
+                m
+            }),
+            median_interval_ms: median,
+            p10_interval_ms: pick(0.1),
+            peak_commits_per_hour: peak,
+            micro_commit_storm: snaps.len() >= 20 && median.is_some_and(|m| m < 60_000),
+        }
+    });
+
+    // Timeline.
+    let (timeline, basis) = if times.len() >= 2 {
+        let b = buckets(times[0], *times.last().unwrap_or(&times[0]));
+        let mut out = b;
+        for s in &snaps {
+            if let Some(t) = s.timestamp_ms {
+                let k = slot(&out, t);
+                out[k].commits += 1;
+                *out[k]
+                    .operations
+                    .entry(s.operation.clone().unwrap_or_else(|| "unknown".into()))
+                    .or_insert(0) += 1;
+            }
+        }
+        (out, "snapshots")
+    } else {
+        let mt: Vec<(i64, u64)> = active_data(ds)
+            .filter_map(|f| f.mtime_ms.map(|t| (t, f.size_bytes)))
+            .collect();
+        match (mt.iter().map(|x| x.0).min(), mt.iter().map(|x| x.0).max()) {
+            (Some(lo), Some(hi)) => {
+                let mut out = buckets(lo, hi);
+                for (t, b) in mt {
+                    let k = slot(&out, t);
+                    out[k].files += 1;
+                    out[k].bytes += b;
+                }
+                (out, "file_mtime")
+            }
+            _ => (Vec::new(), ""),
+        }
+    };
+
+    // Refs on snapshots other than the current one.
+    let current_ts = snaps
+        .iter()
+        .find(|s| s.is_current)
+        .and_then(|s| s.timestamp_ms);
+    let mut pinned: Vec<PinnedRef> = snaps
+        .iter()
+        .filter(|s| !s.is_current)
+        .flat_map(|s| {
+            s.refs.iter().map(move |r| PinnedRef {
+                name: r.clone(),
+                snapshot_id: s.snapshot_id,
+                timestamp_ms: s.timestamp_ms,
+                age_ms: match (current_ts, s.timestamp_ms) {
+                    (Some(c), Some(t)) => Some((c - t).max(0)),
+                    _ => None,
+                },
+            })
+        })
+        .collect();
+    pinned.sort_by(|a, b| b.age_ms.cmp(&a.age_ms).then(a.name.cmp(&b.name)));
+
+    Forensics {
+        key_column: key.map(|(_, p)| p),
+        cohorts,
+        commits,
+        timeline,
+        timeline_basis: basis.into(),
+        historical_bytes: if pinned.is_empty() {
+            0
+        } else {
+            s.assessment.totals.historical_bytes
+        },
+        pinned,
+    }
+}
+
+fn buckets(lo: i64, hi: i64) -> Vec<TimeBucket> {
+    let span = (hi - lo).max(1);
+    let n = BUCKETS.min(span).max(1);
+    let w = (span + n - 1) / n;
+    (0..n)
+        .map(|i| TimeBucket {
+            start_ms: lo + i * w,
+            end_ms: lo + (i + 1) * w,
+            commits: 0,
+            operations: BTreeMap::new(),
+            files: 0,
+            bytes: 0,
+        })
+        .collect()
+}
+
+fn slot(b: &[TimeBucket], t: i64) -> usize {
+    let w = (b[0].end_ms - b[0].start_ms).max(1);
+    (((t - b[0].start_ms) / w).max(0) as usize).min(b.len() - 1)
+}
+
+// ---------------------------------------------------------------------------
+// Fragment × column × index matrix
+// ---------------------------------------------------------------------------
+
+/// One fragment (Lance fragment; a Parquet or Iceberg data file).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FragmentCell {
+    pub fragment_id: u64,
+    pub partition: Option<String>,
+    pub rows: u64,
+    pub deleted_rows: u64,
+    #[serde(with = "fixed6")]
+    pub delete_ratio: f64,
+    pub data_files: u64,
+    pub data_bytes: u64,
+    pub tombstoned_bytes: u64,
+    /// Columns with chunks in the fragment.
+    pub columns: u64,
+    /// `None` without indices.
+    pub index_covered: Option<bool>,
+}
+
+/// How much of the dataset an index covers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexCoverage {
+    pub name: String,
+    pub kind: String,
+    pub columns: Vec<String>,
+    pub covered_fragments: u64,
+    pub uncovered_fragments: u64,
+    #[serde(with = "fixed6")]
+    pub coverage: f64,
+    pub size_bytes: Option<u64>,
+}
+
+/// View 2's matrix mode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FragmentMatrix {
+    pub fragments: Vec<FragmentCell>,
+    /// All fragments; `fragments` holds at most [`MATRIX_LIMIT`].
+    pub fragment_count: u64,
+    pub indices: Vec<IndexCoverage>,
+    pub deleted_rows: u64,
+    pub rows: u64,
+    pub tombstoned_bytes: u64,
+}
+
+pub const MATRIX_LIMIT: usize = 2000;
+
+/// The fragment matrix of `s`.
+pub fn fragment_matrix(s: &Snapshot) -> FragmentMatrix {
+    let ds = &s.dataset;
+    let mut files_of: BTreeMap<u64, Vec<&crate::model::FileRow>> = BTreeMap::new();
+    for f in active_data(ds) {
+        if let Some(id) = f.fragment_id {
+            files_of.entry(id).or_default().push(f);
+        }
+    }
+    let mut cols_of: BTreeMap<u64, BTreeSet<i32>> = BTreeMap::new();
+    let frag_of_file: BTreeMap<u64, u64> = active_data(ds)
+        .filter_map(|f| f.fragment_id.map(|g| (f.file_id, g)))
+        .collect();
+    for c in &ds.chunks {
+        if let Some(g) = frag_of_file.get(&c.file_id) {
+            cols_of.entry(*g).or_default().insert(c.field_id);
+        }
+    }
+    let mut frags: Vec<&crate::model::FragmentRow> = ds
+        .fragments
+        .iter()
+        .filter(|f| files_of.contains_key(&f.fragment_id))
+        .collect();
+    frags.sort_by_key(|f| f.fragment_id);
+    let cells: Vec<FragmentCell> = frags
+        .iter()
+        .map(|f| {
+            let files = files_of
+                .get(&f.fragment_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            FragmentCell {
+                fragment_id: f.fragment_id,
+                partition: f.partition.clone(),
+                rows: f.row_count,
+                deleted_rows: f.deleted_rows,
+                delete_ratio: if f.row_count > 0 {
+                    (f.deleted_rows as f64 / f.row_count as f64).min(1.0)
+                } else {
+                    0.0
+                },
+                data_files: files.len() as u64,
+                data_bytes: files.iter().map(|x| x.size_bytes).sum(),
+                tombstoned_bytes: files.iter().map(|x| x.tombstoned_bytes).sum(),
+                columns: cols_of.get(&f.fragment_id).map_or(0, |c| c.len() as u64),
+                index_covered: f.has_index_coverage,
+            }
+        })
+        .collect();
+    let name_of = |id: &i32| {
+        ds.fields
+            .iter()
+            .find(|f| f.field_id == *id)
+            .map_or_else(|| format!("<field {id}>"), |f| f.path.clone())
+    };
+    let indices = ds
+        .indices
+        .iter()
+        .map(|i| {
+            let n = i.covered_fragments + i.uncovered_fragments;
+            IndexCoverage {
+                name: i.name.clone(),
+                kind: i.kind.clone(),
+                columns: i.fields.iter().map(name_of).collect(),
+                covered_fragments: i.covered_fragments,
+                uncovered_fragments: i.uncovered_fragments,
+                coverage: if n > 0 {
+                    i.covered_fragments as f64 / n as f64
+                } else {
+                    0.0
+                },
+                size_bytes: i.size_bytes,
+            }
+        })
+        .collect();
+    FragmentMatrix {
+        fragment_count: cells.len() as u64,
+        deleted_rows: cells.iter().map(|c| c.deleted_rows).sum(),
+        rows: cells.iter().map(|c| c.rows).sum(),
+        tombstoned_bytes: cells.iter().map(|c| c.tombstoned_bytes).sum(),
+        fragments: cells.into_iter().take(MATRIX_LIMIT).collect(),
+        indices,
+    }
+}

@@ -139,6 +139,17 @@
 | GUI | Skyline 微条加高并有选中态，切换列或重扫后选中自动清空；扫描选项面板可滚动、点击外侧关闭；证据抽屉按内容定列宽、可横向滚动和选择复制；告警标题、模拟器说明本地化 |
 | 旧归档 | `findings.json` 是扫描时的记录，打开旧归档不重算；新的分区内指标只出现在 1.3 生成的归档中，`findings[].columns` 对旧归档同样生效 |
 
+### 0.10 v2.0：作用域、写入归因、矩阵、微创重写与渐进扫描（2026-12-03）
+
+| 项 | 结论 |
+|---|---|
+| 作用域 | `corecut-core::scope`：`All`、`Partition`、`Writer`、`RecentHours`、`Dirty` 五种切片，在内存中重新评估（§5.5）。CLI `inspect/sim --scope`、MCP `scope` 参数、GUI 作用域栏共用 |
+| 写入归因 | `corecut-core::forensics`：写入端分组、提交时间线、锁定旧快照的引用、Fragment × 索引矩阵（§5.6）。CLI `inspect --forensics/--matrix/--scopes`，MCP `inspect_forensics`，GUI 第 5 视图（mod+5）与视图 2 的矩阵模式 |
+| 微创重写 | `SimPlan.rewrite = dirty`：只重写有发现的分区（未分区表为脏文件），按收益排序；脚本为 DuckDB、Spark、Iceberg、Trino 生成精确分区条件（仅恒等分区，变换分区回退全表并注明）（§7.4） |
+| 裁剪漏斗 | `SimPlan.query`：点查或范围查询（可加分区过滤），给出重写前后四级字节（§7.5）。第 4 级只计 Bloom（按 1% 误判率）与 Lance 标量索引；页索引只报告覆盖率，不计入裁剪 |
+| 渐进扫描 | GUI 扫描 S3 上的 Iceberg / Lance 表时先以 `skip_orphans` 展示元数据树结果，再在同一请求内完成整表列举并替换数据集，保留视图、列、作用域与方案；Esc 取消第二阶段保留第一阶段结果（§9.3）。第二阶段是一次完整扫描，会再次读取文件尾部 |
+| 兼容 | 归档格式不变（`corecut.archive/v1`）；1.x 归档可直接使用作用域、写入归因、矩阵、微创重写与漏斗，这些都从数据集表现算。`findings.json` 中的评估仍是扫描时的记录，切片后的评估在打开时重算 |
+
 ---
 
 ## 1. 产品定义
@@ -438,6 +449,26 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
 
   其中 $\text{rewrite\_bytes}$ = 重排需读取字节 + 写出字节；$\text{scan}$ = 目标排序首列上等值谓词的期望扫描字节，即 $\mathrm{EBSF} \cdot \text{列字节} + \text{元数据字节}$。若 $\text{scan}_{base} \le \text{scan}_{opt}$，回本次数输出 `null` 并给出原因。
 
+### 5.5 作用域（Scope）
+
+切片保留作用域内的活跃数据文件、它们的 fragment、挂在这些 fragment 上的活跃删除文件与列块，丢弃其余文件（历史、孤儿、元数据），然后用归档的 `RuleConfig` 重新评估。探测计数归整次扫描，切片中清零。
+
+- `Partition(json)`：`fragments.partition` 等于该值的文件。CLI 写法 `partition=k=v/k=v`（值按字符串）或 `partition={json}`。
+- `Writer(s)`：`files.writer` 等于 s（无写入端记为 `<unknown>`）。
+- `RecentHours(h)`：修改时间不早于「最新数据文件修改时间 − h 小时」的文件；没有修改时间时报错。
+- `Dirty`：某条已触发规则指向的文件：R1 该文件有数据页 PLAIN 占比 ≥ 阈值的列块；R2 该文件有未压缩或压缩比低于阈值的列块；R3 在被判定列上，与同分区其他列块区间重叠；R4 文件小于 target/4；R5 所在 fragment 无索引覆盖；R6 所在 fragment 删除比例 ≥ 阈值；R7 有死字节。
+
+### 5.6 写入归因与 Fragment 矩阵
+
+- **写入端分组**：按 `files.writer` 分组的活跃数据文件数、字节、占比、行数、存储单元（行组）字节中位数、codec 与编码集合、PLAIN 占比、页索引与 Bloom 覆盖率（按字节）、键列在组内的 EBSF、修改时间范围、脏字节。键列为最大的可排序列。
+- **提交**：快照数、操作分布、相邻提交间隔的中位数与 10 分位、任意一小时内的最多提交数；≥ 20 个快照且间隔中位数 < 60 s 记为微提交风暴。时间线最多 48 桶；没有快照时用数据文件修改时间。
+- **锁定引用**：非当前快照上的 `refs`，及其比当前快照早多久。有锁定引用时，历史字节全部视为可能被锁定（无法按快照精确归属文件）。
+- **矩阵**：每个 fragment 的行数、删除行、删除比例、数据文件、字节、死字节、列数、索引覆盖；每个表级索引覆盖的 fragment 数与比例。最多列出 2000 个 fragment。
+
+### 5.7 范围查询的扫描比例
+
+宽度为值域跨度 $w$ 倍的范围谓词，窗口起点按行质量分布抽取。区间 $i$ 被读取的概率为窗口 $[x, x + W]$ 与 $[l_i, h_i]$ 相交的概率，即 $F(h_i) - F^-(l_i - W)$（$F$ 含该点原子，$F^-$ 不含）。期望读取比例为 $\sum_i \frac{b_i}{B} \big(F(h_i) - F^-(l_i - W)\big)/M$。$w = 0$ 时即 EBSF。
+
 ---
 
 ## 6. 病灶规则 R1–R9
@@ -487,6 +518,22 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
 - 文件头注释包含：版本、数据集 ID、生成时间、对应的 CLI 复现命令（已脱敏）。
 - `lance-maintenance` 输出 Python（`lance.dataset(...).optimize.compact_files(...)` 等）。具体 API 名称须在实现时对照 pylance 最新文档核实。
 
+### 7.4 微创重写（`--rewrite dirty`）
+
+- 分组：有 ≥ 2 个分区时按分区；否则把脏文件（§5.5）作为一组。
+- 每组：多余扫描字节 $= \sum_{k} \max(0, \mathrm{EBSF}_{g,k} - 1/N_{g,k}) \cdot B_{g,k}$（键列 $k$ 为方案首个排序列，否则为 R3 判定的列）；可回收字节 = 按删除比例折算的数据字节 + 死字节；收益 =（多余扫描 + 可回收）/ 组字节。
+- 选中有脏文件且收益 > 0 的组，按收益降序；投射在选中文件的切片上计算。报告选中组、字节占比、消除的多余扫描占比与物化的删除行占比。
+- 脚本：Hive 目录分区与 Iceberg 恒等分区（分区字段名即列名）生成 `WHERE (k = v AND …) OR …`；Iceberg 日期按天数转为 `DATE '…'`。时间戳或其他变换分区、未分区表的脏文件无法用谓词精确表达，脚本注明后回退为全表语句。作用域为单个分区时，全表方案同样限定在该分区。
+
+### 7.5 四级裁剪漏斗（`--query point|range:<pct>[+partition]`）
+
+对键列（首个排序列，否则最大的可排序列）上的查询，四级比例连乘到活跃字节（重写前）与目标数据字节（重写后）：
+
+1. 全表活跃字节。
+2. 分区裁剪：带分区过滤时为 $\sum_p \frac{r_p}{R}\frac{b_p}{B}$；否则为 1。
+3. Zone Map：重写前为 §5.7 的比例（带分区过滤时按分区计算后按行加权）；重写后对排序首列取投射的 EBSF（带分区过滤时除以第 2 级比例），范围查询再加 $w$（曲线为 $w^{1/k}$），且不超过重写前。
+4. Bloom 与索引（仅点查）：存活单元 $S = U \cdot f_2 \cdot f_3$，Bloom 或标量索引保留 $\min(1, (1 + 0.01(S-1))/S)$，按覆盖率加权。页索引只报告覆盖率。
+
 ---
 
 ## 8. 归档、SQL 沙盒、CLI 与 MCP
@@ -530,9 +577,11 @@ SET lock_configuration = true;
 corecut scan <uri> [-o out.corecut] [--metadata <uri>] [--max-requests N] [--max-transfer-mb M]
              [--dry-run] [--redact] [--redact-salt-file F] [--orphan-grace 72h] [--no-orphans]
              [--endpoint URL] [--path-style] [--rewrite-prefix FROM=TO]... [--price-profile F] [--json]
-corecut inspect <in.corecut> [--column <name>] [--file-id <id>] [--skyline-buckets N] [--json]
+corecut inspect <in.corecut> [--column <name>] [--file-id <id>] [--skyline-buckets N]
+                [--scope <scope>] [--forensics | --matrix | --scopes] [--json]
 corecut sim <in.corecut> [--order-by c1,c2] [--curve zorder|hilbert] [--codec zstd:3]
-            [--bloom c1,c2] [--target-file-mb N] [--sample-mb M] [--source <uri>]
+            [--bloom c1,c2] [--target-file-mb N] [--scope <scope>] [--rewrite full|dirty]
+            [--query point|range:<pct>[+partition]] [--sample-mb M] [--source <uri>]
             [--emit-sql <dialect>] [--json]
 corecut diff <before.corecut> <after.corecut> [--json]
 corecut sql <in.corecut> "<readonly_sql>" [--json] [--timeout 10s]
@@ -563,8 +612,9 @@ corecut mcp [--allow-root <path|uri>]...
 ### 8.4 MCP
 
 - 使用 stdio JSON-RPC，协议版本按实现时的最新稳定版。优先使用官方 Rust SDK `rmcp`，实现时核实其 API；若不合适，手写 JSON-RPC 也可接受。
-- 工具：`scan_dataset`、`get_overview_and_findings`、`inspect_column_physics`、`simulate_relayout`（只做第一阶段；第二阶段需显式传 `sample_mb`）、`diff_snapshots`、`run_evidence_sql`。
+- 工具：`scan_dataset`、`get_overview_and_findings`、`inspect_forensics`、`inspect_column_physics`、`simulate_relayout`（只做第一阶段；第二阶段需显式传 `sample_mb`）、`diff_snapshots`、`run_evidence_sql`。
 - `scan_dataset` 接受 `skip_orphans`（同 CLI `--no-orphans`）。
+- `get_overview_and_findings`、`inspect_forensics`、`inspect_column_physics`、`simulate_relayout` 接受 `scope`（同 CLI `--scope`）；`simulate_relayout` 另接受 `rewrite` 与 `query`。
 - `scan_dataset` 与 `simulate_relayout` 接受可选的 S3 连接参数 `profile`、`endpoint`、`region`、`path_style`、`anonymous`（`anonymous` 与 `profile` 互斥），与 CLI 的同名选项一致；第二阶段抽样用调用时给出的连接读取原始数据。
 - `scan_dataset` 的本地路径必须位于 `--allow-root` 白名单之内；没有配置白名单时只允许扫描远端 URI。
 - MCP 的 DuckDB 会话不注册 `min_display`、`max_display`、`min_sort_key`、`max_sort_key` 原值列，只暴露秩与派生指标。工具返回结果中不含任何业务行数据。
@@ -579,9 +629,9 @@ corecut mcp [--allow-root <path|uri>]...
 - **世代号保护**：每次探测、列切换、模拟都分配单调递增的 `generation_id` 和新的 `CancellationToken`。只有 `generation_id == current` 的结果允许写入状态，旧任务在发起新任务时被取消。
 - 视图模型中所有浮点数在投影时检查有限性，出现非有限值直接 `debug_assert!` 失败；release 构建中替换为 0 并记录告警。
 
-### 9.2 四个视图
+### 9.2 五个视图
 
-快捷键 `Cmd/Ctrl + 1..4` 切换。
+快捷键 `Cmd/Ctrl + 1..5` 切换。打开数据集且不在对比视图时，标题栏下方是作用域栏：当前作用域的文件数、字节与占比，一键切换全表、仅脏文件、最脏的分区、写入端、最近 24 h / 168 h，以及重置。视图 1–3、5 都显示当前作用域；证据抽屉的 SQL 始终针对整个归档。
 
 1. **解剖总览**：
    - 顶部遥测条：总大小、总行数、探测读取占全表比例、健康分。
@@ -595,6 +645,13 @@ corecut mcp [--allow-root <path|uri>]...
    - 「抽样校准」按钮触发第二阶段，显示进度条；`Esc` 在 100 ms 内取消。
    - 底部可复制维护脚本或 CLI 复现命令。
 4. **前后对比**：before 和 after 两个槽位固定，由用户显式指定（拖入两个文件时按拖入列表顺序，并提供「交换」按钮）。不依赖侧边栏的排序。
+5. **写入归因**（mod+5）：上半区为写入端分组表，点击一行把作用域切到该写入端；下半区为提交时间线（无快照时为文件修改时间）与锁定引用清单。
+
+视图 2 有两种模式：Zone Map（天际线）与 Fragment 与索引（矩阵）；Lance 数据集默认矩阵。视图 3 另有重写范围（全表 / 仅脏分区）与查询形状（点查、1% / 5% / 10% 范围、分区过滤），显示微创重写的选择与四级裁剪漏斗。
+
+### 9.3 渐进扫描
+
+扫描 S3 上的表且未选择跳过孤儿、不是预估时：第一阶段以 `skip_orphans` 扫描；若结果是 Iceberg 或 Lance，立即作为当前数据集显示，标题栏忙碌状态显示「对账孤儿文件」，第二阶段在同一请求内完成整表扫描并替换数据集（保留视图、列、作用域与方案）。第二阶段因预算中止时保留第一阶段结果；Esc 取消第二阶段同样保留；新的扫描或关闭会丢弃旧请求。本地目录只扫描一次。
 
 **证据抽屉**：`Cmd/Ctrl + E` 展开或收起。点击任何指标或卡片，抽屉中展示对应的 `evidence_sql_id` 原文及执行结果（走 `SandboxSession`）。
 

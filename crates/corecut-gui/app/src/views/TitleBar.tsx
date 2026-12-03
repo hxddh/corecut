@@ -6,7 +6,7 @@ import { t } from "nsh/i18n";
 import { cancelAll, busy, show, state } from "../store";
 import type { ViewName } from "../types";
 
-const VIEWS: ViewName[] = ["overview", "skyline", "simulator", "diff"];
+const VIEWS: ViewName[] = ["overview", "skyline", "simulator", "diff", "forensics"];
 
 export function TitleBar() {
   const win = currentWindow();
@@ -39,7 +39,7 @@ export function TitleBar() {
       <View class="flex-1" />
       <If when={busy().length > 0}>
         <View testID="busy" class="flex-row items-center gap-2">
-          <Text class="text-[12px] text-muted-foreground" numberOfLines={1}>{busy().map((b) => t("busy.requests", { label: t(`busy.${b.kind}`), n: b.requests })).join(" · ")}</Text>
+          <Text class="text-[12px] text-muted-foreground" numberOfLines={1}>{busy().map((b) => t("busy.requests", { label: t(`busy.${b.phase ?? b.kind}`), n: b.requests })).join(" · ")}</Text>
           <View role="button" testID="cancel" accessibilityLabel={t("common.cancel")} onPress={cancelAll} class="h-6 justify-center rounded-md border border-border px-2 hover:bg-accent">
             <Text class="text-[11px] text-foreground">{t("common.cancel")}</Text>
           </View>

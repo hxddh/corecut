@@ -15,13 +15,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use corecut_core::archive::{self, Archive, DEFAULT_MEM_BUDGET};
+use corecut_core::archive::{self, Archive, DEFAULT_MEM_BUDGET, Snapshot};
 use corecut_core::error::{CoreError, ErrorInfo, Result};
+use corecut_core::forensics::{self, Forensics, FragmentMatrix};
+use corecut_core::model::Format;
 use corecut_core::probe::{Budget, ProbeCx, ProbeTelemetry, StoreOptions, reader_for};
 use corecut_core::redact::Redactor;
 use corecut_core::report::{self, ColumnPhysics};
 use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{DryRunEstimate, ScanOptions, scan_with};
+use corecut_core::scope::{self, Scope, ScopeChoices, ScopeSummary};
 use corecut_core::sim::sample::{SampleOptions, SampleReport};
 use corecut_core::sim::scripts::{Dialect, ScriptOptions};
 use corecut_core::sim::{self, Projection, SimPlan};
@@ -61,6 +64,9 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Busy {
     pub kind: JobKind,
+    /// A later phase of the request (`reconcile`: a scan's orphan listing
+    /// after its first results are shown).
+    pub phase: Option<String>,
     pub generation: u64,
     pub label: String,
     pub elapsed_ms: u64,
@@ -83,6 +89,7 @@ pub enum View {
     Skyline,
     Simulator,
     Diff,
+    Forensics,
 }
 
 /// The scan entry's options (the advanced panel), as the TSX sends them.
@@ -187,6 +194,14 @@ enum Scanned {
         archive: Arc<Archive>,
         partial: bool,
     },
+    /// The second phase of a two-phase scan: the full listing, applied over
+    /// the first phase's dataset without resetting the views.
+    Reconciled {
+        archive: Arc<Archive>,
+        partial: bool,
+    },
+    /// The second phase stopped short; the first phase's dataset stays.
+    KeptFirst,
     DryRun(DryRunEstimate),
 }
 
@@ -214,6 +229,14 @@ pub struct StateView {
     pub scan_options: ScanRequest,
     /// The current dataset came from a scan (not a `.corecut`) and can be scanned again.
     pub can_rescan: bool,
+    /// The part of the dataset the views show.
+    pub scope: Scope,
+    pub scope_summary: Option<ScopeSummary>,
+    /// The scopes the whole dataset offers.
+    pub scope_choices: Option<ScopeChoices>,
+    /// The dataset's orphan analysis is still being completed in the
+    /// background (the second phase of a scan).
+    pub reconciling: bool,
 }
 
 /// The evidence drawer's content.
@@ -229,6 +252,7 @@ pub struct Drawer {
 #[derive(Debug)]
 struct Running {
     generation: u64,
+    phase: Option<String>,
     cancel: CancellationToken,
     label: String,
     started: Instant,
@@ -259,6 +283,91 @@ struct State {
     /// The location the current dataset was scanned from, unscrubbed
     /// (`None` for a `.corecut`): what Re-scan reads.
     scan_uri: Option<String>,
+    scope: Scope,
+    /// The scope's snapshot (`None` for the whole dataset).
+    scoped: Option<Arc<Snapshot>>,
+    /// Reports of the scope's snapshot, computed when it changes.
+    derived: Option<Arc<Derived>>,
+    /// Scopes of the whole dataset.
+    choices: Option<ScopeChoices>,
+}
+
+/// Reports derived from the snapshot in view.
+#[derive(Debug)]
+struct Derived {
+    overview: report::Overview,
+    summary: Option<ScopeSummary>,
+    forensics: Forensics,
+    matrix: FragmentMatrix,
+}
+
+/// The snapshot in view: the whole archive or a scope's slice.
+#[derive(Debug, Clone)]
+pub enum SnapRef {
+    Whole(Arc<Archive>),
+    Slice(Arc<Snapshot>),
+}
+
+impl std::ops::Deref for SnapRef {
+    type Target = Snapshot;
+    fn deref(&self) -> &Snapshot {
+        match self {
+            Self::Whole(a) => &a.snapshot,
+            Self::Slice(s) => s,
+        }
+    }
+}
+
+impl State {
+    fn snapshot(&self) -> Option<SnapRef> {
+        match (&self.scoped, &self.current) {
+            (Some(s), Some(_)) => Some(SnapRef::Slice(Arc::clone(s))),
+            (None, Some(a)) => Some(SnapRef::Whole(Arc::clone(a))),
+            _ => None,
+        }
+    }
+
+    fn rederive(&mut self) {
+        self.derived = self.snapshot().map(|snap| {
+            let summary = self
+                .current
+                .as_ref()
+                .and_then(|a| scope::summary(&a.snapshot, &self.scope).ok());
+            Arc::new(Derived {
+                overview: report::overview(&snap, None),
+                summary,
+                forensics: forensics::forensics(&snap),
+                matrix: forensics::fragment_matrix(&snap),
+            })
+        });
+    }
+
+    /// Show `scope`: slice, keep the column if the slice has it, project
+    /// the plan again.
+    fn apply_scope(&mut self, sc: Scope) -> Result<()> {
+        let a = self
+            .current
+            .clone()
+            .ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
+        self.scoped = match &sc {
+            Scope::All => None,
+            other => Some(Arc::new(scope::slice(&a.snapshot, other)?)),
+        };
+        self.scope = sc;
+        let snap = self.snapshot().expect("a dataset is open");
+        let cols = sortable_of(&snap);
+        if !self
+            .column
+            .as_ref()
+            .is_some_and(|c| snap.assessment.columns.iter().any(|x| &x.path == c))
+        {
+            self.column = cols.into_iter().next();
+        }
+        self.projection = sim::project(&snap, &self.plan, None).ok();
+        self.sample = None;
+        self.rederive();
+        Ok(())
+    }
 }
 
 impl Default for State {
@@ -283,6 +392,10 @@ impl Default for State {
             scan_options: ScanRequest::default(),
             store: StoreOptions::default(),
             scan_uri: None,
+            scope: Scope::All,
+            scoped: None,
+            derived: None,
+            choices: None,
         }
     }
 }
@@ -303,13 +416,24 @@ impl std::fmt::Debug for AppBridge {
 /// What the views read about one column (skyline view).
 pub type ColumnView = ColumnPhysics;
 
+/// A scanned dataset, assessed and round-tripped through the archive format
+/// (what the views read is what an export writes).
+fn archive_of(ds: corecut_core::model::Dataset) -> Result<Arc<Archive>> {
+    let snap = report::snapshot(ds, &RuleConfig::default(), None);
+    let bytes = archive::write(&snap, None)?;
+    Ok(Arc::new(archive::read(bytes::Bytes::from(bytes))?))
+}
+
 fn lock(s: &Mutex<State>) -> MutexGuard<'_, State> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn sortable(a: &Archive) -> Vec<String> {
-    a.snapshot
-        .assessment
+    sortable_of(&a.snapshot)
+}
+
+fn sortable_of(s: &Snapshot) -> Vec<String> {
+    s.assessment
         .columns
         .iter()
         .filter(|c| {
@@ -359,6 +483,7 @@ impl AppBridge {
                 kind,
                 Running {
                     generation,
+                    phase: None,
                     cancel: cancel.clone(),
                     label: label.to_string(),
                     started: Instant::now(),
@@ -450,6 +575,8 @@ impl AppBridge {
         let u2 = uri.clone();
         let tel2 = Arc::clone(&telemetry);
         let req2 = req.clone();
+        let state = Arc::clone(&self.state);
+        let (uri3, req3) = (uri.clone(), req.clone());
         let label = if req.dry_run {
             "Estimating"
         } else {
@@ -465,35 +592,69 @@ impl AppBridge {
                 let reader = reader_for(&loc, &opts.store)?;
                 let mut cx = ProbeCx::new(
                     Budget::new(opts.max_requests, opts.max_transfer_bytes),
-                    cancel,
+                    cancel.clone(),
                 );
                 cx.telemetry = tel2;
+                // A remote table is shown from its metadata tree first; its
+                // full listing (orphans, sizes and times of listed files)
+                // follows in the background (spec §9.3).
+                let two_phase =
+                    !opts.dry_run && !opts.skip_orphans && matches!(loc, Location::S3 { .. });
+                if two_phase {
+                    let fast = ScanOptions {
+                        skip_orphans: true,
+                        ..opts.clone()
+                    };
+                    let first = scan_with(&loc, Arc::clone(&reader), &fast, &cx).await?;
+                    let partial = first.partial;
+                    let table = first.dataset.meta.format != Format::Parquet;
+                    let archive = archive_of(first.dataset)?;
+                    if !table {
+                        return Ok(Scanned::Dataset { archive, partial });
+                    }
+                    {
+                        let mut s = lock(&state);
+                        if cancel.is_cancelled() {
+                            return Err(CoreError::Cancelled);
+                        }
+                        StateHandle(&mut s).show_scan(archive, partial, &uri3, &req3);
+                        if let Some(r) = s.running.get_mut(&JobKind::Load) {
+                            r.phase = Some("reconcile".into());
+                        }
+                        s.revision += 1;
+                    }
+                    let full = scan_with(&loc, reader, &opts, &cx).await?;
+                    if full.partial && !partial {
+                        return Ok(Scanned::KeptFirst);
+                    }
+                    return Ok(Scanned::Reconciled {
+                        partial: full.partial,
+                        archive: archive_of(full.dataset)?,
+                    });
+                }
                 let out = scan_with(&loc, reader, &opts, &cx).await?;
                 if let Some(est) = out.dry_run {
                     return Ok(Scanned::DryRun(est));
                 }
-                let snap = report::snapshot(out.dataset, &RuleConfig::default(), None);
-                let bytes = archive::write(&snap, None)?;
                 Ok(Scanned::Dataset {
-                    archive: Arc::new(archive::read(bytes::Bytes::from(bytes))?),
                     partial: out.partial,
+                    archive: archive_of(out.dataset)?,
                 })
             },
-            move |s, scanned| {
-                let source = corecut_core::redact::scrub(&uri);
-                let store = req.store().unwrap_or_default();
-                match scanned {
-                    Scanned::DryRun(estimate) => {
-                        s.0.dry_run = Some(DryRunView { source, estimate });
-                    }
-                    Scanned::Dataset { archive, partial } => {
-                        s.set_current(archive, Some(source));
-                        s.0.partial = partial;
-                        s.0.store = store;
-                        s.0.scan_uri = Some(uri);
-                    }
+            move |s, scanned| match scanned {
+                Scanned::DryRun(estimate) => {
+                    s.0.dry_run = Some(DryRunView {
+                        source: corecut_core::redact::scrub(&uri),
+                        estimate,
+                    });
+                    s.0.scan_options = req;
                 }
-                s.0.scan_options = req;
+                Scanned::Dataset { archive, partial } => s.show_scan(archive, partial, &uri, &req),
+                Scanned::Reconciled { archive, partial } => {
+                    s.replace_current(archive);
+                    s.0.partial = partial;
+                }
+                Scanned::KeptFirst => {}
             },
         )
     }
@@ -570,16 +731,9 @@ impl AppBridge {
     pub fn select_column(&self, column: &str) -> Result<()> {
         let mut s = lock(&self.state);
         let a = s
-            .current
-            .clone()
+            .snapshot()
             .ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
-        if !a
-            .snapshot
-            .assessment
-            .columns
-            .iter()
-            .any(|c| c.path == column)
-        {
+        if !a.assessment.columns.iter().any(|c| c.path == column) {
             return Err(CoreError::InvalidArgument(format!(
                 "unknown column `{column}`"
             )));
@@ -591,14 +745,14 @@ impl AppBridge {
 
     /// Zone-map strip and skyline of the selected column.
     pub fn column_view(&self, buckets: usize) -> Result<Option<ColumnView>> {
-        let (a, col) = {
+        let (a, snap, col) = {
             let s = lock(&self.state);
-            (s.current.clone(), s.column.clone())
+            (s.current.clone(), s.snapshot(), s.column.clone())
         };
-        match (a, col) {
-            (Some(a), Some(c)) => {
+        match (a, snap, col) {
+            (Some(a), Some(snap), Some(c)) => {
                 let with_values = a.manifest.redaction != "redacted";
-                report::column_physics(&a.snapshot, &c, buckets, with_values).map(Some)
+                report::column_physics(&snap, &c, buckets, with_values).map(Some)
             }
             _ => Ok(None),
         }
@@ -606,10 +760,10 @@ impl AppBridge {
 
     /// Stage-1 projection, synchronous (spec: under 30 ms). Clears a stale sample.
     pub fn set_plan(&self, plan: SimPlan) -> Result<()> {
-        let a = self
-            .current()
+        let a = lock(&self.state)
+            .snapshot()
             .ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
-        let p = sim::project(&a.snapshot, &plan, None)?;
+        let p = sim::project(&a, &plan, None)?;
         let mut s = lock(&self.state);
         if let Some(r) = s.running.get(&JobKind::Sample) {
             r.cancel.cancel();
@@ -625,7 +779,7 @@ impl AppBridge {
     pub fn sample(&self, sample_mb: u64) -> Result<oneshot::Receiver<Outcome>> {
         let (a, plan, source) = {
             let s = lock(&self.state);
-            (s.current.clone(), s.plan.clone(), s.source.clone())
+            (s.snapshot(), s.plan.clone(), s.source.clone())
         };
         let a = a.ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
         let telemetry = Arc::new(corecut_core::probe::Telemetry::default());
@@ -637,13 +791,13 @@ impl AppBridge {
             &format!("Sampling {sample_mb} MiB"),
             Some(telemetry),
             move |cancel| async move {
-                let loc = Location::parse(&a.snapshot.dataset.meta.location)?;
+                let loc = Location::parse(&a.dataset.meta.location)?;
                 let _ = source;
                 let reader = reader_for(&loc, &store)?;
                 let mut cx = ProbeCx::new(Budget::unlimited(), cancel);
                 cx.telemetry = tel2;
                 sim::sample::run(
-                    &a.snapshot,
+                    &a,
                     &plan2,
                     &SampleOptions {
                         sample_mb,
@@ -666,23 +820,32 @@ impl AppBridge {
 
     /// A maintenance script for the current plan.
     pub fn script(&self, dialect: &str, table: Option<String>) -> Result<String> {
-        let (a, plan, proj) = {
+        let (a, plan, proj, sc) = {
             let s = lock(&self.state);
-            (s.current.clone(), s.plan.clone(), s.projection.clone())
+            (
+                s.snapshot(),
+                s.plan.clone(),
+                s.projection.clone(),
+                s.scope.clone(),
+            )
         };
         let a = a.ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
         let proj = match proj {
             Some(p) => p,
-            None => sim::project(&a.snapshot, &plan, None)?,
+            None => sim::project(&a, &plan, None)?,
         };
         let d: Dialect = dialect.parse()?;
         sim::scripts::emit(
             d,
-            &a.snapshot,
+            &a,
             &plan,
             &proj,
             &ScriptOptions {
                 table,
+                partitions: match sc {
+                    Scope::Partition(p) => vec![p],
+                    _ => Vec::new(),
+                },
                 ..ScriptOptions::default()
             },
         )
@@ -717,6 +880,24 @@ impl AppBridge {
             cmd.push_str(&format!(" --bloom {}", list(&p.bloom)));
         }
         cmd.push_str(&format!(" --target-file-mb {}", p.target_file_mb));
+        if p.rewrite == sim::Rewrite::Dirty {
+            cmd.push_str(" --rewrite dirty");
+        }
+        if p.query != sim::QueryShape::default() {
+            let q = match p.query.op {
+                sim::QueryOp::Point => "point".to_string(),
+                sim::QueryOp::Range => format!("range:{}", p.query.range_pct),
+            };
+            let part = if p.query.partition_filter {
+                "+partition"
+            } else {
+                ""
+            };
+            cmd.push_str(&format!(" --query {q}{part}"));
+        }
+        if s.scope != Scope::All {
+            cmd.push_str(&format!(" --scope {}", sh_quote(&s.scope.to_string())));
+        }
         corecut_core::redact::scrub(&cmd)
     }
 
@@ -848,13 +1029,10 @@ impl AppBridge {
         StateView {
             revision: s.revision,
             view: s.view,
-            dataset: s
-                .current
-                .as_ref()
-                .map(|a| report::overview(&a.snapshot, None)),
+            dataset: s.derived.as_ref().map(|d| d.overview.clone()),
             source: s.source.clone(),
             column: s.column.clone(),
-            sortable_columns: s.current.as_deref().map(sortable).unwrap_or_default(),
+            sortable_columns: s.snapshot().map(|x| sortable_of(&x)).unwrap_or_default(),
             plan: s.plan.clone(),
             projection: s.projection.clone(),
             sample: s.sample.clone(),
@@ -870,6 +1048,7 @@ impl AppBridge {
                     let t: Option<ProbeTelemetry> = r.telemetry.as_ref().map(|t| t.snapshot());
                     Busy {
                         kind: *k,
+                        phase: r.phase.clone(),
                         generation: r.generation,
                         label: r.label.clone(),
                         elapsed_ms: r.started.elapsed().as_millis() as u64,
@@ -884,7 +1063,35 @@ impl AppBridge {
             dry_run: s.dry_run.clone(),
             scan_options: s.scan_options.clone(),
             can_rescan: s.current.is_some() && s.scan_uri.is_some(),
+            scope: s.scope.clone(),
+            scope_summary: s.derived.as_ref().and_then(|d| d.summary.clone()),
+            scope_choices: s.choices.clone(),
+            reconciling: s
+                .running
+                .get(&JobKind::Load)
+                .is_some_and(|r| r.phase.as_deref() == Some("reconcile")),
         }
+    }
+
+    /// Show part of the dataset ([`Scope`]); the views re-read it at once.
+    pub fn set_scope(&self, sc: Scope) -> Result<()> {
+        let mut s = lock(&self.state);
+        s.apply_scope(sc)?;
+        s.revision += 1;
+        Ok(())
+    }
+
+    /// Writer cohorts, commits and pinned refs of the snapshot in view.
+    pub fn forensics(&self) -> Option<Forensics> {
+        lock(&self.state)
+            .derived
+            .as_ref()
+            .map(|d| d.forensics.clone())
+    }
+
+    /// The fragment matrix of the snapshot in view.
+    pub fn matrix(&self) -> Option<FragmentMatrix> {
+        lock(&self.state).derived.as_ref().map(|d| d.matrix.clone())
     }
 
     pub fn state_json(&self) -> String {
@@ -989,8 +1196,34 @@ impl StateHandle<'_> {
         s.dry_run = None;
         s.source = source;
         s.scan_uri = None;
+        s.choices = Some(scope::choices(&a.snapshot));
         s.current = Some(a);
+        s.scope = Scope::All;
+        s.scoped = None;
         s.view = View::Overview;
+        s.rederive();
+    }
+
+    /// A scan's dataset becomes the current one.
+    fn show_scan(&mut self, a: Arc<Archive>, partial: bool, uri: &str, req: &ScanRequest) {
+        self.set_current(a, Some(corecut_core::redact::scrub(uri)));
+        let s = &mut *self.0;
+        s.partial = partial;
+        s.store = req.store().unwrap_or_default();
+        s.scan_uri = Some(uri.to_string());
+        s.scan_options = req.clone();
+    }
+
+    /// The same dataset, completed (a scan's second phase): keep the view,
+    /// the column, the scope (when it still matches) and the plan.
+    fn replace_current(&mut self, a: Arc<Archive>) {
+        let s = &mut *self.0;
+        s.choices = Some(scope::choices(&a.snapshot));
+        s.current = Some(a);
+        let sc = std::mem::take(&mut s.scope);
+        if s.apply_scope(sc).is_err() {
+            let _ = s.apply_scope(Scope::All);
+        }
     }
 
     /// Test hook: a free-form marker written by an `apply`.

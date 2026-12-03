@@ -1,4 +1,5 @@
-// View 2 · Zone-map skyline: per-chunk [min, max] spans above, overlap depth below.
+// View 2 · Zone maps or fragments: the skyline (per-chunk [min, max] spans
+// above, overlap depth below) or the fragment and index matrix.
 import { computed, Scroll, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
@@ -6,11 +7,37 @@ import { bytes, count, fixed, num, pct } from "../format";
 import { act, physics, state } from "../store";
 import type { ChunkView } from "../types";
 import { Card, Chip } from "../ui";
+import { Matrix } from "./Matrix";
 
 const STRIP_ROWS = 120;
 const SKY_HEIGHT = 120;
 
+type Mode = "zones" | "matrix";
+
+/** The mode picked for a dataset; Lance opens on the matrix. */
+const modePick = signal<{ id: string; mode: Mode } | null>(null);
+
 export function Skyline() {
+  const id = () => state().dataset?.dataset.dataset_id ?? "";
+  const mode = (): Mode => {
+    const p = modePick();
+    if (p && p.id === id()) return p.mode;
+    return state().dataset?.dataset.format === "lance" ? "matrix" : "zones";
+  };
+  return (
+    <View class="flex-1 gap-3 p-4">
+      <View class="flex-row items-center gap-1.5">
+        <Chip label={t("sky.modeZones")} testID="mode-zones" on={mode() === "zones"} onPress={() => modePick.set({ id: id(), mode: "zones" })} />
+        <Chip label={t("sky.modeMatrix")} testID="mode-matrix" on={mode() === "matrix"} onPress={() => modePick.set({ id: id(), mode: "matrix" })} />
+      </View>
+      <If when={mode() === "matrix"} else={<ZoneMaps />}>
+        <Matrix />
+      </If>
+    </View>
+  );
+}
+
+function ZoneMaps() {
   // The pick belongs to one column of one scan: switching either drops it.
   const pick = signal<{ chunk: ChunkView; column: string | null; revision: number } | null>(null);
   const picked = () => {
@@ -32,7 +59,7 @@ export function Skyline() {
   });
   const maxDepth = () => Math.max(1, ...(p()?.skyline.buckets ?? [1]));
   return (
-    <View class="flex-1 gap-3 p-4">
+    <View class="flex-1 gap-3">
       <Scroll horizontal class="max-h-[40px]">
         <View class="flex-row gap-1.5">
           <Each of={state().sortable_columns}>

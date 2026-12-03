@@ -15,10 +15,14 @@ use crate::keycodec::KeyKind;
 use crate::metrics::fixed6;
 use crate::model::{FileKind, Format, Reachability};
 use crate::rules::ColumnStats;
+pub use funnel::{Funnel, QueryOp, QueryShape};
+pub use surgical::Surgical;
 
 pub mod curve;
+pub mod funnel;
 pub mod sample;
 pub mod scripts;
+pub mod surgical;
 
 const MIB: u64 = 1 << 20;
 
@@ -114,6 +118,31 @@ impl std::fmt::Display for CodecSpec {
     }
 }
 
+/// How much of the table a rewrite touches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rewrite {
+    /// The whole table.
+    #[default]
+    Full,
+    /// Only the partitions (or, unpartitioned, the files) a finding points
+    /// at, best return first (spec §7.4).
+    Dirty,
+}
+
+impl std::str::FromStr for Rewrite {
+    type Err = CoreError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "full" | "all" => Ok(Self::Full),
+            "dirty" | "surgical" => Ok(Self::Dirty),
+            _ => Err(CoreError::InvalidArgument(format!(
+                "unknown rewrite `{s}` (full|dirty)"
+            ))),
+        }
+    }
+}
+
 /// What to simulate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SimPlan {
@@ -122,6 +151,11 @@ pub struct SimPlan {
     pub codec: Option<CodecSpec>,
     pub bloom: Vec<String>,
     pub target_file_mb: u64,
+    #[serde(default)]
+    pub rewrite: Rewrite,
+    /// The query the pruning funnel follows.
+    #[serde(default)]
+    pub query: QueryShape,
 }
 
 impl Default for SimPlan {
@@ -132,6 +166,8 @@ impl Default for SimPlan {
             codec: None,
             bloom: Vec::new(),
             target_file_mb: 512,
+            rewrite: Rewrite::Full,
+            query: QueryShape::default(),
         }
     }
 }
@@ -216,6 +252,12 @@ pub struct Projection {
     pub payback_queries: Option<u64>,
     pub payback_note: Option<String>,
     pub notes: Vec<String>,
+    /// The selection of a surgical rewrite (`rewrite = dirty`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surgical: Option<Surgical>,
+    /// Bytes left after each pruning stage for the plan's query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funnel: Option<Funnel>,
 }
 
 fn find<'a>(cols: &'a [ColumnStats], name: &str) -> Option<&'a ColumnStats> {
@@ -290,9 +332,43 @@ pub fn project_sampled_ebsf(m: &SampleEbsf, leading: bool, k: u32, units: u64, b
     (units.powf(-1.0 / k) * eta).clamp(1.0 / units, before.max(1.0 / units))
 }
 
-/// Stage 1 (or stage 1 with measured coefficients).
+/// Stage 1 (or stage 1 with measured coefficients). A surgical plan is
+/// projected on the partitions (or files) it selects.
 pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Result<Projection> {
     validate(s, plan)?;
+    match plan.rewrite {
+        Rewrite::Full => {
+            let mut p = project_layout(s, plan, measured)?;
+            p.funnel = funnel::funnel(s, &p, plan);
+            Ok(p)
+        }
+        Rewrite::Dirty => {
+            let sg = surgical::surgical(s, plan);
+            if sg.file_ids.is_empty() {
+                return Err(CoreError::InvalidArgument(
+                    "no partition or file has a finding to fix: nothing to rewrite surgically"
+                        .into(),
+                ));
+            }
+            let part = crate::scope::subset(s, &sg.file_ids);
+            let mut p = project_layout(&part, plan, measured)?;
+            p.notes.push(format!(
+                "surgical rewrite: {} {} ({} files, {:.1}% of the bytes) remove {:.0}% of the excess scan and {:.0}% of the deleted rows",
+                sg.selected.len(),
+                if sg.partitioned { "partitions" } else { "groups of dirty files" },
+                sg.selected_files,
+                sg.share * 100.0,
+                sg.overlap_removed * 100.0,
+                sg.deleted_rows_removed * 100.0
+            ));
+            p.funnel = funnel::funnel(&part, &p, plan);
+            p.surgical = Some(sg);
+            Ok(p)
+        }
+    }
+}
+
+fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Result<Projection> {
     let ds = &s.dataset;
     let t = &s.assessment.totals;
     let target = plan.target_file_mb.max(1) * MIB;
@@ -477,6 +553,8 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
         payback_queries: payback,
         payback_note: note,
         notes,
+        surgical: None,
+        funnel: None,
     })
 }
 

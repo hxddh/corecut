@@ -12,6 +12,7 @@ use corecut_core::redact::Redactor;
 use corecut_core::report::{self, Envelope, PriceProfile};
 use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{ScanOptions, scan};
+use corecut_core::scope::{self as scope_mod, Scope};
 use corecut_core::sim::{
     self, SimPlan,
     scripts::{Dialect, ScriptOptions},
@@ -201,14 +202,29 @@ pub async fn run(cli: Cli) -> u8 {
             file_id,
             pages,
             skyline_buckets,
+            scope,
+            forensics,
+            matrix,
+            scopes,
             price_profile,
             store,
             json,
         } => {
             let r: Result<u8> = async {
                 let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
-                let s = &a.snapshot;
-                if let Some(c) = column {
+                let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
+                let sliced = scope_mod::slice(&a.snapshot, &sc)?;
+                let s = &sliced;
+                if scopes {
+                    let c = scope_mod::choices(s);
+                    emit(json, &ok("inspect", &c), || human::scopes(&c));
+                } else if forensics {
+                    let f = corecut_core::forensics::forensics(s);
+                    emit(json, &ok("inspect", &f), || human::forensics(&f));
+                } else if matrix {
+                    let m = corecut_core::forensics::fragment_matrix(s);
+                    emit(json, &ok("inspect", &m), || human::matrix(&m));
+                } else if let Some(c) = column {
                     let p = report::column_physics(s, &c, skyline_buckets, true)?;
                     emit(json, &ok("inspect", &p), || human::column(&p));
                 } else if let Some(id) = file_id {
@@ -232,9 +248,17 @@ pub async fn run(cli: Cli) -> u8 {
                 } else {
                     let prices = load_prices(price_profile.as_deref())?;
                     let ov = report::overview(s, prices.as_ref());
+                    let summary = scope_mod::summary(&a.snapshot, &sc)?;
                     let mut env = ok("inspect", &ov);
                     env.warnings = ov.warnings.clone();
-                    emit(json, &env, || human::overview(&ov));
+                    emit(json, &env, || {
+                        let mut t = String::new();
+                        if sc != Scope::All {
+                            t.push_str(&human::scope_line(&summary));
+                        }
+                        t.push_str(&human::overview(&ov));
+                        t
+                    });
                 }
                 Ok(exit::OK)
             }
@@ -248,6 +272,9 @@ pub async fn run(cli: Cli) -> u8 {
             codec,
             bloom,
             target_file_mb,
+            scope,
+            rewrite,
+            query,
             sample_mb,
             source,
             emit_sql,
@@ -257,13 +284,17 @@ pub async fn run(cli: Cli) -> u8 {
             json,
         } => {
             let r: Result<u8> = async {
-                let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                let mut a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
+                a.snapshot = scope_mod::slice(&a.snapshot, &sc)?;
                 let plan = SimPlan {
                     order_by,
                     curve: curve.parse()?,
                     codec: codec.map(|c| c.parse()).transpose()?,
                     bloom,
                     target_file_mb,
+                    rewrite: rewrite.parse()?,
+                    query: query.parse()?,
                 };
                 let dialect: Option<Dialect> = emit_sql.as_deref().map(str::parse).transpose()?;
                 let (projection, sample) = match sample_mb {
@@ -298,6 +329,10 @@ pub async fn run(cli: Cli) -> u8 {
                                 table,
                                 retention_hours: Some(retention_hours),
                                 repro: Some(std::env::args().collect::<Vec<_>>().join(" ")),
+                                partitions: match &sc {
+                                    Scope::Partition(p) => vec![p.clone()],
+                                    _ => Vec::new(),
+                                },
                             },
                         )
                     })

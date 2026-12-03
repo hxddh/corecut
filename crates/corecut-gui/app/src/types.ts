@@ -82,13 +82,33 @@ export interface Overview {
   warnings: Warning[];
 }
 
+export interface QueryShape { op: "point" | "range"; range_pct: number; partition_filter: boolean }
+
 export interface SimPlan {
   order_by: string[];
   curve: "none" | "z_order" | "hilbert";
   codec: { name: string; level: number | null } | null;
   bloom: string[];
   target_file_mb: number;
+  rewrite: "full" | "dirty";
+  query: QueryShape;
 }
+
+export interface PartitionRoi { partition: string; label: string; files: number; bytes: number; excess_scan_bytes: number; reclaim_bytes: number; roi: Ratio; dirty_bytes: number }
+
+export interface Surgical {
+  partitioned: boolean;
+  partitions: number;
+  selected: PartitionRoi[];
+  ranking: PartitionRoi[];
+  selected_files: number;
+  selected_bytes: number;
+  share: Ratio;
+  overlap_removed: Ratio;
+  deleted_rows_removed: Ratio;
+}
+
+export interface Funnel { column: string; query: QueryShape; stages: { stage: string; before: number; after: number }[]; notes: string[] }
 
 export interface Layout { files: number; units: number; data_bytes: number; metadata_bytes: number; footer_requests: number }
 
@@ -117,6 +137,8 @@ export interface Projection {
   payback_queries: number | null;
   payback_note: string | null;
   notes: string[];
+  surgical?: Surgical;
+  funnel?: Funnel;
 }
 
 export interface SampleReport { sampled_files: number; sampled_row_groups: number; sample_rows: number; sample_wire_bytes: number; bloom_bytes: number }
@@ -142,13 +164,65 @@ export interface DiffReport {
   warnings: Warning[];
 }
 
-export interface Busy { kind: string; generation: number; label: string; elapsed_ms: number; requests: number; wire_bytes: number }
+export interface Busy { kind: string; phase: string | null; generation: number; label: string; elapsed_ms: number; requests: number; wire_bytes: number }
 
 export interface QueryResult { columns: string[]; types: string[]; rows: unknown[][]; truncated: boolean; elapsed_ms: number }
 
 export interface Drawer { id: string | null; title: string; sql: string; result: QueryResult | null; error: ErrorInfo | null }
 
-export type ViewName = "overview" | "skyline" | "simulator" | "diff";
+export type ViewName = "overview" | "skyline" | "simulator" | "diff" | "forensics";
+
+export type Scope =
+  | { kind: "all" }
+  | { kind: "dirty" }
+  | { kind: "partition"; value: string }
+  | { kind: "writer"; value: string }
+  | { kind: "recent_hours"; value: number };
+
+export interface ScopeSummary { scope: Scope; files: number; bytes: number; rows: number; share: Ratio; dirty_files: number; dirty_bytes: number }
+export interface ScopeChoice { scope: Scope; label: string; files: number; bytes: number; dirty_bytes: number }
+export interface ScopeChoices { dirty: ScopeChoice | null; partitions: ScopeChoice[]; partition_count: number; writers: ScopeChoice[]; recent: ScopeChoice[] }
+
+export interface WriterCohort {
+  writer: string;
+  files: number;
+  bytes: number;
+  share: Ratio;
+  rows: number;
+  median_unit_bytes: number | null;
+  codecs: string[];
+  encodings: string[];
+  plain_ratio: Ratio | null;
+  page_index_ratio: Ratio | null;
+  bloom_ratio: Ratio | null;
+  ebsf: Ratio | null;
+  first_mtime_ms: number | null;
+  last_mtime_ms: number | null;
+  dirty_bytes: number;
+}
+
+export interface TimeBucket { start_ms: number; end_ms: number; commits: number; operations: Record<string, number>; files: number; bytes: number }
+
+export interface Forensics {
+  key_column: string | null;
+  cohorts: WriterCohort[];
+  commits: { snapshots: number; first_ms: number | null; last_ms: number | null; operations: Record<string, number>; median_interval_ms: number | null; p10_interval_ms: number | null; peak_commits_per_hour: number; micro_commit_storm: boolean } | null;
+  timeline: TimeBucket[];
+  timeline_basis: string;
+  pinned: { name: string; snapshot_id: number; timestamp_ms: number | null; age_ms: number | null }[];
+  historical_bytes: number;
+}
+
+export interface FragmentCell { fragment_id: number; partition: string | null; rows: number; deleted_rows: number; delete_ratio: Ratio; data_files: number; data_bytes: number; tombstoned_bytes: number; columns: number; index_covered: boolean | null }
+
+export interface FragmentMatrix {
+  fragments: FragmentCell[];
+  fragment_count: number;
+  indices: { name: string; kind: string; columns: string[]; covered_fragments: number; uncovered_fragments: number; coverage: Ratio; size_bytes: number | null }[];
+  deleted_rows: number;
+  rows: number;
+  tombstoned_bytes: number;
+}
 
 export interface State {
   revision: number;
@@ -170,6 +244,11 @@ export interface State {
   scan_options: ScanRequest;
   /** The dataset came from a scan (not a `.corecut`): Re-scan reads it again. */
   can_rescan: boolean;
+  scope: Scope;
+  scope_summary: ScopeSummary | null;
+  scope_choices: ScopeChoices | null;
+  /** A scan's orphan listing is still running behind the shown dataset. */
+  reconciling: boolean;
 }
 
 export interface DryRunEstimate {

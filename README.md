@@ -25,6 +25,14 @@ every format to one model of files, row groups (fragments) and column chunks.
   stage 2 calibrated on sampled row groups. Emits DuckDB, Spark, Iceberg,
   Trino or Lance maintenance scripts.
 
+- **Scopes.** Any slice of a dataset — the files a finding points at, one
+  partition, one writer, recent files — re-assessed in memory.
+- **Forensics.** Writer cohorts (`created_by`), the commit timeline, refs
+  pinning old snapshots, and a fragment × index matrix.
+- **Surgical rewrites and the pruning funnel.** Rewrite only the partitions
+  worth it, ranked by return, with scripts that name them; follow a point or
+  range query through partition, zone-map and Bloom/index pruning.
+
 Snapshots are `.corecut` archives: deterministic, optionally redacted with
 a salt, comparable with `corecut diff` or in the app.
 
@@ -55,9 +63,14 @@ corecut scan s3://bucket/warehouse/events -o events.corecut
 corecut scan s3://bucket/t --profile analytics --max-requests 2000 --dry-run
 corecut scan s3://bucket/warehouse/big_table --no-orphans   # metadata directories only
 corecut inspect events.corecut --column event_time
+corecut inspect events.corecut --scope dirty            # or partition=dt=2026-01-01, writer=…, recent=24h
+corecut inspect events.corecut --forensics              # writer cohorts, commits, pinned refs
+corecut inspect events.corecut --matrix                 # fragments, deletes, index coverage
 corecut sql events.corecut "SELECT kind, reachability, sum(size_bytes) FROM files GROUP BY ALL"
 corecut sim events.corecut --order-by event_time --curve zorder --codec zstd:3 \
   --sample-mb 256 --emit-sql iceberg --table prod.db.events
+corecut sim events.corecut --order-by event_time --rewrite dirty --query range:5+partition \
+  --emit-sql iceberg --table prod.db.events
 corecut diff before.corecut after.corecut
 ```
 
@@ -77,8 +90,11 @@ override it.
 
 ## Desktop app
 
-Overview, skyline, simulator and before/after views, an evidence drawer with
-read-only SQL, and every scan option (File → Scan Options…). Drop a folder
+Overview, skyline (or the fragment & index matrix), simulator, before/after
+and forensics views, a scope bar, an evidence drawer with read-only SQL, and
+every scan option (File → Scan Options…). Remote Iceberg and Lance tables
+show up as soon as their metadata is read; the orphan listing completes in
+the background. Drop a folder
 to scan it, one `.corecut` to open it, two to compare them in drop order.
 English and Simplified Chinese (View → Language; follows the system by
 default).
@@ -91,14 +107,14 @@ default).
 | Re-scan | ⌘R | Ctrl+R |
 | Close snapshot | ⌘W | Ctrl+W |
 | Scan options | ⌘, | Ctrl+, |
-| Views | ⌘1 – ⌘4 | Ctrl+1 – Ctrl+4 |
+| Views | ⌘1 – ⌘5 | Ctrl+1 – Ctrl+5 |
 | Evidence drawer | ⌘E | Ctrl+E |
 | Cancel / close panel | Esc | Esc |
 
 ## MCP
 
 `corecut mcp` serves the tools `scan_dataset`, `get_overview_and_findings`,
-`inspect_column_physics`, `simulate_relayout`, `diff_snapshots` and
+`inspect_forensics`, `inspect_column_physics`, `simulate_relayout`, `diff_snapshots` and
 `run_evidence_sql` over stdio. Local paths are limited to `--allow-root`
 directories; statistic values never leave the server.
 
@@ -115,7 +131,8 @@ directories; statistic values never leave the server.
 
 `scan_dataset` and `simulate_relayout` take `profile`, `endpoint`, `region`,
 `path_style` and `anonymous` for S3; `scan_dataset` also takes
-`skip_orphans`.
+`skip_orphans`. The inspection and simulation tools take `scope`;
+`simulate_relayout` takes `rewrite` and `query`.
 
 ## Build
 

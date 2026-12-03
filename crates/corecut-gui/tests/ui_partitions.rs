@@ -85,6 +85,11 @@ fn partitions_findings_picks_options_and_lance() {
         wait(corecut_gui::bridge().open(arc)),
         corecut_gui::bridge::Outcome::Applied
     );
+    // View 2 opens on the fragment matrix for Lance, with its index.
+    app.press_key("mod+2").unwrap();
+    app.wait_for("id:matrix").unwrap();
+    app.wait_for("id:mx-fragments").unwrap();
+    assert_eq!(app.screen().count("id:mx-no-index"), Ok(0));
     app.press_key("mod+3").unwrap();
     app.wait_for("id:lance-note").unwrap();
     assert_eq!(app.screen().count("id:codec-keep"), Ok(0));

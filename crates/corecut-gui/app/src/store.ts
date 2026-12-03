@@ -4,7 +4,7 @@
 
 import { computed, signal } from "nsh";
 import { Corecut } from "corecut-native";
-import type { ColumnPhysics, ScanRequest, State, ViewName } from "./types";
+import type { ColumnPhysics, Forensics, FragmentMatrix, ScanRequest, Scope, State, ViewName } from "./types";
 
 export const state = signal<State>(JSON.parse(Corecut.state()));
 export const toast = signal<string | null>(null);
@@ -109,6 +109,31 @@ export const physics = computed<ColumnPhysics | null>(() => {
     return null;
   }
 });
+
+/** Writer cohorts and snapshot anatomy of the scope in view. */
+export const forensics = computed<Forensics | null>(() => {
+  const s = state();
+  if (!s.dataset) return null;
+  void s.revision;
+  return JSON.parse(Corecut.forensics());
+});
+
+/** The fragment matrix of the scope in view. */
+export const matrix = computed<FragmentMatrix | null>(() => {
+  const s = state();
+  if (!s.dataset) return null;
+  void s.revision;
+  return JSON.parse(Corecut.matrix());
+});
+
+/** Shows part of the dataset. */
+export function setScope(scope: Scope) {
+  act(() => Corecut.setScope(JSON.stringify(scope)));
+}
+
+export function sameScope(a: Scope, b: Scope): boolean {
+  return a.kind === b.kind && ("value" in a ? a.value : null) === ("value" in b ? b.value : null);
+}
 
 export function openEvidence(id: string) {
   drawerOpen.set(true);

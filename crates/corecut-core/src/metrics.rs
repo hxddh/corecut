@@ -378,6 +378,62 @@ pub fn column_overlap(chunks: &[&ChunkRow]) -> ColumnOverlap {
     }
 }
 
+/// Expected share of the column's bytes a range predicate covering
+/// `width` (a fraction of the column's value span) reads after zone-map
+/// pruning, with the window's start drawn from the row distribution
+/// (spec §5.7). `width = 0` is the EBSF.
+pub fn range_fraction(chunks: &[&ChunkRow], width: f64) -> Option<f64> {
+    let (iv, _) = intervals(chunks);
+    if iv.is_empty() {
+        return None;
+    }
+    let ps = pieces(&iv);
+    let m: f64 = ps.iter().map(|p| p.mass).sum();
+    let b: f64 = iv.iter().map(|i| i.bytes as f64).sum();
+    if m <= 0.0 || b <= 0.0 {
+        return Some(1.0);
+    }
+    let lo = iv.iter().map(|i| i.lo).fold(f64::INFINITY, f64::min);
+    let hi = iv.iter().map(|i| i.hi).fold(f64::NEG_INFINITY, f64::max);
+    let w = width.max(0.0) * (hi - lo);
+    // Mass strictly below `x` (`incl` adds the atoms at `x`). Segments do
+    // not overlap one another; atoms may sit inside a segment.
+    let segs: Vec<&Piece> = ps.iter().filter(|p| p.hi > p.lo).collect();
+    let atoms: Vec<&Piece> = ps.iter().filter(|p| p.hi == p.lo).collect();
+    let prefix = |v: &[&Piece]| {
+        let mut out = Vec::with_capacity(v.len() + 1);
+        out.push(0.0);
+        for p in v {
+            out.push(out.last().copied().unwrap_or(0.0) + p.mass);
+        }
+        out
+    };
+    let (seg_sum, atom_sum) = (prefix(&segs), prefix(&atoms));
+    let below = |x: f64, incl: bool| -> f64 {
+        let k = segs.partition_point(|p| p.lo < x);
+        let mut v = seg_sum[k];
+        if let Some(p) = k.checked_sub(1).map(|j| segs[j])
+            && p.hi > x
+        {
+            v -= p.mass * (p.hi - x) / (p.hi - p.lo);
+        }
+        let n = if incl {
+            atoms.partition_point(|p| p.lo <= x)
+        } else {
+            atoms.partition_point(|p| p.lo < x)
+        };
+        v + atom_sum[n]
+    };
+    let f: f64 = iv
+        .iter()
+        .map(|i| {
+            let hit = (below(i.hi, true) - below(i.lo - w, false)).max(0.0) / m;
+            i.bytes as f64 / b * hit.min(1.0)
+        })
+        .sum();
+    Some(f.clamp(0.0, 1.0))
+}
+
 /// Overlap inside partitions (spec §5.1): the column's chunks grouped by
 /// the partition of their fragment, each group measured on its own axis,
 /// averaged by rows. A table whose partitions are each sorted scores like a
@@ -575,6 +631,24 @@ pub mod fixed6 {
 mod tests {
     use super::*;
     use crate::keycodec::{KeyKind, int_key};
+
+    #[test]
+    fn range_fraction_is_the_ebsf_at_zero_width_and_grows_with_it() {
+        let cs: Vec<ChunkRow> = (0..10)
+            .map(|i| chunk(i * 100, i * 100 + 99, 10, 100))
+            .collect();
+        let refs: Vec<&ChunkRow> = cs.iter().collect();
+        let e = column_overlap(&refs).ebsf.unwrap();
+        let r0 = range_fraction(&refs, 0.0).unwrap();
+        assert!((e - r0).abs() < 1e-9, "{e} {r0}");
+        let r10 = range_fraction(&refs, 0.1).unwrap();
+        assert!(r10 > r0 && r10 < 0.3, "{r10}");
+        assert!(range_fraction(&refs, 0.5).unwrap() > r10);
+        // Atoms: point chunks.
+        let pts: Vec<ChunkRow> = (0..4).map(|i| chunk(i, i, 10, 5)).collect();
+        let pr: Vec<&ChunkRow> = pts.iter().collect();
+        assert!((range_fraction(&pr, 0.0).unwrap() - 0.25).abs() < 1e-9);
+    }
 
     fn chunk(lo: i64, hi: i64, bytes: u64, rows: u64) -> ChunkRow {
         ChunkRow {

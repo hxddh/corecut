@@ -10,12 +10,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use corecut_core::archive::{self, Archive, DEFAULT_MEM_BUDGET};
+use corecut_core::archive::{self, Archive, DEFAULT_MEM_BUDGET, Snapshot};
 use corecut_core::error::{CoreError, Result};
 use corecut_core::probe::StoreOptions;
 use corecut_core::report;
 use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{ScanOptions, scan};
+use corecut_core::scope::{self, Scope};
 use corecut_core::sim::{self, SimPlan};
 use corecut_core::sql::{Exposure, SandboxOptions, SandboxSession};
 use corecut_core::{Location, redact::Redactor};
@@ -48,6 +49,7 @@ fn tools() -> Value {
         }
         props
     };
+    let scope = json!({"type": "string", "description": "Part of the dataset: all, dirty, partition=k=v[/k=v], writer=<created_by>, recent=24h"});
     json!([
         {
             "name": "scan_dataset",
@@ -65,7 +67,12 @@ fn tools() -> Value {
         {
             "name": "get_overview_and_findings",
             "description": "Health score, totals, findings with evidence SQL ids, and per-column physics summary of an archive.",
-            "inputSchema": {"type": "object", "properties": {"archive": archive}, "required": ["archive"]}
+            "inputSchema": {"type": "object", "properties": {"archive": archive, "scope": scope}, "required": ["archive"]}
+        },
+        {
+            "name": "inspect_forensics",
+            "description": "Writer cohorts (files, bytes, codecs, page-index coverage, overlap per writer), commit timeline, refs pinning old snapshots, the fragment/index matrix and the scopes the dataset offers.",
+            "inputSchema": {"type": "object", "properties": {"archive": archive, "scope": scope}, "required": ["archive"]}
         },
         {
             "name": "inspect_column_physics",
@@ -73,7 +80,8 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "archive": archive,
                 "column": {"type": "string"},
-                "skyline_buckets": {"type": "integer", "minimum": 16, "maximum": 4096}
+                "skyline_buckets": {"type": "integer", "minimum": 16, "maximum": 4096},
+                "scope": scope
             }, "required": ["archive", "column"]}
         },
         {
@@ -91,6 +99,9 @@ fn tools() -> Value {
                 "codec": {"type": "string", "description": "e.g. zstd:3"},
                 "bloom": {"type": "array", "items": {"type": "string"}},
                 "target_file_mb": {"type": "integer", "minimum": 1},
+                "scope": scope,
+                "rewrite": {"type": "string", "enum": ["full", "dirty"], "description": "dirty: rewrite only the partitions (files) a finding points at, best return first"},
+                "query": {"type": "string", "description": "Query shape for the pruning funnel: point, range:<percent>, optionally +partition"},
                 "sample_mb": {"type": "integer", "minimum": 1},
                 "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "trino", "lance-maintenance"]},
                 "table": {"type": "string", "description": "catalog.namespace.table for iceberg/trino scripts"}
@@ -130,6 +141,12 @@ fn store_opts(args: &Value) -> Result<StoreOptions> {
         ));
     }
     Ok(o)
+}
+
+/// The snapshot of the call's `scope` argument (the whole one without).
+fn scoped(s: &Snapshot, args: &Value) -> Result<(Snapshot, Scope)> {
+    let sc: Scope = str_arg(args, "scope").unwrap_or("all").parse()?;
+    Ok((scope::slice(s, &sc)?, sc))
 }
 
 fn str_arg<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
@@ -235,7 +252,23 @@ impl Server {
             }
             "get_overview_and_findings" => {
                 let a = self.archive(need(args, "archive")?)?;
-                Ok(serde_json::to_value(report::overview(&a.snapshot, None)).unwrap_or_default())
+                let (s, sc) = scoped(&a.snapshot, args)?;
+                let mut v = serde_json::to_value(report::overview(&s, None)).unwrap_or_default();
+                if sc != Scope::All {
+                    v["scope"] =
+                        serde_json::to_value(scope::summary(&a.snapshot, &sc)?).unwrap_or_default();
+                }
+                Ok(v)
+            }
+            "inspect_forensics" => {
+                let a = self.archive(need(args, "archive")?)?;
+                let (s, sc) = scoped(&a.snapshot, args)?;
+                Ok(json!({
+                    "scope": scope::summary(&a.snapshot, &sc)?,
+                    "forensics": corecut_core::forensics::forensics(&s),
+                    "matrix": corecut_core::forensics::fragment_matrix(&s),
+                    "scopes": scope::choices(&a.snapshot),
+                }))
             }
             "inspect_column_physics" => {
                 let a = self.archive(need(args, "archive")?)?;
@@ -243,7 +276,8 @@ impl Server {
                     .get("skyline_buckets")
                     .and_then(Value::as_u64)
                     .unwrap_or(256) as usize;
-                let p = report::column_physics(&a.snapshot, need(args, "column")?, buckets, false)?;
+                let (s, _) = scoped(&a.snapshot, args)?;
+                let p = report::column_physics(&s, need(args, "column")?, buckets, false)?;
                 Ok(serde_json::to_value(p).unwrap_or_default())
             }
             "diff_snapshots" => {
@@ -253,6 +287,7 @@ impl Server {
             }
             "simulate_relayout" => {
                 let a = self.archive(need(args, "archive")?)?;
+                let (snap, sc) = scoped(&a.snapshot, args)?;
                 let strings = |k: &str| -> Vec<String> {
                     args.get(k)
                         .and_then(Value::as_array)
@@ -272,9 +307,11 @@ impl Server {
                         .get("target_file_mb")
                         .and_then(Value::as_u64)
                         .unwrap_or(512),
+                    rewrite: str_arg(args, "rewrite").unwrap_or("full").parse()?,
+                    query: str_arg(args, "query").unwrap_or("point").parse()?,
                 };
                 let (projection, sample) = match args.get("sample_mb").and_then(Value::as_u64) {
-                    None => (sim::project(&a.snapshot, &plan, None)?, None),
+                    None => (sim::project(&snap, &plan, None)?, None),
                     Some(mb) => {
                         let loc = Location::parse(&a.snapshot.dataset.meta.location)?;
                         if let Location::Local(p) = &loc {
@@ -286,7 +323,7 @@ impl Server {
                             self.cancel.child_token(),
                         );
                         let (p, r) = sim::sample::run(
-                            &a.snapshot,
+                            &snap,
                             &plan,
                             &sim::sample::SampleOptions {
                                 sample_mb: mb,
@@ -303,11 +340,15 @@ impl Server {
                     .map(|d| -> Result<String> {
                         sim::scripts::emit(
                             d.parse()?,
-                            &a.snapshot,
+                            &snap,
                             &plan,
                             &projection,
                             &sim::scripts::ScriptOptions {
                                 table: str_arg(args, "table").map(str::to_string),
+                                partitions: match &sc {
+                                    Scope::Partition(p) => vec![p.clone()],
+                                    _ => Vec::new(),
+                                },
                                 ..Default::default()
                             },
                         )
