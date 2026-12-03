@@ -108,6 +108,22 @@
 | 脱敏盐 | 选定盐文件后，同一盐导出的脱敏快照指纹相同，可互相对比（等价于 `--redact-salt-file`） |
 | 仍仅 CLI | MCP 服务（`corecut mcp`）与价格配置（`--price-profile`） |
 
+### 0.8 v1.2：算法修正、会话闭环与中文界面（2026-12-03）
+
+| 项 | 结论 |
+|---|---|
+| 数轴 | 坐标取全列端点键最长公共前缀之后的 8 字节（§4 距离近似）。此前 Decimal 与共享 ≥ 8 字节前缀的字符串整列塌缩为一点：有序列 EBSF = 1.0、Skyline 退化，乱序列又被 R3 的低基数守卫放过 |
+| Decimal scale | 同一字段跨文件 scale 不同时重标定到最大 scale，溢出丢弃边界（§4） |
+| 第二阶段投射 | 样本只有 G 个行组，EBSF 下限为 G^(-1/k)；改为投射样本超出自身理想值的倍数（§0.5 第一阶段公式一行） |
+| Lance | 无元数据提示的数据文件也读取全局缓冲区 0（行数与 schema），偏移越界或不可解码时忽略；单文件按描述符叶子字段映射列；`lance-maintenance` 有 ORDER BY 时只做排序重写，不再二次 `compact_files`，并提示重建索引 |
+| 凭证 | config 文件中的静态密钥；SSO / role / `credential_process` profile 经 `aws configure export-credentials`；显式 profile 的 region 优先（§3） |
+| MCP | `scan_dataset`、`simulate_relayout` 接受 S3 连接参数 |
+| GUI 会话 | File → Close Snapshot（mod+w）回到空白页并保留扫描选项；File → Re-scan（mod+r）以当前选项重扫；拖入目录与命令行路径沿用扫描选项；普通路径不再按 URI 解码；复现命令对已打开的归档做 shell 引号，对未保存的扫描用 `<snapshot.corecut>` 占位 |
+| GUI 视图 | 总览列行显示 EBSF，可排序列点击后在 Skyline 打开；模拟器只列出当前格式可用的脚本方言并随数据集切换；复制提示自动消失 |
+| 中文 | 全部界面文字经 `nsh/i18n`（`locales/en.json`、`locales/zh-CN.json`），View → Language 在跟随系统、English、简体中文之间切换；规则标题与严重度在 GUI 内翻译；`nsh.json` 声明 `locales`，系统菜单随之本地化。core 与 CLI 的输出、错误信息保持英文 |
+| 原生细节 | 快捷键提示按平台书写（macOS 为 ⇧⌘O，其他为 Ctrl+Shift+O）；分节标题改为句首大写；数值用等宽数字 |
+| 发行 | release profile `strip = "symbols"`；Linux CLI 在 Debian 11 容器内构建，CI 校验 glibc 依赖 ≤ 2.31；Tag 推送直接发布正式 Release |
+
 ---
 
 ## 1. 产品定义
@@ -328,7 +344,9 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 - UTF-8 / 二进制：取前 32 字节原样保存。若被截断，`max` 键在末尾追加 `0xFF`，保证区间仍包含真实值。
 - 布尔：0/1。
 
-距离近似：重叠计算需要「区间长度」，取 `sort_key` 去掉标签后的前 8 字节，按大端 `u64` 转 `f64` 作为数轴坐标。同一列内所有区间共享该映射。这是近似值，报告中必须注明。
+距离近似：重叠计算需要「区间长度」。对一列的全部端点键（去掉标签），先求最长公共前缀长度 `lcp`，取 `lcp` 之后的 8 字节（不足补 0）按大端 `u64` 作为坐标，再减去该列最小坐标后转 `f64`。同一列内所有区间共享该映射，单调保序；只有全列端点键完全相同时才退化为单点。Decimal（16 字节）与共享长前缀的字符串（ISO 时间戳、URL）因此不会塌缩。这是近似值，报告中必须注明。
+
+Parquet 的 Decimal 列若在不同文件中 scale 不同，扫描结束时按该字段的最大 scale 重标定排序键；重标定溢出 `i128` 的边界丢弃（计入 `unknown_bytes`），不产出错序键。
 
 ### 4.2 统计值显示与脱敏
 
