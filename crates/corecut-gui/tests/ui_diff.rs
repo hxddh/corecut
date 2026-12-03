@@ -16,7 +16,10 @@ fn before_after_order_and_swap() {
     assert_eq!(
         wait(
             corecut_gui::bridge()
-                .open_paths(vec![before.clone(), after.clone()])
+                .open_paths(
+                    vec![before.clone(), after.clone()],
+                    corecut_gui::bridge::ScanRequest::default()
+                )
                 .unwrap()
         ),
         corecut_gui::bridge::Outcome::Applied

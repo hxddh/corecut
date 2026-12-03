@@ -41,6 +41,16 @@ fn scan_request(json: &str) -> Result<ScanRequest, String> {
     serde_json::from_str(json).map_err(|e| format!("invalid scan options: {e}"))
 }
 
+/// A dropped item or a path argument: a `file:` URI is decoded; anything else
+/// is a path as it is (`C:/data` and a literal `%2F` stay what they are).
+pub fn dropped_path(p: &str) -> PathBuf {
+    if p.starts_with("file:") {
+        corecut_core::location::file_uri_to_path(p).unwrap_or_else(|_| PathBuf::from(p))
+    } else {
+        PathBuf::from(p)
+    }
+}
+
 fn optional_path(p: &str) -> Option<PathBuf> {
     Some(p.trim()).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
@@ -121,20 +131,26 @@ impl Corecut {
         corecut_core::probe::creds::CredentialChain::default().profiles()
     }
 
-    /// Opens dropped or chosen paths: two archives compare, one archive opens, anything else is scanned.
-    pub async fn open_paths(paths: Vec<String>) -> Result<String, String> {
-        let paths: Vec<PathBuf> = paths
-            .iter()
-            .map(|p| {
-                let s = p.strip_prefix("file://").unwrap_or(p);
-                corecut_core::location::file_uri_to_path(&format!("file://{s}"))
-                    .unwrap_or_else(|_| PathBuf::from(s))
-            })
-            .collect();
-        match bridge().open_paths(paths) {
+    /// Opens dropped or chosen paths: two archives compare, one archive
+    /// opens, anything else is scanned with the advanced panel's options.
+    pub async fn open_paths(paths: Vec<String>, options: String) -> Result<String, String> {
+        let req = scan_request(&options)?;
+        let paths: Vec<PathBuf> = paths.iter().map(|p| dropped_path(p)).collect();
+        match bridge().open_paths(paths, req) {
             Some(rx) => outcome_json(rx.await),
             None => Err("nothing to open".into()),
         }
+    }
+
+    /// Scans the current dataset's location again with the given options.
+    pub async fn rescan(options: String) -> Result<String, String> {
+        let req = scan_request(&options)?;
+        outcome_json(bridge().rescan(req).map_err(err)?.await)
+    }
+
+    /// Closes the current snapshot or comparison (back to the empty view).
+    pub fn close() {
+        bridge().close();
     }
 
     /// Asks for a `.corecut` file and opens it.

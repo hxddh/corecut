@@ -1,6 +1,7 @@
 // Corecut workbench: one window, four views, an evidence drawer.
 import { effect, keymap, mount, setColorScheme, setTheme, signal, Text, View } from "nsh";
 import { Menu } from "nsh/desktop";
+import { setLocale, t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { cancelAll, drawerOpen, optionsOpen, refresh, run, saltPath, scanOptionsJson, show, state, toast } from "./src/store";
 import { PAPER } from "./src/themes";
@@ -22,41 +23,70 @@ function setAppearance(a: Appearance) {
   setColorScheme(a === "paper" ? "light" : a);
 }
 
+type Language = "system" | "en" | "zh-CN";
+const language = signal<Language>("system");
+const LANGUAGES: [Language, () => string][] = [
+  ["system", () => t("language.system")],
+  ["en", () => "English"],
+  ["zh-CN", () => "简体中文"],
+];
+
 const open = () => void run(Corecut.pickArchive());
+const rescan = () => void run(Corecut.rescan(scanOptionsJson()));
+const close = () => {
+  Corecut.close();
+  drawerOpen.set(false);
+  refresh();
+};
 const scanFolder = () => void run(Corecut.pickFolder(scanOptionsJson()));
 const compare = () => void run(Corecut.pickDiff());
 
 function menus() {
   effect(() => {
     const has = state().dataset !== null;
+    const open_ = has || state().diff !== null;
     Menu.setApplicationMenu([
       {
-        label: "File",
+        label: t("menu.file"),
         submenu: [
-          { label: "Open Snapshot…", shortcut: "mod+o", onSelect: open },
-          { label: "Scan Folder…", shortcut: "mod+shift+o", onSelect: scanFolder },
-          { label: "Compare Snapshots…", shortcut: "mod+d", onSelect: compare },
-          { label: "Scan Options…", shortcut: "mod+,", checked: optionsOpen(), onSelect: () => optionsOpen.update((v) => !v) },
+          { label: t("menu.open"), shortcut: "mod+o", onSelect: open },
+          { label: t("menu.scanFolder"), shortcut: "mod+shift+o", onSelect: scanFolder },
+          { label: t("menu.compare"), shortcut: "mod+d", onSelect: compare },
+          { label: t("menu.rescan"), shortcut: "mod+r", disabled: !state().can_rescan, onSelect: rescan },
+          { label: t("menu.scanOptions"), shortcut: "mod+,", checked: optionsOpen(), onSelect: () => optionsOpen.update((v) => !v) },
           { type: "separator" },
-          { label: "Export Snapshot…", disabled: !has, onSelect: () => void run(Corecut.export(false, "")) },
-          { label: "Export Redacted Snapshot…", disabled: !has, onSelect: () => void run(Corecut.export(true, saltPath())) },
+          { label: t("menu.export"), disabled: !has, onSelect: () => void run(Corecut.export(false, "")) },
+          { label: t("menu.exportRedacted"), disabled: !has, onSelect: () => void run(Corecut.export(true, saltPath())) },
+          { type: "separator" },
+          { label: t("menu.close"), shortcut: "mod+w", disabled: !open_, onSelect: close },
         ],
       },
       {
-        label: "View",
+        label: t("menu.view"),
         submenu: [
-          { label: "X-Ray Overview", shortcut: "mod+1", checked: state().view === "overview", onSelect: () => show("overview") },
-          { label: "Zone-Map Skyline", shortcut: "mod+2", checked: state().view === "skyline", onSelect: () => show("skyline") },
-          { label: "Layout Simulator", shortcut: "mod+3", checked: state().view === "simulator", onSelect: () => show("simulator") },
-          { label: "Before / After", shortcut: "mod+4", checked: state().view === "diff", onSelect: () => show("diff") },
+          { label: t("view.overview"), shortcut: "mod+1", checked: state().view === "overview", onSelect: () => show("overview") },
+          { label: t("view.skyline"), shortcut: "mod+2", checked: state().view === "skyline", onSelect: () => show("skyline") },
+          { label: t("view.simulator"), shortcut: "mod+3", checked: state().view === "simulator", onSelect: () => show("simulator") },
+          { label: t("view.diff"), shortcut: "mod+4", checked: state().view === "diff", onSelect: () => show("diff") },
           { type: "separator" },
-          { label: "Evidence Drawer", shortcut: "mod+e", checked: drawerOpen(), onSelect: () => drawerOpen.update((o) => !o) },
+          { label: t("menu.drawer"), shortcut: "mod+e", checked: drawerOpen(), onSelect: () => drawerOpen.update((o) => !o) },
           {
-            label: "Appearance",
+            label: t("menu.appearance"),
             submenu: (["system", "light", "dark", "paper"] as Appearance[]).map((a) => ({
-              label: a[0].toUpperCase() + a.slice(1),
+              label: t(`appearance.${a}`),
               checked: appearance() === a,
               onSelect: () => setAppearance(a),
+            })),
+          },
+          {
+            label: t("menu.language"),
+            submenu: LANGUAGES.map(([l, label]) => ({
+              label: label(),
+              checked: language() === l,
+              onSelect: () => {
+                language.set(l);
+                setLocale(l === "system" ? null : l);
+              },
             })),
           },
           { role: "toggleFullScreen" },
@@ -75,6 +105,8 @@ function shortcuts() {
       "mod+4": () => show("diff"),
       "mod+e": () => drawerOpen.update((o) => !o),
       "mod+,": () => optionsOpen.update((v) => !v),
+      "mod+r": () => state().can_rescan && rescan(),
+      "mod+w": () => (state().dataset !== null || state().diff !== null) && close(),
     },
     { scope: "app" },
   );
@@ -95,7 +127,7 @@ function Workbench() {
   menus();
   shortcuts();
   const initial = Corecut.initialPaths();
-  if (initial.length > 0) void run(Corecut.openPaths(initial));
+  if (initial.length > 0) void run(Corecut.openPaths(initial, scanOptionsJson()));
   refresh();
   return (
     <View
@@ -105,7 +137,7 @@ function Workbench() {
       onFileDragLeave={() => dragging.set(false)}
       onFileDrop={(e: { uris: string[] }) => {
         dragging.set(false);
-        void run(Corecut.openPaths(e.uris));
+        void run(Corecut.openPaths(e.uris, scanOptionsJson()));
       }}
     >
       <TitleBar />
@@ -116,12 +148,12 @@ function Workbench() {
       </If>
       <If when={state().partial && state().dataset}>
         <View testID="partial" class="flex-row items-center gap-2 bg-medium px-4 py-1.5">
-          <Text class="flex-1 text-[12px] text-background">Partial snapshot: the scan budget stopped probing early, so metrics and findings cover only the files that were read.</Text>
+          <Text class="flex-1 text-[12px] text-background">{t("banner.partial")}</Text>
         </View>
       </If>
       <If when={state().dry_run && state().dataset}>
         <View testID="dry-run-banner" class="flex-row items-center gap-2 bg-secondary px-4 py-1.5">
-          <Text class="flex-1 text-[12px] text-secondary-foreground" numberOfLines={1}>{`Estimate for ${state().dry_run?.source}: ${state().dry_run?.estimate.files_to_probe} files, ~${state().dry_run?.estimate.estimated_requests} requests`}</Text>
+          <Text class="flex-1 text-[12px] text-secondary-foreground" numberOfLines={1}>{t("banner.dryRun", { source: state().dry_run?.source ?? "", files: state().dry_run?.estimate.files_to_probe ?? 0, requests: state().dry_run?.estimate.estimated_requests ?? 0 })}</Text>
         </View>
       </If>
       <View class="flex-1">
@@ -133,9 +165,9 @@ function Workbench() {
         </If>
       </View>
       <If when={toast()}>
-        {(t) => (
-          <View testID="toast" role="button" onPress={() => toast.set(null)} class="absolute bottom-12 right-4 rounded-lg bg-foreground px-3 py-2">
-            <Text class="text-[12px] text-background">{t()}</Text>
+        {(message) => (
+          <View testID="toast" role="button" onPress={() => toast.set(null)} class="absolute bottom-12 right-4 max-w-[420px] rounded-lg bg-foreground px-3 py-2 shadow-lg">
+            <Text class="text-[12px] text-background">{message()}</Text>
           </View>
         )}
       </If>

@@ -209,6 +209,8 @@ pub struct StateView {
     pub dry_run: Option<DryRunView>,
     /// The options of the last scan (the advanced panel starts from them).
     pub scan_options: ScanRequest,
+    /// The current dataset came from a scan (not a `.corecut`) and can be scanned again.
+    pub can_rescan: bool,
 }
 
 /// The evidence drawer's content.
@@ -251,6 +253,9 @@ struct State {
     scan_options: ScanRequest,
     /// The connection of the last scan; sampling reads with it too.
     store: StoreOptions,
+    /// The location the current dataset was scanned from, unscrubbed
+    /// (`None` for a `.corecut`): what Re-scan reads.
+    scan_uri: Option<String>,
 }
 
 impl Default for State {
@@ -274,6 +279,7 @@ impl Default for State {
             dry_run: None,
             scan_options: ScanRequest::default(),
             store: StoreOptions::default(),
+            scan_uri: None,
         }
     }
 }
@@ -481,6 +487,7 @@ impl AppBridge {
                         s.set_current(archive, Some(source));
                         s.0.partial = partial;
                         s.0.store = store;
+                        s.0.scan_uri = Some(uri);
                     }
                 }
                 s.0.scan_options = req;
@@ -678,16 +685,20 @@ impl AppBridge {
         )
     }
 
-    /// The CLI command reproducing the current plan.
+    /// The CLI command reproducing the current plan. `corecut sim` reads a
+    /// `.corecut`: an opened archive is named (shell-quoted); a dataset that
+    /// was scanned and not saved yet gets a placeholder to export to.
     pub fn repro_command(&self) -> String {
         let s = lock(&self.state);
-        let mut cmd = format!(
-            "corecut sim {}",
-            s.source.clone().unwrap_or_else(|| "<archive>".into())
-        );
+        let archive = match (&s.scan_uri, &s.source) {
+            (None, Some(src)) if is_archive(Path::new(src)) => sh_quote(src),
+            _ => "<snapshot.corecut>".into(),
+        };
+        let mut cmd = format!("corecut sim {archive}");
+        let list = |v: &[String]| sh_quote(&v.join(","));
         let p = &s.plan;
         if !p.order_by.is_empty() {
-            cmd.push_str(&format!(" --order-by {}", p.order_by.join(",")));
+            cmd.push_str(&format!(" --order-by {}", list(&p.order_by)));
         }
         if p.curve != sim::Curve::None {
             cmd.push_str(&format!(
@@ -706,7 +717,7 @@ impl AppBridge {
             ));
         }
         if !p.bloom.is_empty() {
-            cmd.push_str(&format!(" --bloom {}", p.bloom.join(",")));
+            cmd.push_str(&format!(" --bloom {}", list(&p.bloom)));
         }
         cmd.push_str(&format!(" --target-file-mb {}", p.target_file_mb));
         corecut_core::redact::scrub(&cmd)
@@ -875,6 +886,7 @@ impl AppBridge {
             partial: s.partial,
             dry_run: s.dry_run.clone(),
             scan_options: s.scan_options.clone(),
+            can_rescan: s.current.is_some() && s.scan_uri.is_some(),
         }
     }
 
@@ -883,21 +895,72 @@ impl AppBridge {
     }
 
     /// Classify dropped or opened paths: two archives open the diff view,
-    /// one archive opens, anything else is scanned.
-    pub fn open_paths(&self, paths: Vec<PathBuf>) -> Option<oneshot::Receiver<Outcome>> {
+    /// one archive opens, anything else is scanned with `req`'s options.
+    pub fn open_paths(
+        &self,
+        paths: Vec<PathBuf>,
+        req: ScanRequest,
+    ) -> Option<oneshot::Receiver<Outcome>> {
         let archives: Vec<&PathBuf> = paths.iter().filter(|p| is_archive(p)).collect();
         match (archives.as_slice(), paths.first()) {
             ([b, a], _) => Some(self.load_diff((*b).clone(), (*a).clone())),
             ([one], _) => Some(self.open((*one).clone())),
-            ([], Some(p)) => Some(self.scan(p.display().to_string(), ScanRequest::default())),
+            ([], Some(p)) => Some(self.scan(p.display().to_string(), req)),
             _ => None,
         }
+    }
+
+    /// Scan the current dataset's location again with `req`'s options.
+    pub fn rescan(&self, req: ScanRequest) -> Result<oneshot::Receiver<Outcome>> {
+        let uri = {
+            let s = lock(&self.state);
+            s.current.as_ref().and(s.scan_uri.clone())
+        };
+        match uri {
+            Some(uri) => Ok(self.scan(uri, req)),
+            None => Err(CoreError::InvalidArgument(
+                "nothing to re-scan: open a dataset by scanning it first".into(),
+            )),
+        }
+    }
+
+    /// Close the current snapshot or comparison: cancel what runs and go back
+    /// to the empty view. The scan options are kept.
+    pub fn close(&self) {
+        let mut s = lock(&self.state);
+        for r in std::mem::take(&mut s.running).into_values() {
+            r.cancel.cancel();
+        }
+        let keep = (
+            std::mem::take(&mut s.scan_options),
+            std::mem::take(&mut s.store),
+            s.revision,
+        );
+        *s = State {
+            scan_options: keep.0,
+            store: keep.1,
+            revision: keep.2 + 1,
+            ..State::default()
+        };
     }
 }
 
 impl Default for AppBridge {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// `s` as one POSIX shell word: unchanged when it is plain, else in single
+/// quotes.
+pub fn sh_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:=,@%+".contains(c));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 
@@ -928,6 +991,7 @@ impl StateHandle<'_> {
         s.partial = false;
         s.dry_run = None;
         s.source = source;
+        s.scan_uri = None;
         s.current = Some(a);
         s.view = View::Overview;
     }

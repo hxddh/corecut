@@ -66,16 +66,15 @@ fn four_views_drawer_and_shortcuts() {
     })
     .unwrap();
     app.wait_for("id:sample-report").unwrap();
-    // A script for the plan.
+    // A script for the plan: Parquet offers its own dialects only.
     app.press("id:dialect-duckdb").unwrap();
     app.wait_until("condition", Duration::from_secs(5), |s| {
         s.texts().iter().any(|t| t.contains("ORDER BY \"id\""))
     })
     .unwrap();
-    // The catalog table field keeps what is typed (`text:` matches an input's text).
-    app.press("id:dialect-iceberg").unwrap(); // the field shows for catalog dialects
-    app.type_text("id:table", "prod.db.events").unwrap();
-    app.wait_for("text:prod.db.events").unwrap();
+    app.wait_for("id:dialect-spark").unwrap();
+    assert_eq!(app.screen().count("id:dialect-iceberg"), Ok(0));
+    assert_eq!(app.screen().count("id:dialect-lance-maintenance"), Ok(0));
 
     // View 4 without snapshots shows how to start.
     app.press_key("mod+4").unwrap();
@@ -84,4 +83,46 @@ fn four_views_drawer_and_shortcuts() {
     // Back to view 1 by the title bar.
     app.press("id:tab-overview").unwrap();
     app.wait_for("id:telemetry").unwrap();
+    // A column row shows its EBSF and opens the column in the skyline.
+    app.wait_for("id:ebsf-tag").unwrap();
+    app.press("id:column-tag").unwrap();
+    app.wait_for("id:skyline").unwrap();
+    app.wait_until("condition", Duration::from_secs(5), |s| {
+        s.texts().contains(&"tag")
+    })
+    .unwrap();
+
+    // An Iceberg snapshot: its dialects, and the catalog table field keeps
+    // what is typed (`text:` matches an input's text).
+    let ice = t.path().join("ice");
+    let (files, _) = corecut_testkit::iceberg_gen::reference_table_v2(&file_url(&ice));
+    corecut_testkit::write_dir(&ice, &files);
+    let ice_arc = archive_of(&ice, &t.path().join("ice.corecut"));
+    assert_eq!(
+        wait(corecut_gui::bridge().open(ice_arc)),
+        corecut_gui::bridge::Outcome::Applied
+    );
+    app.press_key("mod+3").unwrap();
+    app.wait_for("id:dialect-iceberg").unwrap();
+    app.wait_for("id:dialect-trino").unwrap();
+    assert_eq!(app.screen().count("id:dialect-duckdb"), Ok(0));
+    app.wait_for("id:table").unwrap(); // the default dialect is the catalog's
+    app.type_text("id:table", "prod.db.events").unwrap();
+    app.wait_for("text:prod.db.events").unwrap();
+    app.press("id:dialect-spark").unwrap();
+    app.wait_for_gone("id:table", Duration::from_secs(5))
+        .unwrap();
+
+    // Close (Ctrl/⌘ W) goes back to the empty view.
+    app.press_key("mod+w").unwrap();
+    app.wait_for("id:empty").unwrap();
+}
+
+fn file_url(p: &std::path::Path) -> String {
+    let s = p.display().to_string().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
 }

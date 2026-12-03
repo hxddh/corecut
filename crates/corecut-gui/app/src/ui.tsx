@@ -1,6 +1,17 @@
 // Small building blocks drawn from the theme's tokens.
 import type { JSX } from "nsh";
-import { Text, View } from "nsh";
+import { platform, Text, View } from "nsh";
+
+const MAC = platform.os === "macos";
+
+/** A shortcut as the platform writes it: `mod+shift+o` is ⇧⌘O on macOS, Ctrl+Shift+O elsewhere. */
+export function keys(spec: string): string {
+  const parts = spec.split("+");
+  const key = parts.pop()!.toUpperCase();
+  const mods = parts.map((m) => (MAC ? ({ mod: "⌘", shift: "⇧", alt: "⌥" } as Record<string, string>)[m] : ({ mod: "Ctrl", shift: "Shift", alt: "Alt" } as Record<string, string>)[m]));
+  if (MAC) return [...mods.reverse(), key].join("");
+  return [...mods, key].join("+");
+}
 
 export function Btn(props: { label: string; onPress: () => void; primary?: boolean; disabled?: boolean; testID?: string; hint?: string }) {
   return (
@@ -35,7 +46,7 @@ export function Chip(props: { label: string; on: boolean; onPress: () => void; t
 export function Card(props: { title?: string; children?: JSX.Element; class?: string; testID?: string; onPress?: () => void }) {
   return (
     <View testID={props.testID} onPress={props.onPress} class={`gap-2 rounded-lg border border-border bg-card p-3 ${props.class ?? ""}`}>
-      {props.title ? <Text class="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{props.title}</Text> : null}
+      {props.title ? <Text class="text-[12px] font-semibold text-muted-foreground">{props.title}</Text> : null}
       {props.children}
     </View>
   );
@@ -44,8 +55,8 @@ export function Card(props: { title?: string; children?: JSX.Element; class?: st
 export function Stat(props: { label: string; value: string; testID?: string; tone?: string }) {
   return (
     <View testID={props.testID} class="min-w-[120px] gap-0.5">
-      <Text class="text-[11px] uppercase tracking-wide text-muted-foreground">{props.label}</Text>
-      <Text class={`text-[20px] font-semibold ${props.tone ?? "text-foreground"}`}>{props.value}</Text>
+      <Text class="text-[12px] text-muted-foreground">{props.label}</Text>
+      <Text class={`text-[20px] font-semibold tabular-nums ${props.tone ?? "text-foreground"}`}>{props.value}</Text>
     </View>
   );
 }

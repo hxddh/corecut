@@ -1,14 +1,15 @@
 {
   "name": "Corecut",
   "id": "dev.corecut.workbench",
-  "version": "1.1.0",
-  "build": 2,
+  "version": "1.2.0",
+  "build": 3,
   "nsh": ">=0.8, <0.9",
   "entry": "app/App.tsx",
   "rust": ".",
   "theme": "app/theme.json",
   "icon": { "macos": "assets/icon-mac.png", "windows": "assets/icon.png", "linux": "assets/icon.png" },
   "appearance": "system",
+  "locales": ["en", "zh-CN"],
   "singleInstance": false,
   "fileTypes": [{ "name": "Corecut snapshot", "extensions": ["corecut"], "mimeTypes": ["application/vnd.corecut+zip"] }],
   "window": {

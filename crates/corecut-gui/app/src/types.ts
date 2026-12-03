@@ -165,6 +165,8 @@ export interface State {
   partial: boolean;
   dry_run: { source: string; estimate: DryRunEstimate } | null;
   scan_options: ScanRequest;
+  /** The dataset came from a scan (not a `.corecut`): Re-scan reads it again. */
+  can_rescan: boolean;
 }
 
 export interface DryRunEstimate {
