@@ -10,6 +10,7 @@ echo "nsh package wrote:"; ls -la "$build"
 shopt -s nullglob
 case "$target" in
   linux)
+    for f in "$build"/*.deb; do cp "$f" "$dist/${base}-amd64.deb"; done
     for f in "$build"/*.AppImage; do cp "$f" "$dist/${base}-x86_64.AppImage"; done
     for f in "$build"/*.tar.gz; do cp "$f" "$dist/${base}-x86_64.tar.gz"; done
     ;;

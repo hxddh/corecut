@@ -171,7 +171,7 @@ export function Simulator() {
         <View class="flex-row items-center gap-1.5">
           <Each of={DIALECTS}>{(d) => <Chip label={d()} testID={`dialect-${d()}`} on={dialect() === d()} onPress={() => dialect.set(d())} />}</Each>
           <If when={dialect() === "iceberg" || dialect() === "trino"}>
-            <Input testID="table" placeholder="catalog.db.table" value={table()} onChangeText={(t: string) => table.set(t)} class="h-7 w-[200px] rounded-md border border-input px-2 text-[12px]" />
+            <Input testID="table" placeholder="catalog.db.table" value={table()} onChange={(e: { value: string }) => table.set(e.value)} class="h-7 w-[200px] rounded-md border border-input px-2 text-[12px]" />
           </If>
           <View class="flex-1" />
           <Btn label="Copy script" testID="copy-script" onPress={() => void copy(script())} />

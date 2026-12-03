@@ -16,7 +16,11 @@ fn failure_toast_dismisses_itself() {
     app.press("id:scan-uri").unwrap();
     app.wait_for("id:toast").unwrap();
     assert!(
-        app.screen().texts().iter().any(|t| t.starts_with("E_")),
+        // The typed path reached the scan (an empty address bar would be E_INVALID_URI).
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("E_NOT_FOUND") && t.contains("corecut-definitely-missing-dir")),
         "{:?}",
         app.screen().texts()
     );

@@ -91,8 +91,9 @@
 | 主窗口 | `mount` 一个普通根组件，即 nsh.json `window` 描述的隐式主窗口；显式 `<Window>` 在桌面上需要 `capabilities.windows` 授权（无头桌面测试发现），不再使用 |
 | 菜单 | `Menu.setApplicationMenu` 一份菜单；macOS 用系统菜单栏，Linux/Windows 由标题栏中的 `MenuBar`（nsh/base）绘制，测试以 Linux 桌面环境点选菜单并应答打开/保存对话框 |
 | 主题 | 浅色/深色跟随系统或手动切换；附加 Paper 主题经 `setTheme` 应用 |
+| 输入事件 | nsh 的 `Input` 事件是 `onChange({ value })` 与 `onSubmit`，不是 React Native 的 `onChangeText` / `onSubmitEditing`（后者不会触发）；测试用 `type_text` 实际输入并断言输入到达了 Rust 端（地址栏、SQL、目标表） |
 | 无头视口 | 无头引擎默认手机尺寸，测试先设为 nsh.json 的 1320×860，以免离屏文本缺失 |
-| 打包 | CLI：Linux x86_64/aarch64、macOS aarch64、Windows x86_64 压缩包；App：`nsh package --target linux --format appimage`、`macos --format dmg`、`windows --format msix`；全部附 SHA256SUMS，发布为草稿 Release |
+| 打包 | CLI：Linux x86_64/aarch64、macOS aarch64、Windows x86_64 压缩包；App：Linux `--format deb`（nsh 以纯 Rust 写出，无需 appimagetool）+ tar.gz；macOS 为 ad hoc 签名的 .app，由 `hdiutil` 封装成 dmg（nsh 无 dmg 格式）；Windows 为默认的 zip（未签名的 MSIX 无法安装，待有证书再加）；全部附 SHA256SUMS，发布为草稿 Release |
 
 ---
 

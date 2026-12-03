@@ -9,6 +9,8 @@ import type { ColumnPhysics, State, ViewName } from "./types";
 export const state = signal<State>(JSON.parse(Corecut.state()));
 export const toast = signal<string | null>(null);
 export const drawerOpen = signal(false);
+/** The address bar's text; kept here so that it survives the empty view being drawn again. */
+export const address = signal("");
 
 /** How long a toast stays before it dismisses itself. */
 export const TOAST_MS = 6000;

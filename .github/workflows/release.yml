@@ -46,10 +46,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux: AppImage + .tar.gz. macOS: an ad hoc signed .app, wrapped in a
+          # Linux: .deb (written by nsh itself) + .tar.gz. macOS: an ad hoc signed .app, wrapped in a
           # dmg below. Windows: a directory and .zip (an unsigned MSIX cannot be
           # installed, so it waits for a signing certificate).
-          - { os: ubuntu-latest, target: linux, args: '--format appimage' }
+          - { os: ubuntu-latest, target: linux, args: '--format deb' }
           - { os: macos-latest, target: macos, args: '' }
           - { os: windows-latest, target: windows, args: '' }
     steps:

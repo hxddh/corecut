@@ -30,7 +30,7 @@ export function Drawer() {
               <Text testID="drawer-sql" selectable class="font-mono text-[11px] text-foreground">{d()?.sql ?? ""}</Text>
             </Scroll>
             <View class="w-[320px] gap-2">
-              <Input testID="sql-input" placeholder="SELECT … FROM chunks" value={typed()} onChangeText={(t: string) => typed.set(t)} onSubmitEditing={() => void run(Corecut.query(typed()))} class="h-8 rounded-md border border-input px-2 text-[12px]" />
+              <Input testID="sql-input" placeholder="SELECT … FROM chunks" value={typed()} onChange={(e: { value: string }) => typed.set(e.value)} onSubmit={() => void run(Corecut.query(typed()))} class="h-8 rounded-md border border-input px-2 text-[12px]" />
               <View class="flex-row gap-2">
                 <Btn label="Run" primary testID="sql-run" onPress={() => void run(Corecut.query(typed()))} />
                 <Btn label="Close" testID="drawer-close" onPress={() => { Corecut.closeDrawer(); drawerOpen.set(false); }} />

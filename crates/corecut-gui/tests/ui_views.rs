@@ -32,8 +32,16 @@ fn four_views_drawer_and_shortcuts() {
     })
     .unwrap();
     app.wait_for("id:drawer-result").unwrap();
-    // Esc closes the drawer when nothing runs.
+    // A typed query runs in the sandbox.
+    app.type_text("id:sql-input", "SELECT 41 + 1 AS answer")
+        .unwrap();
+    app.press("id:sql-run").unwrap();
+    app.wait_for("text:answer").unwrap();
+    app.wait_for("text:42").unwrap();
+    // Esc in the field edits, it does not close: the Close button does.
     app.press_key("escape").unwrap();
+    app.wait_for("id:drawer-result").unwrap();
+    app.press("id:drawer-close").unwrap();
     app.wait_for_gone("id:drawer-result", Duration::from_secs(5))
         .unwrap();
 
@@ -64,6 +72,10 @@ fn four_views_drawer_and_shortcuts() {
         s.texts().iter().any(|t| t.contains("ORDER BY \"id\""))
     })
     .unwrap();
+    // The catalog table field keeps what is typed (`text:` matches an input's text).
+    app.press("id:dialect-iceberg").unwrap(); // the field shows for catalog dialects
+    app.type_text("id:table", "prod.db.events").unwrap();
+    app.wait_for("text:prod.db.events").unwrap();
 
     // View 4 without snapshots shows how to start.
     app.press_key("mod+4").unwrap();
