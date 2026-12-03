@@ -76,7 +76,7 @@
 | 编解码器 | 抽样要解码真实数据页，core 新增 `sample` feature 打开 parquet 的 snap/lz4/flate2(rust)/brotli（均为纯 Rust）；CLI 启用，core 默认构建仍只有 zstd（D4 照常审计默认构建） |
 | 稀疏读取 | 每个被抽中的文件 1 次 Footer 读取 + 每个行组 1 次范围读取，交给自实现的稀疏 `ChunkReader` 解码 |
 | Lance | 第二阶段不支持（需要 Lance 编码解码器，与 D1 冲突），返回 `E_UNSUPPORTED`；第一阶段与维护脚本可用 |
-| 第一阶段公式 | 合并后行组数 N' = ⌈数据字节 / min(target, 128 MiB)⌉；字典序首列 EBSF' = 1/N'，后续列保守视为不变；曲线 k 列各为 N'^(-1/k)；未参与排序的列不变；第二阶段改用实测比例 EBSF_before × (样本 opt/base)，下限 1/N' |
+| 第一阶段公式 | 合并后行组数 N' = ⌈数据字节 / min(target, 128 MiB)⌉；字典序首列 EBSF' = 1/N'，后续列保守视为不变；曲线 k 列各为 N'^(-1/k)；未参与排序的列不变；第二阶段：样本按 G 个行组写出，其 EBSF 下限是 G^(-1/k)，因此只取样本超出自身理想值的倍数 η = max(EBSF_opt · G^(1/k), 1)，首列（或曲线各列）投射为 η · N'^(-1/k)；字典序后续列沿用实测比例 EBSF_before × (样本 opt/base)；结果钳制在 [1/N', EBSF_before] |
 | 回本次数 | 扫描字节含 Footer 字节，因此小表合并文件即使排序无收益也可能回本（元数据读取减少），这是有意为之 |
 | 性能 | 1 万文件 × 200 列的第一阶段测得：调试构建 < 300 ms 的门槛内通过；发布构建门槛 30 ms |
 | 脚本 | duckdb/spark（Parquet 目录）、iceberg/spark（Iceberg，Spark SQL 存储过程）、trino（Iceberg 连接器）、lance-maintenance（pylance 15 API 已核实：`compact_files`、`optimize_indices`、`cleanup_old_versions`）。方言不适用时返回 `E_INVALID_ARGUMENT`；Iceberg/Trino 需 `--table`；不支持的曲线会降级并在脚本注释中说明 |

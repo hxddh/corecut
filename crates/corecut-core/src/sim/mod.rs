@@ -242,8 +242,38 @@ pub fn validate(s: &Snapshot, plan: &SimPlan) -> Result<()> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Measured {
     pub gamma: BTreeMap<String, f64>,
-    /// Measured EBSF improvement factor (after / before) per sort column.
-    pub ebsf_factor: BTreeMap<String, f64>,
+    /// EBSF of each sort column in the rewritten sample.
+    pub ebsf_sample: BTreeMap<String, SampleEbsf>,
+}
+
+/// EBSF of one sort column in the sample, before and after the rewrite.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampleEbsf {
+    pub base: f64,
+    pub opt: f64,
+    /// Row groups the rewritten sample was written as.
+    pub groups: u64,
+}
+
+/// Project a sample measurement onto the full table.
+///
+/// A sample written as `G` row groups cannot score below the ideal for `G`
+/// units (`G^(-1/k)`), however well it sorts, so its EBSF is not comparable to
+/// the table's `units` directly. The sample's excess over its own ideal
+/// (`eta >= 1`, from duplicate keys straddling groups or a weak curve) is what
+/// carries over: the table reaches `eta` times its own ideal.
+pub fn project_sampled_ebsf(m: &SampleEbsf, leading: bool, k: u32, units: u64, before: f64) -> f64 {
+    let units = units.max(1) as f64;
+    let groups = m.groups.max(1) as f64;
+    let before = before.clamp(0.0, 1.0);
+    if !leading {
+        // A secondary ORDER BY column only improves within ties of the first.
+        let f = if m.base > 0.0 { m.opt / m.base } else { 1.0 };
+        return (before * f).clamp(1.0 / units, before.max(1.0 / units));
+    }
+    let k = f64::from(k.max(1));
+    let eta = (m.opt / groups.powf(-1.0 / k)).max(1.0);
+    (units.powf(-1.0 / k) * eta).clamp(1.0 / units, before.max(1.0 / units))
 }
 
 /// Stage 1 (or stage 1 with measured coefficients).
@@ -342,8 +372,14 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
             Curve::None => c.ebsf_before.unwrap_or(1.0),
             _ => (units_after as f64).powf(-1.0 / k as f64),
         };
-        let projected = match measured.and_then(|m| m.ebsf_factor.get(&c.path)) {
-            Some(f) => (c.ebsf_before.unwrap_or(1.0) * f).max(1.0 / units_after as f64),
+        let projected = match measured.and_then(|m| m.ebsf_sample.get(&c.path)) {
+            Some(m) => {
+                let (leading, kk) = match plan.curve {
+                    Curve::None => (pos == 0, 1),
+                    _ => (true, k as u32),
+                };
+                project_sampled_ebsf(m, leading, kk, units_after, c.ebsf_before.unwrap_or(1.0))
+            }
             None => ideal,
         };
         c.ebsf_after = Some(projected.min(c.ebsf_before.unwrap_or(1.0)).clamp(0.0, 1.0));
@@ -430,6 +466,38 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_samples_do_not_floor_large_tables() {
+        let m = |opt: f64, groups: u64| SampleEbsf {
+            base: 1.0,
+            opt,
+            groups,
+        };
+        // A perfectly sorted 2-group sample scores 0.5; a 1000-unit table still
+        // reaches 1/1000, not 0.5.
+        let p = project_sampled_ebsf(&m(0.5, 2), true, 1, 1000, 1.0);
+        assert!((p - 0.001).abs() < 1e-12, "{p}");
+        let p = project_sampled_ebsf(&m(0.25, 4), true, 1, 1000, 1.0);
+        assert!((p - 0.001).abs() < 1e-12, "{p}");
+        // Overlap the sort cannot remove (duplicate keys) carries over as excess.
+        let p = project_sampled_ebsf(&m(1.0, 4), true, 1, 1000, 1.0);
+        assert!((p - 0.004).abs() < 1e-12, "{p}");
+        // Monotone in the measured EBSF, never above the current EBSF.
+        let mut last = 0.0;
+        for opt in [0.25, 0.3, 0.5, 0.8, 1.0] {
+            let p = project_sampled_ebsf(&m(opt, 4), true, 1, 1000, 1.0);
+            assert!(p >= last, "{opt}: {p} < {last}");
+            last = p;
+        }
+        assert_eq!(project_sampled_ebsf(&m(1.0, 4), true, 1, 3, 0.5), 0.5);
+        // Curves: the ideal is units^(-1/k).
+        let p = project_sampled_ebsf(&m(0.5, 4), true, 2, 10_000, 1.0);
+        assert!((p - 0.01).abs() < 1e-12, "{p}");
+        // Secondary columns keep the measured ratio.
+        let p = project_sampled_ebsf(&m(0.5, 4), false, 1, 1000, 0.8);
+        assert!((p - 0.4).abs() < 1e-12, "{p}");
+    }
 
     #[test]
     fn parse_plan_parts() {
