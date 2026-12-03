@@ -227,8 +227,27 @@ pub fn data_file_need(tail: &Tail, key: &str) -> Result<u64> {
         }
     } else {
         let footer = parse_v2_footer(tail, key)?;
-        Ok(tail.total_size - footer.column_meta_start)
+        let base = tail.total_size - footer.column_meta_start;
+        // Global buffer 0 (the file descriptor: row count and schema) sits
+        // just before the column metadata; pull it in when its offset is sane.
+        Ok(match gb0(tail, &footer) {
+            Some((pos, _)) => base.max(tail.total_size - pos),
+            None => base,
+        })
     }
+}
+
+/// Position and length of global buffer 0, if the offset table is in the tail
+/// and the buffer lies inside the file body.
+fn gb0(tail: &Tail, footer: &V2Footer) -> Option<(u64, u64)> {
+    if footer.num_global_buffers == 0 {
+        return None;
+    }
+    let gbo = tail.at(footer.gbo_table_offset, 16)?;
+    let pos = le_u64(gbo, 0)?;
+    let len = le_u64(gbo, 8)?;
+    let body_end = tail.total_size.checked_sub(V2_FOOTER)?;
+    (pos.checked_add(len)? <= body_end).then_some((pos, len))
 }
 
 /// Physical facts of one Lance data file.
@@ -283,26 +302,23 @@ pub fn parse_data_file(tail: &Tail, key: &str, fields: &[i32]) -> Result<DataFil
         stats.column_pages.push(cm.pages.len() as u64);
     }
     let mut meta_start = footer.column_meta_start;
-    if footer.num_global_buffers > 0
-        && let Some(gbo) = tail.at(footer.gbo_table_offset, 16)
+    if let Some((gb0_pos, gb0_len)) = gb0(tail, &footer)
+        && let Some(bytes) = tail.at(gb0_pos, gb0_len)
+        && let Ok(fd) = FileDescriptor::decode(bytes)
     {
-        let gb0_pos = le_u64(gbo, 0).unwrap_or(u64::MAX);
-        let gb0_len = le_u64(gbo, 8).unwrap_or(0);
+        // Only a buffer that decodes moves the metadata start: a bogus
+        // offset must not inflate the metadata bytes.
         meta_start = meta_start.min(gb0_pos);
-        if let Some(bytes) = tail.at(gb0_pos, gb0_len)
-            && let Ok(fd) = FileDescriptor::decode(bytes)
-        {
-            stats.rows = Some(fd.length);
-            if let Some(schema) = fd.schema {
-                stats.descriptor_fields = schema
-                    .fields
-                    .iter()
-                    .map(|f| (f.id, f.name.clone(), f.parent_id))
-                    .collect();
-            }
+        stats.rows = Some(fd.length);
+        if let Some(schema) = fd.schema {
+            stats.descriptor_fields = schema
+                .fields
+                .iter()
+                .map(|f| (f.id, f.name.clone(), f.parent_id))
+                .collect();
         }
     }
-    stats.meta_bytes = tail.total_size - meta_start;
+    stats.meta_bytes = tail.total_size.saturating_sub(meta_start);
     Ok(stats)
 }
 
@@ -891,7 +907,6 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                 listed
             };
             let hint = (df.file_metadata_size_bytes > 0).then_some(df.file_metadata_size_bytes);
-            let v1 = df.file_major_version == 0 && df.file_minor_version < 3;
             let fields = df.fields.clone();
             let tail = fetch_tail(
                 ctx.reader,
@@ -899,7 +914,9 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                 FetchOpts {
                     known_size: size,
                     meta_hint: hint,
-                    max_gaps: if v1 { 2 } else { 1 },
+                    // v1: page table, then metadata. v2 with a short or
+                    // missing hint: column metadata, then global buffer 0.
+                    max_gaps: 2,
                 },
                 ctx.calib,
                 ctx.cx,
@@ -1242,21 +1259,7 @@ pub async fn scan_single_file(ctx: &ScanCtx<'_>, b: &mut Builder, e: &ListEntry)
         },
         ctx.calib,
         ctx.cx,
-        |t| {
-            // Also pull global buffer 0 for the schema when it is close by.
-            let base = data_file_need(t, &key)?;
-            let v = version(t, &key)?;
-            if is_v1(v) {
-                return Ok(base);
-            }
-            let f = parse_v2_footer(t, &key)?;
-            match t.at(f.gbo_table_offset, 8) {
-                Some(g) if f.num_global_buffers > 0 => {
-                    Ok(base.max(t.total_size - le_u64(g, 0).unwrap_or(t.total_size)))
-                }
-                _ => Ok(base),
-            }
-        },
+        |t| data_file_need(t, &key),
     )
     .await;
     let tail = match tail {
@@ -1280,13 +1283,13 @@ pub async fn scan_single_file(ctx: &ScanCtx<'_>, b: &mut Builder, e: &ListEntry)
         has_index_coverage: None,
     });
     b.files[id as usize].row_count = stats.rows;
+    let ids = single_file_columns(&stats.descriptor_fields, stats.column_bytes.len());
     let df = DataFile {
-        fields: (0..stats.column_bytes.len() as i32).collect(),
-        column_indices: (0..stats.column_bytes.len() as i32).collect(),
+        column_indices: (0..ids.len() as i32).collect(),
+        fields: ids,
         ..DataFile::default()
     };
-    for (fid, name, parent) in &stats.descriptor_fields {
-        let _ = parent;
+    for (fid, name, _) in &stats.descriptor_fields {
         b.fields.register(
             Some(*fid),
             field_row(name, name, "lance", None, KeyKind::Unsupported),
@@ -1294,6 +1297,30 @@ pub async fn scan_single_file(ctx: &ScanCtx<'_>, b: &mut Builder, e: &ListEntry)
     }
     add_data_file(b, id, tail.total_size, &df, &stats, None);
     Ok(())
+}
+
+/// Field id of each column of a file read without a manifest. Columns follow
+/// the schema's fields in order: one per leaf (2.1 and later), or one per
+/// field including structs (2.0). Without a descriptor, ids are the column
+/// indices.
+fn single_file_columns(fields: &[(i32, String, i32)], columns: usize) -> Vec<i32> {
+    let parents: BTreeSet<i32> = fields.iter().map(|f| f.2).collect();
+    let leaves: Vec<i32> = fields
+        .iter()
+        .filter(|f| !parents.contains(&f.0))
+        .map(|f| f.0)
+        .collect();
+    let all: Vec<i32> = fields.iter().map(|f| f.0).collect();
+    if leaves.len() == columns {
+        leaves
+    } else if all.len() == columns {
+        all
+    } else if fields.is_empty() {
+        (0..columns as i32).collect()
+    } else {
+        // Unknown layout: map the leaves we can, in order.
+        leaves.into_iter().take(columns).collect()
+    }
 }
 
 /// Bytes helper for tests and the corpus generator.
@@ -1308,6 +1335,59 @@ pub fn frame_prefixed(msg: &impl Message) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn whole(bytes: Vec<u8>) -> Tail {
+        Tail {
+            total_size: bytes.len() as u64,
+            bytes: Bytes::from(bytes),
+            etag: None,
+            gap_reads: 0,
+        }
+    }
+
+    #[test]
+    fn global_buffer_zero_is_needed_and_validated() {
+        let f = corecut_testkit::lance_gen::v2_file(
+            &[vec![100], vec![50]],
+            10,
+            &[(0, "a"), (1, "b")],
+            (2, 0),
+        );
+        let t = whole(f.bytes.clone());
+        assert_eq!(data_file_need(&t, "k").unwrap(), f.meta_size);
+        let ok = parse_data_file(&t, "k", &[]).unwrap();
+        assert_eq!((ok.rows, ok.meta_bytes), (Some(10), f.meta_size));
+
+        // A bogus GB0 offset (0) neither decodes nor inflates the metadata.
+        let mut bad = f.bytes.clone();
+        let n = bad.len();
+        let gbo = le_u64(&bad[n - V2_FOOTER as usize..], 16).unwrap() as usize;
+        bad[gbo..gbo + 8].copy_from_slice(&0u64.to_le_bytes());
+        let s = parse_data_file(&whole(bad.clone()), "k", &[]).unwrap();
+        assert_eq!((s.rows, s.meta_bytes), (None, f.column_meta_tail));
+        // Out of the file body: ignored by `need` as well.
+        bad[gbo..gbo + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let t = whole(bad);
+        assert_eq!(data_file_need(&t, "k").unwrap(), f.column_meta_tail);
+        assert_eq!(
+            parse_data_file(&t, "k", &[]).unwrap().meta_bytes,
+            f.column_meta_tail
+        );
+    }
+
+    #[test]
+    fn single_file_columns_follow_the_schema() {
+        let f = |id, parent| (id, format!("f{id}"), parent);
+        // 2.1: a struct (id 3) with leaves 5 and 7 gets one column per leaf.
+        let fields = vec![f(1, -1), f(3, -1), f(5, 3), f(7, 3)];
+        assert_eq!(single_file_columns(&fields, 3), vec![1, 5, 7]);
+        // 2.0: the struct has a column of its own.
+        assert_eq!(single_file_columns(&fields, 4), vec![1, 3, 5, 7]);
+        // Non-contiguous ids keep their ids.
+        assert_eq!(single_file_columns(&[f(4, -1), f(9, -1)], 2), vec![4, 9]);
+        // No descriptor: column indices.
+        assert_eq!(single_file_columns(&[], 2), vec![0, 1]);
+    }
 
     #[test]
     fn manifest_names() {

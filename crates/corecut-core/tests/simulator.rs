@@ -265,6 +265,23 @@ async fn lance_supports_stage1_only() {
     assert!(script.contains("materialize_deletions=True"));
     assert!(script.contains("ds.optimize.optimize_indices()"));
     assert!(script.contains("ds.cleanup_old_versions(older_than=timedelta(hours=168))"));
+    // A sorted overwrite already rewrites every fragment: no second compaction,
+    // and the indices it drops are called out instead of "optimized".
+    let col = s.assessment.columns[0].path.clone();
+    let sorted = plan(&[col.as_str()]);
+    let ps = project(&s, &sorted, None).unwrap();
+    let script = emit(
+        Dialect::LanceMaintenance,
+        &s,
+        &sorted,
+        &ps,
+        &ScriptOptions::default(),
+    )
+    .unwrap();
+    assert!(script.contains("mode=\"overwrite\""), "{script}");
+    assert!(!script.contains("compact_files"), "{script}");
+    assert!(!script.contains("optimize_indices"), "{script}");
+    assert!(script.contains("re-create them"), "{script}");
     assert!(
         emit(
             Dialect::Duckdb,

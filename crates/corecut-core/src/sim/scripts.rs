@@ -331,7 +331,16 @@ pub fn emit(
             let rows_per_fragment = (t.rows / proj.after.files.max(1)).max(1);
             out.push_str("from datetime import timedelta\n\nimport lance\n\n");
             out.push_str(&format!("ds = lance.dataset({})\n", py_str(&loc)));
-            if !plan.order_by.is_empty() {
+            if plan.order_by.is_empty() {
+                out.push_str(&format!(
+                    "ds.optimize.compact_files(\n    target_rows_per_fragment={rows_per_fragment},\n    materialize_deletions=True,\n)\n"
+                ));
+                if !s.dataset.indices.is_empty() {
+                    out.push_str("ds.optimize.optimize_indices()\n");
+                }
+            } else {
+                // The sorted overwrite already rewrites every fragment at the
+                // target size; compacting afterwards would rewrite it twice.
                 out.push_str(&format!(
                     "# Lance compaction does not sort. Re-writing sorted loads the table into memory:\n\
                      table = ds.to_table().sort_by([{}])\n\
@@ -339,12 +348,13 @@ pub fn emit(
                     plan.order_by.iter().map(|c| format!("({}, \"ascending\")", py_str(c))).collect::<Vec<_>>().join(", "),
                     py_str(&loc)
                 ));
-            }
-            out.push_str(&format!(
-                "ds.optimize.compact_files(\n    target_rows_per_fragment={rows_per_fragment},\n    materialize_deletions=True,\n    compaction_mode=\"reencode\",\n)\n"
-            ));
-            if !s.dataset.indices.is_empty() {
-                out.push_str("ds.optimize.optimize_indices()\n");
+                if !s.dataset.indices.is_empty() {
+                    out.push_str(&format!(
+                        "# The overwrite does not carry the {} existing index(es) over: re-create them\n\
+                         # (ds.create_index / ds.create_scalar_index) before relying on them.\n",
+                        s.dataset.indices.len()
+                    ));
+                }
             }
             out.push_str(&format!(
                 "ds.cleanup_old_versions(older_than=timedelta(hours={retention}))\n"

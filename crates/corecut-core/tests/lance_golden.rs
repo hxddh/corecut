@@ -151,16 +151,19 @@ async fn reference_dataset_matches_truth() {
         Reachability::Active
     );
 
-    // Request accounting: 3 manifests × 1 GET, 3 exact hints × 1 GET, 1 wrong hint × 2 GETs.
+    // Request accounting: 3 manifests × 1 GET, 3 exact hints × 1 GET, 1 wrong
+    // hint × 3 GETs (tail, column metadata, then global buffer 0).
     let t = cx.telemetry.snapshot();
     assert_eq!(t.head, 0);
     assert_eq!(t.lance_meta_hint_hits, truth.hint_exact_files);
     assert_eq!(t.lance_meta_hint_misses, truth.hint_wrong_files);
-    assert_eq!(t.gap_reads, 1);
+    assert_eq!(t.gap_reads, 2);
     assert_eq!(
         t.get,
-        3 + truth.hint_exact_files + 2 * truth.hint_wrong_files
+        3 + truth.hint_exact_files + 3 * truth.hint_wrong_files
     );
+    // Every v2 data file reports its own row count from the file descriptor.
+    assert!(data.iter().all(|f| f.row_count.is_some()));
 }
 
 #[tokio::test]

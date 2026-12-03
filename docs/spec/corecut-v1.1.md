@@ -257,7 +257,7 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 - Manifest 文件尾部 16 字节为 `[manifest_pos u64 LE][major u16][minor u16]["LANC"]`；`manifest_pos` 处是 `u32 LE` 长度前缀 + `Manifest` protobuf；index section 位置由 `Manifest.index_section` 给出。
 
 **单次命中**：对 `DataFile`，若 `file_size_bytes > 0` 且 `file_metadata_size_bytes > 0`，直接发
-`Range: bytes=(size - meta)-(size - 1)`，一次取齐全局缓冲区 0、列元数据与 Footer。该字段只是建议值：若解析发现不足，按 §3.2 缺口补读一次，并记 `lance_meta_hint_miss` 遥测。
+`Range: bytes=(size - meta)-(size - 1)`，一次取齐全局缓冲区 0、列元数据与 Footer。该字段只是建议值：若解析发现不足，按 §3.2 缺口补读（列元数据一次，全局缓冲区 0 至多再一次），并记 `lance_meta_hint_miss` 遥测。没有提示时同样补读到全局缓冲区 0，以取得每个文件的行数与 schema；缓冲区 0 的偏移越界或无法解码时忽略它，不计入元数据字节。
 
 **字段映射**：
 
