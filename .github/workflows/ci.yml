@@ -53,6 +53,30 @@ jobs:
       # Headless: no GTK needed, the engine renders without a display.
       - run: cargo test -p corecut-gui --locked
 
+  gui-types:
+    name: GUI type check (nsh check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The nsh CLI at the line the app is built against; it downloads
+      # TypeScript's native compiler (checked against its pinned hash).
+      - run: cargo install nsh-cli --version '~0.8' --locked
+      - name: nsh check
+        working-directory: crates/corecut-gui
+        run: nsh check
+
+  scale:
+    name: Scale benchmark (report only)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release -p corecut-gui --test scale_bench --locked -- --ignored --nocapture
+
   msrv:
     name: MSRV (proto, core, cli — Rust 1.90)
     runs-on: ubuntu-latest

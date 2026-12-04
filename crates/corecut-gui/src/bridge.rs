@@ -1651,7 +1651,24 @@ impl StateHandle<'_> {
 
     /// A scan's dataset becomes the current one.
     fn show_scan(&mut self, a: Arc<Archive>, partial: bool, uri: &str, req: &ScanRequest) {
+        // The same table scanned again keeps the page, the column and the
+        // plan in view (when the new snapshot still has them).
+        let again = self.0.scan_uri.as_deref() == Some(uri) && self.0.current.is_some();
+        let kept = again.then(|| (self.0.view, self.0.column.clone(), self.0.plan.clone()));
         self.set_current(a, Some(corecut_core::redact::scrub(uri)));
+        if let Some((view, column, plan)) = kept {
+            let s = &mut *self.0;
+            if let Some(a) = s.current.clone() {
+                if column.as_ref().is_some_and(|c| sortable(&a).contains(c)) {
+                    s.column = column;
+                }
+                if sim::validate(&a.snapshot, &plan).is_ok() {
+                    s.projection = sim::project(&a.snapshot, &plan, None).ok();
+                    s.plan = plan;
+                }
+            }
+            s.view = view;
+        }
         let s = &mut *self.0;
         s.partial = partial;
         s.store = req.store().unwrap_or_default();

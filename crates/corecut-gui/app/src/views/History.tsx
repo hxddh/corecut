@@ -5,7 +5,7 @@ import { computed, signal, Text, View } from "nsh";
 import { DataTable } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
-import { bytes, count, when } from "../format";
+import { bytes, count, when, whenExact } from "../format";
 import * as I from "../icons";
 import { openSettings, run, scanOptions, state } from "../store";
 import type { HistoryEntry } from "../types";
@@ -38,7 +38,7 @@ export function History() {
   const maxBytes = () => Math.max(1, ...entries().map((e) => e.totals.active_data_bytes));
   const rows = computed(() =>
     [...entries()].reverse().map((e) => ({
-      when: when(e.created_at_ms),
+      when: whenExact(e.created_at_ms),
       health: String(e.health_score),
       size: bytes(e.totals.active_data_bytes),
       files: count(e.totals.active_data_files),
