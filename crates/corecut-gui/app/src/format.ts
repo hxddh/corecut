@@ -77,3 +77,10 @@ export function when(ms: number | null | undefined): string {
 export function tail(path: string, n = 2): string {
   return path.split(/[\\/]/).filter((x) => x !== "").slice(-n).join("/");
 }
+
+/** A UTC timestamp to the second: `YYYY-MM-DD HH:MM:SS`. */
+export function whenExact(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return "–";
+  const d = new Date(ms);
+  return `${when(ms)}:${String(d.getUTCSeconds()).padStart(2, "0")}`;
+}

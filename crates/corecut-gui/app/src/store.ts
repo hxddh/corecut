@@ -2,13 +2,30 @@
 // copy, re-read after every request and polled while requests run, so a
 // stale request can never overwrite a newer view (the bridge drops it).
 
-import { Clipboard, computed, signal } from "nsh";
+import { Clipboard, computed, signal, untracked } from "nsh";
 import { Corecut } from "corecut-native";
 import { Menu } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import type { ColumnPhysics, ColumnStats, Finding, Forensics, FragmentMatrix, ScanRequest, Scope, SimPlan, State, ViewName } from "./types";
 
-export const state = signal<State>(JSON.parse(Corecut.state()));
+/** The heavy parts last read, by name: kept (the same objects) while their
+ *  fingerprint stays, so the views that read only them do no work. */
+const parts: Record<string, { fingerprint: string; value: unknown }> = {};
+
+/** The bridge's state: the light part every time, a heavy part only when
+ *  it changed (`Corecut.stateLight`, `Corecut.part`). */
+function readState(): State {
+  const light = JSON.parse(Corecut.stateLight()) as Record<string, unknown> & { parts?: Record<string, string> };
+  for (const [name, fingerprint] of Object.entries(light.parts ?? {})) {
+    const kept = parts[name];
+    if (!kept || kept.fingerprint !== fingerprint) parts[name] = { fingerprint, value: JSON.parse(Corecut.part(name)) };
+    light[name] = parts[name].value;
+  }
+  delete (light as { parts?: unknown }).parts;
+  return light as unknown as State;
+}
+
+export const state = signal<State>(readState());
 export const toast = signal<string | null>(null);
 export const drawerOpen = signal(false);
 
@@ -16,9 +33,7 @@ export const drawerOpen = signal(false);
 export const scanOptions = signal<ScanRequest>({ ...state().scan_options });
 /** The address bar's text; kept here so that it survives the empty view being drawn again. */
 export const address = signal("");
-/** Settings: shown in a sheet where the platform has no windows (the
- *  desktops open a window of their own, `App.tsx`), and the tab. */
-export const settingsOpen = signal(false);
+/** The Settings tab shown. */
 export type SettingsTab = "general" | "scanning" | "connections" | "privacy";
 export const settingsTab = signal<SettingsTab>("general");
 /** Asks for Settings: each request opens (or focuses) them. */
@@ -60,7 +75,7 @@ export function notify(message: string) {
 }
 
 export function refresh() {
-  const next: State = JSON.parse(Corecut.state());
+  const next: State = readState();
   if (next.revision !== state().revision || next.busy.length > 0 || state().busy.length > 0) state.set(next);
 }
 
@@ -119,35 +134,49 @@ export function cancelAll() {
 }
 
 export const busy = computed(() => state().busy);
+// The heavy parts, each its own signal: unchanged, they notify nobody.
 export const dataset = computed(() => state().dataset);
+export const choices = computed(() => state().scope_choices);
+export const projection = computed(() => state().projection);
+export const diffReport = computed(() => state().diff);
+export const sortable = computed(() => state().sortable_columns);
 
 export const skylineBuckets = signal(256);
 
-/** The selected column's physics; recomputed when the column or the dataset changes. */
+/** The scope in view and the snapshot, as a key that only changes with them. */
+const scopeKey = computed(() => `${state().snapshot_at_ms ?? ""}|${JSON.stringify(state().scope)}`);
+/** The column picked for zone maps. */
+const columnKey = computed(() => state().column);
+
+/** The selected column's physics: read again only when the column, the
+ *  dataset or the scope changes (not on every state change). */
 export const physics = computed<ColumnPhysics | null>(() => {
-  const s = state();
-  if (!s.dataset || !s.column) return null;
-  try {
-    return JSON.parse(Corecut.columnView(skylineBuckets()));
-  } catch {
-    return null;
-  }
+  const d = dataset();
+  const column = columnKey();
+  void scopeKey();
+  const buckets = skylineBuckets();
+  if (!d || !column) return null;
+  return untracked(() => {
+    try {
+      return JSON.parse(Corecut.columnView(buckets)) as ColumnPhysics;
+    } catch {
+      return null;
+    }
+  });
 });
 
 /** Writer cohorts and snapshot anatomy of the scope in view. */
 export const forensics = computed<Forensics | null>(() => {
-  const s = state();
-  if (!s.dataset) return null;
-  void s.revision;
-  return JSON.parse(Corecut.forensics());
+  if (!dataset()) return null;
+  void scopeKey();
+  return untracked(() => JSON.parse(Corecut.forensics()) as Forensics);
 });
 
 /** The fragment matrix of the scope in view. */
 export const matrix = computed<FragmentMatrix | null>(() => {
-  const s = state();
-  if (!s.dataset) return null;
-  void s.revision;
-  return JSON.parse(Corecut.matrix());
+  if (!dataset()) return null;
+  void scopeKey();
+  return untracked(() => JSON.parse(Corecut.matrix()) as FragmentMatrix);
 });
 
 /** Shows part of the dataset. */

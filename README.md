@@ -79,15 +79,26 @@ corecut sim events.corecut --order-by event_time --curve zorder --codec zstd:3 \
 corecut sim events.corecut --order-by event_time --rewrite dirty --query range:5+partition \
   --emit-sql iceberg --table prod.db.events
 corecut diff before.corecut after.corecut
+corecut report events.corecut -o events.html            # or .md: the diagnosis to share
+corecut scan s3://bucket/warehouse/events --fail-on high --annotations github   # a CI gate
 ```
 
 `--no-orphans` skips orphan analysis: Iceberg and Lance tables are then
 listed by their metadata directories only, never `data/`, which is much
 faster on tables with millions of objects.
 
+`corecut report` writes a snapshot's diagnosis as a document to hand on:
+Markdown, or one self-contained HTML page (no scripts, no external
+resources; light and dark; printable).
+
+`--fail-on <low|medium|high|critical>` (on `scan`, `inspect` and `report`)
+exits with status 6 when a finding is at least that severe, so a pipeline or
+a scheduled job can stop on it; `--annotations github` also reports each
+finding as a GitHub Actions annotation, on stderr.
+
 Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
 0 ok, 1 error, 2 usage, 3 partial (budget reached), 4 cancelled, 5 SQL
-rejected.
+rejected, 6 a finding at or above `--fail-on`.
 
 S3 credentials follow the AWS chain: environment, profile (static keys in
 `~/.aws/credentials` or `~/.aws/config`; SSO, role and `credential_process`
@@ -101,8 +112,8 @@ A native window in the order of an investigation. The sidebar runs from
 **Summary** and **Findings** (what is wrong, why it costs, where it is,
 how to fix it) through **Columns**, **Partitions**, **Zone Maps** (or
 Lance's fragments and indexes) and **Writers & History**, to the **Fix
-Plan** (a rewrite projected before it runs, with its maintenance script)
-and **Compare**. The title bar holds the dataset (press it, or ⌘K, to
+Plan** (a rewrite projected before it runs, with its maintenance script),
+**Compare** and **History**. The title bar holds the dataset (press it, or ⌘K, to
 open another), its scope (one partition, one writer, recent files, or only
 the files that need a rewrite) and the toolbar; the evidence pane shows
 the read-only SQL behind every number. Remote Iceberg and Lance tables
@@ -112,10 +123,21 @@ scans the open table again and diffs it against how it was, in memory, so
 a maintenance run can be checked in one step. Drop a folder to scan it,
 one `.corecut` to open it, two to compare them in drop order.
 
+**Export Report** (File menu, or the Summary page) saves the diagnosis —
+findings, where they are, how to fix them, and the fix plan with its
+script — as a web page or Markdown, in the app's language. The Fix Plan
+saves plans to compare side by side and saves its script to a file.
+**History** keeps a snapshot of every scan in a folder you choose and shows
+the dataset's health and size over time; any two points compare in one
+press.
+
 Settings (⌘, / Ctrl+,) open in a window of their own: appearance and
-language, the scan budget and table metadata, S3 connections, redacted
-exports. Recent datasets and settings are kept between launches. English
-and Simplified Chinese, following the system by default.
+language, the scan budget, the history folder and table metadata, S3
+connections, redacted exports. Help › Rule Reference explains every rule.
+The window, recent datasets (File › Open Recent), saved plans and settings
+are kept between launches. A long scan shows on the Dock or taskbar and,
+when the app is in the background, ends with a notification. English and
+Simplified Chinese, following the system by default.
 
 | Action | macOS | Windows / Linux |
 |---|---|---|
@@ -127,7 +149,7 @@ and Simplified Chinese, following the system by default.
 | Rescan and compare | ⇧⌘R | Ctrl+Shift+R |
 | Close | ⌘W | Ctrl+W |
 | Settings | ⌘, | Ctrl+, |
-| Pages, in sidebar order | ⌘1 – ⌘8 | Ctrl+1 – Ctrl+8 |
+| Pages, in sidebar order | ⌘1 – ⌘9 | Ctrl+1 – Ctrl+9 |
 | Show or hide the sidebar | ⌥⌘S | Ctrl+Alt+S |
 | Evidence pane | ⌘E | Ctrl+E |
 | Run the evidence SQL | ⌘↩ | Ctrl+Enter |

@@ -5,7 +5,7 @@ import { DataTable, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, count } from "../format";
 import * as I from "../icons";
-import { sameScope, setScope, simulateScope, state } from "../store";
+import { choices, sameScope, setScope, simulateScope, state } from "../store";
 import type { ScopeChoice } from "../types";
 import { Btn, INPUT, PageHeader, TABLE_CLASSES, Keyed } from "../ui";
 import { datasetLine } from "./Overview";
@@ -32,7 +32,7 @@ export function Partitions() {
   const filter = signal("");
   const sort = signal<{ key: Key; direction: "ascending" | "descending" } | null>(null);
   const picked = signal<string | null>(null);
-  const all = () => state().scope_choices?.partitions ?? [];
+  const all = () => choices()?.partitions ?? [];
   const rows = computed(() => {
     const q = filter().trim().toLowerCase();
     const ps = all().filter((p) => !q || p.label.toLowerCase().includes(q));
@@ -66,7 +66,7 @@ export function Partitions() {
     return out;
   });
   const current = () => all().find((p) => p.label === picked()) ?? null;
-  const total = () => state().scope_choices?.partition_count ?? 0;
+  const total = () => choices()?.partition_count ?? 0;
   return (
     <View testID="page-partitions" class="flex-1">
       <PageHeader
@@ -75,7 +75,7 @@ export function Partitions() {
         actions={<Input testID="partition-filter" placeholder={t("scope.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} class={`w-[220px] ${INPUT} h-7 text-[12px]`} />}
       />
       <View class="flex-row items-center gap-2 px-6 pb-2">
-        <Text class="flex-1 text-[12px] text-muted-foreground" numberOfLines={2}>{t("parts.hint")}</Text>
+        <Text class="flex-1 text-[12px] text-muted-foreground line-clamp-2">{t("parts.hint")}</Text>
         <Btn label={t("parts.scope")} icon={I.ListFilter} size="sm" testID="part-scope" disabled={!current()} onPress={() => current() && setScope(current()!.scope)} />
         <Btn label={t("parts.plan")} icon={I.Wrench} size="sm" testID="part-plan" disabled={!current()} onPress={() => current() && simulateScope(current()!.scope)} />
       </View>

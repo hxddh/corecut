@@ -17,6 +17,21 @@ pub mod exit {
     pub const PARTIAL: u8 = 3;
     pub const CANCELLED: u8 = 4;
     pub const SQL_DENIED: u8 = 5;
+    /// A finding at or above `--fail-on`'s severity.
+    pub const FINDINGS: u8 = 6;
+}
+
+/// A CI gate: `--fail-on` exits with `exit::FINDINGS` when a finding is at
+/// least this severe; `--annotations github` reports each finding as a
+/// GitHub Actions annotation (on stderr, so stdout stays the report).
+#[derive(Debug, clap::Args, Clone, Default)]
+pub struct GateArgs {
+    /// Exit with status 6 when a finding is at least this severe: low, medium, high or critical.
+    #[arg(long, value_name = "SEVERITY")]
+    pub fail_on: Option<String>,
+    /// Report findings as CI annotations: github.
+    #[arg(long, value_name = "FORMAT")]
+    pub annotations: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -91,6 +106,8 @@ pub enum Command {
         price_profile: Option<PathBuf>,
         #[command(flatten)]
         store: StoreArgs,
+        #[command(flatten)]
+        gate: GateArgs,
         /// Print the corecut.report/v1 JSON envelope.
         #[arg(long)]
         json: bool,
@@ -125,8 +142,25 @@ pub enum Command {
         price_profile: Option<PathBuf>,
         #[command(flatten)]
         store: StoreArgs,
+        #[command(flatten)]
+        gate: GateArgs,
         #[arg(long)]
         json: bool,
+    },
+    /// Write a snapshot's diagnosis as a document to share: Markdown or one self-contained HTML page.
+    Report {
+        archive: PathBuf,
+        /// md or html (default: from --output's extension, else md).
+        #[arg(long)]
+        format: Option<String>,
+        /// Write here instead of standard output.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Report on part of the dataset (see inspect --scope).
+        #[arg(long)]
+        scope: Option<String>,
+        #[command(flatten)]
+        gate: GateArgs,
     },
     /// Simulate a relayout; optionally calibrate by sampling and emit a maintenance script.
     Sim {

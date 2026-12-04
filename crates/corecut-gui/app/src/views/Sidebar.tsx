@@ -6,7 +6,7 @@ import { t } from "nsh/i18n";
 import { bytes, count } from "../format";
 import { plural } from "../i18n";
 import * as I from "../icons";
-import { show, state } from "../store";
+import { choices, dataset, show, state } from "../store";
 import type { ViewName } from "../types";
 import { Icon, keys, severityTone, tip } from "../ui";
 
@@ -21,8 +21,8 @@ export interface NavItem {
   shown?: () => boolean;
 }
 
-const partitioned = () => (state().scope_choices?.partition_count ?? 0) > 1;
-const lance = () => state().dataset?.dataset.format === "lance";
+const partitioned = () => (choices()?.partition_count ?? 0) > 1;
+const lance = () => dataset()?.dataset.format === "lance";
 
 export const SECTIONS: { title: () => string; items: NavItem[] }[] = [
   {
@@ -34,11 +34,11 @@ export const SECTIONS: { title: () => string; items: NavItem[] }[] = [
         icon: I.TriangleAlert,
         label: () => t("nav.findings"),
         badge: () => {
-          const n = state().dataset?.findings.length ?? 0;
+          const n = dataset()?.findings.length ?? 0;
           return n > 0 ? String(n) : null;
         },
         tone: () => {
-          const f = state().dataset?.findings ?? [];
+          const f = dataset()?.findings ?? [];
           const order = ["critical", "high", "medium", "low"];
           const worst = order.find((s) => f.some((x) => x.severity === s));
           return worst ? severityTone[worst] : null;
@@ -49,8 +49,8 @@ export const SECTIONS: { title: () => string; items: NavItem[] }[] = [
   {
     title: () => t("nav.explore"),
     items: [
-      { view: "columns", icon: I.Columns3, label: () => t("nav.columns"), badge: () => count(state().dataset?.columns.length ?? 0) },
-      { view: "partitions", icon: I.FolderTree, label: () => t("nav.partitions"), badge: () => count(state().scope_choices?.partition_count ?? 0), shown: partitioned },
+      { view: "columns", icon: I.Columns3, label: () => t("nav.columns"), badge: () => count(dataset()?.columns.length ?? 0) },
+      { view: "partitions", icon: I.FolderTree, label: () => t("nav.partitions"), badge: () => count(choices()?.partition_count ?? 0), shown: partitioned },
       { view: "skyline", icon: I.ChartNoAxesGantt, label: () => (lance() ? t("nav.fragments") : t("nav.zones")) },
       { view: "forensics", icon: I.History, label: () => t("nav.forensics") },
     ],
@@ -60,6 +60,7 @@ export const SECTIONS: { title: () => string; items: NavItem[] }[] = [
     items: [
       { view: "simulator", icon: I.Wrench, label: () => t("nav.simulator") },
       { view: "diff", icon: I.GitCompareArrows, label: () => t("nav.diff") },
+      { view: "history", icon: I.Clock, label: () => t("nav.history") },
     ],
   },
 ];
@@ -75,7 +76,7 @@ export function visiblePages(): NavItem[] {
 function Item(props: { item: NavItem }) {
   const index = () => visiblePages().findIndex((i) => i.view === props.item.view);
   const on = () => state().view === props.item.view;
-  const enabled = () => state().dataset !== null || props.item.view === "diff";
+  const enabled = () => dataset() !== null || props.item.view === "diff";
   return (
     <Button
       testID={`nav-${props.item.view}`}
@@ -88,7 +89,7 @@ function Item(props: { item: NavItem }) {
       class={`h-7 flex-row items-center gap-2 rounded-md px-2 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 ${on() ? "bg-sidebar-accent" : "hover:bg-sidebar-accent"}`}
     >
       <Icon icon={props.item.icon} size={15} class={on() ? "text-foreground" : "text-muted-foreground"} />
-      <Text class={`flex-1 text-[13px] ${on() ? "font-medium text-foreground" : "text-sidebar-foreground"}`} numberOfLines={1}>{props.item.label()}</Text>
+      <Text class={`flex-1 text-[13px] ${on() ? "font-medium text-foreground" : "text-sidebar-foreground"} line-clamp-1`}>{props.item.label()}</Text>
       <If when={props.item.badge?.()}>
         {(b) => (
           <View class="flex-row items-center gap-1">
@@ -102,9 +103,9 @@ function Item(props: { item: NavItem }) {
 }
 
 export function Sidebar() {
-  const o = () => state().dataset;
+  const o = () => dataset();
   return (
-    <View testID="sidebar" role="navigation" class="w-[208px] border-r border-border bg-sidebar">
+    <View testID="sidebar" role="navigation" class="flex-1 bg-sidebar">
       <Scroll class="flex-1">
         <View class="gap-4 px-2 py-3">
           <Each of={SECTIONS}>
@@ -121,7 +122,7 @@ export function Sidebar() {
         {(d) => (
           <View testID="sidebar-dataset" class="gap-0.5 border-t border-border px-4 py-3">
             <Text class="text-[11px] font-semibold uppercase text-muted-foreground">{`${d().dataset.format}${d().dataset.format_version ? ` v${d().dataset.format_version}` : ""}`}</Text>
-            <Text class="text-[12px] tabular-nums text-muted-foreground" numberOfLines={1}>{`${plural("ov.files", d().totals.active_data_files)} · ${bytes(d().totals.active_data_bytes)}`}</Text>
+            <Text class="text-[12px] tabular-nums text-muted-foreground line-clamp-1">{`${plural("ov.files", d().totals.active_data_files)} · ${bytes(d().totals.active_data_bytes)}`}</Text>
             <If when={d().dataset.partial}>
               <Text class="text-[11px] text-medium">{t("ov.partial")}</Text>
             </If>

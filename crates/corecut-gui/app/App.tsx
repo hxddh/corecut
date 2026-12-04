@@ -1,14 +1,19 @@
 // Corecut workbench: one window — a title bar with the dataset, its scope and
 // the toolbar; a sidebar of pages in the order of an investigation; the page;
 // and the evidence pane below it. Settings live in a window of their own.
-import { effect, keymap, mount, setColorScheme, setTheme, signal, Text, View } from "nsh";
+import { effect, keymap, mount, Notifications, setColorScheme, setTheme, signal, Text, View } from "nsh";
 import { AlertDialog, ResizablePanel, ResizablePanelGroup } from "nsh/base";
-import { Application, isAvailable as hasWindows, Menu } from "nsh/desktop";
+import { Application, currentWindow, focusedWindow, Menu } from "nsh/desktop";
 import { setLocale, t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import * as I from "./src/icons";
-import { keptScan, loadPrefs, prefs, remember, updatePrefs, type Appearance, type Language } from "./src/prefs";
-import { cancelAll, copyText, drawerOpen, errorText, openSettings, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, settingsOpen, settingsRequest, show, sidebarOpen, state, switcherOpen, toast } from "./src/store";
+import { clearRecent, keptScan, loadPrefs, prefs, remember, updatePrefs, type Appearance, type Language } from "./src/prefs";
+import { exportReport } from "./src/report";
+import { History } from "./src/views/History";
+import { reopen } from "./src/views/Recent";
+import { openRules } from "./src/views/Rules";
+import { scopeTitle } from "./src/views/ScopeMenu";
+import { cancelAll, copyText, drawerOpen, errorText, openSettings, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, settingsRequest, show, sidebarOpen, state, switcherOpen, toast } from "./src/store";
 import { PAPER } from "./src/themes";
 import { Btn, Icon, IS_MAC } from "./src/ui";
 import { ColumnsPage } from "./src/views/ColumnsPage";
@@ -19,7 +24,8 @@ import { Findings } from "./src/views/Findings";
 import { Forensics } from "./src/views/Forensics";
 import { Overview } from "./src/views/Overview";
 import { Partitions } from "./src/views/Partitions";
-import { openSettingsWindow, SettingsSheet } from "./src/views/Settings";
+import { openSettingsWindow } from "./src/views/Settings";
+import { Sheet } from "./src/windows";
 import { Sidebar, visiblePages } from "./src/views/Sidebar";
 import { Simulator } from "./src/views/Simulator";
 import { Skyline } from "./src/views/Skyline";
@@ -42,21 +48,32 @@ function setLanguage(l: Language, keep = true) {
   if (keep) updatePrefs((p) => ({ ...p, language: l }));
 }
 
-/** Preferences from the last launch: appearance, language, connection. */
+/** Set once the stored preferences are applied. */
+const restored = signal(false);
+let prefsReady: Promise<void> = Promise.resolve();
+
+/**
+ * Preferences from the last launch: appearance, language, connection. What
+ * changes is kept only once they are applied, so that defaults never
+ * overwrite them; datasets opened at launch wait for them too.
+ */
 function restorePrefs() {
-  void loadPrefs().then((p) => {
+  prefsReady = loadPrefs().then((p) => {
     if (p.appearance !== "system") setAppearance(p.appearance, false);
     if (p.language !== "system") setLanguage(p.language, false);
     if (Object.keys(p.scan).length > 0) scanOptions.set({ ...scanOptions(), ...p.scan });
+    restored.set(true);
   });
   // Keep the connection settings of every scan.
   effect(() => {
+    if (!restored()) return;
     const kept = keptScan(scanOptions());
     if (JSON.stringify(kept) !== JSON.stringify(prefs().scan)) updatePrefs((p) => ({ ...p, scan: kept }));
   });
   // Remember every dataset that opens.
   let last = "";
   effect(() => {
+    if (!restored()) return;
     const s = state();
     const src = s.source;
     if (!src || !s.dataset || src === last) return;
@@ -65,6 +82,9 @@ function restorePrefs() {
     remember(src, kind, s.dataset.dataset.format);
   });
 }
+
+/** Opens `paths` with the stored scan settings (once they are applied). */
+const openWithPrefs = (paths: string[]) => void prefsReady.then(() => run(Corecut.openPaths(paths, scanOptionsJson())));
 
 const open = () => void run(Corecut.pickArchive());
 const rescan = () => void run(Corecut.rescan(scanOptionsJson()));
@@ -101,6 +121,14 @@ function menus() {
         submenu: [
           { label: t("menu.open"), shortcut: "mod+o", onSelect: open },
           { label: t("menu.openLocation"), shortcut: "mod+k", onSelect: () => switcherOpen.set(true) },
+          {
+            label: t("menu.openRecent"),
+            submenu: [
+              ...prefs().recent.map((r) => ({ label: r.label, onSelect: () => reopen(r) })),
+              prefs().recent.length > 0 && { type: "separator" as const },
+              { label: t("menu.clearRecent"), disabled: prefs().recent.length === 0, onSelect: clearRecent },
+            ],
+          },
           { label: t("menu.scanFolder"), shortcut: "mod+shift+o", onSelect: scanFolder },
           { type: "separator" },
           { label: t("menu.compare"), shortcut: "mod+d", onSelect: compare },
@@ -109,6 +137,14 @@ function menus() {
           { type: "separator" },
           { label: t("menu.export"), disabled: !has, onSelect: () => void run(Corecut.export(false, "")) },
           { label: t("menu.exportRedacted"), disabled: !has, onSelect: () => void run(Corecut.export(true, saltPath())) },
+          {
+            label: t("menu.exportReport"),
+            disabled: !has,
+            submenu: [
+              { label: t("menu.reportHtml"), onSelect: () => void exportReport("html", scopeLabel()) },
+              { label: t("menu.reportMd"), onSelect: () => void exportReport("md", scopeLabel()) },
+            ],
+          },
           { type: "separator" },
           { label: t("menu.close"), shortcut: "mod+w", disabled: !open_, onSelect: close },
           !IS_MAC && { type: "separator" },
@@ -140,9 +176,9 @@ function menus() {
         label: t("menu.window"),
         submenu: [{ role: "minimize" }, { role: "zoom" }],
       },
-      !IS_MAC && {
+      {
         label: t("menu.help"),
-        submenu: [{ label: t("menu.about"), onSelect: about }],
+        submenu: [{ label: t("menu.rules"), onSelect: openRules }, !IS_MAC && { type: "separator" as const }, !IS_MAC && { label: t("menu.about"), onSelect: about }],
       },
     ]);
   });
@@ -189,7 +225,7 @@ function Banners() {
       <If when={state().last_error && !(drawerOpen() && state().drawer) && dismissed() !== errorKey()}>
         <View testID="error" class="flex-row items-center gap-2.5 border-b border-border bg-card px-4 py-2">
           <Icon icon={I.CircleAlert} size={15} class="text-critical" />
-          <Text class="flex-1 text-[12px] text-foreground" selectable numberOfLines={3}>{errorText(state().last_error?.code ?? "", state().last_error?.message ?? "")}</Text>
+          <Text class="flex-1 text-[12px] text-foreground line-clamp-3 select-text">{errorText(state().last_error?.code ?? "", state().last_error?.message ?? "")}</Text>
           <Btn label={t("banner.copy")} variant="ghost" size="sm" testID="error-copy" onPress={() => void copyText(`${state().last_error?.code}: ${state().last_error?.message}`)} />
           <Btn label={t("banner.dismiss")} icon={I.X} iconOnly variant="ghost" size="sm" testID="error-dismiss" onPress={() => dismissed.set(errorKey())} />
         </View>
@@ -204,7 +240,7 @@ function Banners() {
       <If when={state().dry_run && state().dataset}>
         <View testID="dry-run-banner" class="flex-row items-center gap-2.5 border-b border-border bg-card px-4 py-2">
           <Icon icon={I.Gauge} size={15} class="text-muted-foreground" />
-          <Text class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{t("banner.dryRun", { source: state().dry_run?.source ?? "", files: state().dry_run?.estimate.files_to_probe ?? 0, requests: state().dry_run?.estimate.estimated_requests ?? 0 })}</Text>
+          <Text class="flex-1 text-[12px] text-foreground line-clamp-1">{t("banner.dryRun", { source: state().dry_run?.source ?? "", files: state().dry_run?.estimate.files_to_probe ?? 0, requests: state().dry_run?.estimate.estimated_requests ?? 0 })}</Text>
         </View>
       </If>
     </View>
@@ -222,12 +258,54 @@ function Page() {
       <If when={state().view === "forensics" && state().dataset}><Forensics /></If>
       <If when={state().view === "simulator" && state().dataset}><Simulator /></If>
       <If when={state().view === "diff"}><Diff /></If>
+      <If when={state().view === "history" && state().dataset}><History /></If>
     </View>
   );
 }
 
-/** The evidence pane's height, as the user dragged it. */
+/** The evidence pane's height and the sidebar's width, as the user dragged them. */
 const evidenceHeight = signal(300);
+const sidebarWidth = signal(208);
+
+/** The scope in words, for a report ("" for the whole table). */
+const scopeLabel = () => (state().scope.kind === "all" ? "" : scopeTitle(state().scope));
+
+/** What runs shows on the taskbar button or the Dock's icon; a long job
+ *  that ends while the app is in the background says so. */
+function progress() {
+  const win = currentWindow();
+  const started = new Map<string, { label: string; at: number }>();
+  effect(() => {
+    const running = state().busy.filter((b) => b.kind !== "scope" && b.kind !== "sql");
+    try {
+      win.set({ progress: running.length > 0 ? { state: "indeterminate" } : null });
+    } catch {
+      // No taskbar (tests, the web).
+    }
+    const now = Date.now();
+    for (const b of running) if (!started.has(b.kind)) started.set(b.kind, { label: b.label, at: now });
+    for (const [kind, job] of [...started]) {
+      if (running.some((b) => b.kind === kind)) continue;
+      started.delete(kind);
+      if (now - job.at < LONG_JOB_MS || focusedWindow() !== null) continue;
+      const failed = state().last_error !== null;
+      void notifyDone(failed ? t("notify.failed") : t("notify.done"), job.label);
+    }
+  });
+}
+
+/** A job longer than this is worth a notification when it ends unseen. */
+const LONG_JOB_MS = 10_000;
+
+async function notifyDone(title: string, body: string) {
+  try {
+    let p = await Notifications.permission();
+    if (p === "default") p = await Notifications.requestPermission();
+    if (p === "granted") await Notifications.show({ id: "corecut-job", title, body });
+  } catch {
+    // Notifications are optional.
+  }
+}
 
 function Workbench() {
   const dragging = signal(false);
@@ -238,24 +316,16 @@ function Workbench() {
     const n = settingsRequest();
     if (n === seen) return;
     seen = n;
-    if (hasWindows) {
-      try {
-        openSettingsWindow(settings);
-        return;
-      } catch (e) {
-        // No window granted or possible: the sheet below.
-        console.warn(`Settings window: ${String((e as Error)?.message ?? e)}`);
-      }
-    }
-    settingsOpen.set(true);
+    openSettingsWindow(settings);
   });
   menus();
   shortcuts();
+  progress();
   restorePrefs();
   // .corecut files opened from the Finder, Explorer or a file manager.
-  Application.on("openFiles", (files: { paths: string[] }) => void run(Corecut.openPaths(files.paths, scanOptionsJson())));
+  Application.on("openFiles", (files: { paths: string[] }) => openWithPrefs(files.paths));
   const initial = Corecut.initialPaths();
-  if (initial.length > 0) void run(Corecut.openPaths(initial, scanOptionsJson()));
+  if (initial.length > 0) openWithPrefs(initial);
   refresh();
   return (
     <View
@@ -271,19 +341,21 @@ function Workbench() {
       <WindowBar />
       <Banners />
       <If when={hasContent()} else={<Empty dragging={dragging()} />}>
-        <View class="flex-1 flex-row">
-          <If when={sidebarOpen()}>
+        <ResizablePanelGroup axis="horizontal" class="flex-1" handleClass="w-px bg-border" handleAccessibilityLabel={t("bar.sidebarResize")}>
+          <ResizablePanel size={sidebarWidth()} minSize={176} maxSize={320} fixed visible={sidebarOpen()} onResize={(e: { size: number }) => sidebarWidth.set(e.size)}>
             <Sidebar />
-          </If>
-          <ResizablePanelGroup axis="vertical" class="flex-1" handleClass="h-px bg-border" handleAccessibilityLabel={t("drawer.resize")}>
-            <ResizablePanel minSize={240}>
-              <Page />
-            </ResizablePanel>
-            <ResizablePanel size={evidenceHeight()} minSize={140} fixed visible={drawerOpen() && state().dataset !== null} onResize={(e: { size: number }) => evidenceHeight.set(e.size)}>
-              <Drawer />
-            </ResizablePanel>
-          </ResizablePanelGroup>
-        </View>
+          </ResizablePanel>
+          <ResizablePanel minSize={600}>
+            <ResizablePanelGroup axis="vertical" class="flex-1" handleClass="h-px bg-border" handleAccessibilityLabel={t("drawer.resize")}>
+              <ResizablePanel minSize={240}>
+                <Page />
+              </ResizablePanel>
+              <ResizablePanel size={evidenceHeight()} minSize={140} fixed visible={drawerOpen() && state().dataset !== null} onResize={(e: { size: number }) => evidenceHeight.set(e.size)}>
+                <Drawer />
+              </ResizablePanel>
+            </ResizablePanelGroup>
+          </ResizablePanel>
+        </ResizablePanelGroup>
         <If when={dragging()}>
           <View class="absolute inset-0 items-center justify-center bg-background/80">
             <View class="items-center gap-2 rounded-2xl border-2 border-dashed border-primary px-10 py-8">
@@ -300,7 +372,7 @@ function Workbench() {
           </View>
         )}
       </If>
-      <SettingsSheet {...settings} />
+      <Sheet />
     </View>
   );
 }

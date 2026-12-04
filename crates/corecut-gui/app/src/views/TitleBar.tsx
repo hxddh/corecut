@@ -6,7 +6,7 @@ import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { baseName } from "../format";
 import * as I from "../icons";
-import { busy, cancelAll, copyText, drawerOpen, rescanAndCompare, run, scanOptionsJson, sidebarOpen, state, switcherOpen } from "../store";
+import { busy, cancelAll, copyText, dataset, diffReport, drawerOpen, rescanAndCompare, run, scanOptionsJson, sidebarOpen, state, switcherOpen } from "../store";
 import { Btn, IS_MAC, Icon, INPUT, keys, tip } from "../ui";
 import { openLocation, RecentList } from "./Recent";
 import { ScopeMenu } from "./ScopeMenu";
@@ -49,7 +49,7 @@ function DatasetSwitch() {
           class="h-7 max-w-[340px] flex-row items-center gap-2 rounded-md px-2 hover:bg-accent"
         >
           <Icon icon={sourceIcon(state().source, state().can_rescan)} size={15} class="text-muted-foreground" />
-          <Text testID="source-name" class="shrink text-[13px] font-semibold text-foreground" numberOfLines={1}>{title()}</Text>
+          <Text testID="source-name" class="shrink text-[13px] font-semibold text-foreground line-clamp-1">{title()}</Text>
           <Icon icon={I.ChevronDown} size={13} class="text-muted-foreground" />
         </View>
       }
@@ -85,7 +85,7 @@ function Activity() {
     <If when={busy().length > 0}>
       <View testID="busy" class="flex-row items-center gap-2 rounded-md bg-muted py-0.5 pl-2 pr-0.5">
         <Icon icon={I.RefreshCw} size={13} class="animate-spin text-muted-foreground" />
-        <Text class="max-w-[260px] text-[12px] text-muted-foreground" numberOfLines={1}>{label()}</Text>
+        <Text class="max-w-[260px] text-[12px] text-muted-foreground line-clamp-1">{label()}</Text>
         <Btn label={t("common.cancel")} size="sm" variant="ghost" testID="cancel" shortcut="escape" onPress={cancelAll} />
       </View>
     </If>
@@ -93,8 +93,8 @@ function Activity() {
 }
 
 export function WindowBar() {
-  const has = () => state().dataset !== null;
-  const content = () => has() || state().diff !== null || state().view === "diff";
+  const has = () => dataset() !== null;
+  const content = () => has() || diffReport() !== null || state().view === "diff";
   return (
     <Bar testID="titlebar" class="border-b border-border bg-titlebar">
       <View class="flex-1 flex-row items-center gap-1.5 px-2">

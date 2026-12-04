@@ -92,6 +92,60 @@ fn exit_code_for(e: &CoreError) -> u8 {
     }
 }
 
+/// The gate's verdict on `findings`: `Some(exit::FINDINGS)` when one is at
+/// least `--fail-on`'s severity; annotations printed first when asked.
+fn gate(args: &crate::GateArgs, findings: &[corecut_core::rules::Finding]) -> Result<Option<u8>> {
+    use corecut_core::rules::Severity;
+    let parse = |s: &str| -> Result<Severity> {
+        match s.to_ascii_lowercase().as_str() {
+            "low" => Ok(Severity::Low),
+            "medium" => Ok(Severity::Medium),
+            "high" => Ok(Severity::High),
+            "critical" => Ok(Severity::Critical),
+            other => Err(CoreError::InvalidArgument(format!(
+                "--fail-on: unknown severity `{other}` (low, medium, high or critical)"
+            ))),
+        }
+    };
+    let threshold = args.fail_on.as_deref().map(parse).transpose()?;
+    match args.annotations.as_deref() {
+        None => {}
+        Some("github") => {
+            for f in findings {
+                let level = match f.severity {
+                    Severity::Critical | Severity::High => "error",
+                    Severity::Medium => "warning",
+                    Severity::Low => "notice",
+                };
+                let cols = if f.columns.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Columns: {}.", f.columns.join(", "))
+                };
+                eprintln!(
+                    "::{level} title=Corecut {:?} ({:?})::{} — {} of {} affected ({:.0}%) in {} file{}.{cols}",
+                    f.rule,
+                    f.severity,
+                    f.title,
+                    corecut_core::document::bytes(f.affected_bytes),
+                    corecut_core::document::bytes(f.base_bytes),
+                    f.ratio * 100.0,
+                    f.file_count,
+                    if f.file_count == 1 { "" } else { "s" }
+                );
+            }
+        }
+        Some(other) => {
+            return Err(CoreError::InvalidArgument(format!(
+                "--annotations: unknown format `{other}` (github)"
+            )));
+        }
+    }
+    Ok(threshold
+        .filter(|t| findings.iter().any(|f| f.severity >= *t))
+        .map(|_| exit::FINDINGS))
+}
+
 fn emit(json: bool, env: &Envelope, text: impl FnOnce() -> String) {
     if json {
         println!("{}", serde_json::to_string_pretty(env).unwrap_or_default());
@@ -138,9 +192,18 @@ pub async fn run(cli: Cli) -> u8 {
             no_orphans,
             price_profile,
             store,
+            gate: gate_args,
             json,
         } => {
             let r: Result<u8> = async {
+                // An invalid gate fails before any request.
+                gate(
+                    &crate::GateArgs {
+                        annotations: None,
+                        ..gate_args.clone()
+                    },
+                    &[],
+                )?;
                 let loc = Location::parse(&uri)?;
                 let grace = parse_duration(&orphan_grace, 3600)?;
                 let opts = ScanOptions {
@@ -191,6 +254,9 @@ pub async fn run(cli: Cli) -> u8 {
                     }
                     s
                 });
+                if let Some(code) = gate(&gate_args, &ov.findings)? {
+                    return Ok(code);
+                }
                 Ok(if out.partial { exit::PARTIAL } else { exit::OK })
             }
             .await;
@@ -208,10 +274,12 @@ pub async fn run(cli: Cli) -> u8 {
             scopes,
             price_profile,
             store,
+            gate: gate_args,
             json,
         } => {
             let r: Result<u8> = async {
                 let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                let mut verdict = None;
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 let sliced = scope_mod::slice(&a.snapshot, &sc)?;
                 let s = &sliced;
@@ -259,11 +327,56 @@ pub async fn run(cli: Cli) -> u8 {
                         t.push_str(&human::overview(&ov));
                         t
                     });
+                    verdict = gate(&gate_args, &ov.findings)?;
                 }
-                Ok(exit::OK)
+                Ok(verdict.unwrap_or(exit::OK))
             }
             .await;
             r.unwrap_or_else(|e| fail("inspect", json, &e))
+        }
+        Command::Report {
+            archive: path,
+            format,
+            output,
+            scope,
+            gate: gate_args,
+        } => {
+            let r: Result<u8> = async {
+                use corecut_core::document::{self, DocFormat, DocInput};
+                let fmt: DocFormat = match (&format, &output) {
+                    (Some(f), _) => f.parse()?,
+                    (None, Some(p)) => p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::parse)
+                        .transpose()
+                        .ok()
+                        .flatten()
+                        .unwrap_or(DocFormat::Markdown),
+                    (None, None) => DocFormat::Markdown,
+                };
+                let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
+                let s = scope_mod::slice(&a.snapshot, &sc)?;
+                let ov = report::overview(&s, None);
+                let input = DocInput {
+                    scanned_at_ms: Some(a.manifest.created_at_ms),
+                    scope: (sc != Scope::All).then(|| scope.clone().unwrap_or_default()),
+                    ..DocInput::default()
+                };
+                let doc = document::render(&ov, &input, fmt);
+                match &output {
+                    Some(p) => {
+                        std::fs::write(p, doc.as_bytes())
+                            .map_err(|e| CoreError::io(&p.display().to_string(), e))?;
+                        eprintln!("wrote {}", p.display());
+                    }
+                    None => print!("{doc}"),
+                }
+                Ok(gate(&gate_args, &ov.findings)?.unwrap_or(exit::OK))
+            }
+            .await;
+            r.unwrap_or_else(|e| fail("report", false, &e))
         }
         Command::Sim {
             archive: path,

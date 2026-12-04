@@ -77,7 +77,7 @@ export function Btn(props: {
       class={`flex-row items-center justify-center gap-1.5 rounded-md transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 ${sm() ? "h-7" : "h-8"} ${only() ? (sm() ? "w-7" : "w-8") : sm() ? "px-2.5" : "px-3"} ${BTN[v()]} ${props.selected ? "bg-accent" : ""} ${props.class ?? ""}`}
     >
       {props.icon ? <Icon icon={props.icon} size={sm() ? 14 : 15} class={BTN_TEXT[v()]} /> : null}
-      {only() ? null : <Text class={`font-medium ${sm() ? "text-[12px]" : "text-[13px]"} ${BTN_TEXT[v()]}`} numberOfLines={1}>{props.label}</Text>}
+      {only() ? null : <Text class={`font-medium ${sm() ? "text-[12px]" : "text-[13px]"} ${BTN_TEXT[v()]} line-clamp-1`}>{props.label}</Text>}
     </Button>
   );
 }
@@ -169,7 +169,7 @@ export function Picker(props: {
           style={props.width ? { width: props.width } : undefined}
         >
           {props.icon ? <Icon icon={props.icon} size={14} class="text-muted-foreground" /> : null}
-          <Text class={`flex-1 ${props.size === "sm" ? "text-[12px]" : "text-[13px]"} ${props.value === null ? "text-muted-foreground" : "text-foreground"}`} numberOfLines={1}>{title()}</Text>
+          <Text class={`flex-1 ${props.size === "sm" ? "text-[12px]" : "text-[13px]"} ${props.value === null ? "text-muted-foreground" : "text-foreground"} line-clamp-1`}>{title()}</Text>
           <Icon icon={I.ChevronsUpDown} size={13} class="text-muted-foreground" />
         </View>
       }
@@ -215,7 +215,7 @@ export function Stat(props: { label: string; value: string; testID?: string; ton
         {props.hint ? <Icon icon={I.CircleHelp} size={12} class="text-muted-foreground" /> : null}
       </View>
       <Text class={`text-[22px] font-semibold tabular-nums ${props.tone ?? "text-foreground"}`}>{props.value}</Text>
-      {props.sub ? <Text class="text-[12px] text-muted-foreground" numberOfLines={1}>{props.sub}</Text> : null}
+      {props.sub ? <Text class="text-[12px] text-muted-foreground line-clamp-1">{props.sub}</Text> : null}
     </View>
   );
 }
@@ -248,7 +248,7 @@ export const severityText: Record<string, string> = {
 export function Badge(props: { label: string; tone?: string; testID?: string; mono?: boolean }) {
   return (
     <View testID={props.testID} class="rounded-md bg-muted px-1.5 py-0.5">
-      <Text class={`text-[11px] font-medium ${props.mono ? "font-mono" : ""} ${props.tone ?? "text-muted-foreground"}`} numberOfLines={1}>{props.label}</Text>
+      <Text class={`text-[11px] font-medium ${props.mono ? "font-mono" : ""} ${props.tone ?? "text-muted-foreground"} line-clamp-1`}>{props.label}</Text>
     </View>
   );
 }
@@ -272,8 +272,8 @@ export function PageHeader(props: { title: string; subtitle?: string; actions?: 
   return (
     <View testID={props.testID} class="flex-row items-end gap-3 px-6 pb-3 pt-5">
       <View class="flex-1 gap-0.5">
-        <Text class="text-[19px] font-semibold text-foreground" numberOfLines={1}>{props.title}</Text>
-        {props.subtitle ? <Text testID="page-subtitle" class="text-[12px] text-muted-foreground" numberOfLines={1}>{props.subtitle}</Text> : null}
+        <Text class="text-[19px] font-semibold text-foreground line-clamp-1">{props.title}</Text>
+        {props.subtitle ? <Text testID="page-subtitle" class="text-[12px] text-muted-foreground line-clamp-1">{props.subtitle}</Text> : null}
       </View>
       {props.actions ?? null}
     </View>

@@ -6,7 +6,7 @@ import { Input, Popover } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, count } from "../format";
 import * as I from "../icons";
-import { contextMenu, copyText, sameScope, setScope, simulateScope, state } from "../store";
+import { choices, contextMenu, copyText, dataset, sameScope, setScope, simulateScope, state } from "../store";
 import type { Scope, ScopeChoice } from "../types";
 import { Badge, Btn, Icon, INPUT, tip } from "../ui";
 
@@ -27,7 +27,7 @@ export function scopeTitle(sc: Scope): string {
     case "dirty":
       return t("scope.dirtyShort");
     case "partition": {
-      const c = state().scope_choices?.partitions.find((p) => sameScope(p.scope, sc));
+      const c = choices()?.partitions.find((p) => sameScope(p.scope, sc));
       return c ? c.label : sc.value;
     }
     case "writer":
@@ -52,7 +52,7 @@ function Row(props: { c: ScopeChoice; label: string; testID: string; mono?: bool
       class={`h-7 flex-row items-center gap-2 rounded-md px-2 ${on() ? "bg-accent" : "hover:bg-accent"}`}
     >
       <View class="w-3.5 items-center">{on() ? <Icon icon={I.Check} size={13} class="text-foreground" /> : props.c.dirty_bytes > 0 && props.detail ? <View class="size-1.5 rounded-full bg-high" /> : null}</View>
-      <Text class={`flex-1 text-[12px] text-foreground ${props.mono ? "font-mono" : ""}`} numberOfLines={1}>{props.label}</Text>
+      <Text class={`flex-1 text-[12px] text-foreground ${props.mono ? "font-mono" : ""} line-clamp-1`}>{props.label}</Text>
       <If when={props.detail}>
         <Each of={(props.c.rules ?? []).slice(0, 2)}>{(r) => <Badge label={t(`ruleShort.${r()}` as "ruleShort.R1")} tone="text-high" />}</Each>
         <Text class="w-[44px] text-right text-[11px] tabular-nums text-muted-foreground">{count(props.c.files)}</Text>
@@ -69,7 +69,6 @@ function Heading(props: { label: string }) {
 export function ScopeMenu() {
   const open = signal(false);
   const filter = signal("");
-  const choices = () => state().scope_choices;
   const q = () => filter().trim().toLowerCase();
   const match = (c: ScopeChoice) => !q() || c.label.toLowerCase().includes(q());
   const parts = () => (choices()?.partitions ?? []).filter(match);
@@ -101,7 +100,7 @@ export function ScopeMenu() {
             class={`h-7 max-w-[300px] flex-row items-center gap-1.5 rounded-md px-2 ${scoped() ? "bg-accent" : "hover:bg-accent"}`}
           >
             <Icon icon={I.ListFilter} size={14} class={scoped() ? "text-foreground" : "text-muted-foreground"} />
-            <Text testID="scope-title" class={`shrink text-[12px] ${scoped() ? "font-medium text-foreground" : "text-muted-foreground"}`} numberOfLines={1}>{scopeTitle(state().scope)}</Text>
+            <Text testID="scope-title" class={`shrink text-[12px] ${scoped() ? "font-medium text-foreground" : "text-muted-foreground"} line-clamp-1`}>{scopeTitle(state().scope)}</Text>
             <Icon icon={I.ChevronDown} size={12} class="text-muted-foreground" />
           </View>
         }
@@ -112,7 +111,7 @@ export function ScopeMenu() {
         <Scroll class="max-h-[420px]">
           <View class="gap-0.5">
             <If when={!q()}>
-              <Row c={{ scope: all, label: t("scope.all"), files: state().dataset?.totals.active_data_files ?? 0, bytes: state().dataset?.totals.active_data_bytes ?? 0, dirty_bytes: 0 }} label={t("scope.all")} testID="scope-all" pick={pick} />
+              <Row c={{ scope: all, label: t("scope.all"), files: dataset()?.totals.active_data_files ?? 0, bytes: dataset()?.totals.active_data_bytes ?? 0, dirty_bytes: 0 }} label={t("scope.all")} testID="scope-all" pick={pick} />
               <If when={choices()?.dirty}>{(d) => <Row c={d()} label={t("scope.dirty", { bytes: bytes(d().bytes) })} testID="scope-dirty" pick={pick} />}</If>
             </If>
             <If when={recent().length > 0}>

@@ -3,15 +3,16 @@
 // (redacted exports). Changes apply at once; every scan uses them.
 import { Scroll, signal, Text, View } from "nsh";
 import { Input, Tab, Tabs } from "nsh/base";
-import { Window } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { plural } from "../i18n";
 import * as I from "../icons";
 import { prefs, type Appearance, type Language } from "../prefs";
-import { saltPath, scanOptions, settingsOpen, settingsTab, type SettingsTab } from "../store";
+import { saltPath, scanOptions, settingsTab, type SettingsTab } from "../store";
+import { openWindow } from "../windows";
 import type { ScanRequest } from "../types";
 import { Btn, Field, Icon, INPUT, Picker, Segmented, SwitchRow } from "../ui";
+import { chooseHistoryFolder } from "./History";
 
 function set<K extends keyof ScanRequest>(key: K, value: ScanRequest[K]) {
   scanOptions.update((o) => ({ ...o, [key]: value }));
@@ -104,6 +105,18 @@ function Scanning() {
           </View>
         </View>
       </Field>
+      <Field label={t("opt.history")} hint={t("opt.historyHint")}>
+        <View class="flex-row items-center gap-2">
+          <View class="h-8 flex-1 flex-row items-center gap-2 rounded-md border border-border bg-muted px-2.5">
+            <Icon icon={I.FolderOpen} size={14} class="text-muted-foreground" />
+            <Text testID="opt-history-dir" class="flex-1 text-[12px] text-foreground line-clamp-1">{o().history_dir || t("opt.historyOff")}</Text>
+          </View>
+          <Btn label={t("opt.historyChoose")} testID="opt-history" onPress={chooseHistoryFolder} />
+          <If when={o().history_dir}>
+            <Btn label={t("opt.clear")} variant="ghost" testID="opt-history-clear" onPress={() => set("history_dir", null)} />
+          </If>
+        </View>
+      </Field>
       <Field label={t("opt.metadata")} hint={t("opt.metadataHint")}>
         <Text1 testID="opt-metadata" placeholder={t("opt.metadataPlaceholder")} value={o().metadata ?? ""} onChange={(v) => set("metadata", textOrNull(v))} mono />
       </Field>
@@ -166,7 +179,7 @@ function Privacy() {
         <View class="flex-row items-center gap-2">
           <View class="h-8 flex-1 flex-row items-center gap-2 rounded-md border border-border bg-muted px-2.5">
             <Icon icon={I.FileArchive} size={14} class="text-muted-foreground" />
-            <Text testID="opt-salt-path" class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{saltPath() || t("opt.randomSalt")}</Text>
+            <Text testID="opt-salt-path" class="flex-1 text-[12px] text-foreground line-clamp-1">{saltPath() || t("opt.randomSalt")}</Text>
           </View>
           <Btn
             label={t("opt.saltFile")}
@@ -240,29 +253,7 @@ export function SettingsContent(props: Props & { onDone?: () => void }) {
   );
 }
 
-/** Opens Settings in their own window, or focuses it. */
+/** Opens Settings in their own window (or focuses it), else as a sheet. */
 export function openSettingsWindow(props: Props) {
-  Window.open(() => <SettingsContent {...props} />, {
-    id: "settings",
-    title: t("settings.title"),
-    defaultSize: { width: 620, height: 540 },
-    minSize: { width: 560, height: 420 },
-    minimizable: false,
-    maximizable: false,
-    defaultPosition: "center",
-    restoreBounds: true,
-  });
-}
-
-/** Settings as a sheet over the window, where there are no windows. */
-export function SettingsSheet(props: Props) {
-  return (
-    <If when={settingsOpen()}>
-      <View class="absolute inset-0 items-center justify-center bg-background/70">
-        <View class="h-[540px] w-[620px] overflow-hidden rounded-xl border border-border bg-background shadow-xl">
-          <SettingsContent {...props} onDone={() => settingsOpen.set(false)} />
-        </View>
-      </View>
-    </If>
-  );
+  openWindow("settings", t("settings.title"), { width: 620, height: 540 }, (done) => <SettingsContent {...props} onDone={done} />);
 }

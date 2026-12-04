@@ -5,7 +5,7 @@ import { t } from "nsh/i18n";
 import { bytes, count, share } from "../format";
 import { plural, tk } from "../i18n";
 import * as I from "../icons";
-import { openEvidence, selectedFinding, setScope, simulateFix, state } from "../store";
+import { choices, dataset, openEvidence, selectedFinding, setScope, simulateFix, state } from "../store";
 import type { Finding } from "../types";
 import { Badge, Bar, Btn, Card, EmptyState, Icon, PageHeader, SectionTitle, severityText, severityTone } from "../ui";
 import { datasetLine, impact } from "./Overview";
@@ -26,16 +26,16 @@ function ListRow(props: { f: Finding; on: boolean }) {
     >
       <View class="flex-row items-center gap-2">
         <View class={`size-2 rounded-full ${severityTone[f.severity]}`} />
-        <Text class="flex-1 text-[13px] font-medium text-foreground" numberOfLines={1}>{t(`rule.${f.rule}` as "rule.R1")}</Text>
+        <Text class="flex-1 text-[13px] font-medium text-foreground line-clamp-1">{t(`rule.${f.rule}` as "rule.R1")}</Text>
       </View>
-      <Text class="pl-4 text-[12px] tabular-nums text-muted-foreground" numberOfLines={1}>{impact(f)}</Text>
+      <Text class="pl-4 text-[12px] tabular-nums text-muted-foreground line-clamp-1">{impact(f)}</Text>
     </View>
   );
 }
 
 function Detail(props: { f: Finding }) {
   const f = () => props.f;
-  const where = () => (state().dataset?.hotspots ?? []).filter((h) => h.rules.includes(f().rule)).slice(0, 8);
+  const where = () => (dataset()?.hotspots ?? []).filter((h) => h.rules.includes(f().rule)).slice(0, 8);
   return (
     <Scroll class="flex-1">
       <View testID="finding-detail" class="gap-5 px-6 py-5">
@@ -90,7 +90,7 @@ function Detail(props: { f: Finding }) {
                   {(h) => (
                     <View role="button" testID={`finding-partition-${h().label}`} accessibilityLabel={t("mx.scopeTo", { partition: h().label })} onPress={() => setScope({ kind: "partition", value: h().partition })} class="h-7 w-[420px] flex-row items-center gap-2 rounded-md px-2 hover:bg-accent">
                       <Icon icon={I.ListFilter} size={13} class="text-muted-foreground" />
-                      <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{h().label}</Text>
+                      <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{h().label}</Text>
                       <Text class="text-[12px] tabular-nums text-muted-foreground">{`${plural("ov.files", h().files)} · ${bytes(h().bytes)}`}</Text>
                     </View>
                   )}
@@ -108,7 +108,7 @@ function Detail(props: { f: Finding }) {
               <Btn label={t("fd.plan")} icon={I.Wrench} variant="primary" testID={`sim-finding-${f().rule}`} onPress={() => simulateFix(f())} />
             </If>
             <Btn label={t("fd.evidence")} icon={I.SquareTerminal} testID={`evidence-${f().rule}`} onPress={() => openEvidence(f().evidence_sql_id)} />
-            <If when={(state().scope_choices?.dirty?.bytes ?? 0) > 0 && state().scope.kind !== "dirty"}>
+            <If when={(choices()?.dirty?.bytes ?? 0) > 0 && state().scope.kind !== "dirty"}>
               <Btn label={t("fd.scopeDirty")} icon={I.ListFilter} variant="ghost" testID={`scope-finding-${f().rule}`} onPress={() => setScope({ kind: "dirty" })} />
             </If>
           </View>
@@ -119,7 +119,7 @@ function Detail(props: { f: Finding }) {
 }
 
 export function Findings() {
-  const list = () => state().dataset?.findings ?? [];
+  const list = () => dataset()?.findings ?? [];
   const current = () => list().find((f) => f.rule === selectedFinding()) ?? list()[0] ?? null;
   return (
     <View testID="page-findings" class="flex-1">

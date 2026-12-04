@@ -59,6 +59,8 @@ fn rescan_and_compare_in_memory() {
         ),
         Outcome::Applied
     );
+    // The reopened dataset on screen before navigating.
+    app.wait_for("id:telemetry").unwrap();
     app.press("id:nav-diff").unwrap();
     app.wait_for("id:slot-before").unwrap();
     app.press("id:slot-current-before").unwrap();

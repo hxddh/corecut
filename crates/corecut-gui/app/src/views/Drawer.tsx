@@ -68,7 +68,7 @@ export function Drawer() {
       <View class="h-9 flex-row items-center gap-2 border-b border-border px-3">
         <Icon icon={I.SquareTerminal} size={14} class="text-muted-foreground" />
         <Text class="text-[12px] font-semibold text-foreground">{t("drawer.title")}</Text>
-        <Text testID="drawer-title" class="flex-1 text-[12px] text-muted-foreground" numberOfLines={1}>{d() ? `${d()!.title}${d()!.id ? ` · ${d()!.id}` : ""}` : t("drawer.hint")}</Text>
+        <Text testID="drawer-title" class="flex-1 text-[12px] text-muted-foreground line-clamp-1">{d() ? `${d()!.title}${d()!.id ? ` · ${d()!.id}` : ""}` : t("drawer.hint")}</Text>
         <Text testID="drawer-stats" class="text-[11px] tabular-nums text-muted-foreground">{running() ? t("drawer.running") : result() ? plural("drawer.rows", result()!.rows.length, { ms: result()!.elapsed_ms }) : ""}</Text>
         <Btn label={t("drawer.copy")} icon={I.Copy} iconOnly variant="ghost" size="sm" testID="sql-copy" disabled={typed().trim() === ""} onPress={() => void copyText(typed())} />
         <Btn label={t("drawer.run")} icon={I.Play} variant="primary" size="sm" shortcut="mod+enter" testID="sql-run" disabled={typed().trim() === "" || running()} onPress={runTyped} />
@@ -102,7 +102,7 @@ export function Drawer() {
           <If when={state().last_error && !result()}>
             <View testID="drawer-error" class="flex-row items-start gap-2 p-2">
               <Icon icon={I.CircleAlert} size={14} class="mt-0.5 text-critical" />
-              <Text class="flex-1 text-[12px] text-critical" selectable>{errorText(state().last_error!.code, state().last_error!.message)}</Text>
+              <Text class="flex-1 text-[12px] text-critical select-text">{errorText(state().last_error!.code, state().last_error!.message)}</Text>
             </View>
           </If>
           <If when={result()} else={<Text class="p-2 text-[12px] text-muted-foreground">{state().last_error ? "" : t("drawer.empty")}</Text>}>

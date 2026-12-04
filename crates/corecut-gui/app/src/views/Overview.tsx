@@ -5,10 +5,11 @@ import { t } from "nsh/i18n";
 import { bytes, count, num, pct, share } from "../format";
 import { plural } from "../i18n";
 import * as I from "../icons";
-import { openColumn, openFinding, setScope, show, state } from "../store";
+import { dataset, openColumn, openFinding, setScope, show, sortable, state } from "../store";
 import type { Finding } from "../types";
 import { Badge, Bar, Btn, Card, EmptyState, Icon, PageHeader, severityText, severityTone, Stat, tip } from "../ui";
 import { scopeTitle } from "./ScopeMenu";
+import { exportReport } from "../report";
 
 export function healthTone(score: number) {
   return score >= 85 ? "text-good" : score >= 60 ? "text-medium" : "text-critical";
@@ -54,8 +55,8 @@ function FindingRow(props: { f: Finding }) {
     >
       <View class={`size-2 rounded-full ${severityTone[f.severity]}`} />
       <View class="flex-1 gap-0.5">
-        <Text class="text-[13px] font-medium text-foreground" numberOfLines={1}>{t(`rule.${f.rule}` as "rule.R1")}</Text>
-        <Text class="text-[12px] tabular-nums text-muted-foreground" numberOfLines={1}>{impact(f)}</Text>
+        <Text class="text-[13px] font-medium text-foreground line-clamp-1">{t(`rule.${f.rule}` as "rule.R1")}</Text>
+        <Text class="text-[12px] tabular-nums text-muted-foreground line-clamp-1">{impact(f)}</Text>
       </View>
       <Text class={`text-[11px] font-medium ${severityText[f.severity]}`}>{t(`severity.${f.severity}` as "severity.low")}</Text>
       <Icon icon={I.ChevronRight} size={14} class="text-muted-foreground" />
@@ -64,7 +65,7 @@ function FindingRow(props: { f: Finding }) {
 }
 
 export function Overview() {
-  const o = () => state().dataset!;
+  const o = () => dataset()!;
   const totals = () => o().totals;
   const bySeverity = () => {
     const out: Record<string, number> = {};
@@ -76,7 +77,11 @@ export function Overview() {
   const avgFile = () => (totals().active_data_files ? totals().active_data_bytes / totals().active_data_files : 0);
   return (
     <View testID="page-overview" class="flex-1">
-      <PageHeader title={t("nav.overview")} subtitle={datasetLine()} />
+      <PageHeader
+        title={t("nav.overview")}
+        subtitle={datasetLine()}
+        actions={<Btn label={t("ov.exportReport")} icon={I.Download} size="sm" testID="export-report" tooltip={t("ov.exportReportHint")} onPress={() => void exportReport("html", state().scope.kind === "all" ? "" : scopeTitle(state().scope))} />}
+      />
       <Scroll class="flex-1">
         <View class="gap-4 px-6 pb-6">
           <View class="flex-row gap-4">
@@ -143,7 +148,7 @@ export function Overview() {
                         onPress={() => setScope({ kind: "partition", value: h().partition })}
                         class="h-8 flex-row items-center gap-2 rounded-md px-2 hover:bg-accent"
                       >
-                        <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{h().label}</Text>
+                        <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{h().label}</Text>
                         <Each of={h().rules}>{(r) => <Badge label={t(`ruleShort.${r()}` as "ruleShort.R1")} tone="text-high" />}</Each>
                         <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(h().bytes)}</Text>
                       </View>
@@ -161,9 +166,9 @@ export function Overview() {
               <View class="gap-2">
                 <Each of={largest()}>
                   {(c) => (
-                    <View role="button" testID={`largest-${c().path}`} accessibilityLabel={c().path} onPress={() => (state().sortable_columns.includes(c().path) ? openColumn(c().path) : show("columns"))} class="gap-1 rounded-md px-2 py-1 hover:bg-accent">
+                    <View role="button" testID={`largest-${c().path}`} accessibilityLabel={c().path} onPress={() => (sortable().includes(c().path) ? openColumn(c().path) : show("columns"))} class="gap-1 rounded-md px-2 py-1 hover:bg-accent">
                       <View class="flex-row items-center gap-2">
-                        <Text class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{c().path}</Text>
+                        <Text class="flex-1 text-[12px] text-foreground line-clamp-1">{c().path}</Text>
                         <Text class="text-[12px] tabular-nums text-muted-foreground">{`${bytes(c().compressed_bytes)} · ${share(c().share)}`}</Text>
                       </View>
                       <Bar value={c().compressed_bytes / maxCol()} tone={c().is_dead ? "bg-dead" : (num(c().plain_ratio) ?? 0) >= 0.5 && c().dict_present ? "bg-high" : "bg-chart-1"} height={4} />
@@ -182,7 +187,7 @@ export function Overview() {
                     <Icon icon={I.Info} size={14} class="mt-0.5 text-muted-foreground" />
                     <View class="flex-1 gap-0.5">
                       <Text class="text-[12px] font-medium text-foreground">{warningTitle(w().code)}</Text>
-                      <Text class="text-[12px] text-muted-foreground" selectable>{w().message}</Text>
+                      <Text class="text-[12px] text-muted-foreground select-text">{w().message}</Text>
                     </View>
                   </View>
                 )}

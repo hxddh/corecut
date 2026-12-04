@@ -297,6 +297,70 @@ pub fn read(bytes: Bytes) -> Result<Archive> {
     })
 }
 
+/// What a timeline needs of an archive, read without decoding its tables:
+/// the manifest and the assessment (health, totals, findings).
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchivePeek {
+    pub created_at_ms: i64,
+    pub dataset_ids: Vec<String>,
+    pub redaction: String,
+    pub health_score: u32,
+    pub totals: crate::rules::Totals,
+    /// The findings' rules and severities, most important first.
+    pub findings: Vec<(crate::rules::RuleId, crate::rules::Severity)>,
+    pub size: u64,
+}
+
+/// The manifest and assessment of the archive at `path` (checksums
+/// verified), without its tables: fast enough for a folder of snapshots.
+pub fn peek(path: &Path) -> Result<ArchivePeek> {
+    let key = path.display().to_string();
+    let bytes = std::fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => CoreError::not_found(&key),
+        std::io::ErrorKind::PermissionDenied => CoreError::access_denied(&key),
+        _ => CoreError::io(&key, e),
+    })?;
+    let size = bytes.len() as u64;
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| CoreError::ArchiveCorrupt(e.to_string()))?;
+    let mut entry = |name: &str| -> Result<Vec<u8>> {
+        let mut f = zip
+            .by_name(name)
+            .map_err(|_| CoreError::ArchiveCorrupt(format!("missing {name}")))?;
+        let mut out = Vec::with_capacity(f.size() as usize);
+        std::io::Read::read_to_end(&mut f, &mut out)
+            .map_err(|e| CoreError::ArchiveCorrupt(format!("{name}: {e}")))?;
+        Ok(out)
+    };
+    let manifest: ArchiveManifest = serde_json::from_slice(&entry("manifest.json")?)
+        .map_err(|e| CoreError::ArchiveCorrupt(format!("manifest.json: {e}")))?;
+    if manifest.schema != ARCHIVE_SCHEMA {
+        return Err(CoreError::ArchiveCorrupt(format!(
+            "unsupported schema {}",
+            manifest.schema
+        )));
+    }
+    let findings = entry("findings.json")?;
+    if let Some(e) = manifest.entries.iter().find(|e| e.path == "findings.json")
+        && (findings.len() as u64 != e.size || sha256_hex(&findings) != e.sha256)
+    {
+        return Err(CoreError::ArchiveCorrupt(
+            "findings.json fails its checksum".into(),
+        ));
+    }
+    let a: Assessment = serde_json::from_slice(&findings)
+        .map_err(|e| CoreError::ArchiveCorrupt(format!("findings.json: {e}")))?;
+    Ok(ArchivePeek {
+        created_at_ms: manifest.created_at_ms,
+        dataset_ids: manifest.dataset_ids,
+        redaction: manifest.redaction,
+        health_score: a.health_score,
+        totals: a.totals,
+        findings: a.findings.iter().map(|f| (f.rule, f.severity)).collect(),
+        size,
+    })
+}
+
 /// Open an archive file read-only. Takes no lock: any number of processes may
 /// open the same archive concurrently.
 pub fn open(path: &Path, mem_budget: u64) -> Result<Archive> {

@@ -6,7 +6,7 @@ import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { baseName, bytes, fixed, num, signed, signedBytes } from "../format";
 import * as I from "../icons";
-import { act, rescanAndCompare, run, state } from "../store";
+import { act, dataset, diffReport, rescanAndCompare, run, state } from "../store";
 import { Badge, Btn, Card, Icon, PageHeader, TABLE_CLASSES, Keyed, tip } from "../ui";
 
 function Delta(props: { label: string; value: string; good: boolean | null; testID: string; sub?: string }) {
@@ -30,11 +30,11 @@ function SlotCard(props: { after: boolean }) {
       <Text class="text-[11px] font-semibold uppercase text-muted-foreground">{t(props.after ? "diff.slotAfter" : "diff.slotBefore")}</Text>
       <View class="flex-row items-center gap-2">
         <Icon icon={filled() ? I.FileArchive : I.Database} size={16} class={filled() ? "text-foreground" : "text-muted-foreground"} />
-        <Text class={`flex-1 text-[13px] ${filled() ? "font-medium text-foreground" : "text-muted-foreground"}`} numberOfLines={2}>{filled() ? baseName(filled()!) : t("diff.slotEmpty")}</Text>
+        <Text class={`flex-1 text-[13px] ${filled() ? "font-medium text-foreground" : "text-muted-foreground"} line-clamp-2`}>{filled() ? baseName(filled()!) : t("diff.slotEmpty")}</Text>
       </View>
       <View class="flex-row flex-wrap gap-2">
         <Btn label={t("diff.slotPick")} size="sm" testID={`slot-pick-${side}`} onPress={() => void run(Corecut.pickDiffSlot(props.after))} />
-        <If when={state().dataset}>
+        <If when={dataset()}>
           <Btn label={t("diff.slotCurrent")} size="sm" variant="ghost" testID={`slot-current-${side}`} onPress={() => void run(Corecut.diffSlot(props.after, ""))} />
         </If>
       </View>
@@ -59,7 +59,7 @@ function Findings(props: { title: string; list: string[]; tone: string; testID: 
 }
 
 export function Diff() {
-  const d = () => state().diff;
+  const d = () => diffReport();
   const intra = () => (d()?.columns ?? []).some((c) => c.before_intra_ebsf != null || c.after_intra_ebsf != null);
   const data = computed(() =>
     (d()?.columns ?? []).map((c) => ({
@@ -121,8 +121,8 @@ export function Diff() {
             />
             <View class="flex-1 gap-4 px-6 pb-4">
               <View class="gap-0.5">
-                <Text testID="before-path" class="font-mono text-[11px] text-muted-foreground" numberOfLines={1} tooltip={tip(state().diff_paths[0] ?? r().before.dataset.location)}>{t("diff.before", { p: state().diff_paths[0] ?? r().before.dataset.location })}</Text>
-                <Text testID="after-path" class="font-mono text-[11px] text-muted-foreground" numberOfLines={1} tooltip={tip(state().diff_paths[1] ?? r().after.dataset.location)}>{t("diff.after", { p: state().diff_paths[1] ?? r().after.dataset.location })}</Text>
+                <Text testID="before-path" class="font-mono text-[11px] text-muted-foreground line-clamp-1" tooltip={tip(state().diff_paths[0] ?? r().before.dataset.location)}>{t("diff.before", { p: state().diff_paths[0] ?? r().before.dataset.location })}</Text>
+                <Text testID="after-path" class="font-mono text-[11px] text-muted-foreground line-clamp-1" tooltip={tip(state().diff_paths[1] ?? r().after.dataset.location)}>{t("diff.after", { p: state().diff_paths[1] ?? r().after.dataset.location })}</Text>
               </View>
               <View class="flex-row flex-wrap gap-2">
                 <Delta testID="d-health" label={t("diff.health")} value={`${r().before.health_score} → ${r().after.health_score}`} sub={r().delta.health_score !== 0 ? signed(r().delta.health_score) : undefined} good={better(r().delta.health_score, false)} />
@@ -144,7 +144,7 @@ export function Diff() {
                 {(w) => (
                   <View class="flex-row items-center gap-2">
                     <Icon icon={I.Info} size={13} class="text-medium" />
-                    <Text class="text-[12px] text-medium" selectable>{`${w().code}: ${w().message}`}</Text>
+                    <Text class="text-[12px] text-medium select-text">{`${w().code}: ${w().message}`}</Text>
                   </View>
                 )}
               </Each>

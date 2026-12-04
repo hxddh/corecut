@@ -4,7 +4,7 @@ import { Scroll, signal, Text, View } from "nsh";
 import { Input, Popover, Toggle } from "nsh/base";
 import { t } from "nsh/i18n";
 import * as I from "../icons";
-import { state } from "../store";
+import { sortable, state } from "../store";
 import { Icon, INPUT } from "../ui";
 
 /** Past this many sortable columns, toggles give way to a list. */
@@ -34,7 +34,7 @@ function Chip(props: { label: string; on: boolean; badge?: string; testID: strin
       class={`h-7 max-w-[300px] flex-row items-center gap-1.5 rounded-md border px-2 transition-colors focus-visible:ring-2 focus-visible:ring-ring ${props.on ? "border-primary bg-primary" : "border-border bg-background hover:bg-accent"}`}
     >
       {props.badge ? <Text class={`text-[11px] font-semibold tabular-nums ${props.on ? "text-primary-foreground" : "text-muted-foreground"}`}>{props.badge}</Text> : null}
-      <Text class={`font-mono text-[12px] ${props.on ? "text-primary-foreground" : "text-foreground"}`} numberOfLines={1}>{props.label}</Text>
+      <Text class={`font-mono text-[12px] ${props.on ? "text-primary-foreground" : "text-foreground"} line-clamp-1`}>{props.label}</Text>
     </Toggle>
   );
 }
@@ -46,7 +46,7 @@ export function ColumnChooser(props: {
   onPick: (c: string) => void;
   badge?: (c: string) => string | undefined;
 }) {
-  const all = () => state().sortable_columns;
+  const all = () => sortable();
   const wide = () => all().length > INLINE_MAX;
   const shown = () => (wide() ? priority(props.selected) : all());
   const open = signal(false);
@@ -91,7 +91,7 @@ export function ColumnChooser(props: {
                   <View class="w-4 items-center">
                     {props.badge?.(c()) ? <Text class="text-[11px] font-semibold tabular-nums text-foreground">{props.badge?.(c())}</Text> : props.selected.includes(c()) ? <Icon icon={I.Check} size={12} class="text-foreground" /> : null}
                   </View>
-                  <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{c()}</Text>
+                  <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{c()}</Text>
                 </View>
               )}
             </Each>

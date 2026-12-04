@@ -43,9 +43,9 @@ export function RecentList(props: { onPick?: () => void; limit?: number }) {
               class="h-9 flex-row items-center gap-2.5 rounded-md px-2 hover:bg-accent"
             >
               <Icon icon={KIND_ICON[r().kind] ?? I.Database} size={15} class="text-muted-foreground" />
-              <Text class="max-w-[180px] text-[13px] font-medium text-foreground" numberOfLines={1}>{r().label}</Text>
+              <Text class="max-w-[180px] text-[13px] font-medium text-foreground line-clamp-1">{r().label}</Text>
               <Text class="text-[11px] text-muted-foreground">{r().format || t(`recent.kind.${r().kind}`)}</Text>
-              <Text class="flex-1 text-right font-mono text-[11px] text-muted-foreground" numberOfLines={1}>{r().location}</Text>
+              <Text class="flex-1 text-right font-mono text-[11px] text-muted-foreground line-clamp-1">{r().location}</Text>
             </View>
           )}
         </Each>

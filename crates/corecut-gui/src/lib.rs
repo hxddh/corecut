@@ -14,6 +14,7 @@ use nsh_core::prelude::*;
 pub mod bridge;
 
 use bridge::{AppBridge, JobKind, Outcome, ScanRequest, View};
+use corecut_core::sim::SimPlan;
 
 static BRIDGE: OnceLock<AppBridge> = OnceLock::new();
 
@@ -90,6 +91,18 @@ impl Corecut {
         bridge().state_json()
     }
 
+    /// The state without its heavy parts: `parts` names each part's
+    /// fingerprint; read a part with [`Corecut::part`] when it changed.
+    pub fn state_light() -> String {
+        bridge().state_light_json()
+    }
+
+    /// One heavy part of the last light state as JSON: dataset, projection,
+    /// scope_choices, diff or sortable_columns.
+    pub fn part(name: String) -> String {
+        bridge().part_json(&name)
+    }
+
     /// A number that changes whenever the state changes.
     pub fn revision() -> f64 {
         bridge().revision() as f64
@@ -110,13 +123,14 @@ impl Corecut {
     }
 
     /// Shows view `name`: overview, findings, columns, partitions, skyline,
-    /// simulator, diff or forensics.
+    /// simulator, diff, history or forensics.
     pub fn set_view(name: String) -> Result<(), String> {
         let v = match name.as_str() {
             "overview" => View::Overview,
             "findings" => View::Findings,
             "columns" => View::Columns,
             "partitions" => View::Partitions,
+            "history" => View::History,
             "skyline" => View::Skyline,
             "simulator" => View::Simulator,
             "diff" => View::Diff,
@@ -284,6 +298,113 @@ impl Corecut {
             Ok(None) => Ok(r#"{"outcome":"cancelled"}"#.into()),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// The projection of a plan (JSON `SimPlan`) on the snapshot in view,
+    /// without making it the plan.
+    pub fn project_plan(plan: String) -> Result<String, String> {
+        let plan: SimPlan =
+            serde_json::from_str(&plan).map_err(|e| format!("invalid plan: {e}"))?;
+        let p = bridge().project(&plan).map_err(err)?;
+        serde_json::to_string(&p).map_err(|e| e.to_string())
+    }
+
+    /// The keys of a report's labels (the app passes them translated).
+    pub fn report_label_keys() -> Vec<String> {
+        corecut_core::document::LABELS
+            .iter()
+            .map(|(k, _)| (*k).to_string())
+            .collect()
+    }
+
+    /// Asks where, then writes the diagnosis in view as a document: `format`
+    /// md or html, `labels` translated labels (JSON), `scope` the scope in
+    /// words ("" for the whole table), with the plan (and its script in
+    /// `dialect`, "" for none) when `with_plan`. Resolves with the path, or
+    /// "" when cancelled.
+    pub async fn export_report(
+        format: String,
+        labels: String,
+        scope: String,
+        with_plan: bool,
+        dialect: String,
+        table: String,
+    ) -> Result<String, String> {
+        let fmt: corecut_core::document::DocFormat = format.parse().map_err(err)?;
+        let ext = if fmt == corecut_core::document::DocFormat::Html {
+            "html"
+        } else {
+            "md"
+        };
+        let labels: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&labels).map_err(|e| format!("invalid labels: {e}"))?;
+        let doc = bridge()
+            .report_doc(
+                fmt,
+                labels,
+                Some(scope).filter(|s| !s.trim().is_empty()),
+                with_plan,
+                Some(dialect)
+                    .filter(|d| !d.is_empty())
+                    .map(|d| (d, Some(table).filter(|t| !t.trim().is_empty()))),
+            )
+            .map_err(err)?;
+        let name = format!("corecut-report.{ext}");
+        match pick_save_path(SaveDialog::new().file_name(name)).await {
+            Ok(Some(path)) => {
+                std::fs::write(&path, doc.as_bytes())
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok(path.display().to_string())
+            }
+            Ok(None) => Ok(String::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Asks where, then writes the plan's maintenance script in `dialect`
+    /// (`table` for catalog dialects). Resolves with the path, or "".
+    pub async fn save_script(dialect: String, table: String) -> Result<String, String> {
+        let text = bridge()
+            .script(&dialect, Some(table).filter(|t| !t.trim().is_empty()))
+            .map_err(err)?;
+        let ext = if dialect == "lance-maintenance" {
+            "py"
+        } else {
+            "sql"
+        };
+        match pick_save_path(SaveDialog::new().file_name(format!("corecut-maintenance.{ext}")))
+            .await
+        {
+            Ok(Some(path)) => {
+                std::fs::write(&path, text.as_bytes())
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok(path.display().to_string())
+            }
+            Ok(None) => Ok(String::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Asks for a folder; resolves with its path, or "" when cancelled.
+    pub async fn pick_dir(title: String) -> Result<String, String> {
+        match pick_paths(OpenDialog::folders().button_label(title)).await {
+            Ok(Some(paths)) => Ok(paths
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()),
+            Ok(None) => Ok(String::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The snapshots of the open dataset in the folder `dir`, oldest first
+    /// (JSON `HistoryEntry[]`); every dataset's when none is open.
+    pub fn history(dir: String) -> Result<String, String> {
+        let id = bridge()
+            .current()
+            .map(|a| a.snapshot.dataset.meta.dataset_id.clone());
+        let list = bridge::history(std::path::Path::new(&dir), id.as_deref()).map_err(err)?;
+        serde_json::to_string(&list).map_err(|e| e.to_string())
     }
 
     /// Saves the current dataset to `path` (`salt_path` as in [`Corecut::export`]).
