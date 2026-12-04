@@ -254,7 +254,7 @@ function SavedPlans() {
         <If when={cur()}>
           {(c) => (
             <View class="flex-row items-center gap-2 py-0.5">
-              <Text class="flex-1 text-[12px] font-medium text-foreground" numberOfLines={1}>{t("sim.current")}</Text>
+              <Text class="flex-1 text-[12px] font-medium text-foreground line-clamp-1">{t("sim.current")}</Text>
               <Text class="w-[64px] text-right text-[12px] tabular-nums text-foreground">{count(c().after.files)}</Text>
               <Text class="w-[80px] text-right text-[12px] tabular-nums text-foreground">{bytes(c().after.data_bytes)}</Text>
               <Text class="w-[96px] text-right text-[12px] tabular-nums text-foreground">{c().scan_bytes_after !== null ? bytes(c().scan_bytes_after) : "–"}</Text>
@@ -266,7 +266,7 @@ function SavedPlans() {
         <Each of={rows()}>
           {(r, i) => (
             <View testID={`saved-plan-${i()}`} class="flex-row items-center gap-2 py-0.5">
-              <Text class="flex-1 text-[12px] text-foreground" numberOfLines={1} tooltip={tip(r().saved.name)}>{r().saved.name}</Text>
+              <Text class="flex-1 text-[12px] text-foreground line-clamp-1" tooltip={tip(r().saved.name)}>{r().saved.name}</Text>
               <Text class="w-[64px] text-right text-[12px] tabular-nums text-muted-foreground">{r().p ? count(r().p!.after.files) : "–"}</Text>
               <Text class="w-[80px] text-right text-[12px] tabular-nums text-muted-foreground">{r().p ? bytes(r().p!.after.data_bytes) : "–"}</Text>
               <Text class="w-[96px] text-right text-[12px] tabular-nums text-muted-foreground">{r().p && r().p!.scan_bytes_after !== null ? bytes(r().p!.scan_bytes_after) : "–"}</Text>
@@ -317,7 +317,7 @@ function Result() {
                     <Each of={sg().selected.slice(0, 5)}>
                       {(r) => (
                         <View class="flex-row items-center gap-2">
-                          <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{r().label}</Text>
+                          <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{r().label}</Text>
                           <Text class="text-[12px] tabular-nums text-muted-foreground">{bytes(r().bytes)}</Text>
                           <Text class="w-[80px] text-right text-[12px] tabular-nums text-good" tooltip={tip(t("sim.roiHint"))}>{t("sim.roi", { v: fixed(r().roi, 2) })}</Text>
                         </View>
@@ -360,7 +360,7 @@ function Result() {
                     {(c) => (
                       <View class="gap-0.5">
                         <View class="flex-row items-center gap-2">
-                          <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{c().path}</Text>
+                          <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{c().path}</Text>
                           <If when={c().bloom}><Badge label={t("sim.bloomBadge")} /></If>
                           <Text class="text-[12px] tabular-nums text-muted-foreground">{t("sim.overlapChange", { before: fixed(c().ebsf_before), after: fixed(c().ebsf_after) })}</Text>
                         </View>
@@ -443,7 +443,7 @@ function ScriptPanel() {
       </View>
       <If when={scriptOpen()}>
         <Scroll class="mx-4 mb-3 flex-1 rounded-lg bg-muted p-3">
-          <Text testID="script" selectable class="font-mono text-[12px] leading-5 text-foreground">{script()}</Text>
+          <Text testID="script" class="font-mono text-[12px] leading-5 text-foreground select-text">{script()}</Text>
         </Scroll>
       </If>
     </Card>

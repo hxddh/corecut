@@ -22,9 +22,9 @@ function Way(props: { icon: string; title: string; hint: string; shortcut: strin
     >
       <View class="flex-row items-center gap-2">
         <Icon icon={props.icon} size={16} class="text-foreground" />
-        <Text class="flex-1 text-[13px] font-medium text-foreground" numberOfLines={1}>{props.title}</Text>
+        <Text class="flex-1 text-[13px] font-medium text-foreground line-clamp-1">{props.title}</Text>
       </View>
-      <Text class="flex-1 text-[12px] text-muted-foreground" numberOfLines={3}>{props.hint}</Text>
+      <Text class="flex-1 text-[12px] text-muted-foreground line-clamp-3">{props.hint}</Text>
       <Text class="text-[11px] text-muted-foreground">{keys(props.shortcut)}</Text>
     </View>
   );
@@ -69,7 +69,7 @@ export function Empty(props: { dragging: boolean }) {
                 <Icon icon={I.Gauge} size={15} class="text-muted-foreground" />
                 <Text class="flex-1 text-[13px] font-semibold text-foreground">{t("dry.title")}</Text>
               </View>
-              <Text class="font-mono text-[12px] text-muted-foreground" numberOfLines={1}>{d().source}</Text>
+              <Text class="font-mono text-[12px] text-muted-foreground line-clamp-1">{d().source}</Text>
               <Text testID="dry-run-numbers" class="text-[13px] text-foreground">
                 {t("dry.numbers", { files: count(d().estimate.files_to_probe), meta: count(d().estimate.metadata_objects), listed: count(d().estimate.objects_listed), requests: count(d().estimate.estimated_requests), bytes: bytes(d().estimate.estimated_wire_bytes) })}
               </Text>

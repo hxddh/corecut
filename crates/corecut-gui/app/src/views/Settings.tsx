@@ -109,7 +109,7 @@ function Scanning() {
         <View class="flex-row items-center gap-2">
           <View class="h-8 flex-1 flex-row items-center gap-2 rounded-md border border-border bg-muted px-2.5">
             <Icon icon={I.FolderOpen} size={14} class="text-muted-foreground" />
-            <Text testID="opt-history-dir" class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{o().history_dir || t("opt.historyOff")}</Text>
+            <Text testID="opt-history-dir" class="flex-1 text-[12px] text-foreground line-clamp-1">{o().history_dir || t("opt.historyOff")}</Text>
           </View>
           <Btn label={t("opt.historyChoose")} testID="opt-history" onPress={chooseHistoryFolder} />
           <If when={o().history_dir}>
@@ -179,7 +179,7 @@ function Privacy() {
         <View class="flex-row items-center gap-2">
           <View class="h-8 flex-1 flex-row items-center gap-2 rounded-md border border-border bg-muted px-2.5">
             <Icon icon={I.FileArchive} size={14} class="text-muted-foreground" />
-            <Text testID="opt-salt-path" class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{saltPath() || t("opt.randomSalt")}</Text>
+            <Text testID="opt-salt-path" class="flex-1 text-[12px] text-foreground line-clamp-1">{saltPath() || t("opt.randomSalt")}</Text>
           </View>
           <Btn
             label={t("opt.saltFile")}

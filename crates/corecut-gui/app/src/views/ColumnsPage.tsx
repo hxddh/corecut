@@ -126,7 +126,7 @@ export function ColumnsPage() {
         }
       />
       <View class="flex-row items-center gap-2 px-6 pb-2">
-        <Text class="flex-1 text-[12px] text-muted-foreground" numberOfLines={2}>{t("cols.hint")}</Text>
+        <Text class="flex-1 text-[12px] text-muted-foreground line-clamp-2">{t("cols.hint")}</Text>
         <Btn label={t("ctx.openZones")} icon={I.ChartNoAxesGantt} size="sm" testID="col-open" disabled={!canSort()} onPress={() => picked() && openColumn(picked()!.path)} />
         <Btn label={t("cols.chunks")} icon={I.SquareTerminal} size="sm" testID="col-chunks" disabled={!picked()} onPress={() => picked() && inspectChunks(picked()!)} />
         <Btn label={t("cols.sortBy")} icon={I.Wrench} size="sm" testID="col-sort" disabled={!canSort()} onPress={() => picked() && sortBy(picked()!.path)} />

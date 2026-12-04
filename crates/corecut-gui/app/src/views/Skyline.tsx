@@ -170,11 +170,11 @@ function ZoneMaps() {
             </Scroll>
             <View testID="axis" class="gap-0.5 border-t border-border pt-1">
               <View class="flex-row items-center">
-                <Text testID="axis-min" class="flex-1 font-mono text-[11px] text-muted-foreground" numberOfLines={1}>{ends().lo}</Text>
+                <Text testID="axis-min" class="flex-1 font-mono text-[11px] text-muted-foreground line-clamp-1">{ends().lo}</Text>
                 <Text class="flex-1 text-center text-[11px] tabular-nums text-muted-foreground">25%</Text>
                 <Text class="flex-1 text-center text-[11px] tabular-nums text-muted-foreground">50%</Text>
                 <Text class="flex-1 text-center text-[11px] tabular-nums text-muted-foreground">75%</Text>
-                <Text testID="axis-max" class="flex-1 text-right font-mono text-[11px] text-muted-foreground" numberOfLines={1}>{ends().hi}</Text>
+                <Text testID="axis-max" class="flex-1 text-right font-mono text-[11px] text-muted-foreground line-clamp-1">{ends().hi}</Text>
               </View>
             </View>
             <Text class="text-[12px] text-muted-foreground">{t("sky.caption")}</Text>
@@ -189,7 +189,7 @@ function ZoneMaps() {
               <If when={picked()} else={<Text class="text-[12px] text-muted-foreground">{t("sky.pressSpan")}</Text>}>
                 {(c) => (
                   <View testID="picked" class="gap-1.5">
-                    <Text class="font-mono text-[12px] text-foreground" numberOfLines={2} selectable>{c().path}</Text>
+                    <Text class="font-mono text-[12px] text-foreground line-clamp-2 select-text">{c().path}</Text>
                     <Text class="text-[12px] text-muted-foreground">{t("sky.picked", { file: c().file_id, unit: c().unit_ordinal, rows: count(c().row_count), bytes: bytes(c().compressed_bytes) })}</Text>
                     <Text class="text-[12px] text-muted-foreground">{t("sky.writer", { w: c().writer ?? t("sky.unknown") })}</Text>
                     <Text class="text-[12px] text-muted-foreground">{c().min_display !== undefined ? t("sky.valueRange", { lo: String(c().min_display), hi: String(c().max_display) }) : t("sky.rankRange", { lo: String(c().min_rank), hi: String(c().max_rank) })}</Text>
@@ -205,7 +205,7 @@ function ZoneMaps() {
                     {(c) => (
                       <View role="button" accessibilityLabel={c().path} onPress={() => choose(c())} class={`h-7 flex-row items-center gap-2 rounded-md px-2 hover:bg-accent ${isPicked(c()) ? "bg-accent" : ""}`}>
                         <Text class="w-[48px] text-[12px] tabular-nums text-high">{share((c().x1 ?? 0) - (c().x0 ?? 0))}</Text>
-                        <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{`${tail(c().path)} · #${c().unit_ordinal}`}</Text>
+                        <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{`${tail(c().path)} · #${c().unit_ordinal}`}</Text>
                         <Text class="text-[12px] tabular-nums text-muted-foreground">{bytes(c().compressed_bytes)}</Text>
                       </View>
                     )}

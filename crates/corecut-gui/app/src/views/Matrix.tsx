@@ -48,7 +48,7 @@ function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
             }
             class="w-[120px] rounded-sm px-1 hover:bg-accent"
           >
-            <Text class="font-mono text-[11px] text-muted-foreground" numberOfLines={1}>{partitionLabel(p())}</Text>
+            <Text class="font-mono text-[11px] text-muted-foreground line-clamp-1">{partitionLabel(p())}</Text>
           </View>
         )}
       </If>
@@ -105,10 +105,10 @@ export function Matrix() {
                     {(i) => (
                       <View testID={`index-${i().name}`} class="gap-1">
                         <View class="flex-row items-center gap-2">
-                          <Text class="flex-1 text-[13px] font-medium text-foreground" numberOfLines={1}>{i().name}</Text>
+                          <Text class="flex-1 text-[13px] font-medium text-foreground line-clamp-1">{i().name}</Text>
                           <Text class="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">{i().kind}</Text>
                         </View>
-                        <Text class="text-[12px] text-muted-foreground" numberOfLines={1}>{i().columns.join(", ")}</Text>
+                        <Text class="text-[12px] text-muted-foreground line-clamp-1">{i().columns.join(", ")}</Text>
                         <Bar value={num(i().coverage) ?? 0} tone={(num(i().coverage) ?? 0) < 1 ? "bg-medium" : "bg-good"} />
                         <Text class={`text-[12px] tabular-nums ${i().uncovered_fragments > 0 ? "text-medium" : "text-muted-foreground"}`}>
                           {t("mx.coverage", { covered: count(i().covered_fragments), total: count(i().covered_fragments + i().uncovered_fragments), gap: count(i().uncovered_fragments) })}

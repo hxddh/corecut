@@ -26,9 +26,9 @@ function ListRow(props: { f: Finding; on: boolean }) {
     >
       <View class="flex-row items-center gap-2">
         <View class={`size-2 rounded-full ${severityTone[f.severity]}`} />
-        <Text class="flex-1 text-[13px] font-medium text-foreground" numberOfLines={1}>{t(`rule.${f.rule}` as "rule.R1")}</Text>
+        <Text class="flex-1 text-[13px] font-medium text-foreground line-clamp-1">{t(`rule.${f.rule}` as "rule.R1")}</Text>
       </View>
-      <Text class="pl-4 text-[12px] tabular-nums text-muted-foreground" numberOfLines={1}>{impact(f)}</Text>
+      <Text class="pl-4 text-[12px] tabular-nums text-muted-foreground line-clamp-1">{impact(f)}</Text>
     </View>
   );
 }
@@ -90,7 +90,7 @@ function Detail(props: { f: Finding }) {
                   {(h) => (
                     <View role="button" testID={`finding-partition-${h().label}`} accessibilityLabel={t("mx.scopeTo", { partition: h().label })} onPress={() => setScope({ kind: "partition", value: h().partition })} class="h-7 w-[420px] flex-row items-center gap-2 rounded-md px-2 hover:bg-accent">
                       <Icon icon={I.ListFilter} size={13} class="text-muted-foreground" />
-                      <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{h().label}</Text>
+                      <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{h().label}</Text>
                       <Text class="text-[12px] tabular-nums text-muted-foreground">{`${plural("ov.files", h().files)} · ${bytes(h().bytes)}`}</Text>
                     </View>
                   )}

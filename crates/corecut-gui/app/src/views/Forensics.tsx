@@ -121,7 +121,7 @@ export function Forensics() {
                     <Stat label={t("fx.interval")} value={span(c().median_interval_ms)} />
                     <Stat label={t("fx.peak")} value={count(c().peak_commits_per_hour)} tone={c().micro_commit_storm ? "text-high" : undefined} />
                     <If when={Object.keys(c().operations).length > 0}>
-                      <Text testID="fx-operations" class="flex-1 text-[12px] text-muted-foreground" numberOfLines={2}>{Object.entries(c().operations).map(([k, v]) => `${k} ${v}`).join(" · ")}</Text>
+                      <Text testID="fx-operations" class="flex-1 text-[12px] text-muted-foreground line-clamp-2">{Object.entries(c().operations).map(([k, v]) => `${k} ${v}`).join(" · ")}</Text>
                     </If>
                   </View>
                 )}
@@ -153,7 +153,7 @@ export function Forensics() {
                   <Each of={f()!.pinned}>
                     {(r) => (
                       <View testID={`pin-${r().name}`} class="flex-row items-center gap-2 py-1">
-                        <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{r().name}</Text>
+                        <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{r().name}</Text>
                         <Text class="text-[12px] tabular-nums text-muted-foreground">{when(r().timestamp_ms)}</Text>
                         <Text class="w-[56px] text-right text-[12px] tabular-nums text-muted-foreground">{span(r().age_ms)}</Text>
                       </View>

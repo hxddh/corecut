@@ -89,7 +89,7 @@ function Item(props: { item: NavItem }) {
       class={`h-7 flex-row items-center gap-2 rounded-md px-2 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 ${on() ? "bg-sidebar-accent" : "hover:bg-sidebar-accent"}`}
     >
       <Icon icon={props.item.icon} size={15} class={on() ? "text-foreground" : "text-muted-foreground"} />
-      <Text class={`flex-1 text-[13px] ${on() ? "font-medium text-foreground" : "text-sidebar-foreground"}`} numberOfLines={1}>{props.item.label()}</Text>
+      <Text class={`flex-1 text-[13px] ${on() ? "font-medium text-foreground" : "text-sidebar-foreground"} line-clamp-1`}>{props.item.label()}</Text>
       <If when={props.item.badge?.()}>
         {(b) => (
           <View class="flex-row items-center gap-1">
@@ -122,7 +122,7 @@ export function Sidebar() {
         {(d) => (
           <View testID="sidebar-dataset" class="gap-0.5 border-t border-border px-4 py-3">
             <Text class="text-[11px] font-semibold uppercase text-muted-foreground">{`${d().dataset.format}${d().dataset.format_version ? ` v${d().dataset.format_version}` : ""}`}</Text>
-            <Text class="text-[12px] tabular-nums text-muted-foreground" numberOfLines={1}>{`${plural("ov.files", d().totals.active_data_files)} · ${bytes(d().totals.active_data_bytes)}`}</Text>
+            <Text class="text-[12px] tabular-nums text-muted-foreground line-clamp-1">{`${plural("ov.files", d().totals.active_data_files)} · ${bytes(d().totals.active_data_bytes)}`}</Text>
             <If when={d().dataset.partial}>
               <Text class="text-[11px] text-medium">{t("ov.partial")}</Text>
             </If>

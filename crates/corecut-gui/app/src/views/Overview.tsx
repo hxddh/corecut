@@ -55,8 +55,8 @@ function FindingRow(props: { f: Finding }) {
     >
       <View class={`size-2 rounded-full ${severityTone[f.severity]}`} />
       <View class="flex-1 gap-0.5">
-        <Text class="text-[13px] font-medium text-foreground" numberOfLines={1}>{t(`rule.${f.rule}` as "rule.R1")}</Text>
-        <Text class="text-[12px] tabular-nums text-muted-foreground" numberOfLines={1}>{impact(f)}</Text>
+        <Text class="text-[13px] font-medium text-foreground line-clamp-1">{t(`rule.${f.rule}` as "rule.R1")}</Text>
+        <Text class="text-[12px] tabular-nums text-muted-foreground line-clamp-1">{impact(f)}</Text>
       </View>
       <Text class={`text-[11px] font-medium ${severityText[f.severity]}`}>{t(`severity.${f.severity}` as "severity.low")}</Text>
       <Icon icon={I.ChevronRight} size={14} class="text-muted-foreground" />
@@ -148,7 +148,7 @@ export function Overview() {
                         onPress={() => setScope({ kind: "partition", value: h().partition })}
                         class="h-8 flex-row items-center gap-2 rounded-md px-2 hover:bg-accent"
                       >
-                        <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{h().label}</Text>
+                        <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{h().label}</Text>
                         <Each of={h().rules}>{(r) => <Badge label={t(`ruleShort.${r()}` as "ruleShort.R1")} tone="text-high" />}</Each>
                         <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(h().bytes)}</Text>
                       </View>
@@ -168,7 +168,7 @@ export function Overview() {
                   {(c) => (
                     <View role="button" testID={`largest-${c().path}`} accessibilityLabel={c().path} onPress={() => (sortable().includes(c().path) ? openColumn(c().path) : show("columns"))} class="gap-1 rounded-md px-2 py-1 hover:bg-accent">
                       <View class="flex-row items-center gap-2">
-                        <Text class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{c().path}</Text>
+                        <Text class="flex-1 text-[12px] text-foreground line-clamp-1">{c().path}</Text>
                         <Text class="text-[12px] tabular-nums text-muted-foreground">{`${bytes(c().compressed_bytes)} · ${share(c().share)}`}</Text>
                       </View>
                       <Bar value={c().compressed_bytes / maxCol()} tone={c().is_dead ? "bg-dead" : (num(c().plain_ratio) ?? 0) >= 0.5 && c().dict_present ? "bg-high" : "bg-chart-1"} height={4} />
@@ -187,7 +187,7 @@ export function Overview() {
                     <Icon icon={I.Info} size={14} class="mt-0.5 text-muted-foreground" />
                     <View class="flex-1 gap-0.5">
                       <Text class="text-[12px] font-medium text-foreground">{warningTitle(w().code)}</Text>
-                      <Text class="text-[12px] text-muted-foreground" selectable>{w().message}</Text>
+                      <Text class="text-[12px] text-muted-foreground select-text">{w().message}</Text>
                     </View>
                   </View>
                 )}

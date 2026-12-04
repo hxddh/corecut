@@ -225,7 +225,7 @@ function Banners() {
       <If when={state().last_error && !(drawerOpen() && state().drawer) && dismissed() !== errorKey()}>
         <View testID="error" class="flex-row items-center gap-2.5 border-b border-border bg-card px-4 py-2">
           <Icon icon={I.CircleAlert} size={15} class="text-critical" />
-          <Text class="flex-1 text-[12px] text-foreground" selectable numberOfLines={3}>{errorText(state().last_error?.code ?? "", state().last_error?.message ?? "")}</Text>
+          <Text class="flex-1 text-[12px] text-foreground line-clamp-3 select-text">{errorText(state().last_error?.code ?? "", state().last_error?.message ?? "")}</Text>
           <Btn label={t("banner.copy")} variant="ghost" size="sm" testID="error-copy" onPress={() => void copyText(`${state().last_error?.code}: ${state().last_error?.message}`)} />
           <Btn label={t("banner.dismiss")} icon={I.X} iconOnly variant="ghost" size="sm" testID="error-dismiss" onPress={() => dismissed.set(errorKey())} />
         </View>
@@ -240,7 +240,7 @@ function Banners() {
       <If when={state().dry_run && state().dataset}>
         <View testID="dry-run-banner" class="flex-row items-center gap-2.5 border-b border-border bg-card px-4 py-2">
           <Icon icon={I.Gauge} size={15} class="text-muted-foreground" />
-          <Text class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{t("banner.dryRun", { source: state().dry_run?.source ?? "", files: state().dry_run?.estimate.files_to_probe ?? 0, requests: state().dry_run?.estimate.estimated_requests ?? 0 })}</Text>
+          <Text class="flex-1 text-[12px] text-foreground line-clamp-1">{t("banner.dryRun", { source: state().dry_run?.source ?? "", files: state().dry_run?.estimate.files_to_probe ?? 0, requests: state().dry_run?.estimate.estimated_requests ?? 0 })}</Text>
         </View>
       </If>
     </View>
