@@ -80,6 +80,7 @@ export interface Overview {
   columns: ColumnStats[];
   reclaimable: { orphan_bytes: number; historical_bytes: number; dead_column_bytes: number; total_bytes: number };
   warnings: Warning[];
+  hotspots?: Hotspot[];
 }
 
 export interface QueryShape { op: "point" | "range"; range_pct: number; partition_filter: boolean }
@@ -144,6 +145,7 @@ export interface Projection {
   notes: string[];
   surgical?: Surgical;
   funnel?: Funnel;
+  assumptions?: Assumption[];
 }
 
 export interface SampleReport { sampled_files: number; sampled_row_groups: number; sample_rows: number; sample_wire_bytes: number; bloom_bytes: number }
@@ -189,7 +191,11 @@ export type Scope =
   | { kind: "recent_hours"; value: number };
 
 export interface ScopeSummary { scope: Scope; files: number; bytes: number; rows: number; share: Ratio; dirty_files: number; dirty_bytes: number }
-export interface ScopeChoice { scope: Scope; label: string; files: number; bytes: number; dirty_bytes: number }
+export interface ScopeChoice { scope: Scope; label: string; files: number; bytes: number; dirty_bytes: number; rules?: string[] }
+
+export interface Hotspot { partition: string; label: string; rules: string[]; columns: string[]; files: number; bytes: number }
+
+export interface Assumption { key: string; value: string; measured: boolean }
 export interface ScopeChoices { dirty: ScopeChoice | null; partitions: ScopeChoice[]; partition_count: number; writers: ScopeChoice[]; recent: ScopeChoice[] }
 
 export interface WriterCohort {

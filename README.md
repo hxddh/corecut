@@ -28,12 +28,15 @@ every format to one model of files, row groups (fragments) and column chunks.
 - **Scopes.** Any slice of a dataset — the files a finding points at, one
   partition, one writer, recent files — re-assessed in memory. A partition
   out of order on its own counts as dirty even when clean history dilutes
-  the table-wide figures; evidence SQL runs on the slice too.
+  the table-wide figures (partitions are judged with partition-sized
+  thresholds); the overview lists these **partition hotspots** and every
+  scope says which rules make it dirty. Evidence SQL runs on the slice too.
 - **Forensics.** Writer cohorts (`created_by`), the commit timeline, refs
   pinning old snapshots, and a fragment × index matrix.
 - **Surgical rewrites and the pruning funnel.** Rewrite only the partitions
   worth it, ranked by return, with scripts that name them; follow a point or
-  range query through partition, zone-map and Bloom/index pruning.
+  range query through partition, zone-map and Bloom/index pruning. Every
+  projection lists the assumptions it rests on.
 
 Snapshots are `.corecut` archives: deterministic, optionally redacted with
 a salt, comparable with `corecut diff` or in the app.

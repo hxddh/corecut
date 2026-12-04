@@ -104,6 +104,28 @@ pub fn overview(o: &Overview) -> String {
             let _ = writeln!(s, "           on {}", column_list(&f.columns));
         }
     }
+    if !o.hotspots.is_empty() {
+        let _ = writeln!(
+            s,
+            "\nPartition hotspots (rules firing inside one partition; --scope partition=… shows them)"
+        );
+        for h in o.hotspots.iter().take(10) {
+            let rules: Vec<String> = h.rules.iter().map(|r| format!("{r:?}")).collect();
+            let _ = writeln!(
+                s,
+                "  {:<36} {:<14} {:>4} files {:>10}{}",
+                truncate(&h.label, 36),
+                rules.join(" "),
+                h.files,
+                bytes(h.bytes),
+                if h.columns.is_empty() {
+                    String::new()
+                } else {
+                    format!("  on {}", column_list(&h.columns))
+                }
+            );
+        }
+    }
     let _ = writeln!(s, "\nColumns (largest {})", o.columns.len().min(20));
     if o.columns.iter().any(|c| c.intra.is_some()) {
         let _ = writeln!(s, "  p.ebsf: EBSF inside partitions, which R3 judges");
@@ -429,6 +451,17 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
             bytes(r.sample_wire_bytes)
         );
     }
+    if !p.assumptions.is_empty() {
+        let _ = writeln!(s, "  assumes:");
+        for a in &p.assumptions {
+            let _ = writeln!(
+                s,
+                "    {}{}",
+                a.value,
+                if a.measured { "  (measured)" } else { "" }
+            );
+        }
+    }
     if let Some(sg) = &p.surgical {
         let _ = writeln!(
             s,
@@ -506,11 +539,23 @@ pub fn scopes(c: &ScopeChoices) -> String {
     let row = |s: &mut String, x: &corecut_core::scope::ScopeChoice| {
         let _ = writeln!(
             s,
-            "  {:<40} {:>6} files {:>10}  dirty {:>10}",
+            "  {:<40} {:>6} files {:>10}  dirty {:>10}{}",
             truncate(&x.scope.to_string(), 40),
             x.files,
             bytes(x.bytes),
-            bytes(x.dirty_bytes)
+            bytes(x.dirty_bytes),
+            if x.rules.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "  {}",
+                    x.rules
+                        .iter()
+                        .map(|r| format!("{r:?}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            }
         );
     };
     let _ = writeln!(s, "Scopes (pass one to --scope)");

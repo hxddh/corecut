@@ -328,3 +328,83 @@ async fn sampling_follows_the_surgical_plan() {
     assert_eq!(p.basis, sim::Basis::Measured);
     assert_eq!(p.surgical.unwrap().auto_order_by, ["id"]);
 }
+
+/// Twelve partitions of one file, one of 25 small files far below R4's
+/// table-size guard: partition-sized thresholds find it, report it as a
+/// hotspot, and show the same finding when the partition is in view.
+#[tokio::test]
+async fn partition_sized_thresholds_find_small_hot_partitions() {
+    let d = tempfile::tempdir().unwrap();
+    let v: Vec<i64> = (0..20_000).collect();
+    let mut files: Vec<GenFile> = (0..12)
+        .map(|p| {
+            GenFile::new(
+                &format!("dt={p:02}/part-0.parquet"),
+                parquet_gen::int_file(&v, 4, 20_000),
+            )
+        })
+        .collect();
+    for k in 0..25 {
+        let w: Vec<i64> = (k * 40..k * 40 + 40).collect();
+        files.push(GenFile::new(
+            &format!("dt=hot/part-{k:02}.parquet"),
+            parquet_gen::int_file(&w, 4, 40),
+        ));
+    }
+    write_dir(d.path(), &files);
+    let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
+    let s = report::snapshot(out.dataset.clone(), &RuleConfig::default(), None);
+    // Table-wide: nothing (the table is far below 2 × 512 MiB).
+    assert!(!s.assessment.findings.iter().any(|f| f.rule == RuleId::R4));
+    let hot = Scope::Partition(r#"{"dt":"hot"}"#.into());
+    let alone = scope::slice(&s, &hot).unwrap();
+    assert!(
+        alone
+            .assessment
+            .findings
+            .iter()
+            .any(|f| f.rule == RuleId::R4)
+    );
+    assert_consistent(&s);
+    let c = scope::choices(&s);
+    let p = c.partitions.iter().find(|p| p.label == "dt=hot").unwrap();
+    assert!(p.dirty_bytes > 0 && p.rules.contains(&RuleId::R4), "{p:?}");
+    let o = report::overview(&s, None);
+    assert_eq!(o.hotspots.len(), 1);
+    assert_eq!(o.hotspots[0].label, "dt=hot");
+    assert_eq!(o.hotspots[0].rules, [RuleId::R4]);
+    assert_eq!(o.hotspots[0].files, 25);
+
+    // Off: partitions are judged as the table is.
+    let off = RuleConfig {
+        partition_scaled: false,
+        ..RuleConfig::default()
+    };
+    let s = report::snapshot(out.dataset, &off, None);
+    assert!(scope::dirty_files(&s.dataset, &s.assessment).is_empty());
+}
+
+#[tokio::test]
+async fn projections_list_their_assumptions() {
+    let d = tempfile::tempdir().unwrap();
+    uncompressed(d.path());
+    let s = snap(d.path(), &cfg()).await;
+    let p = sim::project(
+        &s,
+        &SimPlan {
+            order_by: vec!["event".into()],
+            ..SimPlan::default()
+        },
+        None,
+    )
+    .unwrap();
+    let keys: Vec<&str> = p.assumptions.iter().map(|a| a.key.as_str()).collect();
+    assert!(
+        keys.contains(&"codec") && keys.contains(&"sort") && keys.contains(&"row_spread"),
+        "{keys:?}"
+    );
+    assert!(p.assumptions.iter().all(|a| !a.measured));
+    // Old configurations read with partition-sized thresholds on.
+    let old: RuleConfig = serde_json::from_str(r#"{"r1_plain_ratio":0.5}"#).unwrap();
+    assert!(old.partition_scaled);
+}

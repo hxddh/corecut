@@ -335,5 +335,11 @@
   "sim.expand": "展开脚本",
   "cols.all": "选择列 (%{n})",
   "cols.filter": "筛选列",
-  "scope.writers": "写入端 (%{n})"
+  "scope.writers": "写入端 (%{n})",
+  "ov.hotspots": "热点分区",
+  "ov.hotspotsHint": "在单个分区内触发的规则；整表的问题列表里可能看不到它们。",
+  "sim.assumes": "假设",
+  "sim.assumeMeasured": "已测量",
+  "sim.assumed": "假设值",
+  "busy.scope": "切片中"
 }

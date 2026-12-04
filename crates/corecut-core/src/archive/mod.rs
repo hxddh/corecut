@@ -279,12 +279,13 @@ pub fn read(bytes: Bytes) -> Result<Archive> {
         tables_map.insert(spec.name.to_string(), read_parquet(b, &path)?);
     }
     let dataset = tables::dataset_from_batches(|n| tables_map.get(n).cloned())?;
-    let assessment: Assessment = serde_json::from_slice(
+    let mut assessment: Assessment = serde_json::from_slice(
         files
             .get("findings.json")
             .ok_or_else(|| CoreError::ArchiveCorrupt("missing findings.json".into()))?,
     )
     .map_err(|e| CoreError::ArchiveCorrupt(format!("findings.json: {e}")))?;
+    crate::scope::ensure_partitions(&dataset, &mut assessment);
     Ok(Archive {
         manifest,
         snapshot: Snapshot {

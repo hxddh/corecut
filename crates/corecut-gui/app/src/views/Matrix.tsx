@@ -1,14 +1,13 @@
 // View 2, matrix mode: each fragment's rows, deletes and dead bytes, and how
 // much of the dataset each index covers. Lance's default; one press away
 // for Parquet and Iceberg (one fragment per data file).
-import { Scroll, Text, View } from "nsh";
+import { List, Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { bytes, count, num, pct } from "../format";
 import { contextMenu, copyText, matrix, setScope, simulateScope } from "../store";
 import type { FragmentCell } from "../types";
 import { Bar, Card, Stat } from "../ui";
 
-const ROWS = 300;
 
 /** `k=v/…` for a partition's JSON. */
 export function partitionLabel(json: string): string {
@@ -90,12 +89,12 @@ export function Matrix() {
               <Text class="w-[72px] text-right text-[11px] text-muted-foreground">{t("mx.dead")}</Text>
               <View class="size-2" />
             </View>
-            <Scroll class="flex-1">
-              <Each of={m()!.fragments.slice(0, ROWS)}>{(f) => <FragmentRow f={f()} maxBytes={maxBytes()} />}</Each>
-              <If when={m()!.fragment_count > ROWS}>
-                <Text class="px-1.5 py-1 text-[11px] text-muted-foreground">{t("mx.more", { n: count(m()!.fragment_count - ROWS) })}</Text>
-              </If>
-            </Scroll>
+            <List each={m()!.fragments} estimatedItemSize={18} class="flex-1">
+              {(f) => <FragmentRow f={f()} maxBytes={maxBytes()} />}
+            </List>
+            <If when={m()!.fragment_count > m()!.fragments.length}>
+              <Text class="px-1.5 py-1 text-[11px] text-muted-foreground">{t("mx.more", { n: count(m()!.fragment_count - m()!.fragments.length) })}</Text>
+            </If>
           </Card>
           <Card title={t("mx.indexes")} class="flex-[2]">
             <If when={m()!.indices.length > 0} else={<Text testID="mx-no-index" class="text-[12px] text-muted-foreground">{t("mx.noIndex")}</Text>}>

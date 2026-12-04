@@ -1,6 +1,6 @@
 // View 3 · Forensics: who wrote the data (writer cohorts) and how the table
 // evolved (commit timeline, refs pinning old snapshots).
-import { keymap, Scroll, Text, View } from "nsh";
+import { keymap, List, Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { bytes, count, fixed, num, pct } from "../format";
 import { contextMenu, copyText, forensics, setScope, simulateScope, state } from "../store";
@@ -89,9 +89,9 @@ export function Forensics() {
             <Text class="w-[52px] text-right text-[11px] text-muted-foreground">EBSF</Text>
             <Text class="w-[64px] text-right text-[11px] text-muted-foreground">{t("fx.dirty")}</Text>
           </View>
-          <Scroll class="flex-1">
-            <Each of={f()!.cohorts}>{(c) => <CohortRow c={c()} />}</Each>
-          </Scroll>
+          <List each={f()!.cohorts} estimatedItemSize={58} class="flex-1">
+            {(c) => <CohortRow c={c()} />}
+          </List>
         </Card>
         <View class="flex-[2] flex-row gap-3">
           <Card title={f()!.timeline_basis === "snapshots" ? t("fx.commits") : t("fx.fileTimes")} class="flex-[3]">

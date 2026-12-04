@@ -68,6 +68,7 @@ fn kind(s: &str) -> Option<JobKind> {
         "diff" => Some(JobKind::Diff),
         "sql" => Some(JobKind::Sql),
         "export" => Some(JobKind::Export),
+        "scope" => Some(JobKind::Scope),
         _ => None,
     }
 }
@@ -361,6 +362,12 @@ impl Corecut {
     pub fn set_scope(scope: String) -> Result<(), String> {
         let sc = serde_json::from_str(&scope).map_err(|e| format!("invalid scope: {e}"))?;
         bridge().set_scope(sc).map_err(err)
+    }
+
+    /// Shows part of the dataset, computed in the background.
+    pub async fn set_scope_async(scope: String) -> Result<String, String> {
+        let sc = serde_json::from_str(&scope).map_err(|e| format!("invalid scope: {e}"))?;
+        outcome_json(bridge().set_scope_async(sc).await)
     }
 
     /// Writer cohorts, commits and pinned refs of the snapshot in view (JSON, `null` without one).
