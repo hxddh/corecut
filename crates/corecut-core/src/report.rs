@@ -96,6 +96,68 @@ pub struct Overview {
     pub reclaimable: Reclaimable,
     pub cost: Option<CostEstimate>,
     pub warnings: Vec<Warning>,
+    /// Partitions where rules fire on their own (the table-wide findings
+    /// may not show them), most bytes first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hotspots: Vec<Hotspot>,
+}
+
+/// One partition where rules fire on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hotspot {
+    /// The partition's JSON (`Scope::Partition`'s value).
+    pub partition: String,
+    /// `k=v/…`.
+    pub label: String,
+    pub rules: Vec<RuleId>,
+    /// Columns the partition's findings name.
+    pub columns: Vec<String>,
+    /// Files and bytes the findings point at.
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Most hotspots an overview lists.
+pub const MAX_HOTSPOTS: usize = 20;
+
+/// The partitions where rules fire alone, from `s.assessment.partitions`.
+pub fn hotspots(s: &Snapshot) -> Vec<Hotspot> {
+    let Some(local) = &s.assessment.partitions else {
+        return Vec::new();
+    };
+    let size: BTreeMap<u64, u64> = s
+        .dataset
+        .files
+        .iter()
+        .map(|f| (f.file_id, f.size_bytes))
+        .collect();
+    // Per partition: rules, field ids, file ids.
+    type Acc = (BTreeSet<RuleId>, BTreeSet<i32>, BTreeSet<u64>);
+    let mut by: BTreeMap<&str, Acc> = BTreeMap::new();
+    for (p, f) in local {
+        let e = by.entry(p.as_str()).or_default();
+        e.0.insert(f.rule);
+        e.1.extend(f.field_ids.iter().copied());
+        e.2.extend(f.file_ids.iter().copied());
+    }
+    let mut out: Vec<Hotspot> = by
+        .into_iter()
+        .map(|(p, (rules, fields, files))| Hotspot {
+            partition: p.to_string(),
+            label: crate::scope::partition_label(p),
+            rules: rules.into_iter().collect(),
+            columns: fields
+                .iter()
+                .filter_map(|id| s.dataset.fields.iter().find(|x| x.field_id == *id))
+                .map(|x| x.path.clone())
+                .collect(),
+            files: files.len() as u64,
+            bytes: files.iter().filter_map(|id| size.get(id)).sum(),
+        })
+        .collect();
+    out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.label.cmp(&b.label)));
+    out.truncate(MAX_HOTSPOTS);
+    out
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +190,7 @@ pub fn overview(s: &Snapshot, prices: Option<&PriceProfile>) -> Overview {
         cost: prices.map(|p| p.estimate(t, &s.dataset.meta.telemetry)),
         reclaimable: r,
         warnings: s.dataset.meta.warnings.clone(),
+        hotspots: hotspots(s),
     }
 }
 
@@ -597,6 +660,8 @@ pub fn snapshot(
     if let Some(r) = redactor {
         r.dataset(&mut dataset, &mut assessment);
     }
+    // After redaction: partition keys as the dataset spells them.
+    crate::scope::ensure_partitions(&dataset, &mut assessment);
     Snapshot {
         dataset,
         assessment,

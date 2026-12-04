@@ -3,14 +3,14 @@ resolver = "3"
 members = ["crates/corecut-proto", "crates/corecut-core", "crates/corecut-cli", "crates/corecut-gui", "crates/corecut-testkit"]
 
 [workspace.package]
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
 repository = "https://github.com/hxddh/corecut"
 
 [workspace.dependencies]
-corecut-proto = { path = "crates/corecut-proto", version = "2.2.0" }
+corecut-proto = { path = "crates/corecut-proto", version = "2.3.0" }
 async-trait = "0.1"
 blake3 = "1"
 bytes = "1"

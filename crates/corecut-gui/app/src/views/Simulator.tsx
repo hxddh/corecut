@@ -269,6 +269,19 @@ export function Simulator() {
                   {(s) => <Text testID="sample-report" class="text-[12px] text-muted-foreground">{t("sim.sampled", { rgs: s().sampled_row_groups, files: s().sampled_files, rows: count(s().sample_rows), bytes: bytes(s().sample_wire_bytes) })}</Text>}
                 </If>
                 <Each of={p().notes.filter((n) => !n.startsWith("surgical rewrite:"))}>{(n) => <Text class="text-[11px] text-muted-foreground">{t("sim.note", { text: note(n()) })}</Text>}</Each>
+                <If when={(p().assumptions ?? []).length > 0}>
+                  <View testID="assumptions" class="gap-0.5 rounded-md border border-border p-2">
+                    <Text class="text-[11px] font-semibold text-muted-foreground">{t("sim.assumes")}</Text>
+                    <Each of={p().assumptions ?? []}>
+                      {(a) => (
+                        <View class="flex-row items-center gap-2">
+                          <Text class="flex-1 text-[11px] text-muted-foreground">{a().value}</Text>
+                          <Text class={`text-[10px] ${a().measured ? "text-good" : "text-muted-foreground"}`}>{a().measured ? t("sim.assumeMeasured") : t("sim.assumed")}</Text>
+                        </View>
+                      )}
+                    </Each>
+                  </View>
+                </If>
                 <Text class="text-[11px] text-muted-foreground">{t("sim.changes", { n: signed(p().after.files - p().before.files) })}</Text>
               </View>
               </Scroll>

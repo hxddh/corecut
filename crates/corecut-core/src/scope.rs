@@ -205,9 +205,16 @@ pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<Dirty
     // Rules that fire inside one partition taken alone (what
     // `--scope partition=P` reports), even when the rest of the table
     // dilutes them: their files are dirty too.
-    let local = partition_findings(ds, &a.config);
+    let computed;
+    let local: &[(String, rules::Finding)] = match &a.partitions {
+        Some(v) => v,
+        None => {
+            computed = partition_findings(ds, &a.config);
+            &computed
+        }
+    };
     let mut local_r3: BTreeSet<(&str, i32)> = BTreeSet::new();
-    for (p, f) in &local {
+    for (p, f) in local {
         let reason = match f.rule {
             RuleId::R1 => DirtyReason::PlainFallback,
             RuleId::R2 => DirtyReason::Uncompressed,
@@ -244,13 +251,29 @@ pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<Dirty
     out
 }
 
+/// How many times partitions were assessed one by one (each snapshot does
+/// it once; everything else reads [`Assessment::partitions`]).
+pub static PARTITION_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fills `a.partitions` for `ds` when it is not computed.
+pub fn ensure_partitions(ds: &Dataset, a: &mut Assessment) {
+    if a.partitions.is_none() {
+        a.partitions = Some(partition_findings(ds, &a.config));
+    }
+}
+
 /// Rules R1–R4, R6 and R7 that fire inside each partition taken alone,
 /// assessed exactly as [`slice`] assesses `Scope::Partition` (on a table
 /// of two or more partitions). One pass groups the rows by partition.
 pub fn partition_findings(ds: &Dataset, cfg: &rules::RuleConfig) -> Vec<(String, rules::Finding)> {
+    let cfg = cfg.for_partition();
+    let parts = partition_datasets(ds);
+    if !parts.is_empty() {
+        PARTITION_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut out = Vec::new();
-    for (p, d) in partition_datasets(ds) {
-        for f in rules::assess(&d, cfg).findings {
+    for (p, d) in parts {
+        for f in rules::assess(&d, &cfg).findings {
             if matches!(
                 f.rule,
                 RuleId::R1 | RuleId::R2 | RuleId::R3 | RuleId::R4 | RuleId::R6 | RuleId::R7
@@ -481,11 +504,20 @@ pub fn slice(s: &Snapshot, scope: &Scope) -> Result<Snapshot> {
             "scope `{scope}` matches no active data file"
         )));
     }
-    Ok(subset(s, &keep))
+    // One partition in view is judged as the dirty set judged it.
+    let cfg = match scope {
+        Scope::Partition(_) => s.assessment.config.for_partition(),
+        _ => s.assessment.config.clone(),
+    };
+    Ok(subset_with(s, &keep, &cfg))
 }
 
 /// The snapshot of the given active data files.
 pub fn subset(s: &Snapshot, keep: &BTreeSet<u64>) -> Snapshot {
+    subset_with(s, keep, &s.assessment.config)
+}
+
+fn subset_with(s: &Snapshot, keep: &BTreeSet<u64>, cfg: &rules::RuleConfig) -> Snapshot {
     let src = &s.dataset;
     let frag_ids: BTreeSet<u64> = src
         .files
@@ -525,7 +557,8 @@ pub fn subset(s: &Snapshot, keep: &BTreeSet<u64>) -> Snapshot {
     };
     // Probe counters belong to the whole scan.
     ds.meta.telemetry = Default::default();
-    let assessment = rules::assess(&ds, &s.assessment.config);
+    let mut assessment = rules::assess(&ds, cfg);
+    assessment.partitions = Some(partition_findings(&ds, cfg));
     Snapshot {
         dataset: ds,
         assessment,
@@ -556,6 +589,9 @@ pub struct ScopeChoice {
     pub files: u64,
     pub bytes: u64,
     pub dirty_bytes: u64,
+    /// The rules that make its files dirty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<RuleId>,
 }
 
 /// The scopes worth offering: dirty files, the dirtiest partitions, the
@@ -626,6 +662,7 @@ pub fn choices(s: &Snapshot) -> ScopeChoices {
         files: u64,
         bytes: u64,
         dirty: u64,
+        rules: BTreeSet<RuleId>,
     }
     let mut by_part: BTreeMap<String, Acc> = BTreeMap::new();
     let mut by_writer: BTreeMap<String, Acc> = BTreeMap::new();
@@ -647,10 +684,14 @@ pub fn choices(s: &Snapshot) -> ScopeChoices {
             acc.files += 1;
             acc.bytes += f.size_bytes;
             acc.dirty += d;
+            if let Some(r) = dirty.get(&f.file_id) {
+                acc.rules.extend(r.iter().map(|x| x.rule()));
+            }
         }
-        if d > 0 {
+        if let Some(r) = dirty.get(&f.file_id) {
             all_dirty.files += 1;
             all_dirty.bytes += d;
+            all_dirty.rules.extend(r.iter().map(|x| x.rule()));
         }
     }
     let choice = |scope: Scope, label: String, a: &Acc| ScopeChoice {
@@ -659,6 +700,7 @@ pub fn choices(s: &Snapshot) -> ScopeChoices {
         files: a.files,
         bytes: a.bytes,
         dirty_bytes: a.dirty,
+        rules: a.rules.iter().copied().collect(),
     };
     let partition_count = by_part.len();
     let mut partitions: Vec<ScopeChoice> = if partition_count >= 2 {
@@ -693,6 +735,7 @@ pub fn choices(s: &Snapshot) -> ScopeChoices {
                     files: sum.files,
                     bytes: sum.bytes,
                     dirty_bytes: sum.dirty_bytes,
+                    rules: Vec::new(),
                 });
             }
         }

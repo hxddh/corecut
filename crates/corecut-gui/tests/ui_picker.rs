@@ -24,10 +24,14 @@ fn the_picker_reaches_every_partition() {
             )
         })
         .collect();
-    files.push(GenFile::new(
-        "p=hot/part-0.parquet",
-        parquet_gen::int_file(&shuffled, 4, 100),
-    ));
+    // Two files of four row groups, each spanning the range: out of order
+    // by R3's thresholds inside the partition.
+    for k in 0..2 {
+        files.push(GenFile::new(
+            &format!("p=hot/part-{k}.parquet"),
+            parquet_gen::int_file(&shuffled, 4, 100),
+        ));
+    }
     write_dir(&data, &files);
     let arc = archive_of(&data, &t.path().join("m.corecut"));
     assert_eq!(
@@ -37,6 +41,17 @@ fn the_picker_reaches_every_partition() {
     let bridge = corecut_gui::bridge;
     let mut app = app();
     app.wait_for("id:scope-bar").unwrap();
+    // The shuffled partition is a hotspot: its rule fires inside it only.
+    app.wait_for("id:hotspots").unwrap();
+    app.press("id:hotspot-p=hot").unwrap();
+    app.wait_until("hot partition", Duration::from_secs(5), |_| {
+        bridge().state().scope == Scope::Partition(r#"{"p":"hot"}"#.into())
+    })
+    .unwrap();
+    app.wait_for("id:finding-R3").unwrap();
+    app.press("id:scope-reset").unwrap();
+    app.wait_for_gone("id:scope-reset", Duration::from_secs(5))
+        .unwrap();
     app.wait_for("text:Partitions (13)").unwrap();
     app.press("id:scope-partitions").unwrap();
     app.wait_for("id:partition-filter").unwrap();

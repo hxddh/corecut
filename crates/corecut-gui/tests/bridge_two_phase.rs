@@ -117,6 +117,20 @@ fn metadata_first_then_orphans() {
     assert_eq!(rules(&two_phase), rules(&one));
     assert_eq!(two_phase.reclaimable, one.reclaimable);
 
+    // Rescan & compare: metadata first, then the orphan listing; the
+    // comparison ends on the complete scan.
+    s3.modes().list_delay_ms.store(400, Ordering::SeqCst);
+    let rx = b.rescan_and_diff(req.clone()).unwrap();
+    until(&b, "rescan first phase", |s| {
+        s.reconciling && s.diff.is_some()
+    });
+    s3.modes().list_delay_ms.store(0, Ordering::SeqCst);
+    assert_eq!(wait(rx), Outcome::Applied);
+    let s = b.state();
+    assert!(!s.reconciling && !skipped(&s));
+    assert_eq!(s.diff.as_ref().unwrap().delta.orphan_bytes, 0);
+    assert_eq!(s.view, corecut_gui::bridge::View::Diff);
+
     // Esc during the second phase keeps the first phase's dataset.
     s3.modes().list_delay_ms.store(1000, Ordering::SeqCst);
     let rx = b.scan("s3://bkt/wh/tbl".into(), req.clone());

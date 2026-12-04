@@ -335,5 +335,11 @@
   "sim.expand": "Expand the script",
   "cols.all": "Columns (%{n})",
   "cols.filter": "Filter columns",
-  "scope.writers": "Writers (%{n})"
+  "scope.writers": "Writers (%{n})",
+  "ov.hotspots": "Partition hotspots",
+  "ov.hotspotsHint": "Rules that fire inside one partition; the table-wide findings may not show them.",
+  "sim.assumes": "Assumptions",
+  "sim.assumeMeasured": "measured",
+  "sim.assumed": "assumed",
+  "busy.scope": "Slicing"
 }

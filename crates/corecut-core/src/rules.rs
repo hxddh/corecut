@@ -36,6 +36,30 @@ pub struct RuleConfig {
     pub r7_min_ratio: f64,
     pub r7_min_bytes: u64,
     pub r8_min_ratio: f64,
+    /// Partitions are judged with partition-sized thresholds (inside
+    /// partitions and when one partition is in view): R2's column floor
+    /// becomes `r2_min_partition_column_bytes` and R4 drops its
+    /// table-size guard.
+    pub partition_scaled: bool,
+    pub r2_min_partition_column_bytes: u64,
+    /// R4 fires only on data at least this many target files large.
+    pub r4_min_total_targets: u64,
+}
+
+impl RuleConfig {
+    /// The thresholds one partition is judged with.
+    pub fn for_partition(&self) -> RuleConfig {
+        if !self.partition_scaled {
+            return self.clone();
+        }
+        RuleConfig {
+            r2_min_column_bytes: self
+                .r2_min_column_bytes
+                .min(self.r2_min_partition_column_bytes),
+            r4_min_total_targets: 0,
+            ..self.clone()
+        }
+    }
 }
 
 impl Default for RuleConfig {
@@ -58,6 +82,9 @@ impl Default for RuleConfig {
             r7_min_ratio: 0.01,
             r7_min_bytes: GIB,
             r8_min_ratio: 0.20,
+            partition_scaled: true,
+            r2_min_partition_column_bytes: 4 * MIB,
+            r4_min_total_targets: 2,
         }
     }
 }
@@ -215,6 +242,11 @@ pub struct ColumnStats {
 /// Everything derived from a dataset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Assessment {
+    /// Rules firing inside each partition taken alone (computed when the
+    /// snapshot is made or opened, never stored); `None` when not
+    /// computed.
+    #[serde(skip)]
+    pub partitions: Option<Vec<(String, Finding)>>,
     pub health_score: u32,
     pub findings: Vec<Finding>,
     pub columns: Vec<ColumnStats>,
@@ -703,7 +735,7 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let med = median(data.iter().map(|f| f.size_bytes).collect());
     let files_hit = data.len() >= cfg.r4_min_files
         && med.is_some_and(|m| m < small_limit as f64)
-        && total / target.max(1) >= 2;
+        && total / target.max(1) >= cfg.r4_min_total_targets;
     let small: Vec<&&crate::model::FileRow> =
         data.iter().filter(|f| f.size_bytes < small_limit).collect();
     let x_files = if files_hit {
@@ -726,7 +758,7 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     // at least two target files before small row groups matter.
     let rg_hit = units.len() >= cfg.r4_min_row_groups
         && rg_med.is_some_and(|m| m < cfg.r4_small_row_group_bytes as f64)
-        && c.t.chunk_bytes / target.max(1) >= 2;
+        && c.t.chunk_bytes / target.max(1) >= cfg.r4_min_total_targets;
     let small_rg: u64 = units
         .values()
         .filter(|b| **b < cfg.r4_small_row_group_bytes)
@@ -1040,6 +1072,7 @@ pub fn assess(ds: &Dataset, cfg: &RuleConfig) -> Assessment {
             .then(a.rule.cmp(&b.rule))
     });
     Assessment {
+        partitions: None,
         health_score: (100.0 * score).round().clamp(0.0, 100.0) as u32,
         findings,
         columns: cols,

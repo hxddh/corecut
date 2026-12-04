@@ -5,7 +5,7 @@
 //! twice (baseline and target layout) and replaces the stage-1 coefficients
 //! with measured ones.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -263,6 +263,108 @@ pub struct Projection {
     /// Bytes left after each pruning stage for the plan's query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub funnel: Option<Funnel>,
+    /// The model's assumptions this projection rests on, and which ones
+    /// stage 2 measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<Assumption>,
+}
+
+/// One number the projection assumes rather than reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assumption {
+    /// `codec`, `sort`, `dictionary`, `bloom_fpp`, `lance_page_rows`,
+    /// `row_spread`.
+    pub key: String,
+    /// What is assumed, in words and numbers.
+    pub value: String,
+    /// Stage 2 measured it on sampled row groups.
+    pub measured: bool,
+}
+
+/// The assumptions behind `p` (filled by [`project`]).
+fn assumptions(s: &Snapshot, p: &Projection, measured: Option<&Measured>) -> Vec<Assumption> {
+    let plan = &p.plan;
+    let mut out = Vec::new();
+    let a = |key: &str, value: String, measured: bool| Assumption {
+        key: key.into(),
+        value,
+        measured,
+    };
+    let gamma_measured = measured.is_some_and(|m| !m.gamma.is_empty());
+    let lance = s.dataset.meta.format == Format::Lance;
+    if !lance {
+        let current: BTreeSet<&str> = s
+            .assessment
+            .columns
+            .iter()
+            .filter_map(|c| c.codecs.first().map(String::as_str))
+            .collect();
+        let target = plan.codec.as_ref().map(|c| c.name.as_str());
+        for c in &current {
+            let t = match target {
+                Some(t) => t,
+                None if *c == "UNCOMPRESSED" => "ZSTD",
+                None => continue,
+            };
+            if t != *c {
+                out.push(a(
+                    "codec",
+                    format!(
+                        "{c} → {t}: bytes × {:.2}",
+                        codec_factor(t) / codec_factor(c)
+                    ),
+                    gamma_measured,
+                ));
+            }
+        }
+    }
+    if let Some(c) = plan.order_by.first() {
+        out.push(a(
+            "sort",
+            format!(
+                "`{c}` sorted: each row group holds a disjoint key range (EBSF → 1/row groups)"
+            ),
+            measured.is_some_and(|m| !m.ebsf_sample.is_empty()),
+        ));
+    }
+    if p.surgical
+        .as_ref()
+        .is_some_and(|g| g.selected.iter().any(|r| r.codec_gain_bytes > 0))
+    {
+        out.push(a(
+            "dictionary",
+            format!(
+                "a regained dictionary saves {:.0}% of a PLAIN chunk",
+                surgical::DICT_GAIN * 100.0
+            ),
+            false,
+        ));
+    }
+    if let Some(f) = &p.funnel {
+        out.push(a(
+            "row_spread",
+            "rows are spread evenly between a chunk's bounds; lookups hit values that exist".into(),
+            false,
+        ));
+        if f.notes.iter().any(|n| n.contains("1% false-positive")) {
+            out.push(a(
+                "bloom_fpp",
+                "Bloom filters: 1% false positives".into(),
+                false,
+            ));
+        }
+        if f.notes.iter().any(|n| n.contains("page granularity")) {
+            out.push(a(
+                "lance_page_rows",
+                format!(
+                    "a Lance scalar index reads {} rows a page",
+                    funnel::LANCE_PAGE_ROWS as u64
+                ),
+                false,
+            ));
+        }
+    }
+    out
 }
 
 fn find<'a>(cols: &'a [ColumnStats], name: &str) -> Option<&'a ColumnStats> {
@@ -345,6 +447,7 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
         Rewrite::Full => {
             let mut p = project_layout(s, plan, measured)?;
             p.funnel = funnel::funnel(s, &p, plan);
+            p.assumptions = assumptions(s, &p, measured);
             Ok(p)
         }
         Rewrite::Dirty => {
@@ -376,6 +479,7 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
             ));
             p.funnel = funnel::funnel(s, &p, plan);
             p.surgical = Some(sg);
+            p.assumptions = assumptions(s, &p, measured);
             Ok(p)
         }
     }
@@ -762,6 +866,7 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
         notes,
         surgical: None,
         funnel: None,
+        assumptions: Vec::new(),
     })
 }
 

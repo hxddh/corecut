@@ -130,7 +130,7 @@ export const matrix = computed<FragmentMatrix | null>(() => {
 
 /** Shows part of the dataset. */
 export function setScope(scope: Scope) {
-  act(() => Corecut.setScope(JSON.stringify(scope)));
+  void run(Corecut.setScopeAsync(JSON.stringify(scope)));
 }
 
 export function sameScope(a: Scope, b: Scope): boolean {

@@ -43,6 +43,8 @@ pub enum JobKind {
     Diff,
     Sql,
     Export,
+    /// Slicing the dataset to a scope and deriving its reports.
+    Scope,
 }
 
 /// How a request ended.
@@ -300,6 +302,58 @@ struct Derived {
     matrix: FragmentMatrix,
 }
 
+/// A rescan's result: the current dataset, compared with how it was.
+fn show_rescan(
+    s: &mut StateHandle<'_>,
+    before: &Arc<Archive>,
+    after: Arc<Archive>,
+    partial: bool,
+    uri: &str,
+    req: &ScanRequest,
+    source: &str,
+) {
+    s.show_scan(Arc::clone(&after), partial, uri, req);
+    let st = &mut *s.0;
+    st.diff = Some(report::diff(before, &after));
+    st.before = Some(Slot {
+        path: PathBuf::from(format!("{source} (before)")),
+        archive: Arc::clone(before),
+    });
+    st.after = Some(Slot {
+        path: PathBuf::from(format!("{source} (rescanned)")),
+        archive: after,
+    });
+    st.view = View::Diff;
+}
+
+/// The reports of `snap`, the slice of `current` that `sc` names.
+fn derive(current: &Archive, sc: &Scope, snap: &Snapshot) -> Derived {
+    let summary = scope::summary(&current.snapshot, sc).ok();
+    // A writer's slice keeps the comparison of every writer: the forensics
+    // of the whole dataset, the writer's row marked.
+    let fx = match sc {
+        Scope::Writer(_) => forensics::forensics(&current.snapshot),
+        _ => forensics::forensics(snap),
+    };
+    Derived {
+        overview: report::overview(snap, None),
+        summary,
+        forensics: fx,
+        matrix: forensics::fragment_matrix(snap),
+    }
+}
+
+/// A scope sliced and derived away from the state lock.
+struct ScopeComputed {
+    archive: Arc<Archive>,
+    scope: Scope,
+    scoped: Option<Arc<Snapshot>>,
+    columns: Vec<String>,
+    plan: SimPlan,
+    projection: Option<Projection>,
+    derived: Arc<Derived>,
+}
+
 /// The snapshot in view: the whole archive or a scope's slice.
 #[derive(Debug, Clone)]
 pub enum SnapRef {
@@ -327,24 +381,27 @@ impl State {
     }
 
     fn rederive(&mut self) {
-        self.derived = self.snapshot().map(|snap| {
-            let summary = self
-                .current
-                .as_ref()
-                .and_then(|a| scope::summary(&a.snapshot, &self.scope).ok());
-            // A writer's slice keeps the comparison of every writer: the
-            // forensics of the whole dataset, the writer's row marked.
-            let fx = match (&self.scope, &self.current) {
-                (Scope::Writer(_), Some(a)) => forensics::forensics(&a.snapshot),
-                _ => forensics::forensics(&snap),
-            };
-            Arc::new(Derived {
-                overview: report::overview(&snap, None),
-                summary,
-                forensics: fx,
-                matrix: forensics::fragment_matrix(&snap),
-            })
-        });
+        self.derived = match (&self.current, self.snapshot()) {
+            (Some(a), Some(snap)) => Some(Arc::new(derive(a, &self.scope, &snap))),
+            _ => None,
+        };
+    }
+
+    /// Install a scope computed off the lock ([`AppBridge::set_scope_async`]).
+    fn install_scope(&mut self, c: ScopeComputed) {
+        self.scope = c.scope;
+        self.scoped = c.scoped;
+        if !self.column.as_ref().is_some_and(|x| c.columns.contains(x)) {
+            self.column = c.columns.first().cloned();
+        }
+        self.projection = if self.plan == c.plan {
+            c.projection
+        } else {
+            self.snapshot()
+                .and_then(|snap| sim::project(&snap, &self.plan, None).ok())
+        };
+        self.sample = None;
+        self.derived = Some(c.derived);
     }
 
     /// Show `scope`: slice, keep the column if the slice has it, project
@@ -1019,6 +1076,9 @@ impl AppBridge {
         let telemetry = Arc::new(corecut_core::probe::Telemetry::default());
         let tel2 = Arc::clone(&telemetry);
         let (u2, req2) = (uri.clone(), req.clone());
+        let state = Arc::clone(&self.state);
+        let (b2, src2) = (Arc::clone(&before), source.clone());
+        let (u3, r3) = (uri.clone(), req.clone());
         Ok(self.submit(
             JobKind::Load,
             &format!("Scanning {}", corecut_core::redact::scrub(&uri)),
@@ -1032,26 +1092,50 @@ impl AppBridge {
                 let reader = reader_for(&loc, &opts.store)?;
                 let mut cx = ProbeCx::new(
                     Budget::new(opts.max_requests, opts.max_transfer_bytes),
-                    cancel,
+                    cancel.clone(),
                 );
                 cx.telemetry = tel2;
+                // A remote table is compared from its metadata first; its
+                // orphan listing follows, as a scan's does.
+                if !opts.skip_orphans && matches!(loc, Location::S3 { .. }) {
+                    let fast = ScanOptions {
+                        skip_orphans: true,
+                        ..opts.clone()
+                    };
+                    let first = scan_with(&loc, Arc::clone(&reader), &fast, &cx).await?;
+                    if first.resume.is_some() {
+                        let a1 = archive_of(first.dataset.clone())?;
+                        {
+                            let mut s = lock(&state);
+                            if cancel.is_cancelled() {
+                                return Err(CoreError::Cancelled);
+                            }
+                            show_rescan(
+                                &mut StateHandle(&mut s),
+                                &b2,
+                                Arc::clone(&a1),
+                                first.partial,
+                                &u3,
+                                &r3,
+                                &src2,
+                            );
+                            if let Some(r) = s.running.get_mut(&JobKind::Load) {
+                                r.phase = Some("reconcile".into());
+                            }
+                            s.revision += 1;
+                        }
+                        return match reconcile(&loc, reader, &first, &cx).await {
+                            Ok(full) => Ok((full.partial, archive_of(full.dataset)?)),
+                            Err(CoreError::BudgetExceeded(_)) => Ok((first.partial, a1)),
+                            Err(e) => Err(e),
+                        };
+                    }
+                    return Ok((first.partial, archive_of(first.dataset)?));
+                }
                 let out = scan_with(&loc, reader, &opts, &cx).await?;
                 Ok((out.partial, archive_of(out.dataset)?))
             },
-            move |s, (partial, after)| {
-                s.show_scan(Arc::clone(&after), partial, &uri, &req);
-                let st = &mut *s.0;
-                st.diff = Some(report::diff(&before, &after));
-                st.before = Some(Slot {
-                    path: PathBuf::from(format!("{source} (before)")),
-                    archive: before,
-                });
-                st.after = Some(Slot {
-                    path: PathBuf::from(format!("{source} (rescanned)")),
-                    archive: after,
-                });
-                st.view = View::Diff;
-            },
+            move |s, (partial, after)| show_rescan(s, &before, after, partial, &uri, &req, &source),
         ))
     }
 
@@ -1199,6 +1283,53 @@ impl AppBridge {
     }
 
     /// Show part of the dataset ([`Scope`]); the views re-read it at once.
+    /// Show `sc`, slicing and deriving off the state lock and the UI thread;
+    /// a newer scope supersedes it.
+    pub fn set_scope_async(&self, sc: Scope) -> oneshot::Receiver<Outcome> {
+        let (current, plan) = {
+            let s = lock(&self.state);
+            (s.current.clone(), s.plan.clone())
+        };
+        self.submit(
+            JobKind::Scope,
+            "Slicing",
+            None,
+            move |_| async move {
+                tokio::task::spawn_blocking(move || -> Result<ScopeComputed> {
+                    let a = current
+                        .ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
+                    let scoped = match &sc {
+                        Scope::All => None,
+                        other => Some(Arc::new(scope::slice(&a.snapshot, other)?)),
+                    };
+                    let snap: &Snapshot = scoped.as_deref().unwrap_or(&a.snapshot);
+                    let derived = Arc::new(derive(&a, &sc, snap));
+                    Ok(ScopeComputed {
+                        columns: sortable_of(snap),
+                        projection: sim::project(snap, &plan, None).ok(),
+                        plan,
+                        scoped,
+                        derived,
+                        scope: sc,
+                        archive: a,
+                    })
+                })
+                .await
+                .map_err(|e| CoreError::Io(e.to_string()))?
+            },
+            move |s, c| {
+                // Only onto the dataset it was cut from.
+                if s.0
+                    .current
+                    .as_ref()
+                    .is_some_and(|a| Arc::ptr_eq(a, &c.archive))
+                {
+                    s.0.install_scope(c);
+                }
+            },
+        )
+    }
+
     pub fn set_scope(&self, sc: Scope) -> Result<()> {
         let mut s = lock(&self.state);
         s.apply_scope(sc)?;

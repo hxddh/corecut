@@ -1,8 +1,8 @@
 // View 1 · X-Ray overview: telemetry strip, column bytes and degradation, findings.
-import { Scroll, Text, View } from "nsh";
+import { List, Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { bytes, count, fixed, num, pct } from "../format";
-import { contextMenu, copyText, inspectChunks, openColumn, openEvidence, simulateFix, sortBy, state } from "../store";
+import { contextMenu, copyText, inspectChunks, openColumn, openEvidence, setScope, simulateFix, sortBy, state } from "../store";
 import type { ColumnStats, Finding } from "../types";
 import { Badge, Bar, Card, Stat, severityTone } from "../ui";
 
@@ -146,11 +146,31 @@ export function Overview() {
               <Text class="w-[64px] text-right text-[11px] text-muted-foreground">{t("ov.col.intraEbsf")}</Text>
             </If>
           </View>
-          <Scroll class="flex-1">
-            <Each of={o().columns}>{(c) => <ColumnRow c={c()} max={maxShare()} partitioned={partitioned()} />}</Each>
-          </Scroll>
+          <List each={o().columns} estimatedItemSize={34} class="flex-1">
+            {(c) => <ColumnRow c={c()} max={maxShare()} partitioned={partitioned()} />}
+          </List>
         </Card>
         <View class="flex-[2] gap-3">
+          <If when={o().hotspots && o().hotspots!.length > 0}>
+            <Card title={t("ov.hotspots")} testID="hotspots">
+              <Text class="text-[11px] text-muted-foreground">{t("ov.hotspotsHint")}</Text>
+              <Each of={o().hotspots!.slice(0, 5)}>
+                {(h) => (
+                  <View
+                    role="button"
+                    testID={`hotspot-${h().label}`}
+                    accessibilityLabel={t("mx.scopeTo", { partition: h().label })}
+                    onPress={() => setScope({ kind: "partition", value: h().partition })}
+                    class="flex-row items-center gap-2 rounded-md px-1.5 py-1 hover:bg-accent"
+                  >
+                    <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{h().label}</Text>
+                    <Each of={h().rules}>{(r) => <Badge label={r()} tone="text-high" />}</Each>
+                    <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(h().bytes)}</Text>
+                  </View>
+                )}
+              </Each>
+            </Card>
+          </If>
           <Text class="text-[12px] font-semibold text-muted-foreground">{t("ov.findings")}</Text>
           <Scroll class="flex-1">
             <View class="gap-2">

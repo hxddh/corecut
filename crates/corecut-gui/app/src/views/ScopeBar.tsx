@@ -97,6 +97,7 @@ function ChoicePicker(props: { quick: ScopeChoice[]; kind: "partitions" | "write
             >
               <View class={`size-2 rounded-full ${p().dirty_bytes > 0 ? "bg-high" : "bg-muted"}`} />
               <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{p().label}</Text>
+              <Text class="text-[10px] font-medium text-high">{(p().rules ?? []).join(" ")}</Text>
               <Text class="w-[56px] text-right text-[12px] tabular-nums text-muted-foreground">{count(p().files)}</Text>
               <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(p().bytes)}</Text>
               <Text class={`w-[72px] text-right text-[12px] tabular-nums ${p().dirty_bytes > 0 ? "text-high" : "text-muted-foreground"}`}>{p().dirty_bytes > 0 ? bytes(p().dirty_bytes) : "–"}</Text>
