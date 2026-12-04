@@ -6,7 +6,7 @@ import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { baseName } from "../format";
 import * as I from "../icons";
-import { busy, cancelAll, copyText, drawerOpen, rescanAndCompare, run, scanOptionsJson, sidebarOpen, state, switcherOpen } from "../store";
+import { busy, cancelAll, copyText, dataset, diffReport, drawerOpen, rescanAndCompare, run, scanOptionsJson, sidebarOpen, state, switcherOpen } from "../store";
 import { Btn, IS_MAC, Icon, INPUT, keys, tip } from "../ui";
 import { openLocation, RecentList } from "./Recent";
 import { ScopeMenu } from "./ScopeMenu";
@@ -93,8 +93,8 @@ function Activity() {
 }
 
 export function WindowBar() {
-  const has = () => state().dataset !== null;
-  const content = () => has() || state().diff !== null || state().view === "diff";
+  const has = () => dataset() !== null;
+  const content = () => has() || diffReport() !== null || state().view === "diff";
   return (
     <Bar testID="titlebar" class="border-b border-border bg-titlebar">
       <View class="flex-1 flex-row items-center gap-1.5 px-2">

@@ -5,10 +5,11 @@ import { t } from "nsh/i18n";
 import { bytes, count, num, pct, share } from "../format";
 import { plural } from "../i18n";
 import * as I from "../icons";
-import { openColumn, openFinding, setScope, show, state } from "../store";
+import { dataset, openColumn, openFinding, setScope, show, sortable, state } from "../store";
 import type { Finding } from "../types";
 import { Badge, Bar, Btn, Card, EmptyState, Icon, PageHeader, severityText, severityTone, Stat, tip } from "../ui";
 import { scopeTitle } from "./ScopeMenu";
+import { exportReport } from "../report";
 
 export function healthTone(score: number) {
   return score >= 85 ? "text-good" : score >= 60 ? "text-medium" : "text-critical";
@@ -64,7 +65,7 @@ function FindingRow(props: { f: Finding }) {
 }
 
 export function Overview() {
-  const o = () => state().dataset!;
+  const o = () => dataset()!;
   const totals = () => o().totals;
   const bySeverity = () => {
     const out: Record<string, number> = {};
@@ -76,7 +77,11 @@ export function Overview() {
   const avgFile = () => (totals().active_data_files ? totals().active_data_bytes / totals().active_data_files : 0);
   return (
     <View testID="page-overview" class="flex-1">
-      <PageHeader title={t("nav.overview")} subtitle={datasetLine()} />
+      <PageHeader
+        title={t("nav.overview")}
+        subtitle={datasetLine()}
+        actions={<Btn label={t("ov.exportReport")} icon={I.Download} size="sm" testID="export-report" tooltip={t("ov.exportReportHint")} onPress={() => void exportReport("html", state().scope.kind === "all" ? "" : scopeTitle(state().scope))} />}
+      />
       <Scroll class="flex-1">
         <View class="gap-4 px-6 pb-6">
           <View class="flex-row gap-4">
@@ -161,7 +166,7 @@ export function Overview() {
               <View class="gap-2">
                 <Each of={largest()}>
                   {(c) => (
-                    <View role="button" testID={`largest-${c().path}`} accessibilityLabel={c().path} onPress={() => (state().sortable_columns.includes(c().path) ? openColumn(c().path) : show("columns"))} class="gap-1 rounded-md px-2 py-1 hover:bg-accent">
+                    <View role="button" testID={`largest-${c().path}`} accessibilityLabel={c().path} onPress={() => (sortable().includes(c().path) ? openColumn(c().path) : show("columns"))} class="gap-1 rounded-md px-2 py-1 hover:bg-accent">
                       <View class="flex-row items-center gap-2">
                         <Text class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{c().path}</Text>
                         <Text class="text-[12px] tabular-nums text-muted-foreground">{`${bytes(c().compressed_bytes)} · ${share(c().share)}`}</Text>

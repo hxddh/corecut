@@ -4,6 +4,7 @@
 //! This crate has no UI dependencies and never writes to remote storage.
 
 pub mod archive;
+pub mod document;
 pub mod error;
 pub mod forensics;
 pub mod formats;

@@ -1230,6 +1230,7 @@ name = "corecut-gui"
 version = "2.4.0"
 dependencies = [
  "bytes",
+ "chrono",
  "corecut-core",
  "corecut-testkit",
  "futures",

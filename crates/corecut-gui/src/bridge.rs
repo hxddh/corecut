@@ -100,6 +100,8 @@ pub enum View {
     Simulator,
     /// Two snapshots compared.
     Diff,
+    /// The snapshots kept of this dataset, over time.
+    History,
     /// Writers and history.
     Forensics,
 }
@@ -131,6 +133,8 @@ pub struct ScanRequest {
     pub region: Option<String>,
     /// The AWS profile to sign with.
     pub profile: Option<String>,
+    /// A folder that keeps a snapshot of every scan (the History page).
+    pub history_dir: Option<String>,
 }
 
 fn non_blank(v: &Option<String>) -> Option<String> {
@@ -249,6 +253,9 @@ pub struct StateView {
     /// The dataset's orphan analysis is still being completed in the
     /// background (the second phase of a scan).
     pub reconciling: bool,
+    /// When the open snapshot was taken: a new scan changes it even when
+    /// its overview reads the same.
+    pub snapshot_at_ms: Option<i64>,
 }
 
 /// The evidence drawer's content.
@@ -478,7 +485,19 @@ pub struct AppBridge {
     rt: tokio::runtime::Runtime,
     state: Arc<Mutex<State>>,
     generation: AtomicU64,
+    /// The heavy parts of the last light state, as JSON by name.
+    parts: Mutex<BTreeMap<&'static str, String>>,
 }
+
+/// The parts of the state the views read but that rarely change: sent
+/// apart, so a view only parses one again when it did (`state_light_json`).
+pub const STATE_PARTS: [&str; 5] = [
+    "dataset",
+    "projection",
+    "scope_choices",
+    "diff",
+    "sortable_columns",
+];
 
 impl std::fmt::Debug for AppBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -495,6 +514,70 @@ fn archive_of(ds: corecut_core::model::Dataset) -> Result<Arc<Archive>> {
     let snap = report::snapshot(ds, &RuleConfig::default(), None);
     let bytes = archive::write(&snap, None)?;
     Ok(Arc::new(archive::read(bytes::Bytes::from(bytes))?))
+}
+
+/// Keeps a copy of a finished scan in `req.history_dir`, named after the
+/// dataset and the scan time. A failure is reported, the scan stays.
+fn keep_history(state: &Mutex<State>, req: &ScanRequest, uri: &str, a: &Archive) {
+    let Some(dir) = non_blank(&req.history_dir) else {
+        return;
+    };
+    let name: String = corecut_core::redact::scrub(uri)
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("dataset")
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stamp = chrono::DateTime::from_timestamp_millis(a.manifest.created_at_ms)
+        .map(|d| d.format("%Y%m%d-%H%M%S").to_string())
+        .unwrap_or_default();
+    let path = Path::new(&dir).join(format!("{name}-{stamp}.corecut"));
+    let written = std::fs::create_dir_all(&dir)
+        .map_err(|e| CoreError::io(&dir, e))
+        .and_then(|()| archive::write(&a.snapshot, a.manifest.salt_fingerprint.clone()))
+        .and_then(|bytes| archive::write_file(&path, &bytes));
+    if let Err(e) = written {
+        let mut s = lock(state);
+        s.last_error = Some(e.to_info());
+        s.revision += 1;
+    }
+}
+
+/// One snapshot of a history folder.
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryEntry {
+    pub path: String,
+    #[serde(flatten)]
+    pub peek: archive::ArchivePeek,
+}
+
+/// The snapshots in `dir` of the dataset `dataset_id` (any dataset when
+/// `None`), oldest first. Unreadable files are skipped.
+pub fn history(dir: &Path, dataset_id: Option<&str>) -> Result<Vec<HistoryEntry>> {
+    let rd = std::fs::read_dir(dir).map_err(|e| CoreError::io(&dir.display().to_string(), e))?;
+    let mut out: Vec<HistoryEntry> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| is_archive(p))
+        .filter_map(|p| {
+            let peek = archive::peek(&p).ok()?;
+            dataset_id
+                .is_none_or(|id| peek.dataset_ids.iter().any(|d| d == id))
+                .then(|| HistoryEntry {
+                    path: p.display().to_string(),
+                    peek,
+                })
+        })
+        .collect();
+    out.sort_by_key(|e| e.peek.created_at_ms);
+    Ok(out)
 }
 
 fn lock(s: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -528,6 +611,7 @@ impl AppBridge {
             rt,
             state: Arc::new(Mutex::new(State::default())),
             generation: AtomicU64::new(0),
+            parts: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -690,7 +774,7 @@ impl AppBridge {
                         if cancel.is_cancelled() {
                             return Err(CoreError::Cancelled);
                         }
-                        StateHandle(&mut s).show_scan(archive, partial, &uri3, &req3);
+                        StateHandle(&mut s).show_scan(Arc::clone(&archive), partial, &uri3, &req3);
                         if let Some(r) = s.running.get_mut(&JobKind::Load) {
                             r.phase = Some("reconcile".into());
                         }
@@ -700,21 +784,28 @@ impl AppBridge {
                     // is reused, none is read again.
                     let full = match reconcile(&loc, reader, &first, &cx).await {
                         Ok(f) => f,
-                        Err(CoreError::BudgetExceeded(_)) => return Ok(Scanned::KeptFirst),
+                        Err(CoreError::BudgetExceeded(_)) => {
+                            keep_history(&state, &req2, &u2, &archive);
+                            return Ok(Scanned::KeptFirst);
+                        }
                         Err(e) => return Err(e),
                     };
+                    let archive = archive_of(full.dataset)?;
+                    keep_history(&state, &req2, &u2, &archive);
                     return Ok(Scanned::Reconciled {
                         partial: full.partial,
-                        archive: archive_of(full.dataset)?,
+                        archive,
                     });
                 }
                 let out = scan_with(&loc, reader, &opts, &cx).await?;
                 if let Some(est) = out.dry_run {
                     return Ok(Scanned::DryRun(est));
                 }
+                let archive = archive_of(out.dataset)?;
+                keep_history(&state, &req2, &u2, &archive);
                 Ok(Scanned::Dataset {
                     partial: out.partial,
-                    archive: archive_of(out.dataset)?,
+                    archive,
                 })
             },
             move |s, scanned| match scanned {
@@ -794,6 +885,55 @@ impl AppBridge {
 
     pub fn current(&self) -> Option<Arc<Archive>> {
         lock(&self.state).current.clone()
+    }
+
+    /// The projection of `plan` on the snapshot in view, without making
+    /// it the plan (saved plans compared side by side).
+    pub fn project(&self, plan: &SimPlan) -> Result<Projection> {
+        let snap = lock(&self.state)
+            .snapshot()
+            .ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
+        sim::project(&snap, plan, None)
+    }
+
+    /// The diagnosis of the snapshot in view as a document: the scope's
+    /// overview, and the plan with its script when `script` names a dialect.
+    pub fn report_doc(
+        &self,
+        format: corecut_core::document::DocFormat,
+        labels: BTreeMap<String, String>,
+        scope_label: Option<String>,
+        with_plan: bool,
+        script: Option<(String, Option<String>)>,
+    ) -> Result<String> {
+        let (overview, created, projection) = {
+            let s = lock(&self.state);
+            let d = s
+                .derived
+                .as_ref()
+                .ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
+            (
+                d.overview.clone(),
+                s.current.as_ref().map(|a| a.manifest.created_at_ms),
+                if with_plan {
+                    s.projection.clone()
+                } else {
+                    None
+                },
+            )
+        };
+        let script = match (&projection, script) {
+            (Some(_), Some((dialect, table))) => Some(self.script(&dialect, table)?),
+            _ => None,
+        };
+        let input = corecut_core::document::DocInput {
+            scanned_at_ms: created,
+            scope: scope_label,
+            plan: projection.as_ref(),
+            script,
+            labels,
+        };
+        Ok(corecut_core::document::render(&overview, &input, format))
     }
 
     // -- views ---------------------------------------------------------------
@@ -1290,6 +1430,7 @@ impl AppBridge {
                 .running
                 .get(&JobKind::Load)
                 .is_some_and(|r| r.phase.as_deref() == Some("reconcile")),
+            snapshot_at_ms: s.current.as_ref().map(|a| a.manifest.created_at_ms),
         }
     }
 
@@ -1363,6 +1504,43 @@ impl AppBridge {
 
     pub fn state_json(&self) -> String {
         serde_json::to_string(&self.state()).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// The state with its heavy parts ([`STATE_PARTS`]) left out: `parts`
+    /// names each one's fingerprint, and [`Self::part_json`] returns it.
+    /// A part whose fingerprint is unchanged need not be read again.
+    pub fn state_light_json(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        // Through text: `to_value` refuses maps whose keys are not strings,
+        // which the JSON text writes as strings.
+        let text = self.state_json();
+        let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str(&text) else {
+            return text;
+        };
+        let mut fingerprints = serde_json::Map::new();
+        let mut kept = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        for name in STATE_PARTS {
+            let text = obj
+                .insert(name.to_string(), serde_json::Value::Null)
+                .unwrap_or(serde_json::Value::Null)
+                .to_string();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut h);
+            fingerprints.insert(name.to_string(), format!("{:016x}", h.finish()).into());
+            kept.insert(name, text);
+        }
+        obj.insert("parts".into(), serde_json::Value::Object(fingerprints));
+        serde_json::Value::Object(obj).to_string()
+    }
+
+    /// One heavy part of the last light state, as JSON (`null` when unknown).
+    pub fn part_json(&self, name: &str) -> String {
+        self.parts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| "null".into())
     }
 
     /// Classify dropped or opened paths: two archives open the diff view,

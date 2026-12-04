@@ -6,7 +6,7 @@ import { DataTable, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, fixed, num, share } from "../format";
 import * as I from "../icons";
-import { contextMenu, copyText, inspectChunks, openColumn, sortBy, state } from "../store";
+import { contextMenu, copyText, dataset, inspectChunks, openColumn, sortable, sortBy, state } from "../store";
 import type { ColumnStats } from "../types";
 import { Btn, INPUT, PageHeader, TABLE_CLASSES, Keyed } from "../ui";
 import { datasetLine } from "./Overview";
@@ -48,9 +48,9 @@ function raw(c: ColumnStats, k: Key): number | string {
 export const pickedColumn = signal<string | null>(null);
 
 export function columnMenu(c: ColumnStats) {
-  const sortable = state().sortable_columns.includes(c.path);
+  const canSort = sortable().includes(c.path);
   contextMenu([
-    ...(sortable
+    ...(canSort
       ? [
           { label: t("ctx.openZones"), onSelect: () => openColumn(c.path) },
           { label: t("ctx.sortBy"), onSelect: () => sortBy(c.path) },
@@ -64,10 +64,10 @@ export function columnMenu(c: ColumnStats) {
 export function ColumnsPage() {
   const filter = signal("");
   const sort = signal<{ key: Key; direction: "ascending" | "descending" } | null>({ key: "bytes", direction: "descending" });
-  const partitioned = () => (state().dataset?.columns ?? []).some((c) => c.intra);
+  const partitioned = () => (dataset()?.columns ?? []).some((c) => c.intra);
   const rows = computed(() => {
     const q = filter().trim().toLowerCase();
-    const cs = (state().dataset?.columns ?? []).filter((c) => !q || c.path.toLowerCase().includes(q));
+    const cs = (dataset()?.columns ?? []).filter((c) => !q || c.path.toLowerCase().includes(q));
     const s = sort();
     if (s) {
       const dir = s.direction === "ascending" ? 1 : -1;
@@ -102,8 +102,8 @@ export function ColumnsPage() {
     });
     return out;
   });
-  const picked = () => (state().dataset?.columns ?? []).find((c) => c.path === pickedColumn()) ?? null;
-  const sortable = () => !!picked() && state().sortable_columns.includes(picked()!.path);
+  const picked = () => (dataset()?.columns ?? []).find((c) => c.path === pickedColumn()) ?? null;
+  const canSort = () => !!picked() && sortable().includes(picked()!.path);
   const columns = () => [
     { key: "path", title: t("cols.h.column"), width: 250, fixed: true, sortable: true, minWidth: 120 },
     { key: "kind", title: t("cols.h.kind"), width: 84, sortable: true },
@@ -127,9 +127,9 @@ export function ColumnsPage() {
       />
       <View class="flex-row items-center gap-2 px-6 pb-2">
         <Text class="flex-1 text-[12px] text-muted-foreground" numberOfLines={2}>{t("cols.hint")}</Text>
-        <Btn label={t("ctx.openZones")} icon={I.ChartNoAxesGantt} size="sm" testID="col-open" disabled={!sortable()} onPress={() => picked() && openColumn(picked()!.path)} />
+        <Btn label={t("ctx.openZones")} icon={I.ChartNoAxesGantt} size="sm" testID="col-open" disabled={!canSort()} onPress={() => picked() && openColumn(picked()!.path)} />
         <Btn label={t("cols.chunks")} icon={I.SquareTerminal} size="sm" testID="col-chunks" disabled={!picked()} onPress={() => picked() && inspectChunks(picked()!)} />
-        <Btn label={t("cols.sortBy")} icon={I.Wrench} size="sm" testID="col-sort" disabled={!sortable()} onPress={() => picked() && sortBy(picked()!.path)} />
+        <Btn label={t("cols.sortBy")} icon={I.Wrench} size="sm" testID="col-sort" disabled={!canSort()} onPress={() => picked() && sortBy(picked()!.path)} />
       </View>
       <View class="flex-1 px-6 pb-4">
         <Keyed id={JSON.stringify(columns().map((c) => [c.title, c.hidden ?? false]))}>
@@ -157,11 +157,11 @@ export function ColumnsPage() {
                 const c = rows()[e.row];
                 if (!c) return;
                 pickedColumn.set(c.path);
-                if (e.clicks >= 2) (state().sortable_columns.includes(c.path) ? openColumn(c.path) : inspectChunks(c));
+                if (e.clicks >= 2) (sortable().includes(c.path) ? openColumn(c.path) : inspectChunks(c));
               }}
               onRowActivate={(e: { row: number }) => {
                 const c = rows()[e.row];
-                if (c) (state().sortable_columns.includes(c.path) ? openColumn(c.path) : inspectChunks(c));
+                if (c) (sortable().includes(c.path) ? openColumn(c.path) : inspectChunks(c));
               }}
               onContextMenu={(e: { row?: number | null }) => {
                 const c = e.row !== null && e.row !== undefined ? rows()[e.row] : null;

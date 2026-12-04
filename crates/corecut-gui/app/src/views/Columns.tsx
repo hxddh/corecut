@@ -4,7 +4,7 @@ import { Scroll, signal, Text, View } from "nsh";
 import { Input, Popover, Toggle } from "nsh/base";
 import { t } from "nsh/i18n";
 import * as I from "../icons";
-import { state } from "../store";
+import { sortable, state } from "../store";
 import { Icon, INPUT } from "../ui";
 
 /** Past this many sortable columns, toggles give way to a list. */
@@ -46,7 +46,7 @@ export function ColumnChooser(props: {
   onPick: (c: string) => void;
   badge?: (c: string) => string | undefined;
 }) {
-  const all = () => state().sortable_columns;
+  const all = () => sortable();
   const wide = () => all().length > INLINE_MAX;
   const shown = () => (wide() ? priority(props.selected) : all());
   const open = signal(false);

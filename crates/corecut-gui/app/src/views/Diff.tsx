@@ -6,7 +6,7 @@ import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { baseName, bytes, fixed, num, signed, signedBytes } from "../format";
 import * as I from "../icons";
-import { act, rescanAndCompare, run, state } from "../store";
+import { act, dataset, diffReport, rescanAndCompare, run, state } from "../store";
 import { Badge, Btn, Card, Icon, PageHeader, TABLE_CLASSES, Keyed, tip } from "../ui";
 
 function Delta(props: { label: string; value: string; good: boolean | null; testID: string; sub?: string }) {
@@ -34,7 +34,7 @@ function SlotCard(props: { after: boolean }) {
       </View>
       <View class="flex-row flex-wrap gap-2">
         <Btn label={t("diff.slotPick")} size="sm" testID={`slot-pick-${side}`} onPress={() => void run(Corecut.pickDiffSlot(props.after))} />
-        <If when={state().dataset}>
+        <If when={dataset()}>
           <Btn label={t("diff.slotCurrent")} size="sm" variant="ghost" testID={`slot-current-${side}`} onPress={() => void run(Corecut.diffSlot(props.after, ""))} />
         </If>
       </View>
@@ -59,7 +59,7 @@ function Findings(props: { title: string; list: string[]; tone: string; testID: 
 }
 
 export function Diff() {
-  const d = () => state().diff;
+  const d = () => diffReport();
   const intra = () => (d()?.columns ?? []).some((c) => c.before_intra_ebsf != null || c.after_intra_ebsf != null);
   const data = computed(() =>
     (d()?.columns ?? []).map((c) => ({

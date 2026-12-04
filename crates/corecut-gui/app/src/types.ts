@@ -181,7 +181,7 @@ export interface QueryResult { columns: string[]; types: string[]; rows: unknown
 
 export interface Drawer { id: string | null; title: string; sql: string; result: QueryResult | null; error: ErrorInfo | null }
 
-export type ViewName = "overview" | "findings" | "columns" | "partitions" | "skyline" | "forensics" | "simulator" | "diff";
+export type ViewName = "overview" | "findings" | "columns" | "partitions" | "skyline" | "forensics" | "simulator" | "diff" | "history";
 
 export type Scope =
   | { kind: "all" }
@@ -264,6 +264,8 @@ export interface State {
   scope_choices: ScopeChoices | null;
   /** A scan's orphan listing is still running behind the shown dataset. */
   reconciling: boolean;
+  /** When the open snapshot was taken. */
+  snapshot_at_ms?: number | null;
 }
 
 export interface DryRunEstimate {
@@ -288,6 +290,20 @@ export interface ScanRequest {
   anonymous: boolean;
   region: string | null;
   profile: string | null;
+  /** A folder that keeps a snapshot of every scan (the History page). */
+  history_dir?: string | null;
+}
+
+/** One snapshot of a history folder (Rust `HistoryEntry`). */
+export interface HistoryEntry {
+  path: string;
+  created_at_ms: number;
+  dataset_ids: string[];
+  redaction: string;
+  health_score: number;
+  totals: Totals;
+  findings: [string, Finding["severity"]][];
+  size: number;
 }
 
 export interface ChunkView {

@@ -6,7 +6,7 @@ import { Input, Popover } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, count } from "../format";
 import * as I from "../icons";
-import { contextMenu, copyText, sameScope, setScope, simulateScope, state } from "../store";
+import { choices, contextMenu, copyText, dataset, sameScope, setScope, simulateScope, state } from "../store";
 import type { Scope, ScopeChoice } from "../types";
 import { Badge, Btn, Icon, INPUT, tip } from "../ui";
 
@@ -27,7 +27,7 @@ export function scopeTitle(sc: Scope): string {
     case "dirty":
       return t("scope.dirtyShort");
     case "partition": {
-      const c = state().scope_choices?.partitions.find((p) => sameScope(p.scope, sc));
+      const c = choices()?.partitions.find((p) => sameScope(p.scope, sc));
       return c ? c.label : sc.value;
     }
     case "writer":
@@ -69,7 +69,6 @@ function Heading(props: { label: string }) {
 export function ScopeMenu() {
   const open = signal(false);
   const filter = signal("");
-  const choices = () => state().scope_choices;
   const q = () => filter().trim().toLowerCase();
   const match = (c: ScopeChoice) => !q() || c.label.toLowerCase().includes(q());
   const parts = () => (choices()?.partitions ?? []).filter(match);
@@ -112,7 +111,7 @@ export function ScopeMenu() {
         <Scroll class="max-h-[420px]">
           <View class="gap-0.5">
             <If when={!q()}>
-              <Row c={{ scope: all, label: t("scope.all"), files: state().dataset?.totals.active_data_files ?? 0, bytes: state().dataset?.totals.active_data_bytes ?? 0, dirty_bytes: 0 }} label={t("scope.all")} testID="scope-all" pick={pick} />
+              <Row c={{ scope: all, label: t("scope.all"), files: dataset()?.totals.active_data_files ?? 0, bytes: dataset()?.totals.active_data_bytes ?? 0, dirty_bytes: 0 }} label={t("scope.all")} testID="scope-all" pick={pick} />
               <If when={choices()?.dirty}>{(d) => <Row c={d()} label={t("scope.dirty", { bytes: bytes(d().bytes) })} testID="scope-dirty" pick={pick} />}</If>
             </If>
             <If when={recent().length > 0}>

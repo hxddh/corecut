@@ -16,12 +16,14 @@
     "title": "Corecut",
     "defaultSize": { "width": 1320, "height": 860 },
     "minSize": { "width": 960, "height": 620 },
-    "titleBar": { "style": "hidden", "height": 44 }
+    "titleBar": { "style": "hidden", "height": 44 },
+    "restoreBounds": true
   },
   "capabilities": {
     "application": true,
     "clipboard": true,
-    "windows": { "kinds": ["normal"], "max": 2 },
+    "notifications": true,
+    "windows": { "kinds": ["normal"], "max": 3 },
     "network": { "hosts": [] }
   }
 }

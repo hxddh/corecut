@@ -820,3 +820,57 @@ fn sql_scopes_and_diff_inside_partitions() {
         String::from_utf8_lossy(&o.stdout)
     );
 }
+
+#[test]
+fn ci_gate_and_report() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    shuffled(&data);
+    let arc = t.path().join("s.corecut");
+    // R3 is critical here: the gate closes at high, stays open above it.
+    let o = scan_to(
+        &data,
+        &arc,
+        &["--fail-on", "high", "--annotations", "github"],
+    );
+    assert_eq!(
+        o.status.code(),
+        Some(6),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    json_of(&o); // stdout stays the JSON envelope
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("::error title=Corecut R3 (Critical)::"),
+        "{err}"
+    );
+    let o = run(&["inspect", &p(&arc), "--fail-on", "critical"]);
+    assert_eq!(o.status.code(), Some(6));
+    let o = run(&["inspect", &p(&arc)]);
+    assert_eq!(o.status.code(), Some(0));
+    // A bad severity is a usage error, before any request.
+    let o = run(&["scan", &p(&data), "--fail-on", "urgent"]);
+    assert_eq!(o.status.code(), Some(2));
+
+    // The report: Markdown on stdout, HTML by extension.
+    let o = run(&["report", &p(&arc)]);
+    assert_eq!(o.status.code(), Some(0));
+    let md = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        md.starts_with("# Corecut report · s.corecut") || md.starts_with("# Corecut report"),
+        "{md}"
+    );
+    assert!(
+        md.contains("Out-of-order data: overlapping zone maps (R3)"),
+        "{md}"
+    );
+    assert!(md.contains("#### How to fix it"), "{md}");
+    let html = t.path().join("r.html");
+    let o = run(&["report", &p(&arc), "-o", &p(&html), "--fail-on", "low"]);
+    assert_eq!(o.status.code(), Some(6));
+    let page = std::fs::read_to_string(&html).unwrap();
+    assert!(page.starts_with("<!doctype html>"));
+    assert!(page.contains("class=\"finding critical\""));
+    assert!(!page.contains("<script"), "self-contained, no scripts");
+}

@@ -6,7 +6,7 @@ import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { tail, bytes, count, fixed, num, share } from "../format";
 import * as I from "../icons";
-import { act, physics, state } from "../store";
+import { act, dataset, physics, sortable, state } from "../store";
 import type { ChunkView } from "../types";
 import { Card, EmptyState, Icon, PageHeader, Picker, Segmented, Stat } from "../ui";
 import { Matrix } from "./Matrix";
@@ -40,7 +40,7 @@ function ColumnPicker() {
       items={items()}
       value={state().column}
       placeholder={t("sky.chooseColumn")}
-      searchable={state().sortable_columns.length > 8}
+      searchable={sortable().length > 8}
       width={240}
       size="sm"
       onChange={(c) => act(() => Corecut.selectColumn(c))}
@@ -49,11 +49,11 @@ function ColumnPicker() {
 }
 
 export function Skyline() {
-  const id = () => state().dataset?.dataset.dataset_id ?? "";
+  const id = () => dataset()?.dataset.dataset_id ?? "";
   const mode = (): Mode => {
     const p = modePick();
     if (p && p.id === id()) return p.mode;
-    return state().dataset?.dataset.format === "lance" ? "matrix" : "zones";
+    return dataset()?.dataset.format === "lance" ? "matrix" : "zones";
   };
   return (
     <View testID="page-skyline" class="flex-1">
@@ -126,7 +126,7 @@ function ZoneMaps() {
   };
   const maxDepth = () => Math.max(1, ...(p()?.skyline.buckets ?? [1]));
   return (
-    <If when={p()} else={<EmptyState icon={I.ChartNoAxesGantt} title={state().sortable_columns.length > 0 ? t("sky.chooseColumn") : t("sky.noStats")} hint={t("sky.intro")} />}>
+    <If when={p()} else={<EmptyState icon={I.ChartNoAxesGantt} title={sortable().length > 0 ? t("sky.chooseColumn") : t("sky.noStats")} hint={t("sky.intro")} />}>
       <View class="flex-1 gap-4 px-6 pb-4">
         <View class="flex-row flex-wrap items-end gap-x-8 gap-y-2">
           <Stat testID="skyline-ebsf" label={t("sky.overlap")} value={fixed(p()!.overlap.ebsf)} hint={t("sky.overlapHint")} tone={(num(p()!.overlap.ebsf) ?? 0) > 0.5 ? "text-high" : undefined} />

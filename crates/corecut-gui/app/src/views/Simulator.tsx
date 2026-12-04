@@ -8,8 +8,9 @@ import { Corecut } from "corecut-native";
 import { bytes, count, fixed, num, share } from "../format";
 import { tk } from "../i18n";
 import * as I from "../icons";
-import { act, busy, notify, rescanAndCompare, run, sampleMb, simulateFix, state } from "../store";
+import { act, busy, dataset, notify, projection, rescanAndCompare, run, sampleMb, simulateFix, state } from "../store";
 import type { Finding, SimPlan } from "../types";
+import { deletePlan, savedPlans, savePlan } from "../prefs";
 import { Badge, Btn, Card, Field, Icon, INPUT, PageHeader, Picker, Segmented, SwitchRow, tip } from "../ui";
 import { ColumnChooser } from "./Columns";
 import { FIXABLE } from "./Findings";
@@ -122,7 +123,7 @@ function blank(p: SimPlan) {
 }
 
 function Suggestions() {
-  const fixable = () => (state().dataset?.findings ?? []).filter((f: Finding) => FIXABLE.has(f.rule)).slice(0, 3);
+  const fixable = () => (dataset()?.findings ?? []).filter((f: Finding) => FIXABLE.has(f.rule)).slice(0, 3);
   return (
     <If when={blank(state().plan) && fixable().length > 0}>
       <View testID="suggestions" class="mx-6 mb-3 flex-row flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-3 py-2">
@@ -137,7 +138,7 @@ function Suggestions() {
 }
 
 function PlanForm() {
-  const lance = () => state().dataset?.dataset.format === "lance";
+  const lance = () => dataset()?.dataset.format === "lance";
   const plan = () => state().plan;
   return (
     <Card title={t("sim.plan")} class="w-[340px]" testID="plan" pad={false}>
@@ -211,8 +212,79 @@ function PlanForm() {
   );
 }
 
+/** A plan in a few words: what it sorts, recodes and rewrites. */
+export function planName(p: SimPlan): string {
+  const parts: string[] = [];
+  if (p.order_by.length > 0) parts.push(`${p.curve === "z_order" ? "Z-order" : p.curve === "hilbert" ? "Hilbert" : t("sim.sortShort")} ${p.order_by.join(", ")}`);
+  if (p.codec) parts.push(codecTitle(`${p.codec.name}${p.codec.level !== null ? `:${p.codec.level}` : ""}`));
+  if (p.bloom.length > 0) parts.push(`Bloom ${p.bloom.join(", ")}`);
+  parts.push(p.target_file_mb >= 1024 ? "1 GiB" : `${p.target_file_mb} MiB`);
+  if (p.rewrite === "dirty") parts.push(t("sim.rewriteDirty"));
+  return parts.join(" · ");
+}
+
+/** The saved plans and the current one, side by side. */
+function SavedPlans() {
+  const id = () => dataset()?.dataset.dataset_id ?? "";
+  const list = () => savedPlans(id());
+  // Each saved plan projected on the snapshot in view (the scope too).
+  const rows = computed(() => {
+    void projection();
+    return list().map((x) => {
+      try {
+        return { saved: x, p: JSON.parse(Corecut.projectPlan(JSON.stringify(x.plan))) as NonNullable<ReturnType<typeof projection>> };
+      } catch {
+        return { saved: x, p: null };
+      }
+    });
+  });
+  const cur = () => projection();
+  return (
+    <If when={list().length > 0}>
+      <View testID="saved-plans" class="gap-1.5">
+        <Text class="text-[13px] font-semibold text-foreground">{t("sim.compareTitle")}</Text>
+        <View class="flex-row gap-2 border-b border-border pb-1">
+          <Text class="flex-1 text-[11px] font-medium text-muted-foreground">{t("sim.h.plan")}</Text>
+          <Text class="w-[64px] text-right text-[11px] font-medium text-muted-foreground">{t("sim.files")}</Text>
+          <Text class="w-[80px] text-right text-[11px] font-medium text-muted-foreground">{t("sim.bytes")}</Text>
+          <Text class="w-[96px] text-right text-[11px] font-medium text-muted-foreground">{t("sim.scan")}</Text>
+          <Text class="w-[72px] text-right text-[11px] font-medium text-muted-foreground">{t("sim.h.payback")}</Text>
+          <View class="w-[64px]" />
+        </View>
+        <If when={cur()}>
+          {(c) => (
+            <View class="flex-row items-center gap-2 py-0.5">
+              <Text class="flex-1 text-[12px] font-medium text-foreground" numberOfLines={1}>{t("sim.current")}</Text>
+              <Text class="w-[64px] text-right text-[12px] tabular-nums text-foreground">{count(c().after.files)}</Text>
+              <Text class="w-[80px] text-right text-[12px] tabular-nums text-foreground">{bytes(c().after.data_bytes)}</Text>
+              <Text class="w-[96px] text-right text-[12px] tabular-nums text-foreground">{c().scan_bytes_after !== null ? bytes(c().scan_bytes_after) : "–"}</Text>
+              <Text class="w-[72px] text-right text-[12px] tabular-nums text-foreground">{c().payback_queries !== null ? count(c().payback_queries) : "–"}</Text>
+              <View class="w-[64px]" />
+            </View>
+          )}
+        </If>
+        <Each of={rows()}>
+          {(r, i) => (
+            <View testID={`saved-plan-${i()}`} class="flex-row items-center gap-2 py-0.5">
+              <Text class="flex-1 text-[12px] text-foreground" numberOfLines={1} tooltip={tip(r().saved.name)}>{r().saved.name}</Text>
+              <Text class="w-[64px] text-right text-[12px] tabular-nums text-muted-foreground">{r().p ? count(r().p!.after.files) : "–"}</Text>
+              <Text class="w-[80px] text-right text-[12px] tabular-nums text-muted-foreground">{r().p ? bytes(r().p!.after.data_bytes) : "–"}</Text>
+              <Text class="w-[96px] text-right text-[12px] tabular-nums text-muted-foreground">{r().p && r().p!.scan_bytes_after !== null ? bytes(r().p!.scan_bytes_after) : "–"}</Text>
+              <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{r().p && r().p!.payback_queries !== null ? count(r().p!.payback_queries) : "–"}</Text>
+              <View class="w-[64px] flex-row justify-end gap-0.5">
+                <Btn label={t("sim.usePlan")} icon={I.Check} iconOnly variant="ghost" size="sm" testID={`use-plan-${i()}`} onPress={() => setPlan(() => r().saved.plan)} />
+                <Btn label={t("sim.deletePlan")} icon={I.X} iconOnly variant="ghost" size="sm" testID={`delete-plan-${i()}`} onPress={() => deletePlan(id(), r().saved.name)} />
+              </View>
+            </View>
+          )}
+        </Each>
+      </View>
+    </If>
+  );
+}
+
 function Result() {
-  const proj = () => state().projection;
+  const proj = () => projection();
   return (
     <Card title={t("sim.projection")} class="flex-1" testID="projection" pad={false}>
       <If when={proj()} else={<Text class="px-4 pb-4 text-[13px] text-muted-foreground">{t("sim.choose")}</Text>}>
@@ -227,6 +299,7 @@ function Result() {
                   <Compare testID="cmp-scan" label={t("sim.scan")} before={p().scan_bytes_before ?? 0} after={p().scan_bytes_after ?? 0} fmt={bytes} />
                 </If>
               </View>
+              <SavedPlans />
               <View class="gap-1">
                 <Text testID="payback" class="text-[13px] font-medium text-foreground">
                   {p().payback_queries !== null ? t("sim.payback", { n: count(p().payback_queries), bytes: bytes(p().rewrite_bytes) }) : note(p().payback_note ?? "")}
@@ -332,7 +405,7 @@ function Result() {
 }
 
 function ScriptPanel() {
-  const dialects = computed(() => dialectsOf(state().dataset?.dataset.format));
+  const dialects = computed(() => dialectsOf(dataset()?.dataset.format));
   const dialect = signal(dialects()[0]);
   // Another dataset: keep the dialect only if its format can use it.
   effect(() => {
@@ -362,6 +435,7 @@ function ScriptPanel() {
         </If>
         <View class="flex-1" />
         <Btn label={t("sim.copyScript")} icon={I.Copy} size="sm" testID="copy-script" onPress={() => void copy(script())} />
+        <Btn label={t("sim.saveScript")} icon={I.Download} size="sm" variant="ghost" testID="save-script" onPress={() => void Corecut.saveScript(dialect(), table()).then((p: string) => p && notify(t("toast.scriptSaved", { path: p })), (e: unknown) => notify(String((e as Error)?.message ?? e)))} />
         <Btn label={t("sim.copyCli")} size="sm" variant="ghost" testID="copy-cli" tooltip={t("sim.copyCliHint")} onPress={() => void copy(Corecut.repro())} />
         <If when={state().can_rescan}>
           <Btn label={t("diff.rescan")} icon={I.GitCompareArrows} size="sm" variant="ghost" testID="sim-rescan-diff" tooltip={t("sim.rescanHint")} onPress={rescanAndCompare} />
@@ -377,8 +451,8 @@ function ScriptPanel() {
 }
 
 export function Simulator() {
-  const lance = () => state().dataset?.dataset.format === "lance";
-  const proj = () => state().projection;
+  const lance = () => dataset()?.dataset.format === "lance";
+  const proj = () => projection();
   const sampling = computed(() => busy().find((b) => b.kind === "sample"));
   return (
     <View testID="page-simulator" class="flex-1">
@@ -387,6 +461,9 @@ export function Simulator() {
         subtitle={datasetLine()}
         actions={
           <View class="flex-row items-center gap-2">
+            <If when={proj() && !blank(state().plan)}>
+              <Btn label={t("sim.savePlan")} icon={I.Check} size="sm" testID="save-plan" tooltip={t("sim.savePlanHint")} onPress={() => dataset() && savePlan(dataset()!.dataset.dataset_id, planName(state().plan), state().plan)} />
+            </If>
             <If when={proj()}>
               <View testID="basis" class={`rounded-md px-2 py-1 ${proj()!.basis === "measured" ? "bg-good" : "bg-muted"}`} tooltip={tip(proj()!.basis === "measured" ? t("sim.measuredHint") : t("sim.estimatedHint"))}>
                 <Text class={`text-[11px] font-semibold ${proj()!.basis === "measured" ? "text-background" : "text-muted-foreground"}`}>{proj()!.basis === "measured" ? t("sim.measured") : t("sim.estimated")}</Text>

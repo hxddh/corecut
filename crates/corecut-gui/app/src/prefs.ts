@@ -1,7 +1,7 @@
 // Preferences and recent sources, kept on the device by nsh's `Storage` (the
 // platform's app data directory; memory in tests).
 import { signal, Storage } from "nsh";
-import type { ScanRequest } from "./types";
+import type { ScanRequest, SimPlan } from "./types";
 
 export type Appearance = "system" | "light" | "dark" | "paper";
 export type Language = "system" | "en" | "zh-CN";
@@ -21,14 +21,25 @@ export interface Prefs {
   /** The scan options worth keeping (connection and orphan settings). */
   scan: Partial<ScanRequest>;
   recent: Recent[];
+  /** Plans saved for each dataset (by its id), at most `MAX_PLANS`. */
+  plans: Record<string, SavedPlan[]>;
 }
+
+/** A fix plan kept to compare with others. */
+export interface SavedPlan {
+  name: string;
+  plan: SimPlan;
+  saved_at_ms: number;
+}
+
+export const MAX_PLANS = 8;
 
 const KEY = "corecut.prefs.v1";
 const MAX_RECENT = 10;
 /** Scan options kept across launches; budgets and one-off flags are not. */
-const KEPT: (keyof ScanRequest)[] = ["endpoint", "region", "path_style", "anonymous", "profile", "orphan_grace_hours", "skip_orphans"];
+const KEPT: (keyof ScanRequest)[] = ["endpoint", "region", "path_style", "anonymous", "profile", "orphan_grace_hours", "skip_orphans", "history_dir"];
 
-export const prefs = signal<Prefs>({ appearance: "system", language: "system", scan: {}, recent: [] });
+export const prefs = signal<Prefs>({ appearance: "system", language: "system", scan: {}, recent: [], plans: {} });
 /** Set once the stored preferences are read. */
 export const prefsLoaded = signal(false);
 
@@ -42,6 +53,7 @@ export async function loadPrefs(): Promise<Prefs> {
         language: p.language ?? "system",
         scan: p.scan ?? {},
         recent: Array.isArray(p.recent) ? p.recent.slice(0, MAX_RECENT) : [],
+        plans: p.plans && typeof p.plans === "object" ? p.plans : {},
       });
     }
   } catch {
@@ -85,4 +97,21 @@ export function remember(location: string, kind: Recent["kind"], format: string)
 
 export function clearRecent() {
   updatePrefs((p) => ({ ...p, recent: [] }));
+}
+
+/** The plans saved for `datasetId`. */
+export function savedPlans(datasetId: string): SavedPlan[] {
+  return prefs().plans[datasetId] ?? [];
+}
+
+/** Keeps `plan` for `datasetId` under `name` (replacing one of that name). */
+export function savePlan(datasetId: string, name: string, plan: SimPlan) {
+  updatePrefs((p) => {
+    const kept = (p.plans[datasetId] ?? []).filter((x) => x.name !== name);
+    return { ...p, plans: { ...p.plans, [datasetId]: [{ name, plan, saved_at_ms: Date.now() }, ...kept].slice(0, MAX_PLANS) } };
+  });
+}
+
+export function deletePlan(datasetId: string, name: string) {
+  updatePrefs((p) => ({ ...p, plans: { ...p.plans, [datasetId]: (p.plans[datasetId] ?? []).filter((x) => x.name !== name) } }));
 }
