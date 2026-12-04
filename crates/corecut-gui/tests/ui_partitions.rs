@@ -77,9 +77,7 @@ fn partitions_findings_picks_options_and_lance() {
     app.wait_for("id:settings").unwrap();
     app.press("id:settings-scanning").unwrap();
     app.press("id:opt-skip-orphans").unwrap();
-    app.press("id:settings-done").unwrap();
-    app.wait_for_gone("id:settings", Duration::from_secs(5))
-        .unwrap();
+    close_settings(&mut app);
 
     // Lance opens on its fragments; its plan has no codec or sampling.
     let lance = t.path().join("lance");

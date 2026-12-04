@@ -11,7 +11,7 @@ import type { WriterCohort } from "../types";
 import { Btn, Card, EmptyState, PageHeader, Stat, TABLE_CLASSES, Keyed, tip } from "../ui";
 import { datasetLine } from "./Overview";
 
-const TIMELINE = 120;
+const TIMELINE = 150;
 
 function span(ms: number | null): string {
   if (ms === null) return "–";
@@ -42,7 +42,7 @@ export function Forensics() {
       pageIndex: share(c.page_index_ratio),
       ebsf: fixed(c.ebsf),
       dirty: c.dirty_bytes > 0 ? bytes(c.dirty_bytes) : "–",
-      span: `${when(c.first_mtime_ms)} – ${when(c.last_mtime_ms)}`,
+      span: when(c.last_mtime_ms),
     })),
   );
   const cellClasses = computed(() => {
@@ -79,17 +79,17 @@ export function Forensics() {
                     testID="writers-table"
                     accessibilityLabel={t("fx.cohorts")}
                     columns={[
-                      { key: "writer", title: t("fx.writer"), width: 240, fixed: true, grow: 1 },
-                      { key: "files", title: t("fx.files"), width: 72, align: "end" },
-                      { key: "bytes", title: t("fx.bytes"), width: 92, align: "end" },
-                      { key: "unit", title: t("fx.unit"), width: 112, align: "end" },
-                      { key: "codecs", title: t("fx.codecs"), width: 110 },
-                      { key: "plain", title: t("fx.plain"), width: 80, align: "end" },
-                      { key: "pageIndex", title: t("fx.pageIndex"), width: 96, align: "end" },
-                      { key: "ebsf", title: t("fx.overlap"), width: 84, align: "end" },
-                      { key: "dirty", title: t("fx.dirty"), width: 110, align: "end" },
-                      { key: "span", title: t("fx.span"), width: 260 },
-                    ]}
+                  { key: "writer", title: t("fx.writer"), width: 170, grow: 1 },
+                  { key: "files", title: t("fx.files"), width: 64, align: "end" },
+                  { key: "bytes", title: t("fx.bytes"), width: 84, align: "end" },
+                  { key: "unit", title: t("fx.unit"), width: 128, align: "end" },
+                  { key: "codecs", title: t("fx.codecs"), width: 84 },
+                  { key: "plain", title: t("fx.plain"), width: 104, align: "end" },
+                  { key: "pageIndex", title: t("fx.pageIndex"), width: 96, align: "end" },
+                  { key: "ebsf", title: t("fx.overlap"), width: 80, align: "end" },
+                  { key: "dirty", title: t("fx.dirty"), width: 120, align: "end" },
+                  { key: "span", title: t("fx.span"), width: 136 },
+                ]}
                     data={data()}
                     rowHeight={32}
                     fontSize={13}
@@ -112,7 +112,7 @@ export function Forensics() {
               </Keyed>
             </View>
           </View>
-          <View class="flex-1 flex-row gap-4">
+          <View class="flex-row gap-4">
             <Card title={f()!.timeline_basis === "snapshots" ? t("fx.commits") : t("fx.fileTimes")} class="flex-[3]" testID="fx-history">
               <If when={f()!.commits}>
                 {(c) => (

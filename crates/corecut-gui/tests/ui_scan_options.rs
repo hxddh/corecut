@@ -84,9 +84,7 @@ fn body() {
     .ok();
     app.press("id:settings-scanning").unwrap();
     app.type_text("id:opt-max-requests", "3").unwrap();
-    app.press("id:settings-done").unwrap();
-    app.wait_for_gone("id:settings", Duration::from_secs(2))
-        .unwrap();
+    close_settings(&mut app);
     app.on_pick_paths(vec![data.clone()]).unwrap();
     app.press("text:File").unwrap();
     app.press("text:Scan Folder…").unwrap();
@@ -106,7 +104,7 @@ fn body() {
         s.texts().iter().any(|t| t.ends_with("salt.bin"))
     })
     .unwrap();
-    app.press("id:settings-done").unwrap();
+    close_settings(&mut app);
     let mut fingerprints = Vec::new();
     for name in ["r1.corecut", "r2.corecut"] {
         let out = t.path().join(name);

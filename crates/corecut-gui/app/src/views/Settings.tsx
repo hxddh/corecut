@@ -6,6 +6,7 @@ import { Input, Tab, Tabs } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
+import { plural } from "../i18n";
 import * as I from "../icons";
 import { prefs, type Appearance, type Language } from "../prefs";
 import { saltPath, scanOptions, settingsOpen, settingsTab, type SettingsTab } from "../store";
@@ -82,7 +83,7 @@ function General(props: { appearance: () => Appearance; setAppearance: (a: Appea
           onChange={(l) => props.setLanguage(l as Language)}
         />
       </Field>
-      <Text class="text-[12px] text-muted-foreground">{t("settings.recent", { n: prefs().recent.length })}</Text>
+      <Text class="text-[12px] text-muted-foreground">{plural("settings.recent", prefs().recent.length)}</Text>
     </View>
   );
 }

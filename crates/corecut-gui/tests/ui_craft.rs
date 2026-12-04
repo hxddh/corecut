@@ -48,11 +48,13 @@ fn recent_sources_quick_switch_and_simulate_fix() {
         bridge().state().plan.target_file_mb == 128
     })
     .unwrap();
+    // The script starts folded to its header; it opens and folds again.
+    assert_eq!(app.screen().count("id:script"), Ok(0));
+    app.press("id:script-toggle").unwrap();
+    app.wait_for("id:script").unwrap();
     app.press("id:script-toggle").unwrap();
     app.wait_for_gone("id:script", Duration::from_secs(5))
         .unwrap();
-    app.press("id:script-toggle").unwrap();
-    app.wait_for("id:script").unwrap();
 
     // A column's chunks, from its context menu, in the editable drawer
     // (a column that cannot be sorted shows them on a plain press).

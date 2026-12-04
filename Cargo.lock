@@ -1170,7 +1170,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "corecut-cli"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "bytes",
  "clap",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "corecut-core"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "apache-avro",
  "arrow-array",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "corecut-gui"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "bytes",
  "corecut-core",
@@ -1247,14 +1247,14 @@ dependencies = [
 
 [[package]]
 name = "corecut-proto"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "prost",
 ]
 
 [[package]]
 name = "corecut-testkit"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "apache-avro",
  "arrow-array",

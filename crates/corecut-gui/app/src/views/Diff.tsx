@@ -11,9 +11,9 @@ import { Badge, Btn, Card, Icon, PageHeader, TABLE_CLASSES, Keyed, tip } from ".
 
 function Delta(props: { label: string; value: string; good: boolean | null; testID: string; sub?: string }) {
   return (
-    <View testID={props.testID} class="min-w-[150px] flex-1 gap-1 rounded-xl border border-border bg-card px-4 py-3">
+    <View testID={props.testID} class="min-w-[118px] flex-1 gap-1 rounded-xl border border-border bg-card px-3 py-3">
       <Text class="text-[12px] text-muted-foreground">{props.label}</Text>
-      <Text class={`text-[20px] font-semibold tabular-nums ${props.good === null ? "text-foreground" : props.good ? "text-good" : "text-high"}`}>{props.value}</Text>
+      <Text class={`text-[18px] font-semibold tabular-nums ${props.good === null ? "text-foreground" : props.good ? "text-good" : "text-high"}`}>{props.value}</Text>
       {props.sub ? <Text class="text-[12px] tabular-nums text-muted-foreground">{props.sub}</Text> : null}
     </View>
   );
@@ -125,7 +125,7 @@ export function Diff() {
                 <Text testID="after-path" class="font-mono text-[11px] text-muted-foreground" numberOfLines={1} tooltip={tip(state().diff_paths[1] ?? r().after.dataset.location)}>{t("diff.after", { p: state().diff_paths[1] ?? r().after.dataset.location })}</Text>
               </View>
               <View class="flex-row flex-wrap gap-2">
-                <Delta testID="d-health" label={t("diff.health")} value={`${r().before.health_score} → ${r().after.health_score}`} sub={signed(r().delta.health_score)} good={better(r().delta.health_score, false)} />
+                <Delta testID="d-health" label={t("diff.health")} value={`${r().before.health_score} → ${r().after.health_score}`} sub={r().delta.health_score !== 0 ? signed(r().delta.health_score) : undefined} good={better(r().delta.health_score, false)} />
                 <Delta testID="d-bytes" label={t("diff.data")} value={signedBytes(r().delta.active_data_bytes)} good={better(r().delta.active_data_bytes)} />
                 <Delta testID="d-files" label={t("diff.files")} value={signed(r().delta.active_data_files)} good={better(r().delta.active_data_files)} />
                 <Delta testID="d-orphans" label={t("diff.orphans")} value={signedBytes(r().delta.orphan_bytes)} good={better(r().delta.orphan_bytes)} />

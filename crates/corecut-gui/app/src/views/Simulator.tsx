@@ -81,6 +81,31 @@ export const note = (n: string) => {
   return auto ? t("sim.n.autoOrder", { column: auto[1] }) : n;
 };
 
+/** An assumption in the app's language, by its key; the core's text otherwise. */
+function assumption(a: { key: string; value: string }): string {
+  let m: RegExpExecArray | null;
+  switch (a.key) {
+    case "codec":
+      m = /^(.+) → (.+): bytes × ([\d.]+)$/.exec(a.value);
+      return m ? t("asm.codec", { from: m[1], to: m[2], factor: m[3] }) : a.value;
+    case "sort":
+      m = /^`(.+)` sorted/.exec(a.value);
+      return m ? t("asm.sort", { column: m[1] }) : a.value;
+    case "dictionary":
+      m = /saves (\d+)%/.exec(a.value);
+      return m ? t("asm.dictionary", { pct: m[1] }) : a.value;
+    case "row_spread":
+      return t("asm.rowSpread");
+    case "bloom_fpp":
+      return t("asm.bloomFpp");
+    case "lance_page_rows":
+      m = /reads (\d+) rows/.exec(a.value);
+      return m ? t("asm.lancePage", { rows: m[1] }) : a.value;
+    default:
+      return a.value;
+  }
+}
+
 const QUERIES: { op: "point" | "range"; pct: number }[] = [
   { op: "point", pct: 5 },
   { op: "range", pct: 1 },
@@ -88,8 +113,8 @@ const QUERIES: { op: "point" | "range"; pct: number }[] = [
   { op: "range", pct: 10 },
 ];
 
-/** The script pane: shown or folded to its header. */
-const scriptOpen = signal(true);
+/** The script pane: folded to its header (its actions stay) until opened. */
+const scriptOpen = signal(false);
 
 /** A plan untouched: nothing sorted, recoded or indexed. */
 function blank(p: SimPlan) {
@@ -291,7 +316,7 @@ function Result() {
                   <Each of={p().assumptions ?? []}>
                     {(a) => (
                       <View class="flex-row items-start gap-2">
-                        <Text class="flex-1 text-[12px] text-muted-foreground">{a().value}</Text>
+                        <Text class="flex-1 text-[12px] text-muted-foreground">{assumption(a())}</Text>
                         <Badge label={a().measured ? t("sim.assumeMeasured") : t("sim.assumed")} tone={a().measured ? "text-good" : "text-muted-foreground"} />
                       </View>
                     )}

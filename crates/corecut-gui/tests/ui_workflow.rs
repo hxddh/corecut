@@ -21,7 +21,7 @@ fn drop_rescan_close_and_chinese() {
     app.press("id:options").unwrap();
     app.press("id:settings-scanning").unwrap();
     app.type_text("id:opt-max-requests", "5000").unwrap();
-    app.press("id:settings-done").unwrap();
+    close_settings(&mut app);
     app.drop_files("id:workbench", vec![format!("file://{}", data.display())])
         .unwrap();
     app.wait_for("id:telemetry").unwrap();
@@ -50,7 +50,7 @@ fn drop_rescan_close_and_chinese() {
     app.press("id:settings-general").unwrap();
     app.press("id:language").unwrap();
     app.press("text:简体中文").unwrap();
-    app.press("id:settings-done").unwrap();
+    close_settings(&mut app);
     app.wait_for("text:健康分").unwrap();
     app.wait_for("text:概要").unwrap();
     app.wait_for("text:数据乱序：Zone Map 区间重叠").unwrap();
@@ -75,6 +75,6 @@ fn drop_rescan_close_and_chinese() {
     app.press_key("mod+,").unwrap();
     app.press("id:language").unwrap();
     app.press("text:English").unwrap();
-    app.press("id:settings-done").unwrap();
+    close_settings(&mut app);
     app.wait_for("text:Open a dataset").unwrap();
 }

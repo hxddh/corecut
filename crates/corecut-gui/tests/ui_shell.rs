@@ -59,7 +59,7 @@ fn drops_menus_and_dialogs() {
     app.press("text:Settings…").unwrap();
     app.wait_for("id:settings").unwrap();
     app.press("id:appearance-paper").unwrap();
-    app.press("id:settings-done").unwrap();
+    close_settings(&mut app);
     app.settle();
     app.wait_for("id:telemetry").unwrap();
     assert_finite_layout(&app);

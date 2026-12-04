@@ -104,6 +104,8 @@ impl Corecut {
         if let Some(v) = std::env::var_os("CORECUT_OPEN") {
             out.extend(std::env::split_paths(&v).map(|p| p.display().to_string()));
         }
+        // An empty argument or `CORECUT_OPEN=""` names nothing to open.
+        out.retain(|p| !p.trim().is_empty());
         out
     }
 

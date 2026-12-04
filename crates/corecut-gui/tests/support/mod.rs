@@ -115,3 +115,17 @@ pub fn assert_finite_layout(app: &Headless) {
         );
     }
 }
+
+/// Closes Settings: their window on a desktop, else the sheet's Done.
+pub fn close_settings(app: &mut Headless) {
+    if app
+        .window_ids()
+        .is_ok_and(|ids| ids.iter().any(|id| id == "settings"))
+    {
+        app.press_window_close("settings").unwrap();
+    } else {
+        app.press("id:settings-done").unwrap();
+    }
+    app.wait_for_gone("id:settings", std::time::Duration::from_secs(5))
+        .unwrap();
+}

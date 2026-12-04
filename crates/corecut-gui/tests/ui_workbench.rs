@@ -171,10 +171,8 @@ fn scopes_forensics_matrix_and_surgery() {
     app.press("id:language").unwrap();
     app.press("text:简体中文").unwrap();
     app.wait_for("text:整张表").unwrap();
-    // Without windows of its own the test platform shows them as a sheet.
-    app.press("id:settings-done").unwrap();
-    app.wait_for_gone("id:settings", Duration::from_secs(5))
-        .unwrap();
+    // Settings is a window of its own on the desktop.
+    close_settings(&mut app);
     app.press("id:nav-forensics").unwrap();
     app.wait_for("text:写入方 · id 的重叠度").unwrap();
     app.press_key("mod+,").unwrap();

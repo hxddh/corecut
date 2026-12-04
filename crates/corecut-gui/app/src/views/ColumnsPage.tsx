@@ -105,14 +105,14 @@ export function ColumnsPage() {
   const picked = () => (state().dataset?.columns ?? []).find((c) => c.path === pickedColumn()) ?? null;
   const sortable = () => !!picked() && state().sortable_columns.includes(picked()!.path);
   const columns = () => [
-    { key: "path", title: t("cols.h.column"), width: 260, fixed: true, sortable: true, minWidth: 120 },
-    { key: "kind", title: t("cols.h.kind"), width: 96, sortable: true },
-    { key: "bytes", title: t("cols.h.bytes"), width: 96, align: "end" as const, sortable: true },
+    { key: "path", title: t("cols.h.column"), width: 250, fixed: true, sortable: true, minWidth: 120 },
+    { key: "kind", title: t("cols.h.kind"), width: 84, sortable: true },
+    { key: "bytes", title: t("cols.h.bytes"), width: 92, align: "end" as const, sortable: true },
     { key: "share", title: t("cols.h.share"), width: 72, align: "end" as const, sortable: true },
-    { key: "ratio", title: t("cols.h.ratio"), width: 96, align: "end" as const, sortable: true },
-    { key: "encoding", title: t("cols.h.encoding"), width: 200, sortable: true, grow: 1 },
+    { key: "ratio", title: t("cols.h.ratio"), width: 116, align: "end" as const, sortable: true },
+    { key: "encoding", title: t("cols.h.encoding"), width: 150, sortable: true, grow: 1 },
     { key: "ebsf", title: partitioned() ? t("cols.h.overlapAll") : t("cols.h.overlap"), width: 128, align: "end" as const, sortable: true },
-    { key: "intra", title: t("cols.h.overlapIntra"), width: 128, align: "end" as const, sortable: true, hidden: !partitioned() },
+    { key: "intra", title: t("cols.h.overlapIntra"), width: 148, align: "end" as const, sortable: true, hidden: !partitioned() },
   ];
   return (
     <View testID="page-columns" class="flex-1">

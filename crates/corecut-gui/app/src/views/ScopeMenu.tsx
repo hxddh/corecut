@@ -33,7 +33,7 @@ export function scopeTitle(sc: Scope): string {
     case "writer":
       return sc.value;
     case "recent_hours":
-      return sc.value % 24 === 0 ? t("scope.lastDays", { n: sc.value / 24 }) : t("scope.lastHours", { n: sc.value });
+      return sc.value >= 48 && sc.value % 24 === 0 ? t("scope.lastDays", { n: sc.value / 24 }) : t("scope.lastHours", { n: sc.value });
   }
 }
 
@@ -54,7 +54,7 @@ function Row(props: { c: ScopeChoice; label: string; testID: string; mono?: bool
       <View class="w-3.5 items-center">{on() ? <Icon icon={I.Check} size={13} class="text-foreground" /> : props.c.dirty_bytes > 0 && props.detail ? <View class="size-1.5 rounded-full bg-high" /> : null}</View>
       <Text class={`flex-1 text-[12px] text-foreground ${props.mono ? "font-mono" : ""}`} numberOfLines={1}>{props.label}</Text>
       <If when={props.detail}>
-        <Each of={(props.c.rules ?? []).slice(0, 3)}>{(r) => <Badge label={r()} tone="text-high" />}</Each>
+        <Each of={(props.c.rules ?? []).slice(0, 2)}>{(r) => <Badge label={t(`ruleShort.${r()}` as "ruleShort.R1")} tone="text-high" />}</Each>
         <Text class="w-[44px] text-right text-[11px] tabular-nums text-muted-foreground">{count(props.c.files)}</Text>
         <Text class="w-[64px] text-right text-[11px] tabular-nums text-muted-foreground">{bytes(props.c.bytes)}</Text>
       </If>

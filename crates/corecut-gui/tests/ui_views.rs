@@ -74,6 +74,7 @@ fn pages_evidence_and_shortcuts() {
     app.wait_for_within("text:Measured", Duration::from_secs(30))
         .unwrap();
     app.wait_for("id:sample-report").unwrap();
+    app.press("id:script-toggle").unwrap();
     app.wait_until("script", Duration::from_secs(5), |s| {
         s.texts().iter().any(|t| t.contains("ORDER BY \"id\""))
     })

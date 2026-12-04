@@ -1,8 +1,8 @@
 {
   "name": "Corecut",
   "id": "dev.corecut.workbench",
-  "version": "2.3.0",
-  "build": 7,
+  "version": "2.4.0",
+  "build": 8,
   "nsh": ">=0.8, <0.9",
   "entry": "app/App.tsx",
   "rust": ".",
@@ -20,7 +20,8 @@
   },
   "capabilities": {
     "application": true,
-    "windows": { "kinds": ["normal"], "max": 1 },
+    "clipboard": true,
+    "windows": { "kinds": ["normal"], "max": 2 },
     "network": { "hosts": [] }
   }
 }

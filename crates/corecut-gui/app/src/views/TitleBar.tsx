@@ -96,7 +96,8 @@ export function WindowBar() {
   const has = () => state().dataset !== null;
   const content = () => has() || state().diff !== null || state().view === "diff";
   return (
-    <Bar testID="titlebar" class="flex-row items-center gap-1.5 border-b border-border bg-titlebar px-2">
+    <Bar testID="titlebar" class="border-b border-border bg-titlebar">
+      <View class="flex-1 flex-row items-center gap-1.5 px-2">
       <If when={content()}>
         <Btn label={t("bar.sidebar")} icon={I.PanelLeft} iconOnly variant="ghost" size="sm" testID="sidebar-toggle" shortcut="mod+alt+s" selected={false} onPress={() => sidebarOpen.update((o) => !o)} />
       </If>
@@ -124,6 +125,7 @@ export function WindowBar() {
           separatorClass="mx-1 my-1 h-px bg-border"
         />
       </If>
+      </View>
     </Bar>
   );
 }

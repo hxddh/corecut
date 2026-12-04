@@ -242,8 +242,9 @@ function Workbench() {
       try {
         openSettingsWindow(settings);
         return;
-      } catch {
+      } catch (e) {
         // No window granted or possible: the sheet below.
+        console.warn(`Settings window: ${String((e as Error)?.message ?? e)}`);
       }
     }
     settingsOpen.set(true);

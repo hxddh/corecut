@@ -23,9 +23,9 @@ function Way(props: { icon: string; title: string; hint: string; shortcut: strin
       <View class="flex-row items-center gap-2">
         <Icon icon={props.icon} size={16} class="text-foreground" />
         <Text class="flex-1 text-[13px] font-medium text-foreground" numberOfLines={1}>{props.title}</Text>
-        <Text class="text-[11px] text-muted-foreground">{keys(props.shortcut)}</Text>
       </View>
-      <Text class="text-[12px] text-muted-foreground" numberOfLines={2}>{props.hint}</Text>
+      <Text class="flex-1 text-[12px] text-muted-foreground" numberOfLines={3}>{props.hint}</Text>
+      <Text class="text-[11px] text-muted-foreground">{keys(props.shortcut)}</Text>
     </View>
   );
 }
