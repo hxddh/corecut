@@ -1,12 +1,13 @@
 // View 2 · Zone maps or fragments: the skyline (per-chunk [min, max] spans
 // above, overlap depth below) or the fragment and index matrix.
-import { computed, Scroll, signal, Text, View } from "nsh";
+import { computed, keymap, Scroll, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { bytes, count, fixed, num, pct } from "../format";
 import { act, physics, state } from "../store";
 import type { ChunkView } from "../types";
-import { Card, Chip } from "../ui";
+import { Card, Segmented } from "../ui";
+import { ColumnChooser } from "./Columns";
 import { Matrix } from "./Matrix";
 
 const STRIP_ROWS = 120;
@@ -26,10 +27,14 @@ export function Skyline() {
   };
   return (
     <View class="flex-1 gap-3 p-4">
-      <View class="flex-row items-center gap-1.5">
-        <Chip label={t("sky.modeZones")} testID="mode-zones" on={mode() === "zones"} onPress={() => modePick.set({ id: id(), mode: "zones" })} />
-        <Chip label={t("sky.modeMatrix")} testID="mode-matrix" on={mode() === "matrix"} onPress={() => modePick.set({ id: id(), mode: "matrix" })} />
-      </View>
+      <Segmented
+        items={[
+          { value: "zones" as Mode, label: t("sky.modeZones"), testID: "mode-zones" },
+          { value: "matrix" as Mode, label: t("sky.modeMatrix"), testID: "mode-matrix" },
+        ]}
+        value={mode()}
+        onChange={(m) => modePick.set({ id: id(), mode: m })}
+      />
       <If when={mode() === "matrix"} else={<ZoneMaps />}>
         <Matrix />
       </If>
@@ -50,30 +55,43 @@ function ZoneMaps() {
     return x !== null && x.file_id === c.file_id && x.unit_ordinal === c.unit_ordinal;
   };
   const p = () => physics();
-  // Spread the strip over at most STRIP_ROWS rows, in file order.
+  // Spread the strip over at most STRIP_ROWS rows, in file order: each row
+  // stands for a run of chunks and shows the widest, so outliers stay.
   const rows = computed(() => {
     const cs = p()?.chunks ?? [];
     if (cs.length <= STRIP_ROWS) return cs;
     const step = cs.length / STRIP_ROWS;
-    return Array.from({ length: STRIP_ROWS }, (_, i) => cs[Math.floor(i * step)]);
+    return Array.from({ length: STRIP_ROWS }, (_, i) => {
+      const run = cs.slice(Math.floor(i * step), Math.max(Math.floor((i + 1) * step), Math.floor(i * step) + 1));
+      return run.reduce((w, c) => ((c.x1 ?? 0) - (c.x0 ?? 0) > (w.x1 ?? 0) - (w.x0 ?? 0) ? c : w));
+    });
   });
+  // The axis's ends: values when the archive keeps them, ranks otherwise.
+  const ends = computed(() => {
+    const cs = p()?.chunks ?? [];
+    const lo = cs.reduce<ChunkView | null>((a, c) => (a === null || (c.x0 ?? 1) < (a.x0 ?? 1) ? c : a), null);
+    const hi = cs.reduce<ChunkView | null>((a, c) => (a === null || (c.x1 ?? 0) > (a.x1 ?? 0) ? c : a), null);
+    const has = lo?.min_display !== undefined && hi?.max_display !== undefined;
+    return { lo: has ? String(lo!.min_display) : "0%", hi: has ? String(hi!.max_display) : "100%" };
+  });
+  // ↑ / ↓ step through the strip.
+  keymap.bind(
+    {
+      arrowdown: () => step(1),
+      arrowup: () => step(-1),
+    },
+    { scope: "app", when: "notEditing" },
+  );
+  const step = (d: number) => {
+    const rs = rows();
+    if (rs.length === 0) return;
+    const at = rs.findIndex((c) => isPicked(c));
+    choose(rs[Math.max(0, Math.min(rs.length - 1, at < 0 ? (d > 0 ? 0 : rs.length - 1) : at + d))]);
+  };
   const maxDepth = () => Math.max(1, ...(p()?.skyline.buckets ?? [1]));
   return (
     <View class="flex-1 gap-3">
-      <Scroll horizontal class="max-h-[40px]">
-        <View class="flex-row gap-1.5">
-          <Each of={state().sortable_columns}>
-            {(c) => (
-              <Chip
-                label={c()}
-                testID={`pick-${c()}`}
-                on={state().column === c()}
-                onPress={() => act(() => Corecut.selectColumn(c()))}
-              />
-            )}
-          </Each>
-        </View>
-      </Scroll>
+      <ColumnChooser prefix="pick" selected={state().column ? [state().column!] : []} onPick={(c) => act(() => Corecut.selectColumn(c))} />
       <If
         when={p()}
         else={<Text class="text-[13px] text-muted-foreground">{t("sky.noStats")}</Text>}
@@ -123,6 +141,19 @@ function ZoneMaps() {
                 </Each>
               </View>
             </Scroll>
+            <View testID="axis" class="gap-0.5 border-t border-border pt-1">
+              <View class="flex-row">
+                <Each of={[0, 1, 2, 3, 4]}>{(i) => <View class={`h-1.5 flex-1 ${i() === 0 ? "" : "border-l border-border"}`} />}</Each>
+                <View class="h-1.5 border-l border-border" />
+              </View>
+              <View class="flex-row items-center">
+                <Text testID="axis-min" class="flex-1 font-mono text-[10px] text-muted-foreground" numberOfLines={1}>{ends().lo}</Text>
+                <Text class="flex-1 text-center text-[10px] tabular-nums text-muted-foreground">25%</Text>
+                <Text class="flex-1 text-center text-[10px] tabular-nums text-muted-foreground">50%</Text>
+                <Text class="flex-1 text-center text-[10px] tabular-nums text-muted-foreground">75%</Text>
+                <Text testID="axis-max" class="flex-1 text-right font-mono text-[10px] text-muted-foreground" numberOfLines={1}>{ends().hi}</Text>
+              </View>
+            </View>
             <Text class="text-[11px] text-muted-foreground">{t("sky.caption")}</Text>
             <View testID="skyline" class="flex-row items-end gap-px" style={{ height: SKY_HEIGHT }}>
               <Each of={p()!.skyline.buckets}>

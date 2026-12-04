@@ -4,7 +4,7 @@
 import { Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { bytes, count, num, pct } from "../format";
-import { matrix, setScope } from "../store";
+import { contextMenu, copyText, matrix, setScope, simulateScope } from "../store";
 import type { FragmentCell } from "../types";
 import { Bar, Card, Stat } from "../ui";
 
@@ -34,7 +34,20 @@ function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
       </View>
       <If when={f.partition}>
         {(p) => (
-          <View role="button" testID={`fragment-partition-${f.fragment_id}`} accessibilityLabel={t("mx.scopeTo", { partition: partitionLabel(p()) })} onPress={() => setScope({ kind: "partition", value: p() })} class="w-[120px] rounded-sm px-1 hover:bg-accent">
+          <View
+            role="button"
+            testID={`fragment-partition-${f.fragment_id}`}
+            accessibilityLabel={t("mx.scopeTo", { partition: partitionLabel(p()) })}
+            onPress={() => setScope({ kind: "partition", value: p() })}
+            onContextMenu={() =>
+              contextMenu([
+                { label: t("ctx.scopeTo"), onSelect: () => setScope({ kind: "partition", value: p() }) },
+                { label: t("ctx.simulateDirty"), onSelect: () => simulateScope({ kind: "partition", value: p() }) },
+                { label: t("ctx.copyName"), onSelect: () => void copyText(partitionLabel(p())) },
+              ])
+            }
+            class="w-[120px] rounded-sm px-1 hover:bg-accent"
+          >
             <Text class="font-mono text-[11px] text-muted-foreground" numberOfLines={1}>{partitionLabel(p())}</Text>
           </View>
         )}

@@ -43,9 +43,9 @@ export function Chip(props: { label: string; on: boolean; onPress: () => void; t
   );
 }
 
-export function Card(props: { title?: string; children?: JSX.Element; class?: string; testID?: string; onPress?: () => void }) {
+export function Card(props: { title?: string; children?: JSX.Element; class?: string; testID?: string; onPress?: () => void; style?: Record<string, number | string> }) {
   return (
-    <View testID={props.testID} onPress={props.onPress} class={`gap-2 rounded-lg border border-border bg-card p-3 ${props.class ?? ""}`}>
+    <View testID={props.testID} onPress={props.onPress} style={props.style} class={`gap-2 rounded-lg border border-border bg-card p-3 ${props.class ?? ""}`}>
       {props.title ? <Text class="text-[12px] font-semibold text-muted-foreground">{props.title}</Text> : null}
       {props.children}
     </View>
@@ -78,3 +78,42 @@ export const severityTone: Record<string, string> = {
   medium: "bg-medium",
   low: "bg-low",
 };
+
+/** One choice of several, as a native segmented control. Each segment
+ *  keeps its own `testID`. */
+export function Segmented<T extends string | number>(props: {
+  items: { value: T; label: string; testID?: string }[];
+  value: T;
+  onChange: (v: T) => void;
+  testID?: string;
+}) {
+  return (
+    <View testID={props.testID} role="tablist" class="flex-row gap-0.5 self-start rounded-lg bg-muted p-0.5">
+      <Each of={props.items}>
+        {(it) => (
+          <View
+            role="tab"
+            testID={it().testID}
+            accessibilityLabel={it().label}
+            aria-selected={props.value === it().value}
+            onPress={() => props.onChange(it().value)}
+            class={`h-6 flex-row items-center rounded-md px-2.5 ${props.value === it().value ? "bg-card shadow-sm" : "hover:bg-accent"}`}
+          >
+            <Text class={`text-[12px] tabular-nums ${props.value === it().value ? "font-medium text-foreground" : "text-muted-foreground"}`}>{it().label}</Text>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+/** A read-only tag. */
+export function Badge(props: { label: string; tone?: string; testID?: string }) {
+  return (
+    <View testID={props.testID} class="rounded border border-border bg-muted px-1.5 py-0.5">
+      <Text class={`text-[10px] font-medium ${props.tone ?? "text-muted-foreground"}`}>{props.label}</Text>
+    </View>
+  );
+}
+
+export const IS_MAC = MAC;

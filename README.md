@@ -93,13 +93,16 @@ override it.
 
 ## Desktop app
 
-Five views in the order of an investigation — overview, skyline (or the
+Recent datasets, the appearance, the language and connection settings are
+kept between launches. Five views in the order of an investigation — overview, skyline (or the
 fragment & index matrix), forensics, simulator, before/after — a scope bar
 with a picker for every partition, an evidence drawer with read-only SQL on
 the scope in view, and every scan option (File → Scan Options…). Remote
 Iceberg and Lance tables show up as soon as their metadata is read; the
 orphan listing completes in the background without reading any object
-again. Drop a folder
+again. Every finding offers **Simulate fix**; **Rescan & Compare** scans
+the open table again and diffs it against how it was, in memory, so a
+maintenance run can be checked in one step. Drop a folder
 to scan it, one `.corecut` to open it, two to compare them in drop order.
 English and Simplified Chinese (View → Language; follows the system by
 default).
@@ -113,6 +116,9 @@ default).
 | Close snapshot | ⌘W | Ctrl+W |
 | Scan options | ⌘, | Ctrl+, |
 | Overview · Skyline · Forensics · Simulator · Diff | ⌘1 – ⌘5 | Ctrl+1 – Ctrl+5 |
+| Open location (quick switch) | ⌘K | Ctrl+K |
+| Rescan & compare | ⇧⌘R | Ctrl+Shift+R |
+| Run the drawer's SQL | ⌘↩ | Ctrl+Enter |
 | Evidence drawer | ⌘E | Ctrl+E |
 | Cancel / close panel | Esc | Esc |
 

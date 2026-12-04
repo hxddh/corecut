@@ -5,9 +5,10 @@ import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { bytes, count, fixed, pct, signed } from "../format";
-import { act, busy, notify, run, scopeLabel, state } from "../store";
+import { act, busy, notify, rescanAndCompare, run, scopeLabel, state } from "../store";
+import { ColumnChooser } from "./Columns";
 import type { SimPlan } from "../types";
-import { Btn, Card, Chip } from "../ui";
+import { Btn, Card, Chip, Segmented } from "../ui";
 
 const CODECS: (string | null)[] = [null, "ZSTD:3", "ZSTD:9", "SNAPPY", "GZIP:6", "LZ4_RAW", "UNCOMPRESSED"];
 const SIZES = [128, 256, 512, 1024];
@@ -73,6 +74,10 @@ const QUERIES: { op: "point" | "range"; pct: number }[] = [
   { op: "range", pct: 10 },
 ];
 
+/** The script pane: compact, tall, or just its header. */
+const SCRIPT_HEIGHTS = { compact: 176, expanded: 340, collapsed: 44 } as const;
+const scriptSize = signal<keyof typeof SCRIPT_HEIGHTS>("compact");
+
 export function Simulator() {
   const dialects = computed(() => dialectsOf(state().dataset?.dataset.format));
   const dialect = signal(dialects()[0]);
@@ -106,32 +111,18 @@ export function Simulator() {
           <Scroll class="flex-1">
             <View class="gap-3">
               <Text class="text-[12px] text-muted-foreground">{t("sim.sortBy")}</Text>
-              <View class="flex-row flex-wrap gap-1.5">
-                <Each of={state().sortable_columns}>
-                  {(c) => (
-                    <Chip
-                      label={c()}
-                      testID={`order-${c()}`}
-                      on={plan().order_by.includes(c())}
-                      badge={plan().order_by.includes(c()) ? String(plan().order_by.indexOf(c()) + 1) : undefined}
-                      onPress={() => setPlan((p) => ({ ...p, order_by: toggle(p.order_by, c()) }))}
-                    />
-                  )}
-                </Each>
-              </View>
+              <ColumnChooser
+                prefix="order"
+                selected={plan().order_by}
+                badge={(c) => (plan().order_by.includes(c) ? String(plan().order_by.indexOf(c) + 1) : undefined)}
+                onPick={(c) => setPlan((p) => ({ ...p, order_by: toggle(p.order_by, c) }))}
+              />
               <Text class="text-[12px] text-muted-foreground">{t("sim.clustering")}</Text>
-              <View class="flex-row gap-1.5">
-                <Each of={["none", "z_order", "hilbert"] as const}>
-                  {(c) => (
-                    <Chip
-                      label={c() === "none" ? "ORDER BY" : c() === "z_order" ? t("sim.zorder") : t("sim.hilbert")}
-                      testID={`curve-${c()}`}
-                      on={plan().curve === c()}
-                      onPress={() => setPlan((p) => ({ ...p, curve: c() }))}
-                    />
-                  )}
-                </Each>
-              </View>
+              <Segmented
+                items={(["none", "z_order", "hilbert"] as const).map((c) => ({ value: c, label: c === "none" ? "ORDER BY" : c === "z_order" ? t("sim.zorder") : t("sim.hilbert"), testID: `curve-${c}` }))}
+                value={plan().curve}
+                onChange={(c) => setPlan((p) => ({ ...p, curve: c }))}
+              />
               <If when={!lance()}>
               <Text class="text-[12px] text-muted-foreground">{t("sim.codec")}</Text>
               <View class="flex-row flex-wrap gap-1.5">
@@ -153,39 +144,37 @@ export function Simulator() {
               </View>
               </If>
               <Text class="text-[12px] text-muted-foreground">{t("sim.size")}</Text>
-              <View class="flex-row gap-1.5">
-                <Each of={SIZES}>
-                  {(m) => <Chip label={`${m()} MiB`} testID={`size-${m()}`} on={plan().target_file_mb === m()} onPress={() => setPlan((p) => ({ ...p, target_file_mb: m() }))} />}
-                </Each>
-              </View>
+              <Segmented
+                items={SIZES.map((m) => ({ value: m, label: `${m} MiB`, testID: `size-${m}` }))}
+                value={plan().target_file_mb}
+                onChange={(m) => setPlan((p) => ({ ...p, target_file_mb: m }))}
+              />
               <If when={!lance()} else={<Text testID="lance-note" class="text-[12px] text-muted-foreground">{t("sim.lanceNote")}</Text>}>
               <Text class="text-[12px] text-muted-foreground">{t("sim.bloom")}</Text>
-              <View class="flex-row flex-wrap gap-1.5">
-                <Each of={state().sortable_columns}>
-                  {(c) => <Chip label={c()} testID={`bloom-${c()}`} on={plan().bloom.includes(c())} onPress={() => setPlan((p) => ({ ...p, bloom: toggle(p.bloom, c()) }))} />}
-                </Each>
-              </View>
+              <ColumnChooser prefix="bloom" selected={plan().bloom} onPick={(c) => setPlan((p) => ({ ...p, bloom: toggle(p.bloom, c) }))} />
               </If>
               <Text class="text-[12px] text-muted-foreground">{t("sim.rewrite")}</Text>
-              <View class="flex-row gap-1.5">
-                <Chip label={state().scope.kind === "all" ? t("sim.rewriteFull") : t("sim.rewriteScope")} testID="rewrite-full" on={plan().rewrite !== "dirty"} onPress={() => setPlan((p) => ({ ...p, rewrite: "full" }))} />
-                <Chip label={t("sim.rewriteDirty")} testID="rewrite-dirty" on={plan().rewrite === "dirty"} onPress={() => setPlan((p) => ({ ...p, rewrite: "dirty" }))} />
-              </View>
+              <Segmented
+                items={[
+                  { value: "full" as const, label: state().scope.kind === "all" ? t("sim.rewriteFull") : t("sim.rewriteScope"), testID: "rewrite-full" },
+                  { value: "dirty" as const, label: t("sim.rewriteDirty"), testID: "rewrite-dirty" },
+                ]}
+                value={plan().rewrite}
+                onChange={(r) => setPlan((p) => ({ ...p, rewrite: r }))}
+              />
               <If when={state().scope.kind !== "all"}>
                 <Text testID="sim-scope" class="text-[11px] text-muted-foreground" numberOfLines={2}>{t("sim.scopeNote", { scope: scopeLabel(state().scope) })}</Text>
               </If>
               <Text class="text-[12px] text-muted-foreground">{t("sim.query")}</Text>
-              <View class="flex-row flex-wrap gap-1.5">
-                <Each of={QUERIES}>
-                  {(q) => (
-                    <Chip
-                      label={q().op === "point" ? t("sim.queryPoint") : t("sim.queryRange", { pct: q().pct })}
-                      testID={`query-${q().op}-${q().pct}`}
-                      on={plan().query.op === q().op && (q().op === "point" || plan().query.range_pct === q().pct)}
-                      onPress={() => setPlan((p) => ({ ...p, query: { ...p.query, op: q().op, range_pct: q().pct } }))}
-                    />
-                  )}
-                </Each>
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Segmented
+                  items={QUERIES.map((q) => ({ value: `${q.op}-${q.pct}`, label: q.op === "point" ? t("sim.queryPoint") : t("sim.queryRange", { pct: q.pct }), testID: `query-${q.op}-${q.pct}` }))}
+                  value={plan().query.op === "point" ? "point-5" : `range-${plan().query.range_pct}`}
+                  onChange={(v) => {
+                    const q = QUERIES.find((x) => `${x.op}-${x.pct}` === v)!;
+                    setPlan((p) => ({ ...p, query: { ...p.query, op: q.op, range_pct: q.pct } }));
+                  }}
+                />
                 <Chip label={t("sim.queryPartition")} testID="query-partition" on={plan().query.partition_filter} onPress={() => setPlan((p) => ({ ...p, query: { ...p.query, partition_filter: !p.query.partition_filter } }))} />
               </View>
             </View>
@@ -287,19 +276,34 @@ export function Simulator() {
           </If>
         </Card>
       </View>
-      <Card title={t("sim.script")} class="h-[230px]">
+      <Card class="gap-2" style={{ height: SCRIPT_HEIGHTS[scriptSize()] }}>
         <View class="flex-row items-center gap-1.5">
-          <Each of={dialects()}>{(d) => <Chip label={d()} testID={`dialect-${d()}`} on={dialect() === d()} onPress={() => dialect.set(d())} />}</Each>
+          <Text class="text-[12px] font-semibold text-muted-foreground">{t("sim.script")}</Text>
+          <Segmented items={dialects().map((d) => ({ value: d, label: d, testID: `dialect-${d}` }))} value={dialect()} onChange={(d) => dialect.set(d)} />
           <If when={dialect() === "iceberg" || dialect() === "trino"}>
             <Input testID="table" placeholder="catalog.db.table" value={table()} onChange={(e: { value: string }) => table.set(e.value)} class="h-7 w-[200px] rounded-md border border-input px-2 text-[12px]" />
           </If>
           <View class="flex-1" />
           <Btn label={t("sim.copyScript")} testID="copy-script" onPress={() => void copy(script())} />
           <Btn label={t("sim.copyCli")} testID="copy-cli" onPress={() => void copy(Corecut.repro())} />
+          <If when={state().can_rescan}>
+            <Btn label={t("diff.rescan")} testID="sim-rescan-diff" onPress={rescanAndCompare} />
+          </If>
+          <View
+            role="button"
+            testID="script-toggle"
+            accessibilityLabel={scriptSize() === "expanded" ? t("sim.collapse") : t("sim.expand")}
+            onPress={() => scriptSize.update((s) => (s === "compact" ? "expanded" : s === "expanded" ? "collapsed" : "compact"))}
+            class="h-7 w-7 items-center justify-center rounded-md border border-border hover:bg-accent"
+          >
+            <Text class="text-[12px] text-foreground">{scriptSize() === "collapsed" ? "▴" : scriptSize() === "expanded" ? "▾" : "▴"}</Text>
+          </View>
         </View>
-        <Scroll class="flex-1 rounded-md bg-muted p-2">
-          <Text testID="script" selectable class="font-mono text-[11px] text-foreground">{script()}</Text>
-        </Scroll>
+        <If when={scriptSize() !== "collapsed"}>
+          <Scroll class="flex-1 rounded-md bg-muted p-2">
+            <Text testID="script" selectable class="font-mono text-[11px] text-foreground">{script()}</Text>
+          </Scroll>
+        </If>
       </Card>
     </View>
   );

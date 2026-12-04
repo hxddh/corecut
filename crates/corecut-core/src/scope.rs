@@ -202,22 +202,133 @@ pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<Dirty
         }
     }
 
+    // Rules that fire inside one partition taken alone (what
+    // `--scope partition=P` reports), even when the rest of the table
+    // dilutes them: their files are dirty too.
+    let local = partition_findings(ds, &a.config);
+    let mut local_r3: BTreeSet<(&str, i32)> = BTreeSet::new();
+    for (p, f) in &local {
+        let reason = match f.rule {
+            RuleId::R1 => DirtyReason::PlainFallback,
+            RuleId::R2 => DirtyReason::Uncompressed,
+            RuleId::R3 => {
+                local_r3.extend(f.field_ids.iter().map(|id| (p.as_str(), *id)));
+                continue;
+            }
+            RuleId::R4 => DirtyReason::SmallFile,
+            RuleId::R6 => DirtyReason::Deletes,
+            RuleId::R7 => DirtyReason::DeadColumns,
+            _ => continue,
+        };
+        for id in &f.file_ids {
+            if active.contains_key(id) {
+                mark(*id, reason);
+            }
+        }
+    }
+
     // R3: chunks that overlap another chunk of their partition — in every
     // partition when the rule fired on the table, and in a partition whose
-    // own disorder meets the rule's thresholds otherwise.
+    // own disorder fires it otherwise.
     let table_r3 = field_set(RuleId::R3);
     let groups = partition_groups(ds, a);
-    let local: BTreeSet<(&str, i32)> = local_in(&groups, a)
-        .iter()
-        .map(|l| (l.partition, l.field_id))
-        .collect();
     for (fid, by_part) in &groups {
         for (p, g) in by_part {
-            if table_r3.contains(fid) || local.contains(&(*p, *fid)) {
+            if table_r3.contains(fid) || local_r3.contains(&(*p, *fid)) {
                 for id in overlapping(g) {
                     mark(id, DirtyReason::Overlap);
                 }
             }
+        }
+    }
+    out
+}
+
+/// Rules R1–R4, R6 and R7 that fire inside each partition taken alone,
+/// assessed exactly as [`slice`] assesses `Scope::Partition` (on a table
+/// of two or more partitions). One pass groups the rows by partition.
+pub fn partition_findings(ds: &Dataset, cfg: &rules::RuleConfig) -> Vec<(String, rules::Finding)> {
+    let mut out = Vec::new();
+    for (p, d) in partition_datasets(ds) {
+        for f in rules::assess(&d, cfg).findings {
+            if matches!(
+                f.rule,
+                RuleId::R1 | RuleId::R2 | RuleId::R3 | RuleId::R4 | RuleId::R6 | RuleId::R7
+            ) {
+                out.push((p.clone(), f));
+            }
+        }
+    }
+    out
+}
+
+/// The datasets of each partition, as [`subset`] would cut them (without
+/// snapshots, which the partition rules do not read); empty for fewer than
+/// two partitions.
+fn partition_datasets(src: &Dataset) -> BTreeMap<String, Dataset> {
+    let frag_part: BTreeMap<u64, &str> = src
+        .fragments
+        .iter()
+        .map(|f| (f.fragment_id, f.partition.as_deref().unwrap_or("")))
+        .collect();
+    let file_part: BTreeMap<u64, &str> = active_data(src)
+        .map(|f| {
+            let p = f.fragment_id.and_then(|i| frag_part.get(&i)).copied();
+            (f.file_id, p.unwrap_or(""))
+        })
+        .collect();
+    let parts: BTreeSet<&str> = file_part.values().copied().collect();
+    if parts.len() < 2 {
+        return BTreeMap::new();
+    }
+    // Fragments holding an active data file, by partition.
+    let mut frag_of: BTreeMap<u64, &str> = BTreeMap::new();
+    for f in active_data(src) {
+        if let Some(id) = f.fragment_id {
+            frag_of.insert(id, file_part[&f.file_id]);
+        }
+    }
+    let mut out: BTreeMap<String, Dataset> = parts
+        .iter()
+        .map(|p| {
+            let mut meta = src.meta.clone();
+            meta.telemetry = Default::default();
+            (
+                (*p).to_string(),
+                Dataset {
+                    meta,
+                    snapshots: Vec::new(),
+                    fields: src.fields.clone(),
+                    fragments: Vec::new(),
+                    files: Vec::new(),
+                    chunks: Vec::new(),
+                    indices: src.indices.clone(),
+                },
+            )
+        })
+        .collect();
+    for f in &src.fragments {
+        if let Some(p) = frag_of.get(&f.fragment_id)
+            && let Some(d) = out.get_mut(*p)
+        {
+            d.fragments.push(f.clone());
+        }
+    }
+    for f in &src.files {
+        let p = match file_part.get(&f.file_id) {
+            Some(p) => Some(*p),
+            None if f.kind != FileKind::Data && f.reachability == Reachability::Active => {
+                f.fragment_id.and_then(|i| frag_of.get(&i)).copied()
+            }
+            None => None,
+        };
+        if let Some(d) = p.and_then(|p| out.get_mut(p)) {
+            d.files.push(f.clone());
+        }
+    }
+    for c in &src.chunks {
+        if let Some(d) = file_part.get(&c.file_id).and_then(|p| out.get_mut(*p)) {
+            d.chunks.push(c.clone());
         }
     }
     out

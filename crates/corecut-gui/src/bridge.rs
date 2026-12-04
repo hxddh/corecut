@@ -943,6 +943,118 @@ impl AppBridge {
         )
     }
 
+    /// Fill one slot of the comparison: an archive at `path`, or the
+    /// current snapshot when `path` is `None`. With both slots filled, the
+    /// comparison is shown.
+    pub fn diff_slot(&self, after: bool, path: Option<PathBuf>) -> oneshot::Receiver<Outcome> {
+        let current = {
+            let s = lock(&self.state);
+            s.current
+                .clone()
+                .map(|a| (a, s.source.clone().unwrap_or_else(|| "current".into())))
+        };
+        self.submit(
+            JobKind::Diff,
+            "Comparing snapshots",
+            None,
+            move |_| async move {
+                match path {
+                    Some(p) => {
+                        let p2 = p.clone();
+                        let a = tokio::task::spawn_blocking(move || {
+                            archive::open(&p2, DEFAULT_MEM_BUDGET)
+                        })
+                        .await
+                        .map_err(|e| CoreError::Io(e.to_string()))??;
+                        Ok(Slot {
+                            path: p,
+                            archive: Arc::new(a),
+                        })
+                    }
+                    None => {
+                        let (a, label) = current.ok_or_else(|| {
+                            CoreError::InvalidArgument("no snapshot is open".into())
+                        })?;
+                        Ok(Slot {
+                            path: PathBuf::from(label),
+                            archive: a,
+                        })
+                    }
+                }
+            },
+            move |s, slot| {
+                if after {
+                    s.0.after = Some(slot);
+                } else {
+                    s.0.before = Some(slot);
+                }
+                s.0.diff = match (&s.0.before, &s.0.after) {
+                    (Some(b), Some(a)) => Some(report::diff(&b.archive, &a.archive)),
+                    _ => None,
+                };
+                s.0.view = View::Diff;
+            },
+        )
+    }
+
+    /// Scan the current dataset's location again and compare: the dataset
+    /// as it was is the before, the new scan the after (and the current
+    /// dataset). Nothing is written to disk.
+    pub fn rescan_and_diff(&self, req: ScanRequest) -> Result<oneshot::Receiver<Outcome>> {
+        let (before, uri, source) = {
+            let s = lock(&self.state);
+            match (&s.current, &s.scan_uri) {
+                (Some(a), Some(u)) => (
+                    Arc::clone(a),
+                    u.clone(),
+                    s.source.clone().unwrap_or_default(),
+                ),
+                _ => {
+                    return Err(CoreError::InvalidArgument(
+                        "nothing to re-scan: open a dataset by scanning it first".into(),
+                    ));
+                }
+            }
+        };
+        let telemetry = Arc::new(corecut_core::probe::Telemetry::default());
+        let tel2 = Arc::clone(&telemetry);
+        let (u2, req2) = (uri.clone(), req.clone());
+        Ok(self.submit(
+            JobKind::Load,
+            &format!("Scanning {}", corecut_core::redact::scrub(&uri)),
+            Some(telemetry),
+            move |cancel| async move {
+                let opts = ScanOptions {
+                    dry_run: false,
+                    ..req2.options()?
+                };
+                let loc = Location::parse(&u2)?;
+                let reader = reader_for(&loc, &opts.store)?;
+                let mut cx = ProbeCx::new(
+                    Budget::new(opts.max_requests, opts.max_transfer_bytes),
+                    cancel,
+                );
+                cx.telemetry = tel2;
+                let out = scan_with(&loc, reader, &opts, &cx).await?;
+                Ok((out.partial, archive_of(out.dataset)?))
+            },
+            move |s, (partial, after)| {
+                s.show_scan(Arc::clone(&after), partial, &uri, &req);
+                let st = &mut *s.0;
+                st.diff = Some(report::diff(&before, &after));
+                st.before = Some(Slot {
+                    path: PathBuf::from(format!("{source} (before)")),
+                    archive: before,
+                });
+                st.after = Some(Slot {
+                    path: PathBuf::from(format!("{source} (rescanned)")),
+                    archive: after,
+                });
+                st.view = View::Diff;
+            },
+        ))
+    }
+
     /// Swap before and after (an explicit user action; nothing else reorders them).
     pub fn swap_diff(&self) {
         let mut s = lock(&self.state);

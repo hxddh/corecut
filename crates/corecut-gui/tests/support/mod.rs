@@ -68,6 +68,12 @@ pub fn wait(rx: futures::channel::oneshot::Receiver<Outcome>) -> Outcome {
 /// The app as a Linux desktop runs it: a desktop idiom, the in-window menu bar.
 #[allow(dead_code)]
 pub fn linux_app() -> Headless {
+    linux_app_with(None)
+}
+
+/// [`linux_app`] with the app's storage given (preferences kept between
+/// launches, as a test sets them up).
+pub fn linux_app_with(storage: Option<Arc<dyn nsh_core::storage::StorageBackend>>) -> Headless {
     let sets = vec![nsh_base::registry(), corecut_gui::registry()];
     let bundle =
         nsh_testing::compile_tsx(concat!(env!("CARGO_MANIFEST_DIR"), "/app/App.tsx"), &sets)
@@ -82,6 +88,7 @@ pub fn linux_app() -> Headless {
     };
     config.environment.os = nsh_core::platform::Os::Linux;
     config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    config.storage = storage;
     Headless::start(config).unwrap()
 }
 

@@ -299,6 +299,24 @@ pub async fn run(
     };
     let root = loc.root_key();
 
+    // A surgical plan samples what it rewrites, sorted as it would be.
+    let sg = match plan.rewrite {
+        super::Rewrite::Dirty => {
+            let sg = super::surgical::surgical(s, plan);
+            if sg.file_ids.is_empty() {
+                return Err(CoreError::InvalidArgument(
+                    "no partition or file has a finding to fix: nothing to rewrite surgically"
+                        .into(),
+                ));
+            }
+            Some(sg)
+        }
+        super::Rewrite::Full => None,
+    };
+    let eff = super::effective_plan(plan, sg.as_ref());
+    let plan_in = plan;
+    let plan = &eff;
+
     // Candidates.
     let ranks = crate::rules::chunk_ranks(ds);
     let lead = plan
@@ -318,6 +336,7 @@ pub async fn run(
             f.kind == FileKind::Data
                 && f.reachability == Reachability::Active
                 && f.probe == crate::model::ProbeStatus::Ok
+                && sg.as_ref().is_none_or(|g| g.file_ids.contains(&f.file_id))
         })
         .map(|f| f.file_id)
         .collect();
@@ -536,7 +555,7 @@ pub async fn run(
             ebsf_opt: eo,
         });
     }
-    let projection = project(s, plan, Some(&measured))?;
+    let projection = project(s, plan_in, Some(&measured))?;
     let report = SampleReport {
         sampled_files,
         sampled_row_groups: sampled_rgs,

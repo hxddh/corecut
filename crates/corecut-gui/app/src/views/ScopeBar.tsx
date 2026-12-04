@@ -4,21 +4,38 @@ import { Scroll, signal, Text, View } from "nsh";
 import { Input, Popover } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, count, pct } from "../format";
-import { sameScope, setScope, state } from "../store";
+import { contextMenu, copyText, sameScope, setScope, simulateScope, state } from "../store";
 import type { Scope, ScopeChoice } from "../types";
 import { Chip } from "../ui";
 
 function ScopeChip(props: { c: ScopeChoice; label: string; testID: string }) {
-  return <Chip label={props.label} testID={props.testID} on={sameScope(state().scope, props.c.scope)} onPress={() => setScope(props.c.scope)} />;
+  return (
+    <View onContextMenu={() => scopeMenu(props.c)}>
+      <Chip label={props.label} testID={props.testID} on={sameScope(state().scope, props.c.scope)} onPress={() => setScope(props.c.scope)} />
+    </View>
+  );
 }
 
-/** Every partition (up to the bridge's limit), filterable: the quick chips
- *  hold the dirtiest three only. */
-function PartitionPicker(props: { quick: ScopeChoice[] }) {
+/** Scope to it, simulate it, copy its name. */
+export function scopeMenu(c: ScopeChoice) {
+  contextMenu([
+    { label: t("ctx.scopeTo"), onSelect: () => setScope(c.scope) },
+    { label: t("ctx.simulateDirty"), onSelect: () => simulateScope(c.scope) },
+    { label: t("ctx.copyName"), onSelect: () => void copyText(c.label) },
+  ]);
+}
+
+const Divider = () => <View class="h-4 w-px bg-border" />;
+
+/** Every partition (up to the bridge's limit) or writer, filterable: the
+ *  quick chips hold the first few only. */
+function ChoicePicker(props: { quick: ScopeChoice[]; kind: "partitions" | "writers" }) {
   const open = signal(false);
   const filter = signal("");
-  const parts = () => state().scope_choices?.partitions ?? [];
-  const total = () => state().scope_choices?.partition_count ?? 0;
+  const parts = () => (props.kind === "partitions" ? state().scope_choices?.partitions : state().scope_choices?.writers) ?? [];
+  const total = () => (props.kind === "partitions" ? state().scope_choices?.partition_count ?? 0 : parts().length);
+  const word = props.kind === "partitions" ? "scope.partitions" : "scope.writers";
+  const kindOf = props.kind === "partitions" ? "partition" : "writer";
   const shown = () => {
     const q = filter().trim().toLowerCase();
     return q ? parts().filter((p) => p.label.toLowerCase().includes(q)) : parts();
@@ -26,7 +43,7 @@ function PartitionPicker(props: { quick: ScopeChoice[] }) {
   // The partition in scope, when no quick chip shows it.
   const active = () => {
     const sc = state().scope;
-    if (sc.kind !== "partition" || props.quick.some((p) => sameScope(p.scope, sc))) return null;
+    if (sc.kind !== kindOf || props.quick.some((p) => sameScope(p.scope, sc))) return null;
     return parts().find((p) => sameScope(p.scope, sc))?.label ?? null;
   };
   const pick = (c: ScopeChoice) => {
@@ -47,19 +64,19 @@ function PartitionPicker(props: { quick: ScopeChoice[] }) {
       trigger={
         <View
           role="button"
-          testID="scope-partitions"
-          accessibilityLabel={t("scope.partitions", { n: total() })}
+          testID={`scope-${props.kind}`}
+          accessibilityLabel={t(word, { n: total() })}
           class={`h-7 flex-row items-center gap-1 rounded-full px-3 ${active() ? "bg-primary" : "bg-secondary hover:bg-accent"}`}
         >
           <Text class={`text-[12px] tabular-nums ${active() ? "text-primary-foreground" : "text-secondary-foreground"}`} numberOfLines={1}>
-            {active() ?? t("scope.partitions", { n: count(total()) })}
+            {active() ?? t(word, { n: count(total()) })}
           </Text>
         </View>
       }
     >
       <If when={parts().length > 8}>
         <Input
-          testID="partition-filter"
+          testID={props.kind === "partitions" ? "partition-filter" : "writer-filter"}
           placeholder={t("scope.partitionFilter")}
           value={filter()}
           onChange={(e: { value: string }) => filter.set(e.value)}
@@ -72,9 +89,10 @@ function PartitionPicker(props: { quick: ScopeChoice[] }) {
           {(p) => (
             <View
               role="button"
-              testID={`partition-${p().label}`}
+              testID={`${kindOf}-${p().label}`}
               aria-selected={sameScope(state().scope, p().scope)}
               onPress={() => pick(p())}
+              onContextMenu={() => scopeMenu(p())}
               class={`h-7 flex-row items-center gap-2 rounded-md px-2 ${sameScope(state().scope, p().scope) ? "bg-accent" : "hover:bg-accent"}`}
             >
               <View class={`size-2 rounded-full ${p().dirty_bytes > 0 ? "bg-high" : "bg-muted"}`} />
@@ -99,6 +117,7 @@ export function ScopeBar() {
   const all: Scope = { kind: "all" };
   const dirtyParts = () => (choices()?.partitions ?? []).filter((p) => p.dirty_bytes > 0).slice(0, 3);
   const writers = () => ((choices()?.writers.length ?? 0) >= 2 ? choices()!.writers.slice(0, 2) : []);
+  const hasParts = () => (choices()?.partitions.length ?? 0) > 0;
   return (
     <View testID="scope-bar" class="h-9 flex-row items-center gap-3 border-b border-border bg-background px-4">
       <Text class="text-[11px] font-semibold text-muted-foreground">{t("scope.title")}</Text>
@@ -109,12 +128,22 @@ export function ScopeBar() {
         <View class="flex-row items-center gap-1.5">
           <Chip label={t("scope.all")} testID="scope-all" on={state().scope.kind === "all"} onPress={() => setScope(all)} />
           <If when={choices()?.dirty}>{(d) => <ScopeChip c={d()} label={t("scope.dirty", { bytes: bytes(d().bytes) })} testID="scope-dirty" />}</If>
-          <Each of={dirtyParts()}>{(p, i) => <ScopeChip c={p()} label={p().label} testID={`scope-partition-${i()}`} />}</Each>
-          <If when={(choices()?.partitions.length ?? 0) > 0}>
-            <PartitionPicker quick={dirtyParts()} />
+          <If when={hasParts()}>
+            <Divider />
+            <Each of={dirtyParts()}>{(p, i) => <ScopeChip c={p()} label={p().label} testID={`scope-partition-${i()}`} />}</Each>
+            <ChoicePicker quick={dirtyParts()} kind="partitions" />
           </If>
-          <Each of={writers()}>{(w, i) => <ScopeChip c={w()} label={w().label} testID={`scope-writer-${i()}`} />}</Each>
-          <Each of={choices()?.recent ?? []}>{(r) => <ScopeChip c={r()} label={t("scope.recent", { span: r().label })} testID={`scope-recent-${r().label}`} />}</Each>
+          <If when={writers().length > 0}>
+            <Divider />
+            <Each of={writers()}>{(w, i) => <ScopeChip c={w()} label={w().label} testID={`scope-writer-${i()}`} />}</Each>
+            <If when={(choices()?.writers.length ?? 0) > 2}>
+              <ChoicePicker quick={writers()} kind="writers" />
+            </If>
+          </If>
+          <If when={(choices()?.recent.length ?? 0) > 0}>
+            <Divider />
+            <Each of={choices()?.recent ?? []}>{(r) => <ScopeChip c={r()} label={t("scope.recent", { span: r().label })} testID={`scope-recent-${r().label}`} />}</Each>
+          </If>
         </View>
       </Scroll>
       <If when={state().reconciling}>

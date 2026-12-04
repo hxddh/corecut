@@ -1,23 +1,17 @@
 // View 1 · X-Ray overview: telemetry strip, column bytes and degradation, findings.
 import { Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
-import { Corecut } from "corecut-native";
 import { bytes, count, fixed, num, pct } from "../format";
-import { act, openEvidence, state } from "../store";
+import { contextMenu, copyText, inspectChunks, openColumn, openEvidence, simulateFix, sortBy, state } from "../store";
 import type { ColumnStats, Finding } from "../types";
-import { Bar, Card, Stat, severityTone } from "../ui";
+import { Badge, Bar, Card, Stat, severityTone } from "../ui";
 
 function healthTone(score: number) {
   return score >= 85 ? "text-good" : score >= 60 ? "text-medium" : "text-critical";
 }
 
-/** A sortable column opens in the skyline. */
-function openColumn(path: string) {
-  act(() => {
-    Corecut.selectColumn(path);
-    Corecut.setView("skyline");
-  });
-}
+/** Rules a rewrite fixes: these findings offer "Simulate fix". */
+const FIXABLE = new Set(["R1", "R2", "R3", "R4", "R5", "R6", "R7"]);
 
 /** Up to three column names, then how many more. */
 function columnList(cols: string[]): string {
@@ -41,17 +35,30 @@ function ColumnRow(props: { c: ColumnStats; max: number; partitioned: boolean })
     c.codecs.includes("UNCOMPRESSED") ? t("ov.tag.uncompressed") : null,
     c.is_system_lineage ? t("ov.tag.lineage") : null,
   ].filter((x): x is string => x !== null);
+  // Sortable columns open in the skyline; the others show their chunks.
+  const menu = () =>
+    contextMenu([
+      ...(sortable
+        ? [
+            { label: t("ctx.openZones"), onSelect: () => openColumn(c.path) },
+            { label: t("ctx.sortBy"), onSelect: () => sortBy(c.path) },
+          ]
+        : []),
+      { label: t("ctx.chunks"), onSelect: () => inspectChunks(c) },
+      { label: t("ctx.copyName"), onSelect: () => void copyText(c.path) },
+    ]);
   return (
     <View
       testID={`column-${c.path}`}
-      role={sortable ? "button" : undefined}
-      accessibilityLabel={sortable ? t("ov.col.open", { column: c.path }) : undefined}
-      onPress={sortable ? () => openColumn(c.path) : undefined}
-      class={`gap-1 rounded-md px-1.5 py-1.5 ${sortable ? "hover:bg-accent" : ""}`}
+      role="button"
+      accessibilityLabel={sortable ? t("ov.col.open", { column: c.path }) : t("ov.col.chunks", { column: c.path })}
+      onPress={() => (sortable ? openColumn(c.path) : inspectChunks(c))}
+      onContextMenu={menu}
+      class="gap-1 border-b border-border px-1.5 py-1.5 hover:bg-accent"
     >
       <View class="flex-row items-center gap-2">
         <Text class={`flex-1 text-[13px] ${c.is_dead ? "text-dead" : "text-foreground"}`} numberOfLines={1}>{c.path}</Text>
-        <Each of={tags}>{(x) => <Text class="rounded bg-muted px-1.5 text-[10px] text-muted-foreground">{x()}</Text>}</Each>
+        <Each of={tags}>{(x) => <Badge label={x()} />}</Each>
         <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(c.compressed_bytes)}</Text>
         <Text class="w-[52px] text-right text-[12px] tabular-nums text-muted-foreground">{pct(c.share)}</Text>
         <Text class="w-[52px] text-right text-[12px] tabular-nums text-muted-foreground">{`${fixed(c.compression_ratio, 2)}×`}</Text>
@@ -60,7 +67,7 @@ function ColumnRow(props: { c: ColumnStats; max: number; partitioned: boolean })
           <Text testID={`intra-${c.path}`} class={`w-[64px] text-right text-[12px] tabular-nums ${(num(c.intra?.ebsf) ?? 0) > 0.5 ? "text-high" : "text-muted-foreground"}`}>{fixed(c.intra?.ebsf ?? null)}</Text>
         </If>
       </View>
-      <Bar value={share} tone={c.is_dead ? "bg-dead" : plain !== null && plain >= 0.5 ? "bg-high" : "bg-chart-1"} />
+      <Bar value={share} tone={c.is_dead ? "bg-dead" : plain !== null && plain >= 0.5 ? "bg-high" : "bg-chart-1"} height={2} />
     </View>
   );
 }
@@ -79,7 +86,7 @@ function FindingCard(props: { f: Finding }) {
         <View class={`size-2 rounded-full ${severityTone[f.severity]}`} />
         <Text class="text-[11px] font-semibold text-muted-foreground">{`${f.rule} · ${t(`severity.${f.severity}`)}`}</Text>
         <View class="flex-1" />
-        <Text class="text-[11px] text-muted-foreground">{f.evidence_sql_id}</Text>
+        <Text class="text-[11px] text-muted-foreground">{t("ov.sql")}</Text>
       </View>
       <Text class="text-[14px] font-medium text-foreground">{t(`rule.${f.rule}`)}</Text>
       {f.columns?.length ? <Text testID={`finding-columns-${f.rule}`} class="font-mono text-[12px] text-foreground" numberOfLines={1}>{columnList(f.columns)}</Text> : null}
@@ -90,6 +97,17 @@ function FindingCard(props: { f: Finding }) {
       </Text>
       {f.reclaimable_bytes ? <Text class="text-[12px] font-medium text-good">{t("ov.reclaim1", { bytes: bytes(f.reclaimable_bytes) })}</Text> : null}
       <Bar value={num(f.ratio) ?? 0} tone={severityTone[f.severity]} height={4} />
+      <If when={FIXABLE.has(f.rule)}>
+        <View
+          role="button"
+          testID={`sim-finding-${f.rule}`}
+          accessibilityLabel={t("ov.simulateFix")}
+          onPress={() => simulateFix(f)}
+          class="h-7 flex-row items-center self-start rounded-md border border-border bg-background px-2.5 hover:bg-accent"
+        >
+          <Text class="text-[12px] font-medium text-foreground">{t("ov.simulateFix")}</Text>
+        </View>
+      </If>
     </View>
   );
 }
@@ -109,7 +127,12 @@ export function Overview() {
         <Stat label={t("ov.probe")} value={pct(totals().probe_ratio, 3)} />
         <Stat label={t("ov.reclaimable")} value={bytes(o().reclaimable.total_bytes)} tone="text-good" />
         <View class="flex-1" />
-        <Text class="text-[12px] text-muted-foreground">{`${o().dataset.format} ${o().dataset.format_version}${o().dataset.partial ? ` · ${t("ov.partial")}` : ""}`}</Text>
+        <View class="items-end gap-1">
+          <Text class="text-[12px] text-muted-foreground">{`${o().dataset.format} ${o().dataset.format_version}${o().dataset.partial ? ` · ${t("ov.partial")}` : ""}`}</Text>
+          <Text testID="reclaim" class="text-[12px] tabular-nums text-muted-foreground">
+            {t("ov.reclaim", { orphans: bytes(o().reclaimable.orphan_bytes), historical: bytes(o().reclaimable.historical_bytes), dead: bytes(o().reclaimable.dead_column_bytes) })}
+          </Text>
+        </View>
       </View>
       <View class="flex-1 flex-row gap-3">
         <Card title={t("ov.columns")} class="flex-[3]">
@@ -128,11 +151,6 @@ export function Overview() {
           </Scroll>
         </Card>
         <View class="flex-[2] gap-3">
-          <Card title={t("ov.reclaimable")}>
-            <Text testID="reclaim" class="text-[13px] tabular-nums text-foreground">
-              {t("ov.reclaim", { orphans: bytes(o().reclaimable.orphan_bytes), historical: bytes(o().reclaimable.historical_bytes), dead: bytes(o().reclaimable.dead_column_bytes) })}
-            </Text>
-          </Card>
           <Text class="text-[12px] font-semibold text-muted-foreground">{t("ov.findings")}</Text>
           <Scroll class="flex-1">
             <View class="gap-2">
