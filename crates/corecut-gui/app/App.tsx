@@ -48,21 +48,32 @@ function setLanguage(l: Language, keep = true) {
   if (keep) updatePrefs((p) => ({ ...p, language: l }));
 }
 
-/** Preferences from the last launch: appearance, language, connection. */
+/** Set once the stored preferences are applied. */
+const restored = signal(false);
+let prefsReady: Promise<void> = Promise.resolve();
+
+/**
+ * Preferences from the last launch: appearance, language, connection. What
+ * changes is kept only once they are applied, so that defaults never
+ * overwrite them; datasets opened at launch wait for them too.
+ */
 function restorePrefs() {
-  void loadPrefs().then((p) => {
+  prefsReady = loadPrefs().then((p) => {
     if (p.appearance !== "system") setAppearance(p.appearance, false);
     if (p.language !== "system") setLanguage(p.language, false);
     if (Object.keys(p.scan).length > 0) scanOptions.set({ ...scanOptions(), ...p.scan });
+    restored.set(true);
   });
   // Keep the connection settings of every scan.
   effect(() => {
+    if (!restored()) return;
     const kept = keptScan(scanOptions());
     if (JSON.stringify(kept) !== JSON.stringify(prefs().scan)) updatePrefs((p) => ({ ...p, scan: kept }));
   });
   // Remember every dataset that opens.
   let last = "";
   effect(() => {
+    if (!restored()) return;
     const s = state();
     const src = s.source;
     if (!src || !s.dataset || src === last) return;
@@ -71,6 +82,9 @@ function restorePrefs() {
     remember(src, kind, s.dataset.dataset.format);
   });
 }
+
+/** Opens `paths` with the stored scan settings (once they are applied). */
+const openWithPrefs = (paths: string[]) => void prefsReady.then(() => run(Corecut.openPaths(paths, scanOptionsJson())));
 
 const open = () => void run(Corecut.pickArchive());
 const rescan = () => void run(Corecut.rescan(scanOptionsJson()));
@@ -309,9 +323,9 @@ function Workbench() {
   progress();
   restorePrefs();
   // .corecut files opened from the Finder, Explorer or a file manager.
-  Application.on("openFiles", (files: { paths: string[] }) => void run(Corecut.openPaths(files.paths, scanOptionsJson())));
+  Application.on("openFiles", (files: { paths: string[] }) => openWithPrefs(files.paths));
   const initial = Corecut.initialPaths();
-  if (initial.length > 0) void run(Corecut.openPaths(initial, scanOptionsJson()));
+  if (initial.length > 0) openWithPrefs(initial);
   refresh();
   return (
     <View
