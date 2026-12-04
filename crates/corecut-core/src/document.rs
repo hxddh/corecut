@@ -258,7 +258,7 @@ fn count(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -490,7 +490,7 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
 
     // Largest columns.
     let mut cols: Vec<_> = o.columns.iter().collect();
-    cols.sort_by(|a, b| b.compressed_bytes.cmp(&a.compressed_bytes));
+    cols.sort_by_key(|c| std::cmp::Reverse(c.compressed_bytes));
     if !cols.is_empty() {
         out.push(Block::Heading(2, l.get("report.largest")));
         out.push(Block::Table(
