@@ -381,6 +381,27 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
     }
 }
 
+/// Each partition's share of the active data bytes (empty without
+/// partitions).
+fn partition_shares(s: &Snapshot) -> Vec<f64> {
+    let parts = crate::rules::file_partitions(&s.dataset);
+    let mut by: BTreeMap<&str, u64> = BTreeMap::new();
+    for f in s
+        .dataset
+        .files
+        .iter()
+        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
+    {
+        *by.entry(parts.get(&f.file_id).map_or("", String::as_str))
+            .or_default() += f.size_bytes;
+    }
+    let total: u64 = by.values().sum();
+    if by.len() < 2 || total == 0 {
+        return Vec::new();
+    }
+    by.values().map(|b| *b as f64 / total as f64).collect()
+}
+
 /// The plan a projection and its scripts follow: a surgical selection's
 /// automatic sort column fills an empty `order_by`.
 pub fn effective_plan(plan: &SimPlan, sg: Option<&Surgical>) -> SimPlan {
@@ -486,10 +507,32 @@ fn compose(
             }
         }
     };
+    // What maintenance frees: the selection's deletes and dead bytes, and
+    // the table's orphans and history (snapshot expiry and orphan cleanup
+    // run table-wide).
+    let freed = Freed {
+        orphan_bytes: whole.freed.orphan_bytes,
+        historical_bytes: whole.freed.historical_bytes,
+        ..rewritten.freed.clone()
+    };
+    let freed = Freed {
+        total_bytes: freed.dead_column_bytes
+            + freed.deleted_row_bytes
+            + freed.delete_file_bytes
+            + freed.orphan_bytes
+            + freed.historical_bytes,
+        ..freed
+    };
+    let mut notes = rewritten.notes.clone();
+    if after.units > 1 {
+        notes.retain(|n| n != SINGLE_UNIT_NOTE);
+    }
     Ok(Projection {
         before: whole.before,
         after,
         columns,
+        freed,
+        notes,
         scan_bytes_before: scan_before,
         scan_bytes_after: scan_after,
         payback_queries: payback,
@@ -552,10 +595,15 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
             Some(g) => *g,
             None => {
                 let current = c.codecs.first().map(String::as_str).unwrap_or("ZSTD");
-                plan.codec
-                    .as_ref()
-                    .map(|k| codec_factor(&k.name) / codec_factor(current))
-                    .unwrap_or(1.0)
+                match &plan.codec {
+                    Some(k) => codec_factor(&k.name) / codec_factor(current),
+                    // Without --codec the scripts write ZSTD: uncompressed
+                    // columns shrink, compressed ones are left as they are.
+                    None if current == "UNCOMPRESSED" && ds.meta.format != Format::Lance => {
+                        codec_factor("ZSTD") / codec_factor(current)
+                    }
+                    None => 1.0,
+                }
             }
         };
         let bytes_after = (c.compressed_bytes as f64 * gamma * keep).round();
@@ -577,9 +625,20 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
     // Footers, page indexes and other non-chunk bytes scale with the file count.
     let after_data =
         after_bytes_total + non_chunk * keep * (after_bytes_total / chunk_total).min(1.0);
-    let files_after = ((after_data / target as f64).ceil() as u64).max(1);
     let rg_target = target.min(128 * MIB) as f64;
-    let units_after = ((after_data / rg_target).ceil() as u64).max(files_after);
+    // A rewrite writes each partition on its own: at least one file (and
+    // row group) per partition, each partition's bytes over the target.
+    let shares = partition_shares(s);
+    let (files_after, units_after) = if shares.len() >= 2 {
+        shares.iter().fold((0u64, 0u64), |(f, u), share| {
+            let b = after_data * share;
+            let pf = ((b / target as f64).ceil() as u64).max(1);
+            (f + pf, u + ((b / rg_target).ceil() as u64).max(pf))
+        })
+    } else {
+        let f = ((after_data / target as f64).ceil() as u64).max(1);
+        (f, ((after_data / rg_target).ceil() as u64).max(f))
+    };
     let meta_after = meta_before
         .checked_div(before.files)
         .map(|per| per * files_after)

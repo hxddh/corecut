@@ -26,6 +26,17 @@ pub struct PartitionRoi {
     pub excess_scan_bytes: u64,
     /// Deleted-row and dead-column bytes a rewrite frees.
     pub reclaim_bytes: u64,
+    /// Bytes recompression saves on uncompressed or PLAIN-fallback chunks
+    /// (R2, R1), under the plan's codec (ZSTD when it names none).
+    #[serde(default)]
+    pub codec_gain_bytes: u64,
+    /// Footer and metadata bytes no longer read once small files are
+    /// merged to the target size (R4).
+    #[serde(default)]
+    pub metadata_gain_bytes: u64,
+    /// Data bytes an index covers again after compaction (R5).
+    #[serde(default)]
+    pub index_gain_bytes: u64,
     #[serde(with = "fixed6")]
     pub roi: f64,
     /// Bytes of files a finding points at.
@@ -64,6 +75,13 @@ pub struct Surgical {
     #[serde(skip)]
     pub file_ids: BTreeSet<u64>,
 }
+
+/// Share of a PLAIN-fallback chunk's bytes a regained dictionary saves
+/// (a model assumption, at full PLAIN ratio).
+pub const DICT_GAIN: f64 = 0.25;
+
+/// Footer bytes assumed for a file whose metadata size is unknown.
+const FOOTER_GUESS: u64 = 64 << 10;
 
 /// Most columns a surgical plan ranks by when the plan names none.
 pub const MAX_AUTO_KEYS: usize = 2;
@@ -129,10 +147,66 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
             .and_then(|i| frags.get(&i))
             .map_or((0, 0), |fr| (fr.deleted_rows, fr.row_count))
     };
+    // Recompression: the plan's codec, or ZSTD (what the scripts write).
+    let target_codec = plan.codec.as_ref().map_or("ZSTD", |c| c.name.as_str());
+    let lance = ds.meta.format == crate::model::Format::Lance;
+    let mut chunks_by_file: BTreeMap<u64, Vec<&ChunkRow>> = BTreeMap::new();
+    for c in &ds.chunks {
+        chunks_by_file.entry(c.file_id).or_default().push(c);
+    }
+    let target_bytes = plan.target_file_mb.max(1) * (1 << 20);
     let mut ranking: Vec<PartitionRoi> = groups
         .iter()
         .map(|(p, files)| {
             let bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+            let reasons = |f: &crate::model::FileRow| dirty.get(&f.file_id);
+            let mut codec_gain = 0f64;
+            for f in files {
+                let Some(r) = reasons(f) else { continue };
+                let (unc, plain) = (
+                    r.contains(&scope::DirtyReason::Uncompressed),
+                    r.contains(&scope::DirtyReason::PlainFallback),
+                );
+                // Lance has per-page encodings: no codec to switch.
+                if !(unc || plain) || (lance && !plain) {
+                    continue;
+                }
+                for c in chunks_by_file.get(&f.file_id).into_iter().flatten() {
+                    let current = c.codec.as_deref().unwrap_or("UNCOMPRESSED");
+                    let by_codec =
+                        1.0 - super::codec_factor(target_codec) / super::codec_factor(current);
+                    // A dictionary regained on PLAIN pages (assumed 25 %).
+                    let by_dict = if plain && c.data_page_plain_ratio.is_some_and(|x| x > 0.0) {
+                        DICT_GAIN * c.data_page_plain_ratio.unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let keep = (1.0 - by_codec.max(0.0)) * (1.0 - by_dict);
+                    codec_gain += c.compressed_bytes as f64 * (1.0 - keep).max(0.0);
+                }
+            }
+            let small = files
+                .iter()
+                .any(|f| reasons(f).is_some_and(|r| r.contains(&scope::DirtyReason::SmallFile)));
+            let metadata_gain = if small {
+                let after = bytes.div_ceil(target_bytes).max(1) as usize;
+                let meta: u64 = files
+                    .iter()
+                    .map(|f| f.meta_bytes.unwrap_or(FOOTER_GUESS))
+                    .sum();
+                if files.len() > after {
+                    (meta as f64 * (1.0 - after as f64 / files.len() as f64)) as u64
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let index_gain: u64 = files
+                .iter()
+                .filter(|f| reasons(f).is_some_and(|r| r.contains(&scope::DirtyReason::IndexGap)))
+                .map(|f| f.size_bytes)
+                .sum();
             let mut excess = 0f64;
             for k in &keys {
                 let cs: Vec<&ChunkRow> = files
@@ -169,8 +243,12 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
                 bytes,
                 excess_scan_bytes: excess as u64,
                 reclaim_bytes: reclaim,
+                codec_gain_bytes: codec_gain as u64,
+                metadata_gain_bytes: metadata_gain,
+                index_gain_bytes: index_gain,
                 roi: if bytes > 0 {
-                    (excess + reclaim as f64) / bytes as f64
+                    (excess + reclaim as f64 + codec_gain + (metadata_gain + index_gain) as f64)
+                        / bytes as f64
                 } else {
                     0.0
                 },
@@ -188,9 +266,10 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
             .then(b.bytes.cmp(&a.bytes))
             .then(a.label.cmp(&b.label))
     });
+    // Every group a finding points at; the return only orders them.
     let selected: Vec<PartitionRoi> = ranking
         .iter()
-        .filter(|r| r.dirty_bytes > 0 && r.roi > 0.0)
+        .filter(|r| r.dirty_bytes > 0)
         .cloned()
         .collect();
     let chosen: BTreeSet<&str> = selected.iter().map(|r| r.partition.as_str()).collect();

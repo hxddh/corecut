@@ -169,6 +169,9 @@ pub struct Finding {
     pub file_count: u64,
     /// Up to 20 example file ids.
     pub sample_file_ids: Vec<u64>,
+    /// Every file the finding points at (computed, never stored).
+    #[serde(skip)]
+    pub file_ids: Vec<u64>,
     /// Rule-specific numbers (never business values).
     pub detail: serde_json::Value,
     pub evidence_sql_id: String,
@@ -421,6 +424,7 @@ fn finding(rule: RuleId, affected: u64, base: u64, x: f64) -> Finding {
         columns: Vec::new(),
         file_count: 0,
         sample_file_ids: Vec::new(),
+        file_ids: Vec::new(),
         detail: serde_json::Value::Null,
         evidence_sql_id: rule.evidence_id(),
     }
@@ -429,7 +433,8 @@ fn finding(rule: RuleId, affected: u64, base: u64, x: f64) -> Finding {
 fn with_files(mut f: Finding, ids: impl IntoIterator<Item = u64>) -> Finding {
     let ids: BTreeSet<u64> = ids.into_iter().collect();
     f.file_count = ids.len() as u64;
-    f.sample_file_ids = ids.into_iter().take(20).collect();
+    f.sample_file_ids = ids.iter().copied().take(20).collect();
+    f.file_ids = ids.into_iter().collect();
     f
 }
 

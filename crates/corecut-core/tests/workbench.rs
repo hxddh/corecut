@@ -257,9 +257,10 @@ async fn the_funnel_narrows_stage_by_stage() {
     // One partition of four.
     let r = f.stages[1].before as f64 / f.stages[0].before as f64;
     assert!((r - 0.25).abs() < 0.05, "{r}");
-    // This table rewrites into one row group: nothing left to prune.
+    // Each of the four partitions keeps a file of its own.
     assert!(f.stages[3].after <= f.stages[3].before, "{f:?}");
-    assert!(p.notes.iter().any(|n| n.contains("single row group")));
+    assert_eq!(p.after.files, 4);
+    assert!(!p.notes.iter().any(|n| n.contains("single row group")));
 
     // A range reads more than a point; without a partition filter, more.
     plan.query = QueryShape {

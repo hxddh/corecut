@@ -401,12 +401,21 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
     {
         let _ = writeln!(
             s,
-            "  {:<28} {:>10} → {:>10}  ebsf {} → {}{}",
+            "  {:<28} {:>10} → {:>10}  ebsf {} → {}{}{}",
             truncate(&c.path, 28),
             bytes(c.bytes_before),
             bytes(c.bytes_after),
             opt(c.ebsf_before),
             opt(c.ebsf_after),
+            if c.intra_ebsf_before.is_some() || c.intra_ebsf_after.is_some() {
+                format!(
+                    "  intra-partition {} → {}",
+                    opt(c.intra_ebsf_before),
+                    opt(c.intra_ebsf_after)
+                )
+            } else {
+                String::new()
+            },
             if c.bloom { "  bloom" } else { "" }
         );
     }
