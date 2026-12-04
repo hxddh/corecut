@@ -31,8 +31,10 @@ fn degenerate_columns_and_empty_state() {
     );
     app.press_key("mod+1").unwrap();
     app.wait_for("id:telemetry").unwrap();
-    app.press_key("mod+2").unwrap();
+    // No findings, no partitions: Zone Maps is the fourth page.
+    app.wait_for("id:no-findings").unwrap();
+    app.press_key("mod+4").unwrap();
     app.wait_for("id:skyline").unwrap();
-    app.wait_for("text:single value").unwrap();
+    app.wait_for("text:Single value").unwrap();
     assert_finite_layout(&app);
 }

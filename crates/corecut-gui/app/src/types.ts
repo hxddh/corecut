@@ -181,7 +181,7 @@ export interface QueryResult { columns: string[]; types: string[]; rows: unknown
 
 export interface Drawer { id: string | null; title: string; sql: string; result: QueryResult | null; error: ErrorInfo | null }
 
-export type ViewName = "overview" | "skyline" | "simulator" | "diff" | "forensics";
+export type ViewName = "overview" | "findings" | "columns" | "partitions" | "skyline" | "forensics" | "simulator" | "diff";
 
 export type Scope =
   | { kind: "all" }

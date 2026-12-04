@@ -3,31 +3,39 @@
     "theme": {
       "radius": "0.5rem",
       "font-sans": "-apple-system, BlinkMacSystemFont, Segoe UI Variable, Segoe UI, Inter, Cantarell, Noto Sans, Ubuntu, sans-serif",
-      "font-mono": "JetBrains Mono, SF Mono, Menlo, Consolas, monospace"
+      "font-mono": "SF Mono, JetBrains Mono, Menlo, Cascadia Mono, Consolas, monospace"
     },
     "light": {
+      "sidebar": "#f4f4f5",
+      "sidebar-foreground": "#3f3f46",
+      "sidebar-accent": "#e4e4e7",
+      "titlebar": "#fafafa",
       "chart-1": "#2563eb",
       "chart-2": "#0d9488",
       "chart-3": "#d97706",
       "chart-4": "#7c3aed",
-      "chart-5": "#64748b",
+      "chart-5": "#a1a1aa",
       "critical": "#dc2626",
       "high": "#ea580c",
       "medium": "#ca8a04",
-      "low": "#64748b",
+      "low": "#71717a",
       "good": "#16a34a",
       "dead": "#be123c"
     },
     "dark": {
+      "sidebar": "#18181b",
+      "sidebar-foreground": "#d4d4d8",
+      "sidebar-accent": "#27272a",
+      "titlebar": "#111113",
       "chart-1": "#60a5fa",
       "chart-2": "#2dd4bf",
       "chart-3": "#fbbf24",
       "chart-4": "#a78bfa",
-      "chart-5": "#94a3b8",
+      "chart-5": "#71717a",
       "critical": "#f87171",
       "high": "#fb923c",
       "medium": "#facc15",
-      "low": "#94a3b8",
+      "low": "#a1a1aa",
       "good": "#4ade80",
       "dead": "#fb7185"
     }

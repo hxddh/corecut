@@ -107,10 +107,14 @@ impl Corecut {
         out
     }
 
-    /// Shows view `name`: overview, skyline, simulator, diff or forensics.
+    /// Shows view `name`: overview, findings, columns, partitions, skyline,
+    /// simulator, diff or forensics.
     pub fn set_view(name: String) -> Result<(), String> {
         let v = match name.as_str() {
             "overview" => View::Overview,
+            "findings" => View::Findings,
+            "columns" => View::Columns,
+            "partitions" => View::Partitions,
             "skyline" => View::Skyline,
             "simulator" => View::Simulator,
             "diff" => View::Diff,
@@ -381,7 +385,34 @@ impl Corecut {
     }
 }
 
+/// The props of [`Icon`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct IconProps {
+    /// The icon: the `data:` URI of an SVG drawn with `currentColor`
+    /// (`app/src/icons.ts`).
+    pub icon: Prop<SharedString>,
+    /// Its width and height in points.
+    #[prop(default = 16.0)]
+    pub size: Prop<f32>,
+    /// What screen readers say for an icon that stands alone; left out, the
+    /// icon is decorative and hidden from them.
+    pub label: Prop<Option<SharedString>>,
+}
+
+/// An icon drawn in the text color around it (`class="text-primary"`).
+#[component]
+pub fn Icon(props: IconProps) -> impl IntoElement {
+    svg(move || nsh_core::element::ImageSrc::from(props.icon.get()))
+        .size(move || px(props.size.get()))
+        .flex_shrink_0()
+        .accessible(move || props.label.get().is_some())
+        .accessibility_elements_hidden(move || props.label.get().is_none())
+        .role(AccessibilityRole::Image)
+        .label(move || props.label.get().unwrap_or_default())
+}
+
 #[native_module("corecut-native")]
 fn native(registry: &mut Registry) {
     registry.module::<Corecut>();
+    registry.register::<Icon>();
 }

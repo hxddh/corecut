@@ -1,14 +1,20 @@
-// View 4 · Layout simulator: plan on the left, stage-1 before/after on the right,
-// sampling calibration with cancel, scripts and the CLI command below.
+// The fix plan: a rewrite planned on the left, what it would change on the
+// right (files, row groups, bytes, the bytes a query reads and the pruning
+// funnel), and the maintenance script that carries it out below.
 import { Clipboard, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
-import { bytes, count, fixed, pct, signed } from "../format";
-import { act, busy, notify, rescanAndCompare, run, scopeLabel, state } from "../store";
+import { bytes, count, fixed, num, share } from "../format";
+import { tk } from "../i18n";
+import * as I from "../icons";
+import { act, busy, notify, rescanAndCompare, run, sampleMb, simulateFix, state } from "../store";
+import type { Finding, SimPlan } from "../types";
+import { Badge, Btn, Card, Field, Icon, INPUT, PageHeader, Picker, Segmented, SwitchRow, tip } from "../ui";
 import { ColumnChooser } from "./Columns";
-import type { SimPlan } from "../types";
-import { Btn, Card, Chip, Segmented } from "../ui";
+import { FIXABLE } from "./Findings";
+import { datasetLine } from "./Overview";
+import { scopeTitle } from "./ScopeMenu";
 
 const CODECS: (string | null)[] = [null, "ZSTD:3", "ZSTD:9", "SNAPPY", "GZIP:6", "LZ4_RAW", "UNCOMPRESSED"];
 const SIZES = [128, 256, 512, 1024];
@@ -18,6 +24,7 @@ const DIALECTS: Record<string, string[]> = {
   iceberg: ["iceberg", "spark", "trino"],
   lance: ["lance-maintenance"],
 };
+const DIALECT_TITLE: Record<string, string> = { duckdb: "DuckDB", spark: "Spark SQL", iceberg: "Iceberg (Spark procedures)", trino: "Trino", "lance-maintenance": "Lance (Python)" };
 const dialectsOf = (format: string | undefined) => DIALECTS[format ?? "parquet"] ?? DIALECTS.parquet;
 
 function setPlan(change: (p: SimPlan) => SimPlan) {
@@ -29,19 +36,26 @@ function toggle(list: string[], c: string) {
   return list.includes(c) ? list.filter((x) => x !== c) : [...list, c];
 }
 
-function Compare(props: { label: string; before: number; after: number; fmt: (n: number) => string; testID: string }) {
-  const max = () => Math.max(1, props.before, props.after);
+function codecTitle(c: string | null): string {
+  if (c === null) return t("sim.keep");
+  const [name, level] = c.split(":");
+  return level ? t("sim.codecLevel", { name, level }) : name === "UNCOMPRESSED" ? t("sim.uncompressed") : name;
+}
+
+/** A before → after figure: the result large, where it came from small. */
+function Compare(props: { label: string; before: number; after: number; fmt: (n: number) => string; testID: string; lowerIsBetter?: boolean }) {
   const delta = () => (props.before ? (props.after - props.before) / props.before : 0);
+  const good = () => (props.lowerIsBetter === false ? delta() > 0 : delta() < 0);
   return (
-    <View testID={props.testID} class="gap-1">
-      <View class="flex-row">
-        <Text class="flex-1 text-[12px] text-muted-foreground">{props.label}</Text>
-        <Text class={`text-[12px] tabular-nums ${delta() < 0 ? "text-good" : delta() > 0 ? "text-high" : "text-muted-foreground"}`}>
-          {`${props.fmt(props.before)} → ${props.fmt(props.after)} (${delta() >= 0 ? "+" : ""}${(delta() * 100).toFixed(1)}%)`}
-        </Text>
+    <View testID={props.testID} class="min-w-[140px] flex-1 gap-1 rounded-lg bg-muted/60 p-3">
+      <Text class="text-[12px] text-muted-foreground">{props.label}</Text>
+      <Text class="text-[20px] font-semibold tabular-nums text-foreground">{props.fmt(props.after)}</Text>
+      <View class="flex-row items-center gap-1.5">
+        <Text class="text-[12px] tabular-nums text-muted-foreground">{t("sim.from", { v: props.fmt(props.before) })}</Text>
+        <If when={Math.abs(delta()) >= 0.0005}>
+          <Text class={`text-[12px] font-medium tabular-nums ${good() ? "text-good" : "text-high"}`}>{`${delta() > 0 ? "+" : ""}${(delta() * 100).toFixed(Math.abs(delta()) >= 0.1 ? 0 : 1)}%`}</Text>
+        </If>
       </View>
-      <View class="h-2 flex-row rounded-sm bg-muted"><View class="rounded-sm bg-chart-5" style={{ flex: props.before / max() }} /><View style={{ flex: 1 - props.before / max() }} /></View>
-      <View class="h-2 flex-row rounded-sm bg-muted"><View class="rounded-sm bg-chart-2" style={{ flex: props.after / max() }} /><View style={{ flex: 1 - props.after / max() }} /></View>
     </View>
   );
 }
@@ -57,8 +71,8 @@ const NOTES: Record<string, string> = {
   "Bloom filters and scalar indexes do not prune ranges": "sim.n.ranges",
   "Bloom filters are assumed to have a 1% false-positive rate": "sim.n.bloomFpp",
 };
-const note = (n: string) => {
-  if (NOTES[n]) return t(NOTES[n]);
+export const note = (n: string) => {
+  if (NOTES[n]) return tk(NOTES[n]);
   const page = /^page indexes cover (\d+)% of the key column's bytes/.exec(n);
   if (page) return t("sim.n.pageIndex", { pct: page[1] });
   const pages = /^scalar indexes are modelled at page granularity \((\d+) rows a page\)$/.exec(n);
@@ -74,11 +88,225 @@ const QUERIES: { op: "point" | "range"; pct: number }[] = [
   { op: "range", pct: 10 },
 ];
 
-/** The script pane: compact, tall, or just its header. */
-const SCRIPT_HEIGHTS = { compact: 176, expanded: 340, collapsed: 44 } as const;
-const scriptSize = signal<keyof typeof SCRIPT_HEIGHTS>("compact");
+/** The script pane: shown or folded to its header. */
+const scriptOpen = signal(true);
 
-export function Simulator() {
+/** A plan untouched: nothing sorted, recoded or indexed. */
+function blank(p: SimPlan) {
+  return p.order_by.length === 0 && p.codec === null && p.bloom.length === 0 && p.curve === "none";
+}
+
+function Suggestions() {
+  const fixable = () => (state().dataset?.findings ?? []).filter((f: Finding) => FIXABLE.has(f.rule)).slice(0, 3);
+  return (
+    <If when={blank(state().plan) && fixable().length > 0}>
+      <View testID="suggestions" class="mx-6 mb-3 flex-row flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-3 py-2">
+        <Icon icon={I.Wrench} size={14} class="text-muted-foreground" />
+        <Text class="text-[12px] text-muted-foreground">{t("sim.startFrom")}</Text>
+        <Each of={fixable()}>
+          {(f) => <Btn label={t(`rule.${f().rule}` as "rule.R1")} size="sm" testID={`suggest-${f().rule}`} onPress={() => simulateFix(f())} />}
+        </Each>
+      </View>
+    </If>
+  );
+}
+
+function PlanForm() {
+  const lance = () => state().dataset?.dataset.format === "lance";
+  const plan = () => state().plan;
+  return (
+    <Card title={t("sim.plan")} class="w-[340px]" testID="plan" pad={false}>
+      <Scroll class="flex-1">
+        <View class="gap-5 px-4 pb-4">
+          <Field label={t("sim.sortBy")} hint={t("sim.sortByHint")}>
+            <ColumnChooser
+              prefix="order"
+              selected={plan().order_by}
+              badge={(c) => (plan().order_by.includes(c) ? String(plan().order_by.indexOf(c) + 1) : undefined)}
+              onPick={(c) => setPlan((p) => ({ ...p, order_by: toggle(p.order_by, c) }))}
+            />
+          </Field>
+          <If when={plan().order_by.length >= 2}>
+            <Field label={t("sim.clustering")} hint={t("sim.clusteringHint")}>
+              <Segmented
+                items={(["none", "z_order", "hilbert"] as const).map((c) => ({ value: c, label: c === "none" ? t("sim.lexical") : c === "z_order" ? t("sim.zorder") : t("sim.hilbert"), testID: `curve-${c}` }))}
+                value={plan().curve}
+                onChange={(c) => setPlan((p) => ({ ...p, curve: c }))}
+              />
+            </Field>
+          </If>
+          <If when={!lance()}>
+            <Field label={t("sim.codec")}>
+              <Picker
+                testID="codec"
+                label={t("sim.codec")}
+                items={CODECS.map((c) => ({ value: c ?? "keep", title: codecTitle(c) }))}
+                value={plan().codec ? `${plan().codec!.name}${plan().codec!.level !== null ? `:${plan().codec!.level}` : ""}` : "keep"}
+                onChange={(v) =>
+                  setPlan((p) => ({
+                    ...p,
+                    codec: v === "keep" ? null : { name: v.split(":")[0], level: v.includes(":") ? Number(v.split(":")[1]) : null },
+                  }))
+                }
+              />
+            </Field>
+          </If>
+          <Field label={t("sim.size")}>
+            <Segmented items={SIZES.map((m) => ({ value: m, label: m >= 1024 ? "1 GiB" : `${m} MiB`, testID: `size-${m}` }))} value={plan().target_file_mb} onChange={(m) => setPlan((p) => ({ ...p, target_file_mb: m }))} />
+          </Field>
+          <If when={!lance()} else={<Text testID="lance-note" class="text-[12px] text-muted-foreground">{t("sim.lanceNote")}</Text>}>
+            <Field label={t("sim.bloom")} hint={t("sim.bloomHint")}>
+              <ColumnChooser prefix="bloom" selected={plan().bloom} onPick={(c) => setPlan((p) => ({ ...p, bloom: toggle(p.bloom, c) }))} />
+            </Field>
+          </If>
+          <Field label={t("sim.rewrite")} hintTestID="sim-scope" hint={state().scope.kind !== "all" ? t("sim.scopeNote", { scope: scopeTitle(state().scope) }) : t("sim.rewriteHint")}>
+            <Segmented
+              items={[
+                { value: "full" as const, label: state().scope.kind === "all" ? t("sim.rewriteFull") : t("sim.rewriteScope"), testID: "rewrite-full" },
+                { value: "dirty" as const, label: t("sim.rewriteDirty"), testID: "rewrite-dirty" },
+              ]}
+              value={plan().rewrite}
+              onChange={(r) => setPlan((p) => ({ ...p, rewrite: r }))}
+            />
+          </Field>
+          <Field label={t("sim.query")} hint={t("sim.queryHint")}>
+            <Segmented
+              items={QUERIES.map((q) => ({ value: `${q.op}-${q.pct}`, label: q.op === "point" ? t("sim.queryPoint") : t("sim.queryRange", { pct: q.pct }), testID: `query-${q.op}-${q.pct}` }))}
+              value={plan().query.op === "point" ? "point-5" : `range-${plan().query.range_pct}`}
+              onChange={(v) => {
+                const q = QUERIES.find((x) => `${x.op}-${x.pct}` === v)!;
+                setPlan((p) => ({ ...p, query: { ...p.query, op: q.op, range_pct: q.pct } }));
+              }}
+            />
+          </Field>
+          <SwitchRow label={t("sim.queryPartition")} hint={t("sim.queryPartitionHint")} testID="query-partition" checked={plan().query.partition_filter} onChange={(on) => setPlan((p) => ({ ...p, query: { ...p.query, partition_filter: on } }))} />
+        </View>
+      </Scroll>
+    </Card>
+  );
+}
+
+function Result() {
+  const proj = () => state().projection;
+  return (
+    <Card title={t("sim.projection")} class="flex-1" testID="projection" pad={false}>
+      <If when={proj()} else={<Text class="px-4 pb-4 text-[13px] text-muted-foreground">{t("sim.choose")}</Text>}>
+        {(p) => (
+          <Scroll class="flex-1">
+            <View class="gap-5 px-4 pb-4">
+              <View class="flex-row flex-wrap gap-2">
+                <Compare testID="cmp-files" label={t("sim.files")} before={p().before.files} after={p().after.files} fmt={count} />
+                <Compare testID="cmp-units" label={t("sim.units")} before={p().before.units} after={p().after.units} fmt={count} />
+                <Compare testID="cmp-bytes" label={t("sim.bytes")} before={p().before.data_bytes} after={p().after.data_bytes} fmt={bytes} />
+                <If when={p().scan_bytes_before !== null}>
+                  <Compare testID="cmp-scan" label={t("sim.scan")} before={p().scan_bytes_before ?? 0} after={p().scan_bytes_after ?? 0} fmt={bytes} />
+                </If>
+              </View>
+              <View class="gap-1">
+                <Text testID="payback" class="text-[13px] font-medium text-foreground">
+                  {p().payback_queries !== null ? t("sim.payback", { n: count(p().payback_queries), bytes: bytes(p().rewrite_bytes) }) : note(p().payback_note ?? "")}
+                </Text>
+                <If when={p().freed.total_bytes > 0}>
+                  <Text class="text-[12px] text-muted-foreground">{t("sim.freed", { total: bytes(p().freed.total_bytes), dead: bytes(p().freed.dead_column_bytes), deleted: bytes(p().freed.deleted_row_bytes), orphans: bytes(p().freed.orphan_bytes), historical: bytes(p().freed.historical_bytes) })}</Text>
+                </If>
+              </View>
+              <If when={p().surgical}>
+                {(sg) => (
+                  <View testID="surgical" class="gap-1.5 rounded-lg border border-border p-3">
+                    <Text class="text-[13px] font-medium text-foreground">
+                      {t(sg().partitioned ? "sim.surgicalParts" : "sim.surgicalFiles", { n: count(sg().selected.length), of: count(sg().partitions), files: count(sg().selected_files), share: share(sg().share), overlap: share(sg().overlap_removed), deleted: share(sg().deleted_rows_removed) })}
+                    </Text>
+                    <Each of={sg().selected.slice(0, 5)}>
+                      {(r) => (
+                        <View class="flex-row items-center gap-2">
+                          <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{r().label}</Text>
+                          <Text class="text-[12px] tabular-nums text-muted-foreground">{bytes(r().bytes)}</Text>
+                          <Text class="w-[80px] text-right text-[12px] tabular-nums text-good" tooltip={tip(t("sim.roiHint"))}>{t("sim.roi", { v: fixed(r().roi, 2) })}</Text>
+                        </View>
+                      )}
+                    </Each>
+                  </View>
+                )}
+              </If>
+              <If when={p().funnel}>
+                {(f) => (
+                  <View testID="funnel" class="gap-2">
+                    <View class="flex-row items-center gap-2">
+                      <Text class="flex-1 text-[13px] font-semibold text-foreground">{t("sim.funnel", { query: f().query.op === "point" ? t("sim.funnelPoint", { column: f().column }) : t("sim.funnelRange", { column: f().column, pct: f().query.range_pct }) })}</Text>
+                      <View class="flex-row items-center gap-1"><View class="size-2 rounded-full bg-chart-5" /><Text class="text-[11px] text-muted-foreground">{t("sim.now")}</Text></View>
+                      <View class="flex-row items-center gap-1"><View class="size-2 rounded-full bg-chart-2" /><Text class="text-[11px] text-muted-foreground">{t("sim.after")}</Text></View>
+                    </View>
+                    <Each of={f().stages}>
+                      {(st) => {
+                        const max = () => Math.max(1, f().stages[0].before, f().stages[0].after);
+                        return (
+                          <View testID={`funnel-${st().stage}`} class="gap-1">
+                            <View class="flex-row">
+                              <Text class="flex-1 text-[12px] text-foreground">{t(`sim.stage.${st().stage}` as "sim.stage.table")}</Text>
+                              <Text class="text-[12px] tabular-nums text-muted-foreground">{`${bytes(st().before)} → ${bytes(st().after)}`}</Text>
+                            </View>
+                            <View class="h-1.5 flex-row rounded-full bg-muted"><View class="rounded-full bg-chart-5" style={{ flex: st().before / max() }} /><View style={{ flex: 1 - st().before / max() }} /></View>
+                            <View class="h-1.5 flex-row rounded-full bg-muted"><View class="rounded-full bg-chart-2" style={{ flex: st().after / max() }} /><View style={{ flex: 1 - st().after / max() }} /></View>
+                          </View>
+                        );
+                      }}
+                    </Each>
+                    <Each of={f().notes}>{(n) => <Text class="text-[12px] text-muted-foreground">{note(n())}</Text>}</Each>
+                  </View>
+                )}
+              </If>
+              <If when={p().columns.some((c) => c.sort_position !== null || c.bloom)}>
+                <View class="gap-1">
+                  <Text class="text-[13px] font-semibold text-foreground">{t("sim.columnEffects")}</Text>
+                  <Each of={p().columns.filter((c) => c.sort_position !== null || c.bloom)}>
+                    {(c) => (
+                      <View class="gap-0.5">
+                        <View class="flex-row items-center gap-2">
+                          <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{c().path}</Text>
+                          <If when={c().bloom}><Badge label={t("sim.bloomBadge")} /></If>
+                          <Text class="text-[12px] tabular-nums text-muted-foreground">{t("sim.overlapChange", { before: fixed(c().ebsf_before), after: fixed(c().ebsf_after) })}</Text>
+                        </View>
+                        <If when={c().intra_ebsf_before != null}>
+                          <Text testID={`sim-intra-${c().path}`} class="pl-3 text-[12px] tabular-nums text-muted-foreground">{t("sim.columnIntra", { before: fixed(c().intra_ebsf_before ?? null), after: fixed(c().intra_ebsf_after ?? null) })}</Text>
+                        </If>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </If>
+              <If when={state().sample}>
+                {(s) => <Text testID="sample-report" class="text-[12px] text-muted-foreground">{t("sim.sampled", { rgs: s().sampled_row_groups, files: s().sampled_files, rows: count(s().sample_rows), bytes: bytes(s().sample_wire_bytes) })}</Text>}
+              </If>
+              <Each of={p().notes.filter((n) => !n.startsWith("surgical rewrite:"))}>
+                {(n) => (
+                  <View class="flex-row items-start gap-1.5">
+                    <Icon icon={I.Info} size={13} class="mt-0.5 text-muted-foreground" />
+                    <Text class="flex-1 text-[12px] text-muted-foreground">{note(n())}</Text>
+                  </View>
+                )}
+              </Each>
+              <If when={(p().assumptions ?? []).length > 0}>
+                <View testID="assumptions" class="gap-1 rounded-lg border border-border p-3">
+                  <Text class="text-[12px] font-semibold text-foreground">{t("sim.assumes")}</Text>
+                  <Each of={p().assumptions ?? []}>
+                    {(a) => (
+                      <View class="flex-row items-start gap-2">
+                        <Text class="flex-1 text-[12px] text-muted-foreground">{a().value}</Text>
+                        <Badge label={a().measured ? t("sim.assumeMeasured") : t("sim.assumed")} tone={a().measured ? "text-good" : "text-muted-foreground"} />
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </If>
+            </View>
+          </Scroll>
+        )}
+      </If>
+    </Card>
+  );
+}
+
+function ScriptPanel() {
   const dialects = computed(() => dialectsOf(state().dataset?.dataset.format));
   const dialect = signal(dialects()[0]);
   // Another dataset: keep the dialect only if its format can use it.
@@ -86,12 +314,6 @@ export function Simulator() {
     if (!dialects().includes(dialect())) dialect.set(dialects()[0]);
   });
   const table = signal("");
-  // Codecs, Bloom filters and sampling are Parquet's; Lance compacts.
-  const lance = () => state().dataset?.dataset.format === "lance";
-  const plan = () => state().plan;
-  const proj = () => state().projection;
-  const sampling = computed(() => busy().find((b) => b.kind === "sample"));
-  const codecLabel = () => (plan().codec ? `${plan().codec!.name}:${plan().codec!.level ?? ""}`.replace(/:$/, "") : null);
   const script = computed(() => {
     state();
     try {
@@ -105,219 +327,69 @@ export function Simulator() {
     notify(r === "failed" ? t("toast.copyFailed") : t("toast.copied"));
   };
   return (
-    <View class="flex-1 gap-3 p-4">
-      <View class="flex-1 flex-row gap-3">
-        <Card title={t("sim.plan")} class="w-[380px]">
-          <Scroll class="flex-1">
-            <View class="gap-3">
-              <Text class="text-[12px] text-muted-foreground">{t("sim.sortBy")}</Text>
-              <ColumnChooser
-                prefix="order"
-                selected={plan().order_by}
-                badge={(c) => (plan().order_by.includes(c) ? String(plan().order_by.indexOf(c) + 1) : undefined)}
-                onPick={(c) => setPlan((p) => ({ ...p, order_by: toggle(p.order_by, c) }))}
-              />
-              <Text class="text-[12px] text-muted-foreground">{t("sim.clustering")}</Text>
-              <Segmented
-                items={(["none", "z_order", "hilbert"] as const).map((c) => ({ value: c, label: c === "none" ? "ORDER BY" : c === "z_order" ? t("sim.zorder") : t("sim.hilbert"), testID: `curve-${c}` }))}
-                value={plan().curve}
-                onChange={(c) => setPlan((p) => ({ ...p, curve: c }))}
-              />
-              <If when={!lance()}>
-              <Text class="text-[12px] text-muted-foreground">{t("sim.codec")}</Text>
-              <View class="flex-row flex-wrap gap-1.5">
-                <Each of={CODECS}>
-                  {(c) => (
-                    <Chip
-                      label={c() ?? t("sim.keep")}
-                      testID={`codec-${c() ?? "keep"}`}
-                      on={codecLabel() === c()}
-                      onPress={() =>
-                        setPlan((p) => ({
-                          ...p,
-                          codec: c() ? { name: c()!.split(":")[0], level: c()!.includes(":") ? Number(c()!.split(":")[1]) : null } : null,
-                        }))
-                      }
-                    />
-                  )}
-                </Each>
-              </View>
-              </If>
-              <Text class="text-[12px] text-muted-foreground">{t("sim.size")}</Text>
-              <Segmented
-                items={SIZES.map((m) => ({ value: m, label: `${m} MiB`, testID: `size-${m}` }))}
-                value={plan().target_file_mb}
-                onChange={(m) => setPlan((p) => ({ ...p, target_file_mb: m }))}
-              />
-              <If when={!lance()} else={<Text testID="lance-note" class="text-[12px] text-muted-foreground">{t("sim.lanceNote")}</Text>}>
-              <Text class="text-[12px] text-muted-foreground">{t("sim.bloom")}</Text>
-              <ColumnChooser prefix="bloom" selected={plan().bloom} onPick={(c) => setPlan((p) => ({ ...p, bloom: toggle(p.bloom, c) }))} />
-              </If>
-              <Text class="text-[12px] text-muted-foreground">{t("sim.rewrite")}</Text>
-              <Segmented
-                items={[
-                  { value: "full" as const, label: state().scope.kind === "all" ? t("sim.rewriteFull") : t("sim.rewriteScope"), testID: "rewrite-full" },
-                  { value: "dirty" as const, label: t("sim.rewriteDirty"), testID: "rewrite-dirty" },
-                ]}
-                value={plan().rewrite}
-                onChange={(r) => setPlan((p) => ({ ...p, rewrite: r }))}
-              />
-              <If when={state().scope.kind !== "all"}>
-                <Text testID="sim-scope" class="text-[11px] text-muted-foreground" numberOfLines={2}>{t("sim.scopeNote", { scope: scopeLabel(state().scope) })}</Text>
-              </If>
-              <Text class="text-[12px] text-muted-foreground">{t("sim.query")}</Text>
-              <View class="flex-row flex-wrap items-center gap-1.5">
-                <Segmented
-                  items={QUERIES.map((q) => ({ value: `${q.op}-${q.pct}`, label: q.op === "point" ? t("sim.queryPoint") : t("sim.queryRange", { pct: q.pct }), testID: `query-${q.op}-${q.pct}` }))}
-                  value={plan().query.op === "point" ? "point-5" : `range-${plan().query.range_pct}`}
-                  onChange={(v) => {
-                    const q = QUERIES.find((x) => `${x.op}-${x.pct}` === v)!;
-                    setPlan((p) => ({ ...p, query: { ...p.query, op: q.op, range_pct: q.pct } }));
-                  }}
-                />
-                <Chip label={t("sim.queryPartition")} testID="query-partition" on={plan().query.partition_filter} onPress={() => setPlan((p) => ({ ...p, query: { ...p.query, partition_filter: !p.query.partition_filter } }))} />
-              </View>
-            </View>
-          </Scroll>
-        </Card>
-        <Card title={t("sim.projection")} class="flex-1">
-          <If when={proj()} else={<Text class="text-[13px] text-muted-foreground">{t("sim.choose")}</Text>}>
-            {(p) => (
-              <Scroll class="flex-1">
-              <View class="gap-3">
-                <View class="flex-row items-center gap-2">
-                  <Text testID="basis" class={`rounded px-2 py-0.5 text-[11px] font-semibold ${p().basis === "measured" ? "bg-good text-background" : "bg-muted text-muted-foreground"}`}>
-                    {p().basis === "measured" ? t("sim.measured") : t("sim.estimated")}
-                  </Text>
-                  <View class="flex-1" />
-                  <If
-                    when={sampling()}
-                    else={lance() ? null : <Btn label={t("sim.calibrate")} hint="64 MiB" testID="sample" onPress={() => void run(Corecut.sample(64))} />}
-                  >
-                    {(b) => (
-                      <View class="flex-row items-center gap-2">
-                        <Text testID="sample-progress" class="text-[12px] text-muted-foreground">{t("sim.sampling", { requests: count(b().requests), bytes: bytes(b().wire_bytes), secs: (b().elapsed_ms / 1000).toFixed(1) })}</Text>
-                        <Btn label={t("common.cancel")} hint="Esc" testID="sample-cancel" onPress={() => act(() => Corecut.cancel("sample"))} />
-                      </View>
-                    )}
-                  </If>
-                </View>
-                <Compare testID="cmp-files" label={t("sim.files")} before={p().before.files} after={p().after.files} fmt={count} />
-                <Compare testID="cmp-units" label={t("sim.units")} before={p().before.units} after={p().after.units} fmt={count} />
-                <Compare testID="cmp-bytes" label={t("sim.bytes")} before={p().before.data_bytes} after={p().after.data_bytes} fmt={bytes} />
-                <If when={p().scan_bytes_before !== null}>
-                  <Compare testID="cmp-scan" label={t("sim.scan")} before={p().scan_bytes_before ?? 0} after={p().scan_bytes_after ?? 0} fmt={bytes} />
-                </If>
-                <Text testID="payback" class="text-[13px] text-foreground">
-                  {p().payback_queries !== null ? t("sim.payback", { n: count(p().payback_queries), bytes: bytes(p().rewrite_bytes) }) : note(p().payback_note ?? "")}
-                </Text>
-                <Text class="text-[12px] text-muted-foreground">{t("sim.freed", { total: bytes(p().freed.total_bytes), dead: bytes(p().freed.dead_column_bytes), deleted: bytes(p().freed.deleted_row_bytes), orphans: bytes(p().freed.orphan_bytes), historical: bytes(p().freed.historical_bytes) })}</Text>
-                <If when={p().surgical}>
-                  {(sg) => (
-                    <View testID="surgical" class="gap-1 rounded-md bg-muted p-2">
-                      <Text class="text-[13px] font-medium text-foreground">
-                        {t(sg().partitioned ? "sim.surgicalParts" : "sim.surgicalFiles", { n: count(sg().selected.length), of: count(sg().partitions), files: count(sg().selected_files), share: pct(sg().share), overlap: pct(sg().overlap_removed, 0), deleted: pct(sg().deleted_rows_removed, 0) })}
-                      </Text>
-                      <Each of={sg().selected.slice(0, 5)}>
-                        {(r) => (
-                          <View class="flex-row gap-2">
-                            <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{r().label}</Text>
-                            <Text class="text-[12px] tabular-nums text-muted-foreground">{bytes(r().bytes)}</Text>
-                            <Text class="w-[72px] text-right text-[12px] tabular-nums text-good">{t("sim.roi", { v: fixed(r().roi, 2) })}</Text>
-                          </View>
-                        )}
-                      </Each>
-                    </View>
-                  )}
-                </If>
-                <If when={p().funnel}>
-                  {(f) => (
-                    <View testID="funnel" class="gap-1.5">
-                      <Text class="text-[12px] font-semibold text-muted-foreground">
-                        {t("sim.funnel", { query: f().query.op === "point" ? t("sim.funnelPoint", { column: f().column }) : t("sim.funnelRange", { column: f().column, pct: f().query.range_pct }) })}
-                      </Text>
-                      <Each of={f().stages}>
-                        {(st) => {
-                          const max = () => Math.max(1, f().stages[0].before, f().stages[0].after);
-                          return (
-                            <View testID={`funnel-${st().stage}`} class="gap-0.5">
-                              <View class="flex-row">
-                                <Text class="flex-1 text-[12px] text-foreground">{t(`sim.stage.${st().stage}`)}</Text>
-                                <Text class="text-[12px] tabular-nums text-muted-foreground">{`${bytes(st().before)} → ${bytes(st().after)}`}</Text>
-                              </View>
-                              <View class="h-1.5 flex-row rounded-sm bg-muted"><View class="rounded-sm bg-chart-5" style={{ flex: st().before / max() }} /><View style={{ flex: 1 - st().before / max() }} /></View>
-                              <View class="h-1.5 flex-row rounded-sm bg-muted"><View class="rounded-sm bg-chart-2" style={{ flex: st().after / max() }} /><View style={{ flex: 1 - st().after / max() }} /></View>
-                            </View>
-                          );
-                        }}
-                      </Each>
-                      <Each of={f().notes}>{(n) => <Text class="text-[11px] text-muted-foreground">{note(n())}</Text>}</Each>
-                    </View>
-                  )}
-                </If>
-                <Each of={p().columns.filter((c) => c.sort_position !== null || c.bloom)}>
-                  {(c) => (
-                    <View class="gap-0.5">
-                      <Text class="text-[12px] tabular-nums text-muted-foreground">{t(c().bloom ? "sim.columnBloom" : "sim.column", { path: c().path, before: fixed(c().ebsf_before), after: fixed(c().ebsf_after), gamma: fixed(c().gamma, 2) })}</Text>
-                      <If when={c().intra_ebsf_before != null}>
-                        <Text testID={`sim-intra-${c().path}`} class="pl-3 text-[12px] tabular-nums text-muted-foreground">{t("sim.columnIntra", { before: fixed(c().intra_ebsf_before ?? null), after: fixed(c().intra_ebsf_after ?? null) })}</Text>
-                      </If>
-                    </View>
-                  )}
-                </Each>
-                <If when={state().sample}>
-                  {(s) => <Text testID="sample-report" class="text-[12px] text-muted-foreground">{t("sim.sampled", { rgs: s().sampled_row_groups, files: s().sampled_files, rows: count(s().sample_rows), bytes: bytes(s().sample_wire_bytes) })}</Text>}
-                </If>
-                <Each of={p().notes.filter((n) => !n.startsWith("surgical rewrite:"))}>{(n) => <Text class="text-[11px] text-muted-foreground">{t("sim.note", { text: note(n()) })}</Text>}</Each>
-                <If when={(p().assumptions ?? []).length > 0}>
-                  <View testID="assumptions" class="gap-0.5 rounded-md border border-border p-2">
-                    <Text class="text-[11px] font-semibold text-muted-foreground">{t("sim.assumes")}</Text>
-                    <Each of={p().assumptions ?? []}>
-                      {(a) => (
-                        <View class="flex-row items-center gap-2">
-                          <Text class="flex-1 text-[11px] text-muted-foreground">{a().value}</Text>
-                          <Text class={`text-[10px] ${a().measured ? "text-good" : "text-muted-foreground"}`}>{a().measured ? t("sim.assumeMeasured") : t("sim.assumed")}</Text>
-                        </View>
-                      )}
-                    </Each>
-                  </View>
-                </If>
-                <Text class="text-[11px] text-muted-foreground">{t("sim.changes", { n: signed(p().after.files - p().before.files) })}</Text>
-              </View>
-              </Scroll>
-            )}
-          </If>
-        </Card>
-      </View>
-      <Card class="gap-2" style={{ height: SCRIPT_HEIGHTS[scriptSize()] }}>
-        <View class="flex-row items-center gap-1.5">
-          <Text class="text-[12px] font-semibold text-muted-foreground">{t("sim.script")}</Text>
-          <Segmented items={dialects().map((d) => ({ value: d, label: d, testID: `dialect-${d}` }))} value={dialect()} onChange={(d) => dialect.set(d)} />
-          <If when={dialect() === "iceberg" || dialect() === "trino"}>
-            <Input testID="table" placeholder="catalog.db.table" value={table()} onChange={(e: { value: string }) => table.set(e.value)} class="h-7 w-[200px] rounded-md border border-input px-2 text-[12px]" />
-          </If>
-          <View class="flex-1" />
-          <Btn label={t("sim.copyScript")} testID="copy-script" onPress={() => void copy(script())} />
-          <Btn label={t("sim.copyCli")} testID="copy-cli" onPress={() => void copy(Corecut.repro())} />
-          <If when={state().can_rescan}>
-            <Btn label={t("diff.rescan")} testID="sim-rescan-diff" onPress={rescanAndCompare} />
-          </If>
-          <View
-            role="button"
-            testID="script-toggle"
-            accessibilityLabel={scriptSize() === "expanded" ? t("sim.collapse") : t("sim.expand")}
-            onPress={() => scriptSize.update((s) => (s === "compact" ? "expanded" : s === "expanded" ? "collapsed" : "compact"))}
-            class="h-7 w-7 items-center justify-center rounded-md border border-border hover:bg-accent"
-          >
-            <Text class="text-[12px] text-foreground">{scriptSize() === "collapsed" ? "▴" : scriptSize() === "expanded" ? "▾" : "▴"}</Text>
-          </View>
-        </View>
-        <If when={scriptSize() !== "collapsed"}>
-          <Scroll class="flex-1 rounded-md bg-muted p-2">
-            <Text testID="script" selectable class="font-mono text-[11px] text-foreground">{script()}</Text>
-          </Scroll>
+    <Card class="mx-6 mb-4 gap-2" testID="script-card" style={scriptOpen() ? { height: 220 } : {}} pad={false}>
+      <View class="flex-row items-center gap-2 px-4 pt-3">
+        <Btn label={scriptOpen() ? t("sim.collapse") : t("sim.expand")} icon={scriptOpen() ? I.ChevronDown : I.ChevronRight} iconOnly variant="ghost" size="sm" testID="script-toggle" onPress={() => scriptOpen.update((o) => !o)} />
+        <Text class="text-[13px] font-semibold text-foreground">{t("sim.script")}</Text>
+        <Picker testID="dialect" label={t("sim.dialect")} items={dialects().map((d) => ({ value: d, title: DIALECT_TITLE[d] ?? d }))} value={dialect()} onChange={(d) => dialect.set(d)} size="sm" width={200} />
+        <If when={dialect() === "iceberg" || dialect() === "trino"}>
+          <Input testID="table" placeholder="catalog.db.table" value={table()} onChange={(e: { value: string }) => table.set(e.value)} class={`w-[180px] ${INPUT} h-7 text-[12px]`} />
         </If>
-      </Card>
+        <View class="flex-1" />
+        <Btn label={t("sim.copyScript")} icon={I.Copy} size="sm" testID="copy-script" onPress={() => void copy(script())} />
+        <Btn label={t("sim.copyCli")} size="sm" variant="ghost" testID="copy-cli" tooltip={t("sim.copyCliHint")} onPress={() => void copy(Corecut.repro())} />
+        <If when={state().can_rescan}>
+          <Btn label={t("diff.rescan")} icon={I.GitCompareArrows} size="sm" variant="ghost" testID="sim-rescan-diff" tooltip={t("sim.rescanHint")} onPress={rescanAndCompare} />
+        </If>
+      </View>
+      <If when={scriptOpen()}>
+        <Scroll class="mx-4 mb-3 flex-1 rounded-lg bg-muted p-3">
+          <Text testID="script" selectable class="font-mono text-[12px] leading-5 text-foreground">{script()}</Text>
+        </Scroll>
+      </If>
+    </Card>
+  );
+}
+
+export function Simulator() {
+  const lance = () => state().dataset?.dataset.format === "lance";
+  const proj = () => state().projection;
+  const sampling = computed(() => busy().find((b) => b.kind === "sample"));
+  return (
+    <View testID="page-simulator" class="flex-1">
+      <PageHeader
+        title={t("nav.simulator")}
+        subtitle={datasetLine()}
+        actions={
+          <View class="flex-row items-center gap-2">
+            <If when={proj()}>
+              <View testID="basis" class={`rounded-md px-2 py-1 ${proj()!.basis === "measured" ? "bg-good" : "bg-muted"}`} tooltip={tip(proj()!.basis === "measured" ? t("sim.measuredHint") : t("sim.estimatedHint"))}>
+                <Text class={`text-[11px] font-semibold ${proj()!.basis === "measured" ? "text-background" : "text-muted-foreground"}`}>{proj()!.basis === "measured" ? t("sim.measured") : t("sim.estimated")}</Text>
+              </View>
+            </If>
+            <If
+              when={sampling()}
+              else={lance() ? null : <Btn label={t("sim.calibrate", { mb: sampleMb() })} icon={I.Gauge} size="sm" testID="sample" tooltip={t("sim.calibrateHint")} onPress={() => void run(Corecut.sample(sampleMb()))} />}
+            >
+              {(b) => (
+                <View class="flex-row items-center gap-2">
+                  <Icon icon={I.RefreshCw} size={13} class="animate-spin text-muted-foreground" />
+                  <Text testID="sample-progress" class="text-[12px] tabular-nums text-muted-foreground">{t("sim.sampling", { requests: count(b().requests), bytes: bytes(b().wire_bytes), secs: (b().elapsed_ms / 1000).toFixed(1) })}</Text>
+                  <Btn label={t("common.cancel")} size="sm" testID="sample-cancel" shortcut="escape" onPress={() => act(() => Corecut.cancel("sample"))} />
+                </View>
+              )}
+            </If>
+          </View>
+        }
+      />
+      <Suggestions />
+      <View class="flex-1 flex-row gap-4 px-6 pb-4">
+        <PlanForm />
+        <Result />
+      </View>
+      <ScriptPanel />
     </View>
   );
 }
+
+export { num };

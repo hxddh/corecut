@@ -10,7 +10,7 @@ export function bytes(n: number | null | undefined): string {
     v /= 1024;
     i++;
   }
-  const s = i === 0 ? `${v} B` : `${v.toFixed(1)} ${UNITS[i]}`;
+  const s = i === 0 ? `${Math.round(v)} B` : `${v.toFixed(1)} ${UNITS[i]}`;
   return n < 0 ? `-${s}` : s;
 }
 
@@ -41,4 +41,39 @@ export function count(n: number | null | undefined): string {
 
 export function signed(n: number): string {
   return n > 0 ? `+${n}` : `${n}`;
+}
+
+/** A share: whole percents from 10%, one decimal below, `<0.1%` for a trace. */
+export function share(v: string | number | null | undefined): string {
+  const x = num(v);
+  if (x === null) return "–";
+  if (x > 0 && x < 0.001) return "<0.1%";
+  return `${(x * 100).toFixed(x >= 0.1 || x === 0 ? 0 : 1)}%`;
+}
+
+/** The last part of a path or URI: the name a dataset goes by. */
+export function baseName(location: string): string {
+  const trimmed = location.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || location;
+}
+
+/** A path shortened in its middle to `max` characters. */
+export function middle(text: string, max = 48): string {
+  if (text.length <= max) return text;
+  const keep = Math.floor((max - 1) / 2);
+  return `${text.slice(0, keep)}…${text.slice(text.length - keep)}`;
+}
+
+/** A UTC timestamp as `YYYY-MM-DD HH:MM`. */
+export function when(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return "–";
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+
+/** A path's last `n` parts: a data file with its partition folder. */
+export function tail(path: string, n = 2): string {
+  return path.split(/[\\/]/).filter((x) => x !== "").slice(-n).join("/");
 }

@@ -6,7 +6,8 @@ import { t } from "nsh/i18n";
 import { bytes, count, num, pct } from "../format";
 import { contextMenu, copyText, matrix, setScope, simulateScope } from "../store";
 import type { FragmentCell } from "../types";
-import { Bar, Card, Stat } from "../ui";
+import { Bar, Card, EmptyState, Stat } from "../ui";
+import * as I from "../icons";
 
 
 /** `k=v/…` for a partition's JSON. */
@@ -66,7 +67,7 @@ export function Matrix() {
   const maxBytes = () => Math.max(1, ...(m()?.fragments ?? []).map((f) => f.data_bytes));
   const partitioned = () => (m()?.fragments ?? []).some((f) => !!f.partition);
   return (
-    <View testID="matrix" class="flex-1 gap-3">
+    <View testID="matrix" class="flex-1 gap-4 px-6 pb-4">
       <If when={m()}>
         <View class="flex-row flex-wrap items-end gap-8 px-1">
           <Stat label={t("mx.fragments")} value={count(m()!.fragment_count)} testID="mx-fragments" />
@@ -74,7 +75,7 @@ export function Matrix() {
           <Stat label={t("mx.deleted")} value={`${count(m()!.deleted_rows)} (${pct(m()!.rows ? m()!.deleted_rows / m()!.rows : 0)})`} tone={m()!.rows && m()!.deleted_rows / m()!.rows >= 0.1 ? "text-high" : undefined} />
           <Stat label={t("mx.dead")} value={bytes(m()!.tombstoned_bytes)} tone={m()!.tombstoned_bytes > 0 ? "text-dead" : undefined} />
         </View>
-        <View class="flex-1 flex-row gap-3">
+        <View class="flex-1 flex-row gap-4">
           <Card title={t("mx.title")} class="flex-[3]">
             <View class="flex-row items-center gap-2 px-1.5">
               <Text class="w-[64px] text-[11px] text-muted-foreground">{t("mx.fragment")}</Text>
@@ -97,7 +98,7 @@ export function Matrix() {
             </If>
           </Card>
           <Card title={t("mx.indexes")} class="flex-[2]">
-            <If when={m()!.indices.length > 0} else={<Text testID="mx-no-index" class="text-[12px] text-muted-foreground">{t("mx.noIndex")}</Text>}>
+            <If when={m()!.indices.length > 0} else={<EmptyState compact icon={I.Layers} title={t("mx.noIndex")} testID="mx-no-index" />}>
               <Scroll class="flex-1">
                 <View class="gap-3">
                   <Each of={m()!.indices}>
@@ -105,7 +106,7 @@ export function Matrix() {
                       <View testID={`index-${i().name}`} class="gap-1">
                         <View class="flex-row items-center gap-2">
                           <Text class="flex-1 text-[13px] font-medium text-foreground" numberOfLines={1}>{i().name}</Text>
-                          <Text class="rounded bg-muted px-1.5 text-[10px] text-muted-foreground">{i().kind}</Text>
+                          <Text class="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">{i().kind}</Text>
                         </View>
                         <Text class="text-[12px] text-muted-foreground" numberOfLines={1}>{i().columns.join(", ")}</Text>
                         <Bar value={num(i().coverage) ?? 0} tone={(num(i().coverage) ?? 0) < 1 ? "bg-medium" : "bg-good"} />

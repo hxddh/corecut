@@ -86,10 +86,21 @@ struct Slot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum View {
+    /// The summary: health, the top problems, where they are.
     Overview,
+    /// Every finding, one at a time: what, why, where, how to fix.
+    Findings,
+    /// Every column: bytes, encoding, zone-map overlap.
+    Columns,
+    /// Every partition: files, bytes, what needs a rewrite.
+    Partitions,
+    /// Zone maps of one column (or the fragment matrix).
     Skyline,
+    /// The layout simulator: a fix plan and its projection.
     Simulator,
+    /// Two snapshots compared.
     Diff,
+    /// Writers and history.
     Forensics,
 }
 

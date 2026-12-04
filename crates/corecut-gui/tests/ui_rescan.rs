@@ -59,7 +59,7 @@ fn rescan_and_compare_in_memory() {
         ),
         Outcome::Applied
     );
-    app.press_key("mod+5").unwrap();
+    app.press("id:nav-diff").unwrap();
     app.wait_for("id:slot-before").unwrap();
     app.press("id:slot-current-before").unwrap();
     app.wait_until("before slot", Duration::from_secs(5), |_| {

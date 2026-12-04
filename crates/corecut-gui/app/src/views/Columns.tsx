@@ -1,12 +1,13 @@
-// Column choice that stays usable on wide tables: every column as a chip up
-// to ten, past that the likeliest six and a searchable list of all.
+// Picking columns for a plan (sort order, Bloom filters): every column as a
+// toggle up to ten; past that the likeliest six and a searchable list of all.
 import { Scroll, signal, Text, View } from "nsh";
-import { Input, Popover } from "nsh/base";
+import { Input, Popover, Toggle } from "nsh/base";
 import { t } from "nsh/i18n";
+import * as I from "../icons";
 import { state } from "../store";
-import { Chip } from "../ui";
+import { Icon, INPUT } from "../ui";
 
-/** Past this many sortable columns, chips give way to a list. */
+/** Past this many sortable columns, toggles give way to a list. */
 export const INLINE_MAX = 10;
 const PRIORITY = 6;
 
@@ -23,8 +24,23 @@ function priority(selected: string[]): string[] {
   return out.slice(0, Math.max(PRIORITY, selected.length));
 }
 
+function Chip(props: { label: string; on: boolean; badge?: string; testID: string; onPress: () => void }) {
+  return (
+    <Toggle
+      testID={props.testID}
+      accessibilityLabel={props.label}
+      pressed={props.on}
+      onChange={props.onPress}
+      class={`h-7 max-w-[300px] flex-row items-center gap-1.5 rounded-md border px-2 transition-colors focus-visible:ring-2 focus-visible:ring-ring ${props.on ? "border-primary bg-primary" : "border-border bg-background hover:bg-accent"}`}
+    >
+      {props.badge ? <Text class={`text-[11px] font-semibold tabular-nums ${props.on ? "text-primary-foreground" : "text-muted-foreground"}`}>{props.badge}</Text> : null}
+      <Text class={`font-mono text-[12px] ${props.on ? "text-primary-foreground" : "text-foreground"}`} numberOfLines={1}>{props.label}</Text>
+    </Toggle>
+  );
+}
+
 export function ColumnChooser(props: {
-  /** testID prefix: chips are `<prefix>-<column>`, list rows `<prefix>-pick-<column>`. */
+  /** testID prefix: toggles are `<prefix>-<column>`, list rows `<prefix>-pick-<column>`. */
   prefix: string;
   selected: string[];
   onPick: (c: string) => void;
@@ -53,25 +69,28 @@ export function ColumnChooser(props: {
           }}
           align="start"
           offset={4}
-          popupClass="w-[320px] gap-1 rounded-lg border border-border bg-popover p-1 shadow-lg"
+          popupClass="w-[320px] gap-1 rounded-xl border border-border bg-popover p-1.5 shadow-xl"
           trigger={
-            <View role="button" testID={`${props.prefix}-columns`} accessibilityLabel={t("cols.all", { n: all().length })} class="h-7 flex-row items-center gap-1 rounded-full bg-secondary px-3 hover:bg-accent">
-              <Text class="text-[12px] tabular-nums text-secondary-foreground">{`${t("cols.all", { n: all().length })} ▾`}</Text>
+            <View role="button" testID={`${props.prefix}-columns`} accessibilityLabel={t("cols.all", { n: all().length })} class="h-7 flex-row items-center gap-1 rounded-md px-2 hover:bg-accent">
+              <Text class="text-[12px] tabular-nums text-muted-foreground">{t("cols.all", { n: all().length })}</Text>
+              <Icon icon={I.ChevronDown} size={12} class="text-muted-foreground" />
             </View>
           }
         >
-          <Input testID={`${props.prefix}-filter`} placeholder={t("cols.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} class="h-7 rounded-md border border-input px-2 text-[12px]" />
+          <Input testID={`${props.prefix}-filter`} placeholder={t("cols.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} class={`${INPUT} h-7 text-[12px]`} />
           <Scroll class="max-h-[300px]">
             <Each of={matches()}>
               {(c) => (
                 <View
                   role="button"
                   testID={`${props.prefix}-pick-${c()}`}
-                  aria-selected={props.selected.includes(c())}
+                  accessibilityState={{ selected: props.selected.includes(c()) }}
                   onPress={() => props.onPick(c())}
                   class={`h-7 flex-row items-center gap-2 rounded-md px-2 ${props.selected.includes(c()) ? "bg-accent" : "hover:bg-accent"}`}
                 >
-                  <Text class="w-4 text-[11px] tabular-nums text-muted-foreground">{props.badge?.(c()) ?? (props.selected.includes(c()) ? "✓" : "")}</Text>
+                  <View class="w-4 items-center">
+                    {props.badge?.(c()) ? <Text class="text-[11px] font-semibold tabular-nums text-foreground">{props.badge?.(c())}</Text> : props.selected.includes(c()) ? <Icon icon={I.Check} size={12} class="text-foreground" /> : null}
+                  </View>
                   <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{c()}</Text>
                 </View>
               )}

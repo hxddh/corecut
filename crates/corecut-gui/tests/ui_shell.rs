@@ -54,10 +54,12 @@ fn drops_menus_and_dialogs() {
             .contains("redact")
     );
 
-    // View > Appearance > Paper keeps the view intact.
-    app.press("text:View").unwrap();
-    app.press("text:Appearance").unwrap();
-    app.press("text:Paper").unwrap();
+    // File > Settings… > Paper keeps the view intact.
+    app.press("text:File").unwrap();
+    app.press("text:Settings…").unwrap();
+    app.wait_for("id:settings").unwrap();
+    app.press("id:appearance-paper").unwrap();
+    app.press("id:settings-done").unwrap();
     app.settle();
     app.wait_for("id:telemetry").unwrap();
     assert_finite_layout(&app);
