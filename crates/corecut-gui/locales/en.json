@@ -282,5 +282,17 @@
   "sim.n.unpartitioned": "the table is not partitioned: the partition filter prunes nothing",
   "sim.n.ranges": "Bloom filters and scalar indexes do not prune ranges",
   "sim.n.bloomFpp": "Bloom filters are assumed to have a 1% false-positive rate",
-  "sim.n.pageIndex": "page indexes cover %{pct}% of the key column's bytes; page-level pruning is not modelled"
+  "sim.n.pageIndex": "page indexes cover %{pct}% of the key column's bytes; page-level pruning is not modelled",
+  "scope.partitions": "Partitions (%{n})",
+  "scope.partitionFilter": "Filter partitions",
+  "scope.partitionsShown": "%{shown} of %{total} partitions, dirtiest first",
+  "sim.rewriteScope": "Current scope",
+  "sim.scopeNote": "Simulating %{scope}: the numbers and scripts cover this scope only",
+  "sim.columnIntra": "inside partitions: EBSF %{before} → %{after}",
+  "sim.n.indexPages": "Scalar indexes are modelled at page granularity (%{rows} rows a page)",
+  "sim.n.autoOrder": "No sort column chosen: the selected partitions are sorted by %{column}, the column most out of order in them",
+  "diff.intra": "Intra EBSF %{before} → %{after}",
+  "mx.files": "files",
+  "mx.partition": "partition",
+  "mx.scopeTo": "Show partition %{partition}"
 }

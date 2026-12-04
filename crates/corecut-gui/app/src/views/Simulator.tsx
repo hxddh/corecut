@@ -1,11 +1,11 @@
-// View 3 · Layout simulator: plan on the left, stage-1 before/after on the right,
+// View 4 · Layout simulator: plan on the left, stage-1 before/after on the right,
 // sampling calibration with cancel, scripts and the CLI command below.
 import { Clipboard, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { bytes, count, fixed, pct, signed } from "../format";
-import { act, busy, notify, run, state } from "../store";
+import { act, busy, notify, run, scopeLabel, state } from "../store";
 import type { SimPlan } from "../types";
 import { Btn, Card, Chip } from "../ui";
 
@@ -59,7 +59,11 @@ const NOTES: Record<string, string> = {
 const note = (n: string) => {
   if (NOTES[n]) return t(NOTES[n]);
   const page = /^page indexes cover (\d+)% of the key column's bytes/.exec(n);
-  return page ? t("sim.n.pageIndex", { pct: page[1] }) : n;
+  if (page) return t("sim.n.pageIndex", { pct: page[1] });
+  const pages = /^scalar indexes are modelled at page granularity \((\d+) rows a page\)$/.exec(n);
+  if (pages) return t("sim.n.indexPages", { rows: pages[1] });
+  const auto = /^no --order-by: the selected partitions are sorted by `(.+)`/.exec(n);
+  return auto ? t("sim.n.autoOrder", { column: auto[1] }) : n;
 };
 
 const QUERIES: { op: "point" | "range"; pct: number }[] = [
@@ -164,9 +168,12 @@ export function Simulator() {
               </If>
               <Text class="text-[12px] text-muted-foreground">{t("sim.rewrite")}</Text>
               <View class="flex-row gap-1.5">
-                <Chip label={t("sim.rewriteFull")} testID="rewrite-full" on={plan().rewrite !== "dirty"} onPress={() => setPlan((p) => ({ ...p, rewrite: "full" }))} />
+                <Chip label={state().scope.kind === "all" ? t("sim.rewriteFull") : t("sim.rewriteScope")} testID="rewrite-full" on={plan().rewrite !== "dirty"} onPress={() => setPlan((p) => ({ ...p, rewrite: "full" }))} />
                 <Chip label={t("sim.rewriteDirty")} testID="rewrite-dirty" on={plan().rewrite === "dirty"} onPress={() => setPlan((p) => ({ ...p, rewrite: "dirty" }))} />
               </View>
+              <If when={state().scope.kind !== "all"}>
+                <Text testID="sim-scope" class="text-[11px] text-muted-foreground" numberOfLines={2}>{t("sim.scopeNote", { scope: scopeLabel(state().scope) })}</Text>
+              </If>
               <Text class="text-[12px] text-muted-foreground">{t("sim.query")}</Text>
               <View class="flex-row flex-wrap gap-1.5">
                 <Each of={QUERIES}>
@@ -260,7 +267,14 @@ export function Simulator() {
                   )}
                 </If>
                 <Each of={p().columns.filter((c) => c.sort_position !== null || c.bloom)}>
-                  {(c) => <Text class="text-[12px] tabular-nums text-muted-foreground">{t(c().bloom ? "sim.columnBloom" : "sim.column", { path: c().path, before: fixed(c().ebsf_before), after: fixed(c().ebsf_after), gamma: fixed(c().gamma, 2) })}</Text>}
+                  {(c) => (
+                    <View class="gap-0.5">
+                      <Text class="text-[12px] tabular-nums text-muted-foreground">{t(c().bloom ? "sim.columnBloom" : "sim.column", { path: c().path, before: fixed(c().ebsf_before), after: fixed(c().ebsf_after), gamma: fixed(c().gamma, 2) })}</Text>
+                      <If when={c().intra_ebsf_before != null}>
+                        <Text testID={`sim-intra-${c().path}`} class="pl-3 text-[12px] tabular-nums text-muted-foreground">{t("sim.columnIntra", { before: fixed(c().intra_ebsf_before ?? null), after: fixed(c().intra_ebsf_after ?? null) })}</Text>
+                      </If>
+                    </View>
+                  )}
                 </Each>
                 <If when={state().sample}>
                   {(s) => <Text testID="sample-report" class="text-[12px] text-muted-foreground">{t("sim.sampled", { rgs: s().sampled_row_groups, files: s().sampled_files, rows: count(s().sample_rows), bytes: bytes(s().sample_wire_bytes) })}</Text>}

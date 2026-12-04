@@ -15,7 +15,8 @@ use crate::model::{
 };
 use crate::probe::tail::{FetchOpts, fetch_tail};
 use crate::redact::scrub;
-use crate::scan::{Builder, DryRunEstimate, ScanCtx};
+use crate::scan::{Builder, Classifier, DryRunEstimate, Listed, ScanCtx};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Reading whole small objects
@@ -771,65 +772,30 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     }
     all_meta_keys.extend(active_meta_keys.iter().cloned());
 
-    for e in ctx.listing {
-        let Some(rel) = ctx.rel(&e.key) else { continue };
-        if ref_keys.contains(&e.key) {
-            continue;
-        }
-        let in_meta_dir = rel.starts_with("metadata/");
-        let (kind, reach) = if active_meta_keys.contains(&e.key) {
-            (meta_kind(rel), Reachability::Active)
-        } else if all_meta_keys.contains(&e.key) {
-            (
-                meta_kind(rel),
-                if b.retention_fused {
-                    Reachability::Unknown
-                } else {
-                    Reachability::HistoricalOnly
-                },
-            )
-        } else if b.orphans_enabled() {
-            let recent = e.mtime_ms.is_some_and(|t| ctx.now_ms - t < ctx.grace_ms());
-            (
-                if in_meta_dir {
-                    meta_kind(rel)
-                } else {
-                    FileKind::Other
-                },
-                if recent {
-                    Reachability::UnreferencedRecent
-                } else {
-                    Reachability::UnreferencedOrphan
-                },
-            )
-        } else {
-            (
-                if in_meta_dir {
-                    meta_kind(rel)
-                } else {
-                    FileKind::Other
-                },
-                Reachability::Unknown,
-            )
-        };
-        b.add_file(FileRow {
-            file_id: 0,
-            fragment_id: None,
-            path: scrub(rel),
-            kind,
-            reachability: reach,
-            size_bytes: e.size,
-            meta_bytes: None,
-            row_count: None,
-            mtime_ms: e.mtime_ms,
-            writer: None,
-            format_version: None,
-            encryption: Encryption::None,
-            tombstoned_bytes: 0,
-            lineage_bytes: 0,
-            probe: ProbeStatus::NotProbed,
-        });
-    }
+    let fused = b.retention_fused;
+    b.add_listed(
+        ctx,
+        Classifier(Arc::new(move |e, rel| {
+            if ref_keys.contains(&e.key) {
+                Listed::Skip
+            } else if active_meta_keys.contains(&e.key) {
+                Listed::Fixed(meta_kind(rel), Reachability::Active)
+            } else if all_meta_keys.contains(&e.key) {
+                Listed::Fixed(
+                    meta_kind(rel),
+                    if fused {
+                        Reachability::Unknown
+                    } else {
+                        Reachability::HistoricalOnly
+                    },
+                )
+            } else if rel.starts_with("metadata/") {
+                Listed::Unreferenced(meta_kind(rel))
+            } else {
+                Listed::Unreferenced(FileKind::Other)
+            }
+        })),
+    );
 
     // Probe active Parquet data files.
     let results = ctx

@@ -282,5 +282,17 @@
   "sim.n.unpartitioned": "表没有分区：分区过滤不裁剪任何数据",
   "sim.n.ranges": "Bloom 过滤器与标量索引不裁剪范围查询",
   "sim.n.bloomFpp": "Bloom 过滤器按 1% 误判率估算",
-  "sim.n.pageIndex": "页索引覆盖键列 %{pct}% 的字节；页级裁剪未计入模型"
+  "sim.n.pageIndex": "页索引覆盖键列 %{pct}% 的字节；页级裁剪未计入模型",
+  "scope.partitions": "分区 (%{n})",
+  "scope.partitionFilter": "筛选分区",
+  "scope.partitionsShown": "显示 %{shown} / 共 %{total} 个分区，脏数据多的在前",
+  "sim.rewriteScope": "当前作用域",
+  "sim.scopeNote": "模拟范围：%{scope}，数字与脚本只覆盖该作用域",
+  "sim.columnIntra": "分区内 EBSF %{before} → %{after}",
+  "sim.n.indexPages": "标量索引按页估算（每页 %{rows} 行）",
+  "sim.n.autoOrder": "未选排序列：所选分区按其中最乱序的列 %{column} 排序",
+  "diff.intra": "分区内 EBSF %{before} → %{after}",
+  "mx.files": "文件",
+  "mx.partition": "分区",
+  "mx.scopeTo": "只看分区 %{partition}"
 }

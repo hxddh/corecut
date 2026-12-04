@@ -18,7 +18,7 @@ fn sampling_result_of_an_old_plan_is_dropped() {
     );
     let mut app = app();
     app.wait_for("id:telemetry").unwrap();
-    app.press_key("mod+3").unwrap();
+    app.press_key("mod+4").unwrap();
     app.press("id:order-id").unwrap();
     app.wait_for("text:ESTIMATED").unwrap();
     // Start sampling, then change the plan before it can finish.

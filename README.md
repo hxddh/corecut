@@ -26,7 +26,9 @@ every format to one model of files, row groups (fragments) and column chunks.
   Trino or Lance maintenance scripts.
 
 - **Scopes.** Any slice of a dataset — the files a finding points at, one
-  partition, one writer, recent files — re-assessed in memory.
+  partition, one writer, recent files — re-assessed in memory. A partition
+  out of order on its own counts as dirty even when clean history dilutes
+  the table-wide figures; evidence SQL runs on the slice too.
 - **Forensics.** Writer cohorts (`created_by`), the commit timeline, refs
   pinning old snapshots, and a fragment × index matrix.
 - **Surgical rewrites and the pruning funnel.** Rewrite only the partitions
@@ -67,6 +69,7 @@ corecut inspect events.corecut --scope dirty            # or partition=dt=2026-0
 corecut inspect events.corecut --forensics              # writer cohorts, commits, pinned refs
 corecut inspect events.corecut --matrix                 # fragments, deletes, index coverage
 corecut sql events.corecut "SELECT kind, reachability, sum(size_bytes) FROM files GROUP BY ALL"
+corecut sql events.corecut "SELECT count(*) FROM files" --scope partition=dt=2026-01-01
 corecut sim events.corecut --order-by event_time --curve zorder --codec zstd:3 \
   --sample-mb 256 --emit-sql iceberg --table prod.db.events
 corecut sim events.corecut --order-by event_time --rewrite dirty --query range:5+partition \
@@ -90,11 +93,13 @@ override it.
 
 ## Desktop app
 
-Overview, skyline (or the fragment & index matrix), simulator, before/after
-and forensics views, a scope bar, an evidence drawer with read-only SQL, and
-every scan option (File → Scan Options…). Remote Iceberg and Lance tables
-show up as soon as their metadata is read; the orphan listing completes in
-the background. Drop a folder
+Five views in the order of an investigation — overview, skyline (or the
+fragment & index matrix), forensics, simulator, before/after — a scope bar
+with a picker for every partition, an evidence drawer with read-only SQL on
+the scope in view, and every scan option (File → Scan Options…). Remote
+Iceberg and Lance tables show up as soon as their metadata is read; the
+orphan listing completes in the background without reading any object
+again. Drop a folder
 to scan it, one `.corecut` to open it, two to compare them in drop order.
 English and Simplified Chinese (View → Language; follows the system by
 default).
@@ -107,7 +112,7 @@ default).
 | Re-scan | ⌘R | Ctrl+R |
 | Close snapshot | ⌘W | Ctrl+W |
 | Scan options | ⌘, | Ctrl+, |
-| Views | ⌘1 – ⌘5 | Ctrl+1 – Ctrl+5 |
+| Overview · Skyline · Forensics · Simulator · Diff | ⌘1 – ⌘5 | Ctrl+1 – Ctrl+5 |
 | Evidence drawer | ⌘E | Ctrl+E |
 | Cancel / close panel | Esc | Esc |
 
@@ -131,8 +136,8 @@ directories; statistic values never leave the server.
 
 `scan_dataset` and `simulate_relayout` take `profile`, `endpoint`, `region`,
 `path_style` and `anonymous` for S3; `scan_dataset` also takes
-`skip_orphans`. The inspection and simulation tools take `scope`;
-`simulate_relayout` takes `rewrite` and `query`.
+`skip_orphans`. The inspection and simulation tools and `run_evidence_sql`
+take `scope`; `simulate_relayout` takes `rewrite` and `query`.
 
 ## Build
 

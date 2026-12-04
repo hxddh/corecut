@@ -102,6 +102,26 @@ pub struct Funnel {
     pub notes: Vec<String>,
 }
 
+/// Rows a Lance scalar-index lookup reads at least: one page.
+pub const LANCE_PAGE_ROWS: f64 = 8192.0;
+
+/// The `index_type` of a Lance scalar index kind (`BTreeIndexDetails` …);
+/// `None` for vector and unknown indexes.
+pub fn scalar_index_type(kind: &str) -> Option<&'static str> {
+    let k = kind.to_ascii_lowercase();
+    [
+        ("btree", "BTREE"),
+        ("bitmap", "BITMAP"),
+        ("labellist", "LABEL_LIST"),
+        ("inverted", "INVERTED"),
+        ("ngram", "NGRAM"),
+        ("zonemap", "ZONEMAP"),
+    ]
+    .into_iter()
+    .find(|(n, _)| k.starts_with(n))
+    .map(|(_, t)| t)
+}
+
 /// Bytes are chunk bytes of the whole row; the funnel keeps one factor per
 /// stage and applies it to active data bytes.
 pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel> {
@@ -113,6 +133,14 @@ pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel>
         .and_then(|o| {
             cols.iter()
                 .find(|c| &c.path == o || c.path.rsplit('.').next() == Some(o))
+        })
+        .or_else(|| {
+            // A lookup on a column with a scalar index (Lance).
+            cols.iter().find(|c| {
+                ds.indices
+                    .iter()
+                    .any(|i| i.fields == [c.field_id] && scalar_index_type(&i.kind).is_some())
+            })
         })
         .or_else(|| {
             cols.iter()
@@ -195,9 +223,16 @@ pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel>
     };
     let col = proj.columns.iter().find(|c| c.field_id == key.field_id);
     let sorted = col.and_then(|c| c.sort_position);
-    let point_after = col
-        .and_then(|c| c.ebsf_after)
-        .map(|e| if use_parts { (e / f_part).min(1.0) } else { e });
+    // Inside one partition: the projected EBSF within partitions, else the
+    // table's spread over one partition's share.
+    let point_after = if use_parts {
+        col.and_then(|c| {
+            c.intra_ebsf_after
+                .or(c.ebsf_after.map(|e| (e / f_part).min(1.0)))
+        })
+    } else {
+        col.and_then(|c| c.ebsf_after)
+    };
     let z_after = match (sorted, point_after) {
         (Some(pos), Some(p)) => {
             let spread = match (q.op, plan.curve) {
@@ -237,14 +272,16 @@ pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel>
         bloom_before
     };
     // Lance: a scalar index on the key column covering a share of fragments.
-    let index_cover = if ds.meta.format == Format::Lance {
-        ds.indices
+    // Compaction re-indexes the new fragments (`optimize_indices`), and the
+    // script re-creates scalar indexes after a sorted overwrite.
+    let scalar = |i: &&crate::model::TableIndexRow| {
+        i.fields.contains(&key.field_id) && scalar_index_type(&i.kind).is_some()
+    };
+    let (cover_before, cover_after) = if ds.meta.format == Format::Lance {
+        let before = ds
+            .indices
             .iter()
-            .filter(|i| i.fields.contains(&key.field_id))
-            .filter(|i| {
-                let k = i.kind.to_ascii_uppercase();
-                !(k.contains("IVF") || k.contains("HNSW") || k.contains("PQ"))
-            })
+            .filter(scalar)
             .map(|i| {
                 let n = i.covered_fragments + i.uncovered_fragments;
                 if n > 0 {
@@ -253,23 +290,40 @@ pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel>
                     0.0
                 }
             })
-            .fold(0.0, f64::max)
+            .fold(0.0, f64::max);
+        let after = if ds.indices.iter().any(|i| scalar(&i)) {
+            1.0
+        } else {
+            0.0
+        };
+        (before, after)
     } else {
-        0.0
+        (0.0, 0.0)
     };
-    let after_index = |z: f64, units: f64, bloom: f64| -> f64 {
+    let rows = s.assessment.totals.rows as f64;
+    let after_index = |z: f64, units: f64, bloom: f64, cover: f64| -> f64 {
         if q.op != QueryOp::Point {
             return 1.0;
         }
         // Units surviving the zone maps; a Bloom filter (1 % false
-        // positives) or an index keeps the one holding the value.
+        // positives) keeps the one holding the value.
         let s = (units * f_part * z).max(1.0);
-        let keep = ((1.0 + 0.01 * (s - 1.0)) / s).min(1.0);
-        let cover = bloom.max(index_cover);
-        1.0 - cover * (1.0 - keep)
+        let keep_unit = ((1.0 + 0.01 * (s - 1.0)) / s).min(1.0);
+        let by_bloom = 1.0 - bloom * (1.0 - keep_unit);
+        // A scalar index finds the rows themselves: it reads the page that
+        // holds the value out of the pages left.
+        let pages = (rows * f_part * z / LANCE_PAGE_ROWS).ceil().max(1.0);
+        let by_index = 1.0 - cover * (1.0 - 1.0 / pages);
+        by_bloom.min(by_index)
     };
-    let i_before = after_index(z_before, units_before, bloom_before);
-    let i_after = after_index(z_after, units_after, bloom_after);
+    let i_before = after_index(z_before, units_before, bloom_before, cover_before);
+    let i_after = after_index(z_after, units_after, bloom_after, cover_after);
+    if q.op == QueryOp::Point && (cover_before > 0.0 || cover_after > 0.0) {
+        notes.push(format!(
+            "scalar indexes are modelled at page granularity ({} rows a page)",
+            LANCE_PAGE_ROWS as u64
+        ));
+    }
     if q.op == QueryOp::Range {
         notes.push("Bloom filters and scalar indexes do not prune ranges".into());
     } else if bloom_before > 0.0 || bloom_after > 0.0 {

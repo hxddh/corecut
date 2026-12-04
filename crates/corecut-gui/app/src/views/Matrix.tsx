@@ -4,11 +4,22 @@
 import { Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { bytes, count, num, pct } from "../format";
-import { matrix } from "../store";
+import { matrix, setScope } from "../store";
 import type { FragmentCell } from "../types";
 import { Bar, Card, Stat } from "../ui";
 
 const ROWS = 300;
+
+/** `k=v/…` for a partition's JSON. */
+export function partitionLabel(json: string): string {
+  try {
+    const o = JSON.parse(json) as Record<string, unknown>;
+    const parts = Object.entries(o).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`);
+    return parts.length > 0 ? parts.join("/") : json;
+  } catch {
+    return json;
+  }
+}
 
 function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
   const f = props.f;
@@ -21,6 +32,14 @@ function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
         <View class="bg-high" style={{ flex: del * (f.data_bytes / props.maxBytes) }} />
         <View style={{ flex: Math.max(0, 1 - f.data_bytes / props.maxBytes) }} />
       </View>
+      <If when={f.partition}>
+        {(p) => (
+          <View role="button" testID={`fragment-partition-${f.fragment_id}`} accessibilityLabel={t("mx.scopeTo", { partition: partitionLabel(p()) })} onPress={() => setScope({ kind: "partition", value: p() })} class="w-[120px] rounded-sm px-1 hover:bg-accent">
+            <Text class="font-mono text-[11px] text-muted-foreground" numberOfLines={1}>{partitionLabel(p())}</Text>
+          </View>
+        )}
+      </If>
+      <Text class="w-[40px] text-right text-[12px] tabular-nums text-muted-foreground">{count(f.data_files)}</Text>
       <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{count(f.rows)}</Text>
       <Text class={`w-[56px] text-right text-[12px] tabular-nums ${del >= 0.1 ? "text-high" : "text-muted-foreground"}`}>{pct(f.delete_ratio, 0)}</Text>
       <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(f.data_bytes)}</Text>
@@ -33,6 +52,7 @@ function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
 export function Matrix() {
   const m = () => matrix();
   const maxBytes = () => Math.max(1, ...(m()?.fragments ?? []).map((f) => f.data_bytes));
+  const partitioned = () => (m()?.fragments ?? []).some((f) => !!f.partition);
   return (
     <View testID="matrix" class="flex-1 gap-3">
       <If when={m()}>
@@ -47,6 +67,10 @@ export function Matrix() {
             <View class="flex-row items-center gap-2 px-1.5">
               <Text class="w-[64px] text-[11px] text-muted-foreground">{t("mx.fragment")}</Text>
               <Text class="flex-1 text-[11px] text-muted-foreground">{t("mx.bar")}</Text>
+              <If when={partitioned()}>
+                <Text class="w-[120px] text-[11px] text-muted-foreground">{t("mx.partition")}</Text>
+              </If>
+              <Text class="w-[40px] text-right text-[11px] text-muted-foreground">{t("mx.files")}</Text>
               <Text class="w-[72px] text-right text-[11px] text-muted-foreground">{t("mx.rows")}</Text>
               <Text class="w-[56px] text-right text-[11px] text-muted-foreground">{t("mx.del")}</Text>
               <Text class="w-[72px] text-right text-[11px] text-muted-foreground">{t("mx.bytes")}</Text>

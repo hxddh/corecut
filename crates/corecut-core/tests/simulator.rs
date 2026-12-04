@@ -281,7 +281,11 @@ async fn lance_supports_stage1_only() {
     assert!(script.contains("mode=\"overwrite\""), "{script}");
     assert!(!script.contains("compact_files"), "{script}");
     assert!(!script.contains("optimize_indices"), "{script}");
-    assert!(script.contains("re-create them"), "{script}");
+    // The overwrite drops indexes: the script re-creates the scalar ones.
+    assert!(
+        script.contains("ds.create_scalar_index(") && script.contains("index_type=\"BTREE\""),
+        "{script}"
+    );
     assert!(
         emit(
             Dialect::Duckdb,

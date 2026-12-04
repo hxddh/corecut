@@ -1,4 +1,4 @@
-// View 4 · Before / after: two snapshots in the order the user gave them.
+// View 5 · Before / after: two snapshots in the order the user gave them.
 import { Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
@@ -60,12 +60,17 @@ export function Diff() {
                 <Each of={r().columns}>
                   {(c) => {
                     const e = () => num(c().ebsf_delta);
+                    const ie = () => num(c().intra_ebsf_delta ?? null);
+                    const intra = () => c().before_intra_ebsf != null || c().after_intra_ebsf != null;
                     return (
                       <View testID={`diff-${c().path}`} class="flex-row items-center gap-3 py-1">
                         <Text class="flex-1 text-[13px] text-foreground" numberOfLines={1}>{c().path}</Text>
-                        <Text class="w-[100px] text-right text-[12px] text-muted-foreground">{`${bytes(c().before_bytes)} → ${bytes(c().after_bytes)}`}</Text>
-                        <Text class={`w-[90px] text-right text-[12px] ${c().delta_bytes < 0 ? "text-good" : c().delta_bytes > 0 ? "text-high" : "text-muted-foreground"}`}>{signedBytes(c().delta_bytes)}</Text>
-                        <Text class={`w-[150px] text-right text-[12px] ${e() !== null && e()! < 0 ? "text-good" : e() !== null && e()! > 0 ? "text-high" : "text-muted-foreground"}`}>{`EBSF ${fixed(c().before_ebsf)} → ${fixed(c().after_ebsf)}`}</Text>
+                        <Text class="w-[100px] text-right text-[12px] tabular-nums text-muted-foreground">{`${bytes(c().before_bytes)} → ${bytes(c().after_bytes)}`}</Text>
+                        <Text class={`w-[90px] text-right text-[12px] tabular-nums ${c().delta_bytes < 0 ? "text-good" : c().delta_bytes > 0 ? "text-high" : "text-muted-foreground"}`}>{signedBytes(c().delta_bytes)}</Text>
+                        <Text class={`w-[150px] text-right text-[12px] tabular-nums ${e() !== null && e()! < 0 ? "text-good" : e() !== null && e()! > 0 ? "text-high" : "text-muted-foreground"}`}>{`EBSF ${fixed(c().before_ebsf)} → ${fixed(c().after_ebsf)}`}</Text>
+                        <If when={intra()}>
+                          <Text testID={`diff-intra-${c().path}`} class={`w-[190px] text-right text-[12px] tabular-nums ${ie() !== null && ie()! < 0 ? "text-good" : ie() !== null && ie()! > 0 ? "text-high" : "text-muted-foreground"}`}>{t("diff.intra", { before: fixed(c().before_intra_ebsf ?? null), after: fixed(c().after_intra_ebsf ?? null) })}</Text>
+                        </If>
                       </View>
                     );
                   }}

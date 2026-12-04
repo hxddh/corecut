@@ -109,11 +109,12 @@ fn tools() -> Value {
         },
         {
             "name": "run_evidence_sql",
-            "description": "Run a stored evidence query (evidence_id) or one read-only SELECT over the archive tables (dataset_meta, snapshots, fields, fragments, files, chunks, table_indices). Statistic values are not available.",
+            "description": "Run a stored evidence query (evidence_id) or one read-only SELECT over the archive tables (dataset_meta, snapshots, fields, fragments, files, chunks, table_indices), restricted to a scope when given. Statistic values are not available.",
             "inputSchema": {"type": "object", "properties": {
                 "archive": archive,
                 "evidence_id": {"type": "string"},
-                "sql": {"type": "string"}
+                "sql": {"type": "string"},
+                "scope": scope
             }, "required": ["archive"]}
         }
     ])
@@ -358,11 +359,14 @@ impl Server {
             }
             "run_evidence_sql" => {
                 let a = self.archive(need(args, "archive")?)?;
+                let sc: Scope = str_arg(args, "scope").unwrap_or("all").parse()?;
+                // Evidence of the scope's own assessment.
+                let snap = (sc != Scope::All)
+                    .then(|| scope::slice(&a.snapshot, &sc))
+                    .transpose()?;
+                let evidence = &snap.as_ref().unwrap_or(&a.snapshot).assessment.evidence;
                 let sql = match (str_arg(args, "evidence_id"), str_arg(args, "sql")) {
-                    (Some(id), _) => a
-                        .snapshot
-                        .assessment
-                        .evidence
+                    (Some(id), _) => evidence
                         .iter()
                         .find(|e| e.id == id)
                         .map(|e| e.sql.clone())
@@ -377,18 +381,19 @@ impl Server {
                     }
                 };
                 let r = tokio::task::spawn_blocking(move || {
-                    let s = SandboxSession::open(
-                        &a,
-                        SandboxOptions {
-                            exposure: Exposure::Agent,
-                            ..SandboxOptions::default()
-                        },
-                    )?;
+                    let opts = SandboxOptions {
+                        exposure: Exposure::Agent,
+                        ..SandboxOptions::default()
+                    };
+                    let s = match &snap {
+                        Some(sn) => SandboxSession::from_snapshot(sn, opts)?,
+                        None => SandboxSession::open(&a, opts)?,
+                    };
                     s.query(&sql)
                 })
                 .await
                 .map_err(|e| CoreError::Sql(e.to_string()))??;
-                Ok(json!({ "sql": r }))
+                Ok(json!({ "sql": r, "scope": sc.to_string() }))
             }
             other => Err(CoreError::InvalidArgument(format!(
                 "unknown tool `{other}`"

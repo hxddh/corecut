@@ -15,8 +15,8 @@ use crate::formats::{self, FieldRegistry};
 use crate::keycodec;
 use crate::location::{Location, join_key, strip_key_prefix};
 use crate::model::{
-    ChunkRow, Dataset, DatasetMeta, FileRow, Format, FragmentRow, OrphanAnalysis, ProbeStatus,
-    SnapshotRow, TableIndexRow,
+    ChunkRow, Dataset, DatasetMeta, FileKind, FileRow, Format, FragmentRow, OrphanAnalysis,
+    ProbeStatus, Reachability, SnapshotRow, TableIndexRow,
 };
 use crate::probe::tail::{W_INITIAL, WindowCalibrator};
 use crate::probe::{
@@ -81,6 +81,161 @@ pub struct ScanOutput {
     /// True when the budget stopped probing before every file was read.
     pub partial: bool,
     pub dry_run: Option<DryRunEstimate>,
+    /// What [`reconcile`] needs to complete orphan analysis later, when the
+    /// scan skipped it ([`ScanOptions::skip_orphans`] on a table).
+    #[serde(skip)]
+    pub resume: Option<Resume>,
+}
+
+/// How a format classifies one listed object (its key, its key relative to
+/// the dataset root).
+#[derive(Debug)]
+pub enum Listed {
+    /// Already a row (a referenced file).
+    Skip,
+    Fixed(FileKind, Reachability),
+    /// Referenced by nothing: an orphan, recent or not, when orphan
+    /// analysis is on; `Unknown` otherwise.
+    Unreferenced(FileKind),
+}
+
+/// A format's classification of listed objects, kept so a later full
+/// listing classifies exactly as a single scan would.
+#[derive(Clone)]
+pub struct Classifier(pub Arc<ClassifyFn>);
+
+/// `(entry, key relative to the root) -> classification`.
+pub type ClassifyFn = dyn Fn(&ListEntry, &str) -> Listed + Send + Sync;
+
+impl std::fmt::Debug for Classifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Classifier")
+    }
+}
+
+/// State a scan that skipped orphan analysis keeps for [`reconcile`].
+#[derive(Debug, Clone)]
+pub struct Resume {
+    classify: Classifier,
+    /// Index of the first file row made from the listing.
+    listing_start: usize,
+    root_key: String,
+    now_ms: i64,
+    grace_ms: i64,
+    /// A reason the full scan would have disabled orphan analysis for
+    /// (masked by the skip), and whether it warns.
+    suppressed: Option<(String, bool)>,
+}
+
+impl PartialEq for Resume {
+    fn eq(&self, other: &Self) -> bool {
+        self.listing_start == other.listing_start && self.root_key == other.root_key
+    }
+}
+
+/// The row of one listed object, or `None` when it is already a row.
+fn listed_row(
+    classify: &Classifier,
+    e: &ListEntry,
+    rel: &str,
+    orphans: bool,
+    now_ms: i64,
+    grace_ms: i64,
+) -> Option<FileRow> {
+    let (kind, reachability) = match (classify.0)(e, rel) {
+        Listed::Skip => return None,
+        Listed::Fixed(k, r) => (k, r),
+        Listed::Unreferenced(k) if orphans => {
+            let recent = e.mtime_ms.is_some_and(|t| now_ms - t < grace_ms);
+            (
+                k,
+                if recent {
+                    Reachability::UnreferencedRecent
+                } else {
+                    Reachability::UnreferencedOrphan
+                },
+            )
+        }
+        Listed::Unreferenced(k) => (k, Reachability::Unknown),
+    };
+    Some(FileRow {
+        file_id: 0,
+        fragment_id: None,
+        path: crate::redact::scrub(rel),
+        kind,
+        reachability,
+        size_bytes: e.size,
+        meta_bytes: None,
+        row_count: None,
+        mtime_ms: e.mtime_ms,
+        writer: None,
+        format_version: None,
+        encryption: crate::model::Encryption::None,
+        tombstoned_bytes: 0,
+        lineage_bytes: 0,
+        probe: ProbeStatus::NotProbed,
+    })
+}
+
+/// Complete a scan that skipped orphan analysis: list the whole location
+/// once and classify what the first scan did not list, reusing everything
+/// it read. No object is read again. Scans with nothing to complete are
+/// returned as they are.
+pub async fn reconcile(
+    loc: &Location,
+    reader: Arc<dyn RangeReader>,
+    first: &ScanOutput,
+    cx: &ProbeCx,
+) -> Result<ScanOutput> {
+    let Some(r) = &first.resume else {
+        return Ok(first.clone());
+    };
+    let (_, mut listing) = discover(loc, reader.as_ref(), &loc.root_key(), cx).await?;
+    listing.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut out = first.clone();
+    out.resume = None;
+    let ds = &mut out.dataset;
+    ds.files.truncate(r.listing_start);
+    // Rows the first scan made without a listing entry.
+    for f in &mut ds.files {
+        if f.mtime_ms.is_some() && f.size_bytes > 0 {
+            continue;
+        }
+        let key = join_key(&r.root_key, &f.path);
+        if let Ok(i) = listing.binary_search_by(|e| e.key.as_str().cmp(&key)) {
+            f.mtime_ms = f.mtime_ms.or(listing[i].mtime_ms);
+            if f.size_bytes == 0 {
+                f.size_bytes = listing[i].size;
+            }
+        }
+    }
+    let orphans = r.suppressed.is_none();
+    for e in &listing {
+        let Some(rel) = strip_key_prefix(&e.key, &r.root_key) else {
+            continue;
+        };
+        if let Some(mut row) = listed_row(&r.classify, e, rel, orphans, r.now_ms, r.grace_ms) {
+            row.file_id = ds.files.len() as u64;
+            ds.files.push(row);
+        }
+    }
+    let mut warnings: BTreeSet<Warning> = std::mem::take(&mut ds.meta.warnings)
+        .into_iter()
+        .filter(|w| !(w.code == warn::ORPHAN_ANALYSIS_DISABLED && w.message == SKIPPED_ORPHANS))
+        .collect();
+    ds.meta.orphan_analysis = match &r.suppressed {
+        None => OrphanAnalysis::Enabled,
+        Some((reason, warns)) => {
+            if *warns {
+                warnings.insert(Warning::new(warn::ORPHAN_ANALYSIS_DISABLED, reason.clone()));
+            }
+            OrphanAnalysis::Disabled(reason.clone())
+        }
+    };
+    ds.meta.warnings = warnings.into_iter().collect();
+    ds.meta.telemetry = cx.telemetry.snapshot();
+    out.telemetry = cx.telemetry.snapshot();
+    Ok(out)
 }
 
 /// Scan a location with a fresh reader.
@@ -404,6 +559,10 @@ pub struct Builder {
     /// Decimal scale per (file, field), for aligning keys across files.
     pub decimal_scales: BTreeMap<(u64, i32), i32>,
     failures: BTreeMap<String, u64>,
+    /// The format's classification of listed objects ([`Builder::add_listed`]).
+    listed: Option<(Classifier, usize)>,
+    /// First reason to disable orphan analysis after `--no-orphans` did.
+    suppressed: Option<(String, bool)>,
 }
 
 impl Builder {
@@ -429,6 +588,31 @@ impl Builder {
             dry_run: None,
             decimal_scales: BTreeMap::new(),
             failures: BTreeMap::new(),
+            listed: None,
+            suppressed: None,
+        }
+    }
+
+    /// Add a row for each listed object `classify` does not skip, and keep
+    /// the classification for [`reconcile`].
+    pub fn add_listed(&mut self, ctx: &ScanCtx<'_>, classify: Classifier) {
+        let start = self.files.len();
+        let orphans = self.orphans_enabled();
+        for e in ctx.listing {
+            let Some(rel) = ctx.rel(&e.key) else { continue };
+            if let Some(row) = listed_row(&classify, e, rel, orphans, ctx.now_ms, ctx.grace_ms()) {
+                self.add_file(row);
+            }
+        }
+        self.listed = Some((classify, start));
+    }
+
+    /// Remember a reason that came after `--no-orphans` disabled analysis.
+    fn suppress(&mut self, reason: String, warns: bool) {
+        if self.orphan_analysis == OrphanAnalysis::Disabled(SKIPPED_ORPHANS.into())
+            && self.suppressed.is_none()
+        {
+            self.suppressed = Some((reason, warns));
         }
     }
 
@@ -442,6 +626,8 @@ impl Builder {
         if self.orphan_analysis == OrphanAnalysis::Enabled {
             self.warn(warn::ORPHAN_ANALYSIS_DISABLED, reason.clone());
             self.orphan_analysis = OrphanAnalysis::Disabled(reason);
+        } else {
+            self.suppress(reason, true);
         }
     }
 
@@ -453,6 +639,8 @@ impl Builder {
     pub fn disable_orphans_silently(&mut self, reason: impl Into<String>) {
         if self.orphan_analysis == OrphanAnalysis::Enabled {
             self.orphan_analysis = OrphanAnalysis::Disabled(reason.into());
+        } else {
+            self.suppress(reason.into(), false);
         }
     }
 
@@ -500,6 +688,21 @@ impl Builder {
                 "the server ignored HTTP Range for at least one request",
             );
         }
+        let resume = match self.listed.take() {
+            Some((classify, listing_start))
+                if self.orphan_analysis == OrphanAnalysis::Disabled(SKIPPED_ORPHANS.into()) =>
+            {
+                Some(Resume {
+                    classify,
+                    listing_start,
+                    root_key: ctx.root_key.clone(),
+                    now_ms: ctx.now_ms,
+                    grace_ms: ctx.grace_ms(),
+                    suppressed: self.suppressed.take(),
+                })
+            }
+            _ => None,
+        };
         let location = ctx.loc.display_safe();
         let mut h = Sha256::new();
         h.update(location.as_bytes());
@@ -535,6 +738,7 @@ impl Builder {
             telemetry: ctx.cx.telemetry.snapshot(),
             partial: self.partial,
             dry_run: self.dry_run,
+            resume,
         }
     }
 }

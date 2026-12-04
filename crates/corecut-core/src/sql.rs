@@ -17,8 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::archive::Archive;
+use crate::archive::Snapshot;
 use crate::archive::tables::{self, TableSpec};
 use crate::error::{CoreError, Result};
+use crate::scope::Scope;
 
 /// Who the session serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,13 +213,38 @@ fn statement_count(sql: &str) -> usize {
 impl SandboxSession {
     /// Load the archive's tables and seal the session.
     pub fn open(archive: &Archive, opts: SandboxOptions) -> Result<Self> {
-        let conn = Connection::open_in_memory().map_err(sql_err)?;
+        let mut batches = Vec::new();
         for spec in tables::ALL {
             let batch = archive
                 .tables
                 .get(spec.name)
                 .ok_or_else(|| CoreError::ArchiveCorrupt(format!("missing table {}", spec.name)))?;
-            let batch = expose(&spec, batch, opts.exposure)?;
+            batches.push((spec, batch.clone()));
+        }
+        Self::load(batches, opts)
+    }
+
+    /// Load a snapshot's dataset — a scope's slice — with the same limits
+    /// and redaction as [`open`](Self::open).
+    pub fn from_snapshot(snap: &Snapshot, opts: SandboxOptions) -> Result<Self> {
+        let mut ds = snap.dataset.clone();
+        crate::archive::fill_ranks(&mut ds);
+        Self::load(tables::dataset_batches(&ds)?, opts)
+    }
+
+    /// The archive's tables restricted to `scope` (the whole archive for
+    /// [`Scope::All`]).
+    pub fn open_scoped(archive: &Archive, scope: &Scope, opts: SandboxOptions) -> Result<Self> {
+        if *scope == Scope::All {
+            return Self::open(archive, opts);
+        }
+        Self::from_snapshot(&crate::scope::slice(&archive.snapshot, scope)?, opts)
+    }
+
+    fn load(batches: Vec<(TableSpec, RecordBatch)>, opts: SandboxOptions) -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(sql_err)?;
+        for (spec, batch) in &batches {
+            let batch = expose(spec, batch, opts.exposure)?;
             let cols = batch
                 .schema()
                 .fields()

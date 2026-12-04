@@ -31,6 +31,8 @@ pub struct Modes {
     pub throttle_with_429: AtomicBool,
     /// Delay before answering object requests, in milliseconds.
     pub delay_ms: AtomicU64,
+    /// Delay before answering listings, in milliseconds.
+    pub list_delay_ms: AtomicU64,
 }
 
 /// Request counters.
@@ -220,6 +222,10 @@ async fn handle(mut sock: TcpStream, st: &State) -> std::io::Result<()> {
 
     if q.get("list-type").map(String::as_str) == Some("2") {
         st.counters.list.fetch_add(1, Ordering::SeqCst);
+        let delay = st.modes.list_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         let bucket = path.trim_end_matches('/');
         let prefix = q.get("prefix").cloned().unwrap_or_default();
         let start_after = q.get("continuation-token").cloned();

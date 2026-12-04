@@ -21,7 +21,8 @@ use crate::model::{
 use crate::probe::ListEntry;
 use crate::probe::tail::{FetchOpts, Tail, fetch_tail};
 use crate::redact::scrub;
-use crate::scan::{Builder, DryRunEstimate, ScanCtx};
+use crate::scan::{Builder, Classifier, DryRunEstimate, Listed, ScanCtx};
+use std::sync::Arc;
 
 pub const MAGIC: &[u8; 4] = b"LANC";
 pub const V1_FOOTER: u64 = 16;
@@ -979,82 +980,67 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
 
     // Manifests, historical files and orphans from the listing.
     let referenced_manifests: BTreeSet<&str> = versions.iter().map(|v| v.key.as_str()).collect();
-    let in_dir = |k: &str, set: &BTreeSet<String>| {
-        set.iter()
-            .any(|d| crate::location::strip_key_prefix(k, d).is_some_and(|r| !r.is_empty()))
-    };
+    let referenced_manifests: BTreeSet<String> = referenced_manifests
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     let known: BTreeSet<String> = b.files.iter().map(|f| f.path.clone()).collect();
-    for e in ctx.listing {
-        let Some(rel) = ctx.rel(&e.key) else { continue };
-        if known.contains(&scrub(rel)) {
-            continue;
-        }
-        let top = rel.split('/').next().unwrap_or("");
-        let (kind, reach) = match top {
-            "_versions" => (
-                FileKind::Manifest,
-                if referenced_manifests.contains(e.key.as_str()) {
-                    if e.key == cur.key {
+    let fused = b.retention_fused;
+    let cur_key = cur.key.clone();
+    b.add_listed(
+        ctx,
+        Classifier(Arc::new(move |e, rel| {
+            let in_dir = |k: &str, set: &BTreeSet<String>| {
+                set.iter()
+                    .any(|d| crate::location::strip_key_prefix(k, d).is_some_and(|r| !r.is_empty()))
+            };
+            if known.contains(&scrub(rel)) {
+                return Listed::Skip;
+            }
+            let top = rel.split('/').next().unwrap_or("");
+            let (kind, reach) = match top {
+                "_versions" => (
+                    FileKind::Manifest,
+                    if referenced_manifests.contains(e.key.as_str()) {
+                        if e.key == cur_key {
+                            Reachability::Active
+                        } else {
+                            Reachability::HistoricalOnly
+                        }
+                    } else if rel.ends_with(".json") {
                         Reachability::Active
                     } else {
+                        Reachability::Unknown
+                    },
+                ),
+                "data" => (FileKind::Data, class(&e.key, &cur_refs.data, &hist.data)),
+                "_deletions" => (
+                    FileKind::LanceDeletion,
+                    class(&e.key, &cur_refs.deletions, &hist.deletions),
+                ),
+                "_indices" => (
+                    FileKind::Index,
+                    if in_dir(&e.key, &cur_refs.index_dirs) {
+                        Reachability::Active
+                    } else if in_dir(&e.key, &hist.index_dirs) {
                         Reachability::HistoricalOnly
-                    }
-                } else if rel.ends_with(".json") {
-                    Reachability::Active
-                } else {
-                    Reachability::Unknown
-                },
-            ),
-            "data" => (FileKind::Data, class(&e.key, &cur_refs.data, &hist.data)),
-            "_deletions" => (
-                FileKind::LanceDeletion,
-                class(&e.key, &cur_refs.deletions, &hist.deletions),
-            ),
-            "_indices" => (
-                FileKind::Index,
-                if in_dir(&e.key, &cur_refs.index_dirs) {
-                    Reachability::Active
-                } else if in_dir(&e.key, &hist.index_dirs) {
-                    Reachability::HistoricalOnly
-                } else {
-                    Reachability::Unknown
-                },
-            ),
-            "_transactions" => (
-                FileKind::Metadata,
-                class(&e.key, &cur_refs.transactions, &hist.transactions),
-            ),
-            _ => (FileKind::Other, Reachability::Active),
-        };
-        let reach = match reach {
-            Reachability::Unknown if b.orphans_enabled() => {
-                if e.mtime_ms.is_some_and(|t| ctx.now_ms - t < ctx.grace_ms()) {
-                    Reachability::UnreferencedRecent
-                } else {
-                    Reachability::UnreferencedOrphan
-                }
+                    } else {
+                        Reachability::Unknown
+                    },
+                ),
+                "_transactions" => (
+                    FileKind::Metadata,
+                    class(&e.key, &cur_refs.transactions, &hist.transactions),
+                ),
+                _ => (FileKind::Other, Reachability::Active),
+            };
+            match reach {
+                Reachability::Unknown => Listed::Unreferenced(kind),
+                Reachability::HistoricalOnly if fused => Listed::Fixed(kind, Reachability::Unknown),
+                r => Listed::Fixed(kind, r),
             }
-            Reachability::HistoricalOnly if b.retention_fused => Reachability::Unknown,
-            r => r,
-        };
-        b.add_file(FileRow {
-            file_id: 0,
-            fragment_id: None,
-            path: scrub(rel),
-            kind,
-            reachability: reach,
-            size_bytes: e.size,
-            meta_bytes: None,
-            row_count: None,
-            mtime_ms: e.mtime_ms,
-            writer: None,
-            format_version: None,
-            encryption: Encryption::None,
-            tombstoned_bytes: 0,
-            lineage_bytes: 0,
-            probe: ProbeStatus::NotProbed,
-        });
-    }
+        })),
+    );
     Ok(())
 }
 

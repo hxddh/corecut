@@ -259,9 +259,18 @@ pub fn diff(d: &DiffReport) -> String {
         d.resolved, d.introduced, d.persisting
     );
     for c in d.columns.iter().take(20) {
+        let intra = if c.before_intra_ebsf.is_some() || c.after_intra_ebsf.is_some() {
+            format!(
+                "  intra-partition {} → {}",
+                opt(c.before_intra_ebsf),
+                opt(c.after_intra_ebsf)
+            )
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             s,
-            "  {:<32} {:>12}  ebsf {} → {}",
+            "  {:<32} {:>12}  ebsf {} → {}{intra}",
             truncate(&c.path, 32),
             signed_bytes(c.delta_bytes),
             opt(c.before_ebsf),
@@ -502,11 +511,12 @@ pub fn scopes(c: &ScopeChoices) -> String {
     if !c.partitions.is_empty() {
         let _ = writeln!(
             s,
-            "Partitions ({} of {}, dirtiest first)",
-            c.partitions.len(),
-            c.partition_count
+            "Partitions ({} of {}, dirtiest first; --json lists up to {})",
+            c.partitions.len().min(50),
+            c.partition_count,
+            corecut_core::scope::MAX_PARTITION_CHOICES
         );
-        for x in &c.partitions {
+        for x in c.partitions.iter().take(50) {
             row(&mut s, x);
         }
     }
@@ -591,7 +601,9 @@ pub fn forensics(f: &Forensics) -> String {
                 .map(|(k, v)| format!("{k} {v}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let _ = writeln!(s, "  operations: {ops}");
+            if !ops.is_empty() {
+                let _ = writeln!(s, "  operations: {ops}");
+            }
             let _ = writeln!(
                 s,
                 "  median interval {}, peak {} commits/hour{}",

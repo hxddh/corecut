@@ -550,15 +550,44 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     (Some(with_files(f, files)), ev)
 }
 
+/// A column R3 can judge: sortable, live, not a lineage column.
+pub fn r3_eligible(col: &ColumnStats) -> bool {
+    !(matches!(col.key_kind, KeyKind::Bool | KeyKind::Unsupported)
+        || col.is_dead
+        || col.is_system_lineage)
+}
+
+/// R3's thresholds on one group of a column's chunks taken alone (one
+/// partition): the group's EBSF when they hold. A partition's disorder
+/// counts even when clean partitions dilute the table-wide mean below the
+/// floor.
+pub fn r3_local(cfg: &RuleConfig, chunks: &[&ChunkRow]) -> Option<f64> {
+    let o = metrics::column_overlap(chunks);
+    let n = o.intervals;
+    if n < cfg.r3_min_chunks
+        || (o.distinct_endpoints as u64 <= cfg.r3_low_cardinality && o.distinct_endpoints < n)
+    {
+        return None;
+    }
+    let max_distinct = chunks
+        .iter()
+        .map(|x| x.distinct_count)
+        .collect::<Option<Vec<u64>>>()
+        .and_then(|v| v.into_iter().max());
+    if max_distinct.is_some_and(|d| d <= cfg.r3_low_cardinality) {
+        return None;
+    }
+    let (e, d) = (o.ebsf?, o.mean_overlap_depth?);
+    let threshold = cfg.r3_ebsf_floor.max(cfg.r3_ebsf_chunk_factor / n as f64);
+    (e > threshold && d >= cfg.r3_min_depth).then_some(e)
+}
+
 fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let cfg = c.cfg;
     let mut hits = Vec::new();
     let mut detail = Vec::new();
     for col in c.cols {
-        if matches!(col.key_kind, KeyKind::Bool | KeyKind::Unsupported)
-            || col.is_dead
-            || col.is_system_lineage
-        {
+        if !r3_eligible(col) {
             continue;
         }
         let o = &col.overlap;
