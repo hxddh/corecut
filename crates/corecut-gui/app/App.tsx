@@ -3,7 +3,9 @@ import { effect, keymap, mount, setColorScheme, setTheme, signal, Text, View } f
 import { Menu } from "nsh/desktop";
 import { setLocale, t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
-import { cancelAll, drawerOpen, optionsOpen, refresh, run, saltPath, scanOptionsJson, show, state, toast } from "./src/store";
+import { loadPrefs, keptScan, prefs, remember, updatePrefs, type Appearance, type Language } from "./src/prefs";
+import { cancelAll, drawerOpen, optionsOpen, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, show, state, switcherOpen, toast } from "./src/store";
+import { runDrawerQuery } from "./src/views/Drawer";
 import { PAPER } from "./src/themes";
 import { Diff } from "./src/views/Diff";
 import { Drawer } from "./src/views/Drawer";
@@ -16,17 +18,46 @@ import { Simulator } from "./src/views/Simulator";
 import { Skyline } from "./src/views/Skyline";
 import { TitleBar } from "./src/views/TitleBar";
 
-type Appearance = "system" | "light" | "dark" | "paper";
 const appearance = signal<Appearance>("system");
 
-function setAppearance(a: Appearance) {
+function setAppearance(a: Appearance, keep = true) {
   appearance.set(a);
   setTheme(a === "paper" ? PAPER : null);
   setColorScheme(a === "paper" ? "light" : a);
+  if (keep) updatePrefs((p) => ({ ...p, appearance: a }));
 }
 
-type Language = "system" | "en" | "zh-CN";
 const language = signal<Language>("system");
+
+function setLanguage(l: Language, keep = true) {
+  language.set(l);
+  setLocale(l === "system" ? null : l);
+  if (keep) updatePrefs((p) => ({ ...p, language: l }));
+}
+
+/** Preferences from the last launch: appearance, language, connection. */
+function restorePrefs() {
+  void loadPrefs().then((p) => {
+    if (p.appearance !== "system") setAppearance(p.appearance, false);
+    if (p.language !== "system") setLanguage(p.language, false);
+    if (Object.keys(p.scan).length > 0) scanOptions.set({ ...scanOptions(), ...p.scan });
+  });
+  // Keep the connection settings of every scan.
+  effect(() => {
+    const kept = keptScan(scanOptions());
+    if (JSON.stringify(kept) !== JSON.stringify(prefs().scan)) updatePrefs((p) => ({ ...p, scan: kept }));
+  });
+  // Remember every dataset that opens.
+  let last = "";
+  effect(() => {
+    const s = state();
+    const src = s.source;
+    if (!src || !s.dataset || src === last) return;
+    last = src;
+    const kind = !s.can_rescan ? "archive" : /^[a-z][a-z0-9+.-]*:\/\//i.test(src) ? "uri" : "folder";
+    remember(src, kind, s.dataset.dataset.format);
+  });
+}
 const LANGUAGES: [Language, () => string][] = [
   ["system", () => t("language.system")],
   ["en", () => "English"],
@@ -52,9 +83,11 @@ function menus() {
         label: t("menu.file"),
         submenu: [
           { label: t("menu.open"), shortcut: "mod+o", onSelect: open },
+          { label: t("menu.openLocation"), shortcut: "mod+k", onSelect: () => switcherOpen.set(true) },
           { label: t("menu.scanFolder"), shortcut: "mod+shift+o", onSelect: scanFolder },
           { label: t("menu.compare"), shortcut: "mod+d", onSelect: compare },
           { label: t("menu.rescan"), shortcut: "mod+r", disabled: !state().can_rescan, onSelect: rescan },
+          { label: t("menu.rescanCompare"), shortcut: "mod+shift+r", disabled: !state().can_rescan, onSelect: rescanAndCompare },
           { label: t("menu.scanOptions"), shortcut: "mod+,", checked: optionsOpen(), onSelect: () => optionsOpen.update((v) => !v) },
           { type: "separator" },
           { label: t("menu.export"), disabled: !has, onSelect: () => void run(Corecut.export(false, "")) },
@@ -62,6 +95,10 @@ function menus() {
           { type: "separator" },
           { label: t("menu.close"), shortcut: "mod+w", disabled: !open_, onSelect: close },
         ],
+      },
+      {
+        label: t("menu.edit"),
+        submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }],
       },
       {
         label: t("menu.view"),
@@ -86,14 +123,15 @@ function menus() {
             submenu: LANGUAGES.map(([l, label]) => ({
               label: label(),
               checked: language() === l,
-              onSelect: () => {
-                language.set(l);
-                setLocale(l === "system" ? null : l);
-              },
+              onSelect: () => setLanguage(l),
             })),
           },
           { role: "toggleFullScreen" },
         ],
+      },
+      {
+        label: t("menu.window"),
+        submenu: [{ role: "minimize" }, { role: "zoom" }],
       },
     ]);
   });
@@ -110,6 +148,9 @@ function shortcuts() {
       "mod+e": () => drawerOpen.update((o) => !o),
       "mod+,": () => optionsOpen.update((v) => !v),
       "mod+r": () => state().can_rescan && rescan(),
+      "mod+shift+r": () => state().can_rescan && rescanAndCompare(),
+      "mod+k": () => switcherOpen.set(true),
+      "mod+enter": () => drawerOpen() && runDrawerQuery()?.(),
       "mod+w": () => (state().dataset !== null || state().diff !== null) && close(),
     },
     { scope: "app" },
@@ -126,10 +167,15 @@ function shortcuts() {
   );
 }
 
+/** The error banner hidden by its ×, until another error comes. */
+const dismissed = signal("");
+const errorKey = () => (state().last_error ? `${state().last_error!.code}:${state().last_error!.message}` : "");
+
 function Workbench() {
   const dragging = signal(false);
   menus();
   shortcuts();
+  restorePrefs();
   const initial = Corecut.initialPaths();
   if (initial.length > 0) void run(Corecut.openPaths(initial, scanOptionsJson()));
   refresh();
@@ -145,14 +191,19 @@ function Workbench() {
       }}
     >
       <TitleBar />
-      <If when={state().last_error && !state().drawer}>
-        <View testID="error" class="flex-row items-center gap-2 bg-critical px-4 py-1.5">
-          <Text class="flex-1 text-[12px] text-background">{`${state().last_error?.code}: ${state().last_error?.message}`}</Text>
+      <If when={state().last_error && !state().drawer && dismissed() !== errorKey()}>
+        <View testID="error" class="flex-row items-center gap-3 border-b border-border bg-card py-1.5 pl-0 pr-2">
+          <View class="w-1 self-stretch bg-critical" />
+          <Text class="flex-1 text-[12px] text-foreground" selectable>{`${state().last_error?.code}: ${state().last_error?.message}`}</Text>
+          <View role="button" testID="error-dismiss" accessibilityLabel={t("banner.dismiss")} onPress={() => dismissed.set(errorKey())} class="h-6 w-6 items-center justify-center rounded-md hover:bg-accent">
+            <Text class="text-[13px] text-muted-foreground">×</Text>
+          </View>
         </View>
       </If>
       <If when={state().partial && state().dataset}>
-        <View testID="partial" class="flex-row items-center gap-2 bg-medium px-4 py-1.5">
-          <Text class="flex-1 text-[12px] text-background">{t("banner.partial")}</Text>
+        <View testID="partial" class="flex-row items-center gap-3 border-b border-border bg-card py-1.5 pl-0 pr-4">
+          <View class="w-1 self-stretch bg-medium" />
+          <Text class="flex-1 text-[12px] text-foreground">{t("banner.partial")}</Text>
         </View>
       </If>
       <If when={state().dry_run && state().dataset}>

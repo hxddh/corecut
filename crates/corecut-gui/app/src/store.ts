@@ -2,9 +2,11 @@
 // copy, re-read after every request and polled while requests run, so a
 // stale request can never overwrite a newer view (the bridge drops it).
 
-import { computed, signal } from "nsh";
+import { Clipboard, computed, signal } from "nsh";
 import { Corecut } from "corecut-native";
-import type { ColumnPhysics, Forensics, FragmentMatrix, ScanRequest, Scope, State, ViewName } from "./types";
+import { Menu } from "nsh/desktop";
+import { t } from "nsh/i18n";
+import type { ColumnPhysics, ColumnStats, Finding, Forensics, FragmentMatrix, ScanRequest, Scope, SimPlan, State, ViewName } from "./types";
 
 export const state = signal<State>(JSON.parse(Corecut.state()));
 export const toast = signal<string | null>(null);
@@ -151,6 +153,84 @@ export function scopeLabel(sc: Scope): string {
     case "recent_hours":
       return `recent=${sc.value}h`;
   }
+}
+
+/** Replaces the simulator's plan. */
+export function setPlan(plan: SimPlan) {
+  act(() => Corecut.setPlan(JSON.stringify(plan)));
+}
+
+/** The dirty files are a small part of a partitioned table: rewrite those only. */
+function localized(): boolean {
+  const s = state();
+  const o = s.dataset;
+  if (!o || !o.columns.some((c) => c.intra)) return false;
+  const dirty = s.scope_choices?.dirty?.bytes ?? 0;
+  return dirty > 0 && dirty < 0.8 * o.totals.active_data_bytes;
+}
+
+/** A plan that fixes `f`, opened in the simulator. */
+export function simulateFix(f: Finding) {
+  const s = state();
+  const lance = s.dataset?.dataset.format === "lance";
+  const plan: SimPlan = { ...s.plan, order_by: [], curve: "none", codec: null, bloom: [], rewrite: localized() ? "dirty" : "full" };
+  if (f.rule === "R3") {
+    plan.order_by = (f.columns ?? []).filter((c) => s.sortable_columns.includes(c)).slice(0, 2);
+    plan.curve = plan.order_by.length >= 2 ? "z_order" : "none";
+  }
+  if ((f.rule === "R1" || f.rule === "R2") && !lance) plan.codec = { name: "ZSTD", level: 3 };
+  setPlan(plan);
+  show("simulator");
+}
+
+/** A column in the skyline. */
+export function openColumn(path: string) {
+  act(() => {
+    Corecut.selectColumn(path);
+    Corecut.setView("skyline");
+  });
+}
+
+/** A column sorted in the simulator. */
+export function sortBy(path: string) {
+  setPlan({ ...state().plan, order_by: [path], curve: "none" });
+  show("simulator");
+}
+
+/** A column's chunks, largest first, in the drawer. */
+export function inspectChunks(c: ColumnStats) {
+  drawerOpen.set(true);
+  void run(
+    Corecut.query(
+      `SELECT file_id, unit_ordinal, codec, encodings, compressed_bytes, uncompressed_bytes, data_page_plain_ratio\nFROM chunks WHERE field_id = ${c.field_id}\nORDER BY compressed_bytes DESC`,
+    ),
+  );
+}
+
+/** Copies `text` and says so. */
+export async function copyText(text: string) {
+  const r = await Clipboard.writeText(text);
+  notify(r === "failed" ? t("toast.copyFailed") : t("toast.copied"));
+}
+
+/** A native context menu at the pointer. */
+export function contextMenu(items: { label: string; onSelect: () => void }[]) {
+  void Menu.popup(items);
+}
+
+/** Scans the open dataset again and compares it with how it was. */
+export function rescanAndCompare() {
+  void run(Corecut.rescanAndDiff(scanOptionsJson()));
+}
+
+/** Whether the quick switcher (mod+K) is open. */
+export const switcherOpen = signal(false);
+
+/** The scope's rewrite, simulated. */
+export function simulateScope(scope: Scope) {
+  setScope(scope);
+  setPlan({ ...state().plan, rewrite: "dirty" });
+  show("simulator");
 }
 
 export function openEvidence(id: string) {

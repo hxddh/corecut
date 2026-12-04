@@ -1,9 +1,9 @@
 // View 3 · Forensics: who wrote the data (writer cohorts) and how the table
 // evolved (commit timeline, refs pinning old snapshots).
-import { Scroll, Text, View } from "nsh";
+import { keymap, Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { bytes, count, fixed, num, pct } from "../format";
-import { forensics, setScope, state } from "../store";
+import { contextMenu, copyText, forensics, setScope, simulateScope, state } from "../store";
 import type { WriterCohort } from "../types";
 import { Bar, Card, Stat } from "../ui";
 
@@ -37,6 +37,13 @@ function CohortRow(props: { c: WriterCohort }) {
       accessibilityLabel={t("fx.scopeTo", { writer: c.writer })}
       aria-selected={active()}
       onPress={() => setScope(active() ? { kind: "all" } : { kind: "writer", value: c.writer })}
+      onContextMenu={() =>
+        contextMenu([
+          { label: t("ctx.scopeTo"), onSelect: () => setScope({ kind: "writer", value: c.writer }) },
+          { label: t("ctx.simulateDirty"), onSelect: () => simulateScope({ kind: "writer", value: c.writer }) },
+          { label: t("ctx.copyName"), onSelect: () => void copyText(c.writer) },
+        ])
+      }
       class={`gap-1 rounded-md px-1.5 py-1.5 ${active() ? "bg-accent" : "hover:bg-accent"}`}
     >
       <View class="flex-row items-center gap-2">
@@ -57,6 +64,16 @@ function CohortRow(props: { c: WriterCohort }) {
 
 export function Forensics() {
   const f = () => forensics();
+  // ↑ / ↓ step through the writers, scoping to each.
+  const step = (d: number) => {
+    const cs = f()?.cohorts ?? [];
+    if (cs.length === 0) return;
+    const sc = state().scope;
+    const at = sc.kind === "writer" ? cs.findIndex((c) => c.writer === sc.value) : -1;
+    const next = cs[Math.max(0, Math.min(cs.length - 1, at < 0 ? (d > 0 ? 0 : cs.length - 1) : at + d))];
+    setScope({ kind: "writer", value: next.writer });
+  };
+  keymap.bind({ arrowdown: () => step(1), arrowup: () => step(-1) }, { scope: "app", when: "notEditing" });
   const maxBucket = () => Math.max(1, ...(f()?.timeline ?? []).map((b) => Math.max(b.commits, b.files)));
   return (
     <View testID="forensics" class="flex-1 gap-3 p-4">

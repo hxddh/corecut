@@ -216,6 +216,33 @@ impl Corecut {
         )
     }
 
+    /// Fills one comparison slot: the archive at `path`, or the current
+    /// snapshot when `path` is empty.
+    pub async fn diff_slot(after: bool, path: String) -> Result<String, String> {
+        let p = (!path.is_empty()).then(|| PathBuf::from(path));
+        outcome_json(bridge().diff_slot(after, p).await)
+    }
+
+    /// Asks for one `.corecut` file and puts it in a comparison slot.
+    pub async fn pick_diff_slot(after: bool) -> Result<String, String> {
+        let filter = FileFilter::new("Corecut snapshot", ["corecut"]);
+        let label = if after { "After" } else { "Before" };
+        match pick_paths(OpenDialog::files().filter(filter).button_label(label)).await {
+            Ok(Some(p)) => match p.first() {
+                Some(p) => outcome_json(bridge().diff_slot(after, Some(p.clone())).await),
+                None => Ok(r#"{"outcome":"cancelled"}"#.into()),
+            },
+            Ok(None) => Ok(r#"{"outcome":"cancelled"}"#.into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Scans the current dataset again and compares it with how it was.
+    pub async fn rescan_and_diff(options: String) -> Result<String, String> {
+        let req = scan_request(&options)?;
+        outcome_json(bridge().rescan_and_diff(req).map_err(err)?.await)
+    }
+
     /// Swaps the before and after snapshots of the diff view.
     pub fn swap_diff() {
         bridge().swap_diff();

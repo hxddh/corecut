@@ -471,7 +471,27 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
                 intra_ebsf_delta: bi.zip(ai).map(|(p, q)| q - p),
             });
         }
-        columns.sort_by(|p, q| p.delta_bytes.cmp(&q.delta_bytes).then(p.path.cmp(&q.path)));
+        // Columns whose overlap moved come first (largest move first), then
+        // byte changes (largest saving first), then names.
+        let moved = |c: &ColumnDiff| {
+            c.intra_ebsf_delta
+                .into_iter()
+                .chain(c.ebsf_delta)
+                .map(f64::abs)
+                .fold(0.0, f64::max)
+        };
+        columns.sort_by(|p, q| {
+            let (mp, mq) = (moved(p), moved(q));
+            (mq >= 0.01)
+                .cmp(&(mp >= 0.01))
+                .then(if mp >= 0.01 && mq >= 0.01 {
+                    mq.total_cmp(&mp)
+                } else {
+                    std::cmp::Ordering::Equal
+                })
+                .then(p.delta_bytes.cmp(&q.delta_bytes))
+                .then(p.path.cmp(&q.path))
+        });
     }
     let rules = |s: &Snapshot| {
         s.assessment
