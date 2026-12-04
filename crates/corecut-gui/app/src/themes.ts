@@ -3,6 +3,10 @@ export const PAPER = {
   cssVars: {
     light: {
       background: "#f6f1e7",
+      sidebar: "#efe8db",
+      "sidebar-foreground": "#3b3229",
+      "sidebar-accent": "#e3d9c6",
+      titlebar: "#f3ede2",
       foreground: "#2f2a24",
       card: "#fbf7ef",
       "card-foreground": "#2f2a24",

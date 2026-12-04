@@ -20,7 +20,8 @@ fn failure_toast_dismisses_itself() {
         app.screen()
             .texts()
             .iter()
-            .any(|t| t.starts_with("E_NOT_FOUND") && t.contains("corecut-definitely-missing-dir")),
+            .any(|t| t.starts_with("Nothing was found there.")
+                && t.contains("corecut-definitely-missing-dir")),
         "{:?}",
         app.screen().texts()
     );

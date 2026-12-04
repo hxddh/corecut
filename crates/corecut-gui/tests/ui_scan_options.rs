@@ -72,13 +72,19 @@ fn body() {
 
     // The panel lists both profiles; a budget of 3 requests gives a partial snapshot.
     app.press_key("mod+,").unwrap();
-    app.wait_for("id:scan-options").unwrap();
-    app.wait_for("id:opt-profile-work").unwrap();
-    app.wait_for("id:opt-profile-staging").unwrap();
+    app.wait_for("id:settings").unwrap();
+    app.press("id:settings-connections").unwrap();
+    app.press("id:opt-credentials").unwrap();
+    app.wait_for("text:work").unwrap();
+    app.wait_for("text:staging").unwrap();
+    app.press("text:staging").unwrap();
+    app.wait_until("profile", Duration::from_secs(5), |_| {
+        corecut_gui::bridge().state().scan_options.profile.is_none()
+    })
+    .ok();
+    app.press("id:settings-scanning").unwrap();
     app.type_text("id:opt-max-requests", "3").unwrap();
-    app.press("id:options-close").unwrap();
-    app.wait_for_gone("id:scan-options", Duration::from_secs(2))
-        .unwrap();
+    close_settings(&mut app);
     app.on_pick_paths(vec![data.clone()]).unwrap();
     app.press("text:File").unwrap();
     app.press("text:Scan Folder…").unwrap();
@@ -91,13 +97,14 @@ fn body() {
     let salt = t.path().join("salt.bin");
     std::fs::write(&salt, b"a shared salt for comparable exports").unwrap();
     app.press_key("mod+,").unwrap();
+    app.press("id:settings-privacy").unwrap();
     app.on_pick_paths(vec![salt.clone()]).unwrap();
     app.press("id:opt-salt").unwrap();
     app.wait_until("salt chosen", Duration::from_secs(5), |s| {
         s.texts().iter().any(|t| t.ends_with("salt.bin"))
     })
     .unwrap();
-    app.press("id:options-close").unwrap();
+    close_settings(&mut app);
     let mut fingerprints = Vec::new();
     for name in ["r1.corecut", "r2.corecut"] {
         let out = t.path().join(name);

@@ -40,7 +40,7 @@ fn the_picker_reaches_every_partition() {
     );
     let bridge = corecut_gui::bridge;
     let mut app = app();
-    app.wait_for("id:scope-bar").unwrap();
+    app.wait_for("id:scope").unwrap();
     // The shuffled partition is a hotspot: its rule fires inside it only.
     app.wait_for("id:hotspots").unwrap();
     app.press("id:hotspot-p=hot").unwrap();
@@ -52,13 +52,13 @@ fn the_picker_reaches_every_partition() {
     app.press("id:scope-reset").unwrap();
     app.wait_for_gone("id:scope-reset", Duration::from_secs(5))
         .unwrap();
-    app.wait_for("text:Partitions (13)").unwrap();
-    app.press("id:scope-partitions").unwrap();
-    app.wait_for("id:partition-filter").unwrap();
+    app.press("id:scope").unwrap();
+    app.wait_for("text:Partitions · 13").unwrap();
+    app.wait_for("id:scope-filter").unwrap();
     // Clean partitions are listed, the dirty one first.
     app.wait_for("id:partition-p=hot").unwrap();
     app.wait_for("id:partition-p=01").unwrap();
-    app.type_text("id:partition-filter", "11").unwrap();
+    app.type_text("id:scope-filter", "11").unwrap();
     app.wait_for_gone("id:partition-p=01", Duration::from_secs(5))
         .unwrap();
     app.press("id:partition-p=11").unwrap();
@@ -68,11 +68,11 @@ fn the_picker_reaches_every_partition() {
     .unwrap();
     // Not a quick chip: the picker shows it.
     app.wait_for("text:p=11").unwrap();
-    app.wait_for_gone("id:partition-filter", Duration::from_secs(5))
+    app.wait_for_gone("id:scope-filter", Duration::from_secs(5))
         .unwrap();
 
     // Fragments name their partition in the matrix.
-    app.press_key("mod+2").unwrap();
+    app.press("id:nav-skyline").unwrap();
     app.press("id:mode-matrix").unwrap();
     app.wait_for("id:matrix").unwrap();
     app.wait_for("text:p=11").unwrap();

@@ -1,22 +1,29 @@
-// Corecut workbench: one window, five views, a scope bar, an evidence drawer.
+// Corecut workbench: one window — a title bar with the dataset, its scope and
+// the toolbar; a sidebar of pages in the order of an investigation; the page;
+// and the evidence pane below it. Settings live in a window of their own.
 import { effect, keymap, mount, setColorScheme, setTheme, signal, Text, View } from "nsh";
-import { Menu } from "nsh/desktop";
+import { AlertDialog, ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { Application, isAvailable as hasWindows, Menu } from "nsh/desktop";
 import { setLocale, t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
-import { loadPrefs, keptScan, prefs, remember, updatePrefs, type Appearance, type Language } from "./src/prefs";
-import { cancelAll, drawerOpen, optionsOpen, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, show, state, switcherOpen, toast } from "./src/store";
-import { runDrawerQuery } from "./src/views/Drawer";
+import * as I from "./src/icons";
+import { keptScan, loadPrefs, prefs, remember, updatePrefs, type Appearance, type Language } from "./src/prefs";
+import { cancelAll, copyText, drawerOpen, errorText, openSettings, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, settingsOpen, settingsRequest, show, sidebarOpen, state, switcherOpen, toast } from "./src/store";
 import { PAPER } from "./src/themes";
+import { Btn, Icon, IS_MAC } from "./src/ui";
+import { ColumnsPage } from "./src/views/ColumnsPage";
 import { Diff } from "./src/views/Diff";
-import { Drawer } from "./src/views/Drawer";
+import { Drawer, runDrawerQuery } from "./src/views/Drawer";
 import { Empty } from "./src/views/Empty";
+import { Findings } from "./src/views/Findings";
 import { Forensics } from "./src/views/Forensics";
 import { Overview } from "./src/views/Overview";
-import { ScanOptionsPanel } from "./src/views/ScanOptions";
-import { ScopeBar } from "./src/views/ScopeBar";
+import { Partitions } from "./src/views/Partitions";
+import { openSettingsWindow, SettingsSheet } from "./src/views/Settings";
+import { Sidebar, visiblePages } from "./src/views/Sidebar";
 import { Simulator } from "./src/views/Simulator";
 import { Skyline } from "./src/views/Skyline";
-import { TitleBar } from "./src/views/TitleBar";
+import { WindowBar } from "./src/views/TitleBar";
 
 const appearance = signal<Appearance>("system");
 
@@ -58,11 +65,6 @@ function restorePrefs() {
     remember(src, kind, s.dataset.dataset.format);
   });
 }
-const LANGUAGES: [Language, () => string][] = [
-  ["system", () => t("language.system")],
-  ["en", () => "English"],
-  ["zh-CN", () => "简体中文"],
-];
 
 const open = () => void run(Corecut.pickArchive());
 const rescan = () => void run(Corecut.rescan(scanOptionsJson()));
@@ -73,27 +75,44 @@ const close = () => {
 };
 const scanFolder = () => void run(Corecut.pickFolder(scanOptionsJson()));
 const compare = () => void run(Corecut.pickDiff());
+const hasContent = () => state().dataset !== null || state().diff !== null || state().view === "diff";
+
+/** About Corecut, where the platform has no panel of its own. */
+function about() {
+  void AlertDialog.show({
+    title: `Corecut ${Corecut.version()}`,
+    description: t("about.text"),
+    actions: [{ label: t("common.ok"), id: "ok", role: "default" }],
+  });
+}
 
 function menus() {
   effect(() => {
     const has = state().dataset !== null;
     const open_ = has || state().diff !== null;
+    const settings = { label: t("menu.settings"), shortcut: "mod+,", onSelect: () => openSettings() };
     Menu.setApplicationMenu([
+      IS_MAC && {
+        label: "Corecut",
+        submenu: [{ role: "about" }, { type: "separator" }, settings, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { role: "showAll" }, { type: "separator" }, { role: "quit" }],
+      },
       {
         label: t("menu.file"),
         submenu: [
           { label: t("menu.open"), shortcut: "mod+o", onSelect: open },
           { label: t("menu.openLocation"), shortcut: "mod+k", onSelect: () => switcherOpen.set(true) },
           { label: t("menu.scanFolder"), shortcut: "mod+shift+o", onSelect: scanFolder },
+          { type: "separator" },
           { label: t("menu.compare"), shortcut: "mod+d", onSelect: compare },
           { label: t("menu.rescan"), shortcut: "mod+r", disabled: !state().can_rescan, onSelect: rescan },
           { label: t("menu.rescanCompare"), shortcut: "mod+shift+r", disabled: !state().can_rescan, onSelect: rescanAndCompare },
-          { label: t("menu.scanOptions"), shortcut: "mod+,", checked: optionsOpen(), onSelect: () => optionsOpen.update((v) => !v) },
           { type: "separator" },
           { label: t("menu.export"), disabled: !has, onSelect: () => void run(Corecut.export(false, "")) },
           { label: t("menu.exportRedacted"), disabled: !has, onSelect: () => void run(Corecut.export(true, saltPath())) },
           { type: "separator" },
           { label: t("menu.close"), shortcut: "mod+w", disabled: !open_, onSelect: close },
+          !IS_MAC && { type: "separator" },
+          !IS_MAC && settings,
         ],
       },
       {
@@ -103,29 +122,17 @@ function menus() {
       {
         label: t("menu.view"),
         submenu: [
-          { label: t("view.overview"), shortcut: "mod+1", checked: state().view === "overview", onSelect: () => show("overview") },
-          { label: t("view.skyline"), shortcut: "mod+2", checked: state().view === "skyline", onSelect: () => show("skyline") },
-          { label: t("view.forensics"), shortcut: "mod+3", checked: state().view === "forensics", onSelect: () => show("forensics") },
-          { label: t("view.simulator"), shortcut: "mod+4", checked: state().view === "simulator", onSelect: () => show("simulator") },
-          { label: t("view.diff"), shortcut: "mod+5", checked: state().view === "diff", onSelect: () => show("diff") },
+          ...visiblePages().map((p, i) => ({
+            label: p.label(),
+            shortcut: i < 9 ? `mod+${i + 1}` : undefined,
+            checked: state().view === p.view,
+            disabled: !has && p.view !== "diff",
+            onSelect: () => show(p.view),
+          })),
           { type: "separator" },
-          { label: t("menu.drawer"), shortcut: "mod+e", checked: drawerOpen(), onSelect: () => drawerOpen.update((o) => !o) },
-          {
-            label: t("menu.appearance"),
-            submenu: (["system", "light", "dark", "paper"] as Appearance[]).map((a) => ({
-              label: t(`appearance.${a}`),
-              checked: appearance() === a,
-              onSelect: () => setAppearance(a),
-            })),
-          },
-          {
-            label: t("menu.language"),
-            submenu: LANGUAGES.map(([l, label]) => ({
-              label: label(),
-              checked: language() === l,
-              onSelect: () => setLanguage(l),
-            })),
-          },
+          { label: sidebarOpen() ? t("menu.hideSidebar") : t("menu.showSidebar"), shortcut: "mod+alt+s", disabled: !hasContent(), onSelect: () => sidebarOpen.update((o) => !o) },
+          { label: t("menu.drawer"), shortcut: "mod+e", checked: drawerOpen(), disabled: !has, onSelect: () => drawerOpen.update((o) => !o) },
+          { type: "separator" },
           { role: "toggleFullScreen" },
         ],
       },
@@ -133,20 +140,26 @@ function menus() {
         label: t("menu.window"),
         submenu: [{ role: "minimize" }, { role: "zoom" }],
       },
+      !IS_MAC && {
+        label: t("menu.help"),
+        submenu: [{ label: t("menu.about"), onSelect: about }],
+      },
     ]);
   });
 }
 
 function shortcuts() {
+  const pages: Record<string, () => void> = {};
+  for (let i = 0; i < 9; i++) pages[`mod+${i + 1}`] = () => {
+    const p = visiblePages()[i];
+    if (p && (state().dataset !== null || p.view === "diff")) show(p.view);
+  };
   keymap.bind(
     {
-      "mod+1": () => show("overview"),
-      "mod+2": () => show("skyline"),
-      "mod+3": () => show("forensics"),
-      "mod+4": () => show("simulator"),
-      "mod+5": () => show("diff"),
-      "mod+e": () => drawerOpen.update((o) => !o),
-      "mod+,": () => optionsOpen.update((v) => !v),
+      ...pages,
+      "mod+e": () => state().dataset !== null && drawerOpen.update((o) => !o),
+      "mod+,": () => openSettings(),
+      "mod+alt+s": () => hasContent() && sidebarOpen.update((o) => !o),
       "mod+r": () => state().can_rescan && rescan(),
       "mod+shift+r": () => state().can_rescan && rescanAndCompare(),
       "mod+k": () => switcherOpen.set(true),
@@ -155,12 +168,11 @@ function shortcuts() {
     },
     { scope: "app" },
   );
-  // Esc cancels what runs (sampling first); with nothing running it closes the drawer.
+  // Esc cancels what runs; with nothing running it closes the evidence pane.
   keymap.bind(
     "escape",
     () => {
       if (state().busy.length > 0) cancelAll();
-      else if (optionsOpen()) optionsOpen.set(false);
       else drawerOpen.set(false);
     },
     { scope: "app", when: "notEditing" },
@@ -171,11 +183,77 @@ function shortcuts() {
 const dismissed = signal("");
 const errorKey = () => (state().last_error ? `${state().last_error!.code}:${state().last_error!.message}` : "");
 
+function Banners() {
+  return (
+    <View>
+      <If when={state().last_error && !(drawerOpen() && state().drawer) && dismissed() !== errorKey()}>
+        <View testID="error" class="flex-row items-center gap-2.5 border-b border-border bg-card px-4 py-2">
+          <Icon icon={I.CircleAlert} size={15} class="text-critical" />
+          <Text class="flex-1 text-[12px] text-foreground" selectable numberOfLines={3}>{errorText(state().last_error?.code ?? "", state().last_error?.message ?? "")}</Text>
+          <Btn label={t("banner.copy")} variant="ghost" size="sm" testID="error-copy" onPress={() => void copyText(`${state().last_error?.code}: ${state().last_error?.message}`)} />
+          <Btn label={t("banner.dismiss")} icon={I.X} iconOnly variant="ghost" size="sm" testID="error-dismiss" onPress={() => dismissed.set(errorKey())} />
+        </View>
+      </If>
+      <If when={state().partial && state().dataset}>
+        <View testID="partial" class="flex-row items-center gap-2.5 border-b border-border bg-card px-4 py-2">
+          <Icon icon={I.Info} size={15} class="text-medium" />
+          <Text class="flex-1 text-[12px] text-foreground">{t("banner.partial")}</Text>
+          <Btn label={t("banner.budget")} variant="ghost" size="sm" testID="partial-settings" onPress={() => openSettings("scanning")} />
+        </View>
+      </If>
+      <If when={state().dry_run && state().dataset}>
+        <View testID="dry-run-banner" class="flex-row items-center gap-2.5 border-b border-border bg-card px-4 py-2">
+          <Icon icon={I.Gauge} size={15} class="text-muted-foreground" />
+          <Text class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{t("banner.dryRun", { source: state().dry_run?.source ?? "", files: state().dry_run?.estimate.files_to_probe ?? 0, requests: state().dry_run?.estimate.estimated_requests ?? 0 })}</Text>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function Page() {
+  return (
+    <View class="flex-1 bg-background">
+      <If when={state().view === "overview" && state().dataset}><Overview /></If>
+      <If when={state().view === "findings" && state().dataset}><Findings /></If>
+      <If when={state().view === "columns" && state().dataset}><ColumnsPage /></If>
+      <If when={state().view === "partitions" && state().dataset}><Partitions /></If>
+      <If when={state().view === "skyline" && state().dataset}><Skyline /></If>
+      <If when={state().view === "forensics" && state().dataset}><Forensics /></If>
+      <If when={state().view === "simulator" && state().dataset}><Simulator /></If>
+      <If when={state().view === "diff"}><Diff /></If>
+    </View>
+  );
+}
+
+/** The evidence pane's height, as the user dragged it. */
+const evidenceHeight = signal(300);
+
 function Workbench() {
   const dragging = signal(false);
+  const settings = { appearance, setAppearance: (a: Appearance) => setAppearance(a), language, setLanguage: (l: Language) => setLanguage(l) };
+  // Settings: a window of their own on the desktops, a sheet elsewhere.
+  let seen = settingsRequest();
+  effect(() => {
+    const n = settingsRequest();
+    if (n === seen) return;
+    seen = n;
+    if (hasWindows) {
+      try {
+        openSettingsWindow(settings);
+        return;
+      } catch (e) {
+        // No window granted or possible: the sheet below.
+        console.warn(`Settings window: ${String((e as Error)?.message ?? e)}`);
+      }
+    }
+    settingsOpen.set(true);
+  });
   menus();
   shortcuts();
   restorePrefs();
+  // .corecut files opened from the Finder, Explorer or a file manager.
+  Application.on("openFiles", (files: { paths: string[] }) => void run(Corecut.openPaths(files.paths, scanOptionsJson())));
   const initial = Corecut.initialPaths();
   if (initial.length > 0) void run(Corecut.openPaths(initial, scanOptionsJson()));
   refresh();
@@ -190,52 +268,44 @@ function Workbench() {
         void run(Corecut.openPaths(e.uris, scanOptionsJson()));
       }}
     >
-      <TitleBar />
-      <If when={state().last_error && !state().drawer && dismissed() !== errorKey()}>
-        <View testID="error" class="flex-row items-center gap-3 border-b border-border bg-card py-1.5 pl-0 pr-2">
-          <View class="w-1 self-stretch bg-critical" />
-          <Text class="flex-1 text-[12px] text-foreground" selectable>{`${state().last_error?.code}: ${state().last_error?.message}`}</Text>
-          <View role="button" testID="error-dismiss" accessibilityLabel={t("banner.dismiss")} onPress={() => dismissed.set(errorKey())} class="h-6 w-6 items-center justify-center rounded-md hover:bg-accent">
-            <Text class="text-[13px] text-muted-foreground">×</Text>
+      <WindowBar />
+      <Banners />
+      <If when={hasContent()} else={<Empty dragging={dragging()} />}>
+        <View class="flex-1 flex-row">
+          <If when={sidebarOpen()}>
+            <Sidebar />
+          </If>
+          <ResizablePanelGroup axis="vertical" class="flex-1" handleClass="h-px bg-border" handleAccessibilityLabel={t("drawer.resize")}>
+            <ResizablePanel minSize={240}>
+              <Page />
+            </ResizablePanel>
+            <ResizablePanel size={evidenceHeight()} minSize={140} fixed visible={drawerOpen() && state().dataset !== null} onResize={(e: { size: number }) => evidenceHeight.set(e.size)}>
+              <Drawer />
+            </ResizablePanel>
+          </ResizablePanelGroup>
+        </View>
+        <If when={dragging()}>
+          <View class="absolute inset-0 items-center justify-center bg-background/80">
+            <View class="items-center gap-2 rounded-2xl border-2 border-dashed border-primary px-10 py-8">
+              <Icon icon={I.FolderOpen} size={24} class="text-foreground" />
+              <Text class="text-[14px] font-medium text-foreground">{t("empty.dropNow")}</Text>
+            </View>
           </View>
-        </View>
-      </If>
-      <If when={state().partial && state().dataset}>
-        <View testID="partial" class="flex-row items-center gap-3 border-b border-border bg-card py-1.5 pl-0 pr-4">
-          <View class="w-1 self-stretch bg-medium" />
-          <Text class="flex-1 text-[12px] text-foreground">{t("banner.partial")}</Text>
-        </View>
-      </If>
-      <If when={state().dry_run && state().dataset}>
-        <View testID="dry-run-banner" class="flex-row items-center gap-2 bg-secondary px-4 py-1.5">
-          <Text class="flex-1 text-[12px] text-secondary-foreground" numberOfLines={1}>{t("banner.dryRun", { source: state().dry_run?.source ?? "", files: state().dry_run?.estimate.files_to_probe ?? 0, requests: state().dry_run?.estimate.estimated_requests ?? 0 })}</Text>
-        </View>
-      </If>
-      <If when={state().dataset && state().view !== "diff"}>
-        <ScopeBar />
-      </If>
-      <View class="flex-1">
-        <If when={state().dataset || state().view === "diff"} else={<Empty dragging={dragging()} />}>
-          <If when={state().view === "overview"}><Overview /></If>
-          <If when={state().view === "skyline"}><Skyline /></If>
-          <If when={state().view === "simulator"}><Simulator /></If>
-          <If when={state().view === "diff"}><Diff /></If>
-          <If when={state().view === "forensics"}><Forensics /></If>
         </If>
-      </View>
+      </If>
       <If when={toast()}>
         {(message) => (
-          <View testID="toast" role="button" onPress={() => toast.set(null)} class="absolute bottom-12 right-4 max-w-[420px] rounded-lg bg-foreground px-3 py-2 shadow-lg">
+          <View testID="toast" role="button" accessibilityLabel={message()} onPress={() => toast.set(null)} class="absolute bottom-6 self-center max-w-[520px] flex-row items-center gap-2 rounded-full bg-foreground px-4 py-2 shadow-xl">
             <Text class="text-[12px] text-background">{message()}</Text>
           </View>
         )}
       </If>
-      <Drawer />
-      <ScanOptionsPanel />
+      <SettingsSheet {...settings} />
     </View>
   );
 }
 
-// A plain root: the implicit main window nsh.json's `window` describes,
-// which needs no `capabilities.windows` grant.
+// A plain root: the implicit main window nsh.json's `window` describes (a
+// root declaring `<Window>`s would not get it). Settings open with
+// `Window.open` (`capabilities.windows`).
 mount(() => <Workbench />);

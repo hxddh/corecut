@@ -18,9 +18,9 @@ fn sampling_result_of_an_old_plan_is_dropped() {
     );
     let mut app = app();
     app.wait_for("id:telemetry").unwrap();
-    app.press_key("mod+4").unwrap();
+    app.press("id:nav-simulator").unwrap();
     app.press("id:order-id").unwrap();
-    app.wait_for("text:ESTIMATED").unwrap();
+    app.wait_for("text:Estimated").unwrap();
     // Start sampling, then change the plan before it can finish.
     app.press("id:sample").unwrap();
     app.press("id:bloom-tag").unwrap();
@@ -31,7 +31,7 @@ fn sampling_result_of_an_old_plan_is_dropped() {
     std::thread::sleep(Duration::from_millis(500));
     app.settle();
     assert!(
-        app.screen().texts().contains(&"ESTIMATED"),
+        app.screen().texts().contains(&"Estimated"),
         "the stale sample must not land"
     );
     assert!(corecut_gui::bridge().state().sample.is_none());
@@ -48,7 +48,7 @@ fn sampling_result_of_an_old_plan_is_dropped() {
     // A fresh sample for the current plan lands.
     app.press("id:sample").unwrap();
     app.wait_until("condition", Duration::from_secs(60), |s| {
-        s.texts().contains(&"MEASURED")
+        s.texts().contains(&"Measured")
     })
     .unwrap();
 }

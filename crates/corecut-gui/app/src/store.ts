@@ -16,8 +16,22 @@ export const drawerOpen = signal(false);
 export const scanOptions = signal<ScanRequest>({ ...state().scan_options });
 /** The address bar's text; kept here so that it survives the empty view being drawn again. */
 export const address = signal("");
-/** Whether the scan options panel is open. */
-export const optionsOpen = signal(false);
+/** Settings: shown in a sheet where the platform has no windows (the
+ *  desktops open a window of their own, `App.tsx`), and the tab. */
+export const settingsOpen = signal(false);
+export type SettingsTab = "general" | "scanning" | "connections" | "privacy";
+export const settingsTab = signal<SettingsTab>("general");
+/** Asks for Settings: each request opens (or focuses) them. */
+export const settingsRequest = signal(0);
+/** Opens Settings, at `tab` when given. */
+export function openSettings(tab?: SettingsTab) {
+  if (tab) settingsTab.set(tab);
+  settingsRequest.update((n) => n + 1);
+}
+/** Whether the sidebar shows. */
+export const sidebarOpen = signal(true);
+/** The finding the Findings page shows (its rule), `null` for the first. */
+export const selectedFinding = signal<string | null>(null);
 /** A salt file for redacted exports ("" for a random salt). */
 export const saltPath = signal("");
 
@@ -63,13 +77,21 @@ function ensurePolling() {
   }, 100);
 }
 
+/** An error as a sentence: its known headline, then what the core said. */
+export function errorText(code: string, message: string): string {
+  const known = (t as unknown as (k: string) => string)(`err.${code}`);
+  return known.endsWith(`err.${code}`) ? message : `${known} ${message}`;
+}
+
 /** Runs a bridge request, polling progress until it settles. */
 export async function run(request: Promise<string>): Promise<void> {
   refresh();
   ensurePolling();
   try {
     const outcome = JSON.parse(await request);
-    if (outcome.outcome === "failed") notify(`${outcome.error.code}: ${outcome.error.message}`);
+    // A query's error shows in the evidence pane, not again as a toast.
+    const sqlError = drawerOpen() && String(outcome.error?.code ?? "").startsWith("E_SQL");
+    if (outcome.outcome === "failed" && !sqlError) notify(errorText(outcome.error.code, outcome.error.message));
   } catch (e) {
     notify(String((e as Error)?.message ?? e));
   } finally {
@@ -167,6 +189,18 @@ function localized(): boolean {
   if (!o || !o.columns.some((c) => c.intra)) return false;
   const dirty = s.scope_choices?.dirty?.bytes ?? 0;
   return dirty > 0 && dirty < 0.8 * o.totals.active_data_bytes;
+}
+
+/** Shows the finding of `rule` on the Findings page. */
+export function openFinding(rule: string) {
+  selectedFinding.set(rule);
+  show("findings");
+}
+
+/** The sample a calibration reads: 64 MiB, or the whole dataset when smaller. */
+export function sampleMb(): number {
+  const b = state().dataset?.totals.active_data_bytes ?? 0;
+  return Math.max(1, Math.min(64, Math.ceil(b / (1024 * 1024))));
 }
 
 /** A plan that fixes `f`, opened in the simulator. */

@@ -1,8 +1,8 @@
 {
   "name": "Corecut",
   "id": "dev.corecut.workbench",
-  "version": "2.3.0",
-  "build": 7,
+  "version": "2.4.0",
+  "build": 8,
   "nsh": ">=0.8, <0.9",
   "entry": "app/App.tsx",
   "rust": ".",
@@ -16,9 +16,12 @@
     "title": "Corecut",
     "defaultSize": { "width": 1320, "height": 860 },
     "minSize": { "width": 960, "height": 620 },
-    "titleBar": { "style": "hidden", "height": 40 }
+    "titleBar": { "style": "hidden", "height": 44 }
   },
   "capabilities": {
+    "application": true,
+    "clipboard": true,
+    "windows": { "kinds": ["normal"], "max": 2 },
     "network": { "hosts": [] }
   }
 }

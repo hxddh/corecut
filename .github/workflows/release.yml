@@ -74,7 +74,9 @@ jobs:
           # Linux: .deb (written by nsh itself) + .tar.gz. macOS: an ad hoc signed .app, wrapped in a
           # dmg below. Windows: a .zip and nsh's setup.exe installer (an unsigned MSIX cannot be
           # installed, so it waits for a signing certificate).
-          - { os: ubuntu-latest, target: linux, args: '--format deb' }
+          # Ubuntu 24.04, not -latest: nsh's GTK backend needs GTK 4.14, and the oldest
+          # image with it keeps the app's glibc floor at 2.39 (Ubuntu 24.04, Debian 13).
+          - { os: ubuntu-24.04, target: linux, args: '--format deb' }
           - { os: macos-latest, target: macos, args: '' }
           - { os: windows-latest, target: windows, args: '' }
     steps:

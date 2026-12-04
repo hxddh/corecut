@@ -1,20 +1,25 @@
-// The window's own title bar: views, progress with cancel, the menu bar.
-import { Text, View } from "nsh";
-import { signal } from "nsh";
-import { Input, MenuBar, Popover } from "nsh/base";
-import { currentWindow } from "nsh/desktop";
+// The window's title bar: the dataset (a switcher), the scope, what runs,
+// the toolbar's actions and, off macOS, the menu bar.
+import { signal, Text, View } from "nsh";
+import { Input, MenuBar, Popover, TitleBar as Bar } from "nsh/base";
 import { t } from "nsh/i18n";
-import { cancelAll, busy, copyText, show, state, switcherOpen } from "../store";
-import type { ViewName } from "../types";
-import { IS_MAC, keys, Segmented } from "../ui";
+import { Corecut } from "corecut-native";
+import { baseName } from "../format";
+import * as I from "../icons";
+import { busy, cancelAll, copyText, drawerOpen, rescanAndCompare, run, scanOptionsJson, sidebarOpen, state, switcherOpen } from "../store";
+import { Btn, IS_MAC, Icon, INPUT, keys, tip } from "../ui";
 import { openLocation, RecentList } from "./Recent";
+import { ScopeMenu } from "./ScopeMenu";
 
-// The order of an investigation: what is wrong, where, who wrote it, what a
-// rewrite buys, then the before/after check.
-const VIEWS: ViewName[] = ["overview", "skyline", "forensics", "simulator", "diff"];
+/** The icon of a source: a snapshot, a folder, an object store. */
+export function sourceIcon(source: string | null, canRescan: boolean): string {
+  if (!source) return I.Database;
+  if (!canRescan) return I.FileArchive;
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(source) && !source.toLowerCase().startsWith("file:") ? I.Cloud : I.FolderOpen;
+}
 
-/** The source, pressed (or mod+K): open another dataset from anywhere. */
-function QuickSwitch() {
+/** The dataset's name, pressed (or mod+K): open another one from anywhere. */
+function DatasetSwitch() {
   const typed = signal("");
   const go = () => {
     const l = typed();
@@ -22,17 +27,30 @@ function QuickSwitch() {
     typed.set("");
     openLocation(l);
   };
+  const title = () => {
+    const s = state();
+    if (s.source) return baseName(s.source);
+    if (s.diff) return t("bar.comparison");
+    return "Corecut";
+  };
   return (
     <Popover
       open={switcherOpen()}
       onOpenChange={({ open }: { open: boolean }) => switcherOpen.set(open)}
       align="start"
-      offset={4}
-      popupClass="w-[560px] gap-2 rounded-lg border border-border bg-popover p-2 shadow-lg"
+      offset={6}
+      popupClass="w-[560px] gap-2 rounded-xl border border-border bg-popover p-3 shadow-xl"
       trigger={
-        <View role="button" testID="source" accessibilityLabel={t("switch.title")} class="h-7 max-w-[360px] flex-row items-center gap-1.5 rounded-md px-2 hover:bg-accent">
-          <Text class="text-[12px] text-muted-foreground" numberOfLines={1}>{state().source ?? t("switch.open")}</Text>
-          <Text class="text-[10px] text-muted-foreground">{keys("mod+k")}</Text>
+        <View
+          role="button"
+          testID="source"
+          accessibilityLabel={t("switch.title")}
+          tooltip={tip(state().source ?? t("switch.title"), "mod+k")}
+          class="h-7 max-w-[340px] flex-row items-center gap-2 rounded-md px-2 hover:bg-accent"
+        >
+          <Icon icon={sourceIcon(state().source, state().can_rescan)} size={15} class="text-muted-foreground" />
+          <Text testID="source-name" class="shrink text-[13px] font-semibold text-foreground" numberOfLines={1}>{title()}</Text>
+          <Icon icon={I.ChevronDown} size={13} class="text-muted-foreground" />
         </View>
       }
     >
@@ -43,12 +61,16 @@ function QuickSwitch() {
           value={typed()}
           onChange={(e: { value: string }) => typed.set(e.value)}
           onSubmit={go}
-          class="h-8 flex-1 rounded-md border border-input bg-background px-2 text-[13px]"
+          class={`flex-1 ${INPUT}`}
         />
+        <Btn label={t("switch.go")} variant="primary" testID="switch-go" disabled={typed().trim() === ""} onPress={go} />
+      </View>
+      <View class="flex-row flex-wrap items-center gap-1">
+        <Btn label={t("menu.open")} icon={I.FileArchive} variant="ghost" size="sm" testID="switch-open" onPress={() => { switcherOpen.set(false); void run(Corecut.pickArchive()); }} />
+        <Btn label={t("menu.scanFolder")} icon={I.FolderOpen} variant="ghost" size="sm" testID="switch-folder" onPress={() => { switcherOpen.set(false); void run(Corecut.pickFolder(scanOptionsJson())); }} />
+        <View class="flex-1" />
         <If when={state().source}>
-          <View role="button" testID="switch-copy" onPress={() => void copyText(state().source ?? "")} class="h-8 justify-center rounded-md border border-border px-2.5 hover:bg-accent">
-            <Text class="text-[12px] text-foreground">{t("switch.copy")}</Text>
-          </View>
+          <Btn label={t("switch.copy")} icon={I.Copy} variant="ghost" size="sm" testID="switch-copy" onPress={() => void copyText(state().source ?? "")} />
         </If>
       </View>
       <RecentList onPick={() => switcherOpen.set(false)} />
@@ -56,45 +78,56 @@ function QuickSwitch() {
   );
 }
 
-export function TitleBar() {
-  const win = currentWindow();
-  const bar = () => win.titleBar();
+/** What runs, with Cancel (Esc). */
+function Activity() {
+  const label = () => busy().map((b) => t("busy.requests", { label: t(`busy.${b.phase ?? b.kind}` as "busy.load"), n: b.requests })).join(" · ");
   return (
-    <View
-      desktop={{ windowDrag: true }}
-      class="flex-row items-center gap-3 border-b border-border bg-background"
-      style={{ height: bar().height || 40, paddingLeft: bar().left + 12, paddingRight: bar().right + 8 }}
-    >
-      <View class="flex-1 flex-row items-center gap-2">
-        <Text class="text-[13px] font-semibold text-foreground">Corecut</Text>
-        <QuickSwitch />
+    <If when={busy().length > 0}>
+      <View testID="busy" class="flex-row items-center gap-2 rounded-md bg-muted py-0.5 pl-2 pr-0.5">
+        <Icon icon={I.RefreshCw} size={13} class="animate-spin text-muted-foreground" />
+        <Text class="max-w-[260px] text-[12px] text-muted-foreground" numberOfLines={1}>{label()}</Text>
+        <Btn label={t("common.cancel")} size="sm" variant="ghost" testID="cancel" shortcut="escape" onPress={cancelAll} />
       </View>
-      <Segmented
-        testID="views"
-        items={VIEWS.map((v) => ({ value: v, label: t(`tab.${v}`), testID: `tab-${v}` }))}
-        value={state().view}
-        onChange={(v) => show(v)}
-      />
-      <View class="flex-1 flex-row items-center justify-end gap-3">
-      <If when={busy().length > 0}>
-        <View testID="busy" class="flex-row items-center gap-2">
-          <Text class="text-[12px] text-muted-foreground" numberOfLines={1}>{busy().map((b) => t("busy.requests", { label: t(`busy.${b.phase ?? b.kind}`), n: b.requests })).join(" · ")}</Text>
-          <View role="button" testID="cancel" accessibilityLabel={t("common.cancel")} onPress={cancelAll} class="h-6 justify-center rounded-md border border-border px-2 hover:bg-accent">
-            <Text class="text-[11px] text-foreground">{t("common.cancel")}</Text>
-          </View>
+    </If>
+  );
+}
+
+export function WindowBar() {
+  const has = () => state().dataset !== null;
+  const content = () => has() || state().diff !== null || state().view === "diff";
+  return (
+    <Bar testID="titlebar" class="border-b border-border bg-titlebar">
+      <View class="flex-1 flex-row items-center gap-1.5 px-2">
+      <If when={content()}>
+        <Btn label={t("bar.sidebar")} icon={I.PanelLeft} iconOnly variant="ghost" size="sm" testID="sidebar-toggle" shortcut="mod+alt+s" selected={false} onPress={() => sidebarOpen.update((o) => !o)} />
+      </If>
+      <DatasetSwitch />
+      <If when={has()}>
+        <ScopeMenu />
+      </If>
+      <View class="flex-1" />
+      <Activity />
+      <If when={has()}>
+        <View class="flex-row items-center gap-0.5">
+          <Btn label={t("menu.rescan")} icon={I.RefreshCw} iconOnly variant="ghost" size="sm" testID="rescan" shortcut="mod+r" disabled={!state().can_rescan || busy().length > 0} onPress={() => void run(Corecut.rescan(scanOptionsJson()))} />
+          <Btn label={t("menu.rescanCompare")} icon={I.GitCompareArrows} iconOnly variant="ghost" size="sm" testID="rescan-compare" shortcut="mod+shift+r" disabled={!state().can_rescan || busy().length > 0} onPress={rescanAndCompare} />
+          <Btn label={t("menu.drawer")} icon={I.SquareTerminal} iconOnly variant="ghost" size="sm" testID="evidence-toggle" shortcut="mod+e" selected={drawerOpen()} onPress={() => drawerOpen.update((o) => !o)} />
         </View>
       </If>
       <If when={!IS_MAC}>
-      <MenuBar
-        titleClass="h-7 justify-center rounded-md px-2.5 text-[13px] hover:bg-accent aria-expanded:bg-accent"
-        popupClass="min-w-[220px] rounded-lg border border-border bg-popover p-1 shadow-lg"
-        itemClass="h-[26px] gap-2 rounded-md px-2 text-[13px] hover:bg-accent focus:bg-accent disabled:opacity-50"
-        checkClass="w-3.5"
-        shortcutClass="text-xs text-muted-foreground"
-        separatorClass="mx-1 my-1 h-px bg-border"
-      />
+        <View class="ml-1 h-5 w-px bg-border" />
+        <MenuBar
+          titleClass="h-7 justify-center rounded-md px-2.5 text-[13px] text-foreground hover:bg-accent aria-expanded:bg-accent"
+          popupClass="min-w-[240px] rounded-lg border border-border bg-popover p-1 shadow-lg"
+          itemClass="h-[26px] gap-2 rounded-md px-2 text-[13px] text-foreground hover:bg-accent focus:bg-accent disabled:opacity-40"
+          checkClass="w-3.5 text-foreground"
+          shortcutClass="text-[12px] text-muted-foreground"
+          separatorClass="mx-1 my-1 h-px bg-border"
+        />
       </If>
       </View>
-    </View>
+    </Bar>
   );
 }
+
+export { keys };

@@ -1,2 +1,5 @@
 target/
 /scratch/
+
+# nsh CLI generated files (types, build scaffolding)
+.nsh/

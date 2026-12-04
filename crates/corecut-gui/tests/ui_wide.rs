@@ -26,7 +26,7 @@ fn wide_tables_list_their_columns() {
     app.wait_for("id:telemetry").unwrap();
     let cols = bridge().state().sortable_columns;
     assert!(cols.len() > 10, "{cols:?}");
-    app.press_key("mod+4").unwrap();
+    app.press("id:nav-simulator").unwrap();
     app.wait_for("id:order-columns").unwrap();
     // At most the six likeliest as chips; the rest from the list.
     let chips = cols
@@ -43,6 +43,16 @@ fn wide_tables_list_their_columns() {
     })
     .unwrap();
     app.press_key("escape").unwrap();
-    app.press_key("mod+2").unwrap();
-    app.wait_for("id:pick-columns").unwrap();
+    // Zone maps: a searchable list of the columns.
+    app.press("id:nav-skyline").unwrap();
+    app.press("id:zone-column").unwrap();
+    app.wait_for("id:zone-column-search").unwrap();
+    app.type_text("id:zone-column-search", &last).unwrap();
+    app.press(&format!("text:{last}")).unwrap();
+    app.wait_until(
+        "zone maps of the last column",
+        Duration::from_secs(5),
+        |_| bridge().state().column.as_deref() == Some(last.as_str()),
+    )
+    .unwrap();
 }

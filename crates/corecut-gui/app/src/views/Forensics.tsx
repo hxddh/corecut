@@ -1,19 +1,17 @@
-// View 3 · Forensics: who wrote the data (writer cohorts) and how the table
-// evolved (commit timeline, refs pinning old snapshots).
-import { keymap, List, Scroll, Text, View } from "nsh";
+// Writers and history: who wrote the data and how well (writer cohorts),
+// how the table changed (commits or file times), and refs pinning old
+// snapshots.
+import { computed, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
 import { t } from "nsh/i18n";
-import { bytes, count, fixed, num, pct } from "../format";
-import { contextMenu, copyText, forensics, setScope, simulateScope, state } from "../store";
+import { bytes, count, fixed, num, share, when } from "../format";
+import * as I from "../icons";
+import { forensics, sameScope, setScope, simulateScope, state, contextMenu, copyText } from "../store";
 import type { WriterCohort } from "../types";
-import { Bar, Card, Stat } from "../ui";
+import { Btn, Card, EmptyState, PageHeader, Stat, TABLE_CLASSES, Keyed, tip } from "../ui";
+import { datasetLine } from "./Overview";
 
-const TIMELINE = 96;
-
-function when(ms: number | null): string {
-  if (ms === null) return "–";
-  const d = new Date(ms);
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")} ${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
-}
+const TIMELINE = 150;
 
 function span(ms: number | null): string {
   if (ms === null) return "–";
@@ -21,122 +19,150 @@ function span(ms: number | null): string {
   return h >= 48 ? t("time.days", { n: Math.round(h / 24) }) : h >= 1 ? t("time.hours", { n: Math.round(h) }) : t("time.minutes", { n: Math.max(0, Math.round(ms / 60_000)) });
 }
 
-function CohortRow(props: { c: WriterCohort }) {
-  const c = props.c;
-  const ebsf = num(c.ebsf);
-  // Every writer stays listed; the one in scope is marked, and pressing it
-  // again returns to the whole dataset.
-  const active = () => {
-    const sc = state().scope;
-    return sc.kind === "writer" && sc.value === c.writer;
-  };
-  return (
-    <View
-      role="button"
-      testID={`cohort-${c.writer}`}
-      accessibilityLabel={t("fx.scopeTo", { writer: c.writer })}
-      aria-selected={active()}
-      onPress={() => setScope(active() ? { kind: "all" } : { kind: "writer", value: c.writer })}
-      onContextMenu={() =>
-        contextMenu([
-          { label: t("ctx.scopeTo"), onSelect: () => setScope({ kind: "writer", value: c.writer }) },
-          { label: t("ctx.simulateDirty"), onSelect: () => simulateScope({ kind: "writer", value: c.writer }) },
-          { label: t("ctx.copyName"), onSelect: () => void copyText(c.writer) },
-        ])
-      }
-      class={`gap-1 rounded-md px-1.5 py-1.5 ${active() ? "bg-accent" : "hover:bg-accent"}`}
-    >
-      <View class="flex-row items-center gap-2">
-        <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{c.writer}</Text>
-        <Text class="w-[52px] text-right text-[12px] tabular-nums text-muted-foreground">{count(c.files)}</Text>
-        <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(c.bytes)}</Text>
-        <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(c.median_unit_bytes)}</Text>
-        <Text class={`w-[52px] text-right text-[12px] tabular-nums ${(num(c.plain_ratio) ?? 0) >= 0.5 ? "text-high" : "text-muted-foreground"}`}>{pct(c.plain_ratio, 0)}</Text>
-        <Text class={`w-[52px] text-right text-[12px] tabular-nums ${c.page_index_ratio !== null && (num(c.page_index_ratio) ?? 1) < 1 ? "text-medium" : "text-muted-foreground"}`}>{pct(c.page_index_ratio, 0)}</Text>
-        <Text class={`w-[52px] text-right text-[12px] tabular-nums ${(ebsf ?? 0) > 0.5 ? "text-high" : "text-muted-foreground"}`}>{fixed(c.ebsf)}</Text>
-        <Text class={`w-[64px] text-right text-[12px] tabular-nums ${c.dirty_bytes > 0 ? "text-high" : "text-muted-foreground"}`}>{bytes(c.dirty_bytes)}</Text>
-      </View>
-      <Bar value={num(c.share) ?? 0} tone={c.dirty_bytes > 0 ? "bg-high" : "bg-chart-1"} height={3} />
-      <Text class="text-[11px] text-muted-foreground" numberOfLines={1}>{`${c.codecs.join(", ")} · ${when(c.first_mtime_ms)} … ${when(c.last_mtime_ms)}`}</Text>
-    </View>
-  );
+function writerMenu(c: WriterCohort) {
+  contextMenu([
+    { label: t("ctx.scopeTo"), onSelect: () => setScope({ kind: "writer", value: c.writer }) },
+    { label: t("ctx.simulateDirty"), onSelect: () => simulateScope({ kind: "writer", value: c.writer }) },
+    { label: t("ctx.copyName"), onSelect: () => void copyText(c.writer) },
+  ]);
 }
 
 export function Forensics() {
   const f = () => forensics();
-  // ↑ / ↓ step through the writers, scoping to each.
-  const step = (d: number) => {
-    const cs = f()?.cohorts ?? [];
-    if (cs.length === 0) return;
-    const sc = state().scope;
-    const at = sc.kind === "writer" ? cs.findIndex((c) => c.writer === sc.value) : -1;
-    const next = cs[Math.max(0, Math.min(cs.length - 1, at < 0 ? (d > 0 ? 0 : cs.length - 1) : at + d))];
-    setScope({ kind: "writer", value: next.writer });
-  };
-  keymap.bind({ arrowdown: () => step(1), arrowup: () => step(-1) }, { scope: "app", when: "notEditing" });
+  const picked = signal<string | null>(null);
+  const cohorts = () => f()?.cohorts ?? [];
+  const data = computed(() =>
+    cohorts().map((c) => ({
+      writer: c.writer,
+      files: count(c.files),
+      bytes: bytes(c.bytes),
+      unit: bytes(c.median_unit_bytes),
+      codecs: c.codecs.join(", ") || "–",
+      plain: share(c.plain_ratio),
+      pageIndex: share(c.page_index_ratio),
+      ebsf: fixed(c.ebsf),
+      dirty: c.dirty_bytes > 0 ? bytes(c.dirty_bytes) : "–",
+      span: when(c.last_mtime_ms),
+    })),
+  );
+  const cellClasses = computed(() => {
+    const out: { row: number; column: number; class: string }[] = [];
+    cohorts().forEach((c, row) => {
+      if ((num(c.plain_ratio) ?? 0) >= 0.5) out.push({ row, column: 5, class: "text-high" });
+      if (c.page_index_ratio !== null && (num(c.page_index_ratio) ?? 1) < 1) out.push({ row, column: 6, class: "text-medium" });
+      if ((num(c.ebsf) ?? 0) > 0.5) out.push({ row, column: 7, class: "text-high" });
+      if (c.dirty_bytes > 0) out.push({ row, column: 8, class: "text-high" });
+      if (sameScope(state().scope, { kind: "writer", value: c.writer })) out.push({ row, column: 0, class: "font-semibold" });
+    });
+    return out;
+  });
+  const current = () => cohorts().find((c) => c.writer === picked()) ?? null;
+  const tableHeight = () => Math.min(340, Math.max(2, cohorts().length + 1) * 32 + 4);
   const maxBucket = () => Math.max(1, ...(f()?.timeline ?? []).map((b) => Math.max(b.commits, b.files)));
   return (
-    <View testID="forensics" class="flex-1 gap-3 p-4">
-      <If when={f()} else={<Text class="text-[13px] text-muted-foreground">{t("fx.none")}</Text>}>
-        <Card title={f()!.key_column ? t("fx.cohortsOn", { column: f()!.key_column! }) : t("fx.cohorts")} class="flex-[3]">
-          <View class="flex-row gap-2 px-1.5">
-            <Text class="flex-1 text-[11px] text-muted-foreground">{t("fx.writer")}</Text>
-            <Text class="w-[52px] text-right text-[11px] text-muted-foreground">{t("fx.files")}</Text>
-            <Text class="w-[72px] text-right text-[11px] text-muted-foreground">{t("fx.bytes")}</Text>
-            <Text class="w-[72px] text-right text-[11px] text-muted-foreground">{t("fx.unit")}</Text>
-            <Text class="w-[52px] text-right text-[11px] text-muted-foreground">{t("fx.plain")}</Text>
-            <Text class="w-[52px] text-right text-[11px] text-muted-foreground">{t("fx.pageIndex")}</Text>
-            <Text class="w-[52px] text-right text-[11px] text-muted-foreground">EBSF</Text>
-            <Text class="w-[64px] text-right text-[11px] text-muted-foreground">{t("fx.dirty")}</Text>
+    <View testID="forensics" class="flex-1">
+      <PageHeader title={t("nav.forensics")} subtitle={datasetLine()} />
+      <If when={f()} else={<EmptyState icon={I.History} title={t("fx.none")} />}>
+        <View class="flex-1 gap-4 px-6 pb-4">
+          <View class="gap-2">
+            <View class="flex-row items-center gap-2">
+              <Text class="flex-1 text-[13px] font-semibold text-foreground" tooltip={tip(t("fx.cohortsHint"))}>
+                {f()!.key_column ? t("fx.cohortsOn", { column: f()!.key_column! }) : t("fx.cohorts")}
+              </Text>
+              <Btn label={t("fx.scope")} icon={I.ListFilter} size="sm" testID="writer-scope" disabled={!current()} onPress={() => current() && setScope({ kind: "writer", value: current()!.writer })} />
+              <Btn label={t("parts.plan")} icon={I.Wrench} size="sm" testID="writer-plan" disabled={!current()} onPress={() => current() && simulateScope({ kind: "writer", value: current()!.writer })} />
+            </View>
+            <View style={{ height: tableHeight() }}>
+              <Keyed id={t("fx.writer")}>
+                {() => (
+                  <DataTable
+                    testID="writers-table"
+                    accessibilityLabel={t("fx.cohorts")}
+                    columns={[
+                  { key: "writer", title: t("fx.writer"), width: 170, grow: 1 },
+                  { key: "files", title: t("fx.files"), width: 64, align: "end" },
+                  { key: "bytes", title: t("fx.bytes"), width: 84, align: "end" },
+                  { key: "unit", title: t("fx.unit"), width: 128, align: "end" },
+                  { key: "codecs", title: t("fx.codecs"), width: 84 },
+                  { key: "plain", title: t("fx.plain"), width: 104, align: "end" },
+                  { key: "pageIndex", title: t("fx.pageIndex"), width: 96, align: "end" },
+                  { key: "ebsf", title: t("fx.overlap"), width: 80, align: "end" },
+                  { key: "dirty", title: t("fx.dirty"), width: 120, align: "end" },
+                  { key: "span", title: t("fx.span"), width: 136 },
+                ]}
+                    data={data()}
+                    rowHeight={32}
+                    fontSize={13}
+                    columnSelectable={false}
+                    cellClasses={cellClasses()}
+                    onRowPress={(e: { row: number; clicks: number }) => {
+                      const c = cohorts()[e.row];
+                      if (!c) return;
+                      picked.set(c.writer);
+                      if (e.clicks >= 2) setScope({ kind: "writer", value: c.writer });
+                    }}
+                    onRowActivate={(e: { row: number }) => cohorts()[e.row] && setScope({ kind: "writer", value: cohorts()[e.row].writer })}
+                    onContextMenu={(e: { row?: number | null }) => {
+                      const c = e.row !== null && e.row !== undefined ? cohorts()[e.row] : null;
+                      if (c) writerMenu(c);
+                    }}
+                    classes={TABLE_CLASSES}
+                  />
+                )}
+              </Keyed>
+            </View>
           </View>
-          <List each={f()!.cohorts} estimatedItemSize={58} class="flex-1">
-            {(c) => <CohortRow c={c()} />}
-          </List>
-        </Card>
-        <View class="flex-[2] flex-row gap-3">
-          <Card title={f()!.timeline_basis === "snapshots" ? t("fx.commits") : t("fx.fileTimes")} class="flex-[3]">
-            <If when={f()!.commits}>
-              {(c) => (
-                <View class="flex-row flex-wrap items-end gap-6">
-                  <Stat label={t("fx.snapshots")} value={count(c().snapshots)} testID="fx-snapshots" />
-                  <Stat label={t("fx.interval")} value={span(c().median_interval_ms)} />
-                  <Stat label={t("fx.peak")} value={count(c().peak_commits_per_hour)} tone={c().micro_commit_storm ? "text-high" : undefined} />
-                  <If when={Object.keys(c().operations).length > 0}>
-                    <Text testID="fx-operations" class="flex-1 text-[12px] text-muted-foreground" numberOfLines={2}>{Object.entries(c().operations).map(([k, v]) => `${k} ${v}`).join(" · ")}</Text>
-                  </If>
-                </View>
-              )}
-            </If>
-            <If when={f()!.commits?.micro_commit_storm}>
-              <Text testID="fx-storm" class="text-[12px] text-high">{t("fx.storm")}</Text>
-            </If>
-            <View class="flex-1" />
-            <View testID="fx-timeline" class="flex-row items-end gap-px" style={{ height: TIMELINE }}>
-              <Each of={f()!.timeline}>
-                {(b) => <View class="rounded-t-sm bg-chart-4" style={{ flex: 1, height: Math.max(2, (Math.max(b().commits, b().files) / maxBucket()) * TIMELINE) }} />}
-              </Each>
-            </View>
-            <View class="flex-row">
-              <Text class="flex-1 text-[11px] text-muted-foreground">{when(f()!.timeline[0]?.start_ms ?? null)}</Text>
-              <Text class="text-[11px] text-muted-foreground">{when(f()!.timeline[f()!.timeline.length - 1]?.end_ms ?? null)}</Text>
-            </View>
-          </Card>
-          <Card title={t("fx.pinned")} class="flex-[2]">
-            <If when={f()!.pinned.length > 0} else={<Text testID="fx-no-pins" class="text-[12px] text-muted-foreground">{t("fx.noPins")}</Text>}>
-              <Text class="text-[12px] text-medium">{t("fx.pinnedHint", { bytes: bytes(f()!.historical_bytes) })}</Text>
-              <Scroll class="flex-1">
-                <Each of={f()!.pinned}>
-                  {(r) => (
-                    <View testID={`pin-${r().name}`} class="flex-row gap-2 py-1">
-                      <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{r().name}</Text>
-                      <Text class="text-[12px] tabular-nums text-muted-foreground">{when(r().timestamp_ms)}</Text>
-                      <Text class="w-[64px] text-right text-[12px] tabular-nums text-muted-foreground">{span(r().age_ms)}</Text>
-                    </View>
+          <View class="flex-row gap-4">
+            <Card title={f()!.timeline_basis === "snapshots" ? t("fx.commits") : t("fx.fileTimes")} class="flex-[3]" testID="fx-history">
+              <If when={f()!.commits}>
+                {(c) => (
+                  <View class="flex-row flex-wrap items-end gap-8">
+                    <Stat label={t("fx.snapshots")} value={count(c().snapshots)} testID="fx-snapshots" />
+                    <Stat label={t("fx.interval")} value={span(c().median_interval_ms)} />
+                    <Stat label={t("fx.peak")} value={count(c().peak_commits_per_hour)} tone={c().micro_commit_storm ? "text-high" : undefined} />
+                    <If when={Object.keys(c().operations).length > 0}>
+                      <Text testID="fx-operations" class="flex-1 text-[12px] text-muted-foreground" numberOfLines={2}>{Object.entries(c().operations).map(([k, v]) => `${k} ${v}`).join(" · ")}</Text>
+                    </If>
+                  </View>
+                )}
+              </If>
+              <If when={f()!.commits?.micro_commit_storm}>
+                <Text testID="fx-storm" class="text-[12px] text-high">{t("fx.storm")}</Text>
+              </If>
+              <View class="flex-1" />
+              <View testID="fx-timeline" class="flex-row items-end gap-[2px]" style={{ height: TIMELINE }}>
+                <Each of={f()!.timeline}>
+                  {(b) => (
+                    <View
+                      class="flex-1 rounded-t-sm bg-chart-4"
+                      tooltip={tip(t("fx.bucket", { from: when(b().start_ms), files: count(b().files), bytes: bytes(b().bytes) }))}
+                      style={{ height: Math.max(2, (Math.max(b().commits, b().files) / maxBucket()) * TIMELINE) }}
+                    />
                   )}
                 </Each>
-              </Scroll>
-            </If>
-          </Card>
+              </View>
+              <View class="flex-row">
+                <Text class="flex-1 text-[11px] tabular-nums text-muted-foreground">{when(f()!.timeline[0]?.start_ms ?? null)}</Text>
+                <Text class="text-[11px] tabular-nums text-muted-foreground">{when(f()!.timeline[f()!.timeline.length - 1]?.end_ms ?? null)}</Text>
+              </View>
+            </Card>
+            <Card title={t("fx.pinned")} class="flex-[2]" testID="fx-pins">
+              <If when={f()!.pinned.length > 0} else={<EmptyState compact icon={I.CircleCheck} title={t("fx.noPins")} testID="fx-no-pins" />}>
+                <Text class="text-[12px] text-medium">{t("fx.pinnedHint", { bytes: bytes(f()!.historical_bytes) })}</Text>
+                <View class="gap-0.5">
+                  <Each of={f()!.pinned}>
+                    {(r) => (
+                      <View testID={`pin-${r().name}`} class="flex-row items-center gap-2 py-1">
+                        <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{r().name}</Text>
+                        <Text class="text-[12px] tabular-nums text-muted-foreground">{when(r().timestamp_ms)}</Text>
+                        <Text class="w-[56px] text-right text-[12px] tabular-nums text-muted-foreground">{span(r().age_ms)}</Text>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </If>
+            </Card>
+          </View>
         </View>
       </If>
     </View>

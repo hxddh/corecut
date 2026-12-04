@@ -1,22 +1,52 @@
-// View 2 · Zone maps or fragments: the skyline (per-chunk [min, max] spans
-// above, overlap depth below) or the fragment and index matrix.
+// Zone maps (or fragments): each row group's [min, max] span of one column in
+// file order, and the overlap depth across the value range below. Wide,
+// stacked spans are what keep a filter from skipping row groups.
 import { computed, keymap, Scroll, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
-import { bytes, count, fixed, num, pct } from "../format";
+import { tail, bytes, count, fixed, num, share } from "../format";
+import * as I from "../icons";
 import { act, physics, state } from "../store";
 import type { ChunkView } from "../types";
-import { Card, Segmented } from "../ui";
-import { ColumnChooser } from "./Columns";
+import { Card, EmptyState, Icon, PageHeader, Picker, Segmented, Stat } from "../ui";
 import { Matrix } from "./Matrix";
+import { datasetLine } from "./Overview";
 
 const STRIP_ROWS = 120;
-const SKY_HEIGHT = 120;
+const SKY_HEIGHT = 96;
 
 type Mode = "zones" | "matrix";
 
 /** The mode picked for a dataset; Lance opens on the matrix. */
 const modePick = signal<{ id: string; mode: Mode } | null>(null);
+
+/** The column picker: the sortable columns, the out-of-order ones first. */
+function ColumnPicker() {
+  const items = () => {
+    const s = state();
+    const r3 = new Set((s.dataset?.findings ?? []).filter((f) => f.rule === "R3").flatMap((f) => f.columns ?? []));
+    const flagged = s.sortable_columns.filter((c) => r3.has(c));
+    const rest = s.sortable_columns.filter((c) => !r3.has(c));
+    return [
+      ...flagged.map((c) => ({ value: c, title: c, group: t("sky.outOfOrder") })),
+      ...rest.map((c) => ({ value: c, title: c, group: flagged.length > 0 ? t("sky.otherColumns") : undefined })),
+    ];
+  };
+  return (
+    <Picker
+      testID="zone-column"
+      label={t("sky.column")}
+      icon={I.Columns3}
+      items={items()}
+      value={state().column}
+      placeholder={t("sky.chooseColumn")}
+      searchable={state().sortable_columns.length > 8}
+      width={240}
+      size="sm"
+      onChange={(c) => act(() => Corecut.selectColumn(c))}
+    />
+  );
+}
 
 export function Skyline() {
   const id = () => state().dataset?.dataset.dataset_id ?? "";
@@ -26,14 +56,26 @@ export function Skyline() {
     return state().dataset?.dataset.format === "lance" ? "matrix" : "zones";
   };
   return (
-    <View class="flex-1 gap-3 p-4">
-      <Segmented
-        items={[
-          { value: "zones" as Mode, label: t("sky.modeZones"), testID: "mode-zones" },
-          { value: "matrix" as Mode, label: t("sky.modeMatrix"), testID: "mode-matrix" },
-        ]}
-        value={mode()}
-        onChange={(m) => modePick.set({ id: id(), mode: m })}
+    <View testID="page-skyline" class="flex-1">
+      <PageHeader
+        title={mode() === "matrix" ? t("nav.fragments") : t("nav.zones")}
+        subtitle={datasetLine()}
+        actions={
+          <View class="flex-row items-center gap-2">
+            <If when={mode() === "zones"}>
+              <ColumnPicker />
+            </If>
+            <Segmented
+              label={t("sky.mode")}
+              items={[
+                { value: "zones" as Mode, label: t("sky.modeZones"), testID: "mode-zones" },
+                { value: "matrix" as Mode, label: t("sky.modeMatrix"), testID: "mode-matrix" },
+              ]}
+              value={mode()}
+              onChange={(m) => modePick.set({ id: id(), mode: m })}
+            />
+          </View>
+        }
       />
       <If when={mode() === "matrix"} else={<ZoneMaps />}>
         <Matrix />
@@ -75,13 +117,7 @@ function ZoneMaps() {
     return { lo: has ? String(lo!.min_display) : "0%", hi: has ? String(hi!.max_display) : "100%" };
   });
   // ↑ / ↓ step through the strip.
-  keymap.bind(
-    {
-      arrowdown: () => step(1),
-      arrowup: () => step(-1),
-    },
-    { scope: "app", when: "notEditing" },
-  );
+  keymap.bind({ arrowdown: () => step(1), arrowup: () => step(-1) }, { scope: "app", when: "notEditing" });
   const step = (d: number) => {
     const rs = rows();
     if (rs.length === 0) return;
@@ -90,33 +126,24 @@ function ZoneMaps() {
   };
   const maxDepth = () => Math.max(1, ...(p()?.skyline.buckets ?? [1]));
   return (
-    <View class="flex-1 gap-3">
-      <ColumnChooser prefix="pick" selected={state().column ? [state().column!] : []} onPick={(c) => act(() => Corecut.selectColumn(c))} />
-      <If
-        when={p()}
-        else={<Text class="text-[13px] text-muted-foreground">{t("sky.noStats")}</Text>}
-      >
-        <View class="flex-row items-end gap-8 px-1">
-          <Text testID="skyline-column" class="text-[16px] font-semibold text-foreground">{p()!.column.path}</Text>
-          <Text class="text-[12px] text-muted-foreground">{t("sky.intervals", { n: count(p()!.overlap.intervals) })}</Text>
-          <Text testID="skyline-ebsf" class="text-[12px] text-muted-foreground">{t("sky.ebsf", { v: fixed(p()!.overlap.ebsf) })}</Text>
-          <Text class="text-[12px] text-muted-foreground">{t("sky.depth", { v: fixed(p()!.overlap.mean_overlap_depth, 2) })}</Text>
+    <If when={p()} else={<EmptyState icon={I.ChartNoAxesGantt} title={state().sortable_columns.length > 0 ? t("sky.chooseColumn") : t("sky.noStats")} hint={t("sky.intro")} />}>
+      <View class="flex-1 gap-4 px-6 pb-4">
+        <View class="flex-row flex-wrap items-end gap-x-8 gap-y-2">
+          <Stat testID="skyline-ebsf" label={t("sky.overlap")} value={fixed(p()!.overlap.ebsf)} hint={t("sky.overlapHint")} tone={(num(p()!.overlap.ebsf) ?? 0) > 0.5 ? "text-high" : undefined} />
           <If when={p()!.column.intra}>
-            {(i) => <Text testID="skyline-intra" class="text-[12px] text-muted-foreground">{t("sky.intra", { n: count(i().partitions), v: fixed(i().ebsf), ideal: fixed(i().ideal_ebsf) })}</Text>}
+            {(i) => <Stat testID="skyline-intra" label={t("sky.overlapIntra", { n: count(i().partitions) })} value={fixed(i().ebsf)} sub={t("sky.ideal", { v: fixed(i().ideal_ebsf) })} tone={(num(i().ebsf) ?? 0) > 0.5 ? "text-high" : undefined} />}
           </If>
-          <Text testID="skyline-shape" class="text-[12px] text-muted-foreground">{p()!.skyline.degenerate ? t("sky.single") : p()!.skyline.empty ? t("sky.noBounds") : t("sky.range")}</Text>
+          <Stat label={t("sky.depth")} value={fixed(p()!.overlap.mean_overlap_depth, 1)} hint={t("sky.depthHint")} />
+          <Stat label={t("sky.intervals")} value={count(p()!.overlap.intervals)} />
+          <If when={p()!.page_index_ratio !== null && p()!.page_index_ratio !== undefined}>
+            <Stat testID="skyline-page-index" label={t("sky.pageIndex")} value={share(p()!.page_index_ratio)} hint={t("sky.pageIndexHint")} tone={(num(p()!.page_index_ratio) ?? 1) < 1 ? "text-medium" : undefined} />
+            <Stat testID="skyline-bloom" label={t("sky.bloomCover")} value={share(p()!.bloom_ratio)} />
+          </If>
+          <Text testID="skyline-shape" class="pb-1 text-[12px] text-muted-foreground">{p()!.skyline.degenerate ? t("sky.single") : p()!.skyline.empty ? t("sky.noBounds") : ""}</Text>
         </View>
-        <If when={p()!.page_index_ratio !== null && p()!.page_index_ratio !== undefined}>
-          <View class="flex-row items-center gap-6 px-1">
-            <Text testID="skyline-page-index" class={`text-[12px] tabular-nums ${(num(p()!.page_index_ratio) ?? 1) < 1 ? "text-medium" : "text-muted-foreground"}`}>{t("sky.pageIndex", { v: pct(p()!.page_index_ratio, 0) })}</Text>
-            <Text testID="skyline-bloom" class="text-[12px] tabular-nums text-muted-foreground">{t("sky.bloomCover", { v: pct(p()!.bloom_ratio, 0) })}</Text>
-            <If when={(num(p()!.page_index_ratio) ?? 1) < 1}>
-              <Text class="flex-1 text-[12px] text-muted-foreground" numberOfLines={1}>{t("sky.pageIndexHint")}</Text>
-            </If>
-          </View>
-        </If>
-        <View class="flex-1 flex-row gap-3">
-          <Card title={t("sky.spans")} class="flex-[3]">
+        <View class="flex-1 flex-row gap-4">
+          <Card title={t("sky.spans")} class="flex-[3]" testID="spans">
+            <Text testID="skyline-column" class="-mt-2 font-mono text-[12px] text-muted-foreground">{p()!.column.path}</Text>
             <Scroll class="flex-1">
               <View testID="zone-strip" class="gap-0.5">
                 <Each of={rows()}>
@@ -133,7 +160,7 @@ function ZoneMaps() {
                         class={`h-[10px] flex-row items-center rounded-sm px-0.5 hover:bg-accent ${isPicked(c()) ? "bg-accent" : ""}`}
                       >
                         <View style={{ flex: lo() }} />
-                        <View class={`h-[6px] rounded-sm ${isPicked(c()) ? "bg-foreground" : wide() ? "bg-high" : "bg-chart-1"}`} style={{ flex: Math.max(hi() - lo(), 0.004) }} />
+                        <View class={`h-[6px] rounded-full ${isPicked(c()) ? "bg-foreground" : wide() ? "bg-high" : "bg-chart-1"}`} style={{ flex: Math.max(hi() - lo(), 0.004) }} />
                         <View style={{ flex: Math.max(1 - hi(), 0) }} />
                       </View>
                     );
@@ -142,31 +169,27 @@ function ZoneMaps() {
               </View>
             </Scroll>
             <View testID="axis" class="gap-0.5 border-t border-border pt-1">
-              <View class="flex-row">
-                <Each of={[0, 1, 2, 3, 4]}>{(i) => <View class={`h-1.5 flex-1 ${i() === 0 ? "" : "border-l border-border"}`} />}</Each>
-                <View class="h-1.5 border-l border-border" />
-              </View>
               <View class="flex-row items-center">
-                <Text testID="axis-min" class="flex-1 font-mono text-[10px] text-muted-foreground" numberOfLines={1}>{ends().lo}</Text>
-                <Text class="flex-1 text-center text-[10px] tabular-nums text-muted-foreground">25%</Text>
-                <Text class="flex-1 text-center text-[10px] tabular-nums text-muted-foreground">50%</Text>
-                <Text class="flex-1 text-center text-[10px] tabular-nums text-muted-foreground">75%</Text>
-                <Text testID="axis-max" class="flex-1 text-right font-mono text-[10px] text-muted-foreground" numberOfLines={1}>{ends().hi}</Text>
+                <Text testID="axis-min" class="flex-1 font-mono text-[11px] text-muted-foreground" numberOfLines={1}>{ends().lo}</Text>
+                <Text class="flex-1 text-center text-[11px] tabular-nums text-muted-foreground">25%</Text>
+                <Text class="flex-1 text-center text-[11px] tabular-nums text-muted-foreground">50%</Text>
+                <Text class="flex-1 text-center text-[11px] tabular-nums text-muted-foreground">75%</Text>
+                <Text testID="axis-max" class="flex-1 text-right font-mono text-[11px] text-muted-foreground" numberOfLines={1}>{ends().hi}</Text>
               </View>
             </View>
-            <Text class="text-[11px] text-muted-foreground">{t("sky.caption")}</Text>
+            <Text class="text-[12px] text-muted-foreground">{t("sky.caption")}</Text>
             <View testID="skyline" class="flex-row items-end gap-px" style={{ height: SKY_HEIGHT }}>
               <Each of={p()!.skyline.buckets}>
                 {(v) => <View class="rounded-t-sm bg-chart-2" style={{ flex: 1, height: Math.max(1, (v() / maxDepth()) * SKY_HEIGHT) }} />}
               </Each>
             </View>
           </Card>
-          <View class="flex-[2] gap-3">
-            <Card title={t("sky.selected")}>
+          <View class="flex-[2] gap-4">
+            <Card title={t("sky.selected")} testID="picked-card">
               <If when={picked()} else={<Text class="text-[12px] text-muted-foreground">{t("sky.pressSpan")}</Text>}>
                 {(c) => (
-                  <View testID="picked" class="gap-1">
-                    <Text class="text-[13px] text-foreground" numberOfLines={2}>{c().path}</Text>
+                  <View testID="picked" class="gap-1.5">
+                    <Text class="font-mono text-[12px] text-foreground" numberOfLines={2} selectable>{c().path}</Text>
                     <Text class="text-[12px] text-muted-foreground">{t("sky.picked", { file: c().file_id, unit: c().unit_ordinal, rows: count(c().row_count), bytes: bytes(c().compressed_bytes) })}</Text>
                     <Text class="text-[12px] text-muted-foreground">{t("sky.writer", { w: c().writer ?? t("sky.unknown") })}</Text>
                     <Text class="text-[12px] text-muted-foreground">{c().min_display !== undefined ? t("sky.valueRange", { lo: String(c().min_display), hi: String(c().max_display) }) : t("sky.rankRange", { lo: String(c().min_rank), hi: String(c().max_rank) })}</Text>
@@ -174,22 +197,27 @@ function ZoneMaps() {
                 )}
               </If>
             </Card>
-            <Card title={t("sky.widest")} class="flex-1">
+            <Card title={t("sky.widest")} class="flex-1" testID="widest">
+              <Text class="-mt-1 text-[12px] text-muted-foreground">{t("sky.widestHint")}</Text>
               <Scroll class="flex-1">
-                <Each of={p()!.widest}>
-                  {(c) => (
-                    <View role="button" onPress={() => choose(c())} class={`flex-row gap-2 rounded-md px-1 py-1 hover:bg-accent ${isPicked(c()) ? "bg-accent" : ""}`}>
-                      <Text class="w-[64px] text-[12px] tabular-nums text-high">{fixed((c().x1 ?? 0) - (c().x0 ?? 0), 3)}</Text>
-                      <Text class="flex-1 text-[12px] text-foreground" numberOfLines={1}>{c().path}</Text>
-                      <Text class="text-[12px] text-muted-foreground">{bytes(c().compressed_bytes)}</Text>
-                    </View>
-                  )}
-                </Each>
+                <View class="gap-0.5">
+                  <Each of={p()!.widest}>
+                    {(c) => (
+                      <View role="button" accessibilityLabel={c().path} onPress={() => choose(c())} class={`h-7 flex-row items-center gap-2 rounded-md px-2 hover:bg-accent ${isPicked(c()) ? "bg-accent" : ""}`}>
+                        <Text class="w-[48px] text-[12px] tabular-nums text-high">{share((c().x1 ?? 0) - (c().x0 ?? 0))}</Text>
+                        <Text class="flex-1 font-mono text-[12px] text-foreground" numberOfLines={1}>{`${tail(c().path)} · #${c().unit_ordinal}`}</Text>
+                        <Text class="text-[12px] tabular-nums text-muted-foreground">{bytes(c().compressed_bytes)}</Text>
+                      </View>
+                    )}
+                  </Each>
+                </View>
               </Scroll>
             </Card>
           </View>
         </View>
-      </If>
-    </View>
+      </View>
+    </If>
   );
 }
+
+export { Icon };

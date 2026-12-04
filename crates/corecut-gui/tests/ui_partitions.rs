@@ -39,44 +39,47 @@ fn partitions_findings_picks_options_and_lance() {
     );
     let mut app = app();
 
-    // Overview: both EBSF columns; R3 names its column.
     app.wait_for("id:telemetry").unwrap();
-    app.wait_for("text:global EBSF").unwrap();
-    app.wait_for("text:in partition").unwrap();
-    app.wait_for("id:intra-id").unwrap();
     app.wait_for("id:finding-R3").unwrap();
+    // Columns: overlap across the table and inside partitions.
+    app.press("id:nav-columns").unwrap();
+    app.wait_for("text:Overlap (table)").unwrap();
+    app.wait_for("text:Overlap (partition)").unwrap();
+    // The finding names its column.
+    app.press("id:nav-findings").unwrap();
     app.wait_for("id:finding-columns-R3").unwrap();
     app.wait_until("R3 names id", Duration::from_secs(5), |s| {
         s.texts().contains(&"id")
     })
     .unwrap();
 
-    // Skyline: the partition line and page-index coverage.
-    app.press_key("mod+2").unwrap();
-    app.press("id:pick-id").unwrap();
+    // Zone maps of id: overlap inside partitions, page index and Bloom
+    // coverage; a picked span belongs to its column.
+    app.press("id:nav-skyline").unwrap();
+    app.press("id:zone-column").unwrap();
+    app.press("role:option[id]").unwrap();
     app.wait_for("id:skyline-intra").unwrap();
     app.wait_for("id:skyline-page-index").unwrap();
     app.wait_for("id:skyline-bloom").unwrap();
-    // A pick belongs to its column.
     app.press("id:span-0-0").unwrap();
     app.wait_for("id:picked").unwrap();
-    app.press("id:pick-tag").unwrap();
+    app.press("id:zone-column").unwrap();
+    app.press("role:option[tag]").unwrap();
     app.wait_for_gone("id:picked", Duration::from_secs(5))
         .unwrap();
-    app.press("id:pick-id").unwrap();
-    app.wait_for("text:Press a span to see its file.").unwrap();
-
-    // The options panel scrolls and closes from outside it.
-    app.press_key("mod+,").unwrap();
-    app.wait_for("id:scan-options").unwrap();
-    app.wait_for("id:options-scroll").unwrap();
-    app.wait_for("id:opt-skip-orphans").unwrap();
-    app.press("id:opt-skip-orphans").unwrap();
-    app.press("id:options-backdrop").unwrap();
-    app.wait_for_gone("id:scan-options", Duration::from_secs(5))
+    app.press("id:zone-column").unwrap();
+    app.press("role:option[id]").unwrap();
+    app.wait_for("text:Press a span, or use ↑ and ↓, to see its file.")
         .unwrap();
 
-    // Lance: no codec, Bloom or sampling in the simulator.
+    // Settings › Scanning: skip the orphan listing.
+    app.press_key("mod+,").unwrap();
+    app.wait_for("id:settings").unwrap();
+    app.press("id:settings-scanning").unwrap();
+    app.press("id:opt-skip-orphans").unwrap();
+    close_settings(&mut app);
+
+    // Lance opens on its fragments; its plan has no codec or sampling.
     let lance = t.path().join("lance");
     let (files, _) = lance_gen::reference_dataset(lance_gen::DatasetOpts::default());
     write_dir(&lance, &files);
@@ -85,14 +88,13 @@ fn partitions_findings_picks_options_and_lance() {
         wait(corecut_gui::bridge().open(arc)),
         corecut_gui::bridge::Outcome::Applied
     );
-    // View 2 opens on the fragment matrix for Lance, with its index.
-    app.press_key("mod+2").unwrap();
+    app.press("id:nav-skyline").unwrap();
     app.wait_for("id:matrix").unwrap();
     app.wait_for("id:mx-fragments").unwrap();
     assert_eq!(app.screen().count("id:mx-no-index"), Ok(0));
-    app.press_key("mod+4").unwrap();
+    app.press("id:nav-simulator").unwrap();
     app.wait_for("id:lance-note").unwrap();
-    assert_eq!(app.screen().count("id:codec-keep"), Ok(0));
+    assert_eq!(app.screen().count("id:codec"), Ok(0));
     assert_eq!(app.screen().count("id:sample"), Ok(0));
     assert_finite_layout(&app);
 }

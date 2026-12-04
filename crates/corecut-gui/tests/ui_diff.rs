@@ -27,7 +27,8 @@ fn before_after_order_and_swap() {
     let mut app = app();
     app.wait_for("id:d-files").unwrap();
     app.wait_for("text:-6").unwrap();
-    app.wait_for("text:Resolved: R3").unwrap();
+    app.wait_for("text:Resolved · 1").unwrap();
+    app.wait_for("text:R3 · Out of order").unwrap();
     let texts = app.screen().texts().join("\n");
     assert!(
         texts.contains(&format!("Before · {}", before.display())),
@@ -35,6 +36,6 @@ fn before_after_order_and_swap() {
     );
     app.press("id:swap").unwrap();
     app.wait_for("text:+6").unwrap();
-    app.wait_for("text:Introduced: R3").unwrap();
+    app.wait_for("text:Introduced · 1").unwrap();
     assert_finite_layout(&app);
 }

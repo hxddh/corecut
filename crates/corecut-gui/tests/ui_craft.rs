@@ -33,7 +33,7 @@ fn recent_sources_quick_switch_and_simulate_fix() {
 
     // Overview: the finding offers its fix; its SQL label is not an id.
     app.wait_for("id:finding-R3").unwrap();
-    app.wait_for("text:SQL ▸").unwrap();
+    app.press("id:finding-R3").unwrap();
     app.press("id:sim-finding-R3").unwrap();
     app.wait_until("simulator", Duration::from_secs(5), |_| {
         bridge().state().view == corecut_gui::bridge::View::Simulator
@@ -48,29 +48,29 @@ fn recent_sources_quick_switch_and_simulate_fix() {
         bridge().state().plan.target_file_mb == 128
     })
     .unwrap();
+    // The script starts folded to its header; it opens and folds again.
+    assert_eq!(app.screen().count("id:script"), Ok(0));
     app.press("id:script-toggle").unwrap();
+    app.wait_for("id:script").unwrap();
     app.press("id:script-toggle").unwrap();
     app.wait_for_gone("id:script", Duration::from_secs(5))
         .unwrap();
-    app.press("id:script-toggle").unwrap();
-    app.wait_for("id:script").unwrap();
 
     // A column's chunks, from its context menu, in the editable drawer
     // (a column that cannot be sorted shows them on a plain press).
-    app.press_key("mod+1").unwrap();
-    app.right_click("id:column-tag").unwrap();
+    app.press("id:nav-columns").unwrap();
+    app.wait_for("id:columns-table").unwrap();
+    app.right_click("text:tag").unwrap();
     app.choose_menu_item("Inspect Chunks in SQL").unwrap();
     app.wait_for("id:drawer-result").unwrap();
     app.wait_for("text:compressed_bytes").unwrap();
-    app.press("id:drawer-height").unwrap();
-    app.wait_for("text:380 px").unwrap();
     app.type_text("id:sql-input", "SELECT 6 * 7 AS answer")
         .unwrap();
     app.press("id:sql-run").unwrap();
     app.wait_for("text:42").unwrap();
 
     // A column's context menu.
-    app.right_click("id:column-id").unwrap();
+    app.right_click("text:id").unwrap();
     let menu = app.menu().expect("context menu");
     assert!(
         menu.iter()

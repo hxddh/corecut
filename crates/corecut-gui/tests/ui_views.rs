@@ -1,4 +1,4 @@
-//! The four views, the drawer and the shortcuts, on a real snapshot.
+//! The pages, the evidence pane and the shortcuts, on a real archive.
 
 mod support;
 
@@ -7,7 +7,7 @@ use std::time::Duration;
 use support::*;
 
 #[test]
-fn four_views_drawer_and_shortcuts() {
+fn pages_evidence_and_shortcuts() {
     let t = tempfile::tempdir().unwrap();
     let data = t.path().join("data");
     shuffled(&data, 2000, 1000);
@@ -18,82 +18,89 @@ fn four_views_drawer_and_shortcuts() {
     );
 
     let mut app = app();
-    // View 1: telemetry, columns, findings.
+    // The summary: health, the problems first, the biggest columns.
+    app.wait_for("id:sidebar").unwrap();
     app.wait_for("id:telemetry").unwrap();
     app.wait_for("id:health").unwrap();
-    app.wait_for("id:column-id").unwrap();
+    app.wait_for("id:verdict").unwrap();
+    app.wait_for("id:largest-id").unwrap();
     app.wait_for("id:finding-R3").unwrap();
     assert_finite_layout(&app);
 
-    // A finding opens its evidence in the drawer.
+    // A finding opens on the Findings page: what, why, where, how to fix.
     app.press("id:finding-R3").unwrap();
-    app.wait_until("condition", Duration::from_secs(10), |s| {
+    app.wait_for("id:finding-detail").unwrap();
+    app.wait_for("id:finding-title").unwrap();
+    app.wait_for("id:finding-columns-R3").unwrap();
+    app.wait_for("id:sim-finding-R3").unwrap();
+    // Its evidence: the SQL behind the number, editable.
+    app.press("id:evidence-R3").unwrap();
+    app.wait_until("evidence", Duration::from_secs(10), |s| {
         s.texts().iter().any(|t| t.contains("ev.r3"))
     })
     .unwrap();
     app.wait_for("id:drawer-result").unwrap();
-    // A typed query runs in the sandbox.
     app.type_text("id:sql-input", "SELECT 41 + 1 AS answer")
         .unwrap();
     app.press("id:sql-run").unwrap();
     app.wait_for("text:answer").unwrap();
     app.wait_for("text:42").unwrap();
-    // Esc in the field edits, it does not close: the Close button does.
+    // Esc in the editor leaves the pane open; its close button closes it.
     app.press_key("escape").unwrap();
     app.wait_for("id:drawer-result").unwrap();
     app.press("id:drawer-close").unwrap();
-    app.wait_for_gone("id:drawer-result", Duration::from_secs(5))
+    app.wait_for_gone("id:drawer", Duration::from_secs(5))
         .unwrap();
 
-    // View 2 by shortcut: spans and a skyline with finite geometry.
-    app.press_key("mod+2").unwrap();
-    app.wait_for("id:skyline").unwrap();
+    // mod+N follows the sidebar: no partitions here, so Zone Maps is 4th.
+    assert_eq!(app.screen().count("id:nav-partitions"), Ok(0));
+    app.press_key("mod+4").unwrap();
+    app.wait_for("id:page-skyline").unwrap();
     app.wait_for("id:zone-strip").unwrap();
     app.press("id:span-0-0").unwrap();
     app.wait_for("id:picked").unwrap();
     assert_finite_layout(&app);
 
-    // View 3: choose a sort column; stage 1 answers at once.
-    app.press_key("mod+4").unwrap();
-    app.wait_for("id:order-id").unwrap();
+    // The fix plan: sort by id, measure on a sample, the script.
+    app.press_key("mod+6").unwrap();
+    app.wait_for("id:page-simulator").unwrap();
+    app.wait_for("id:suggestions").unwrap();
     app.press("id:order-id").unwrap();
+    app.wait_for_gone("id:suggestions", Duration::from_secs(5))
+        .unwrap();
     app.wait_for("id:cmp-scan").unwrap();
-    app.wait_for("text:ESTIMATED").unwrap();
-    // Stage 2 replaces the estimate with measurements.
+    app.wait_for("text:Estimated").unwrap();
     app.press("id:sample").unwrap();
-    app.wait_until("condition", Duration::from_secs(30), |s| {
-        s.texts().contains(&"MEASURED")
-    })
-    .unwrap();
+    app.wait_for_within("text:Measured", Duration::from_secs(30))
+        .unwrap();
     app.wait_for("id:sample-report").unwrap();
-    // A script for the plan: Parquet offers its own dialects only.
-    app.press("id:dialect-duckdb").unwrap();
-    app.wait_until("condition", Duration::from_secs(5), |s| {
+    app.press("id:script-toggle").unwrap();
+    app.wait_until("script", Duration::from_secs(5), |s| {
         s.texts().iter().any(|t| t.contains("ORDER BY \"id\""))
     })
     .unwrap();
-    app.wait_for("id:dialect-spark").unwrap();
-    assert_eq!(app.screen().count("id:dialect-iceberg"), Ok(0));
-    assert_eq!(app.screen().count("id:dialect-lance-maintenance"), Ok(0));
+    // Parquet's dialects: DuckDB and Spark, no catalog ones.
+    app.press("id:dialect").unwrap();
+    app.wait_for("text:Spark SQL").unwrap();
+    assert!(!app.screen().shows("Trino"));
+    app.press_key("escape").unwrap();
 
-    // View 4 without snapshots shows how to start.
-    app.press_key("mod+5").unwrap();
+    app.press_key("mod+7").unwrap();
     app.wait_for("id:pick-diff").unwrap();
 
-    // Back to view 1 by the title bar.
-    app.press("id:tab-overview").unwrap();
-    app.wait_for("id:telemetry").unwrap();
-    // A column row shows its EBSF and opens the column in the skyline.
-    app.wait_for("id:ebsf-tag").unwrap();
-    app.press("id:column-tag").unwrap();
-    app.wait_for("id:skyline").unwrap();
-    app.wait_until("condition", Duration::from_secs(5), |s| {
-        s.texts().contains(&"tag")
+    // Columns: a sortable table; the picked column opens in Zone Maps.
+    app.press("id:nav-columns").unwrap();
+    app.wait_for("id:columns-table").unwrap();
+    app.wait_for("text:tag").unwrap();
+    app.press("text:tag").unwrap();
+    app.press("id:col-open").unwrap();
+    app.wait_for("id:page-skyline").unwrap();
+    app.wait_until("tag in zone maps", Duration::from_secs(5), |_| {
+        corecut_gui::bridge().state().column.as_deref() == Some("tag")
     })
     .unwrap();
 
-    // An Iceberg snapshot: its dialects, and the catalog table field keeps
-    // what is typed (`text:` matches an input's text).
+    // An Iceberg table: the catalog's dialects, the table name field.
     let ice = t.path().join("ice");
     let (files, _) = corecut_testkit::iceberg_gen::reference_table_v2(&file_url(&ice));
     corecut_testkit::write_dir(&ice, &files);
@@ -102,18 +109,16 @@ fn four_views_drawer_and_shortcuts() {
         wait(corecut_gui::bridge().open(ice_arc)),
         corecut_gui::bridge::Outcome::Applied
     );
-    app.press_key("mod+4").unwrap();
-    app.wait_for("id:dialect-iceberg").unwrap();
-    app.wait_for("id:dialect-trino").unwrap();
-    assert_eq!(app.screen().count("id:dialect-duckdb"), Ok(0));
+    app.press("id:nav-simulator").unwrap();
+    app.wait_for("text:Iceberg (Spark procedures)").unwrap();
     app.wait_for("id:table").unwrap(); // the default dialect is the catalog's
     app.type_text("id:table", "prod.db.events").unwrap();
     app.wait_for("text:prod.db.events").unwrap();
-    app.press("id:dialect-spark").unwrap();
+    app.press("id:dialect").unwrap();
+    app.press("text:Spark SQL").unwrap();
     app.wait_for_gone("id:table", Duration::from_secs(5))
         .unwrap();
 
-    // Close (Ctrl/⌘ W) goes back to the empty view.
     app.press_key("mod+w").unwrap();
     app.wait_for("id:empty").unwrap();
 }

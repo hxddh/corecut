@@ -54,7 +54,8 @@ check against `SHA256SUMS`.
 | Windows x86_64 | `corecut-<v>-x86_64-pc-windows-msvc.zip` | `corecut-app-<v>-windows-x86_64-setup.exe`, `….zip` |
 
 The Linux CLI needs glibc 2.34 or later (Ubuntu 22.04+, Debian 12+, RHEL 9
-and its rebuilds, Amazon Linux 2023). The macOS app is not notarized; after copying it
+and its rebuilds, Amazon Linux 2023); the Linux app needs GTK 4.14 and
+glibc 2.39 (Ubuntu 24.04+, Debian 13+, Fedora 40+). The macOS app is not notarized; after copying it
 to Applications, run once:
 
 ```sh
@@ -96,34 +97,41 @@ override it.
 
 ## Desktop app
 
-Recent datasets, the appearance, the language and connection settings are
-kept between launches. Five views in the order of an investigation — overview, skyline (or the
-fragment & index matrix), forensics, simulator, before/after — a scope bar
-with a picker for every partition, an evidence drawer with read-only SQL on
-the scope in view, and every scan option (File → Scan Options…). Remote
-Iceberg and Lance tables show up as soon as their metadata is read; the
-orphan listing completes in the background without reading any object
-again. Every finding offers **Simulate fix**; **Rescan & Compare** scans
-the open table again and diffs it against how it was, in memory, so a
-maintenance run can be checked in one step. Drop a folder
-to scan it, one `.corecut` to open it, two to compare them in drop order.
-English and Simplified Chinese (View → Language; follows the system by
-default).
+A native window in the order of an investigation. The sidebar runs from
+**Summary** and **Findings** (what is wrong, why it costs, where it is,
+how to fix it) through **Columns**, **Partitions**, **Zone Maps** (or
+Lance's fragments and indexes) and **Writers & History**, to the **Fix
+Plan** (a rewrite projected before it runs, with its maintenance script)
+and **Compare**. The title bar holds the dataset (press it, or ⌘K, to
+open another), its scope (one partition, one writer, recent files, or only
+the files that need a rewrite) and the toolbar; the evidence pane shows
+the read-only SQL behind every number. Remote Iceberg and Lance tables
+show up as soon as their metadata is read; the orphan listing completes in
+the background without reading any object again. **Rescan and Compare**
+scans the open table again and diffs it against how it was, in memory, so
+a maintenance run can be checked in one step. Drop a folder to scan it,
+one `.corecut` to open it, two to compare them in drop order.
+
+Settings (⌘, / Ctrl+,) open in a window of their own: appearance and
+language, the scan budget and table metadata, S3 connections, redacted
+exports. Recent datasets and settings are kept between launches. English
+and Simplified Chinese, following the system by default.
 
 | Action | macOS | Windows / Linux |
 |---|---|---|
 | Open snapshot | ⌘O | Ctrl+O |
+| Open location (quick switch) | ⌘K | Ctrl+K |
 | Scan folder | ⇧⌘O | Ctrl+Shift+O |
 | Compare snapshots | ⌘D | Ctrl+D |
-| Re-scan | ⌘R | Ctrl+R |
-| Close snapshot | ⌘W | Ctrl+W |
-| Scan options | ⌘, | Ctrl+, |
-| Overview · Skyline · Forensics · Simulator · Diff | ⌘1 – ⌘5 | Ctrl+1 – Ctrl+5 |
-| Open location (quick switch) | ⌘K | Ctrl+K |
-| Rescan & compare | ⇧⌘R | Ctrl+Shift+R |
-| Run the drawer's SQL | ⌘↩ | Ctrl+Enter |
-| Evidence drawer | ⌘E | Ctrl+E |
-| Cancel / close panel | Esc | Esc |
+| Rescan | ⌘R | Ctrl+R |
+| Rescan and compare | ⇧⌘R | Ctrl+Shift+R |
+| Close | ⌘W | Ctrl+W |
+| Settings | ⌘, | Ctrl+, |
+| Pages, in sidebar order | ⌘1 – ⌘8 | Ctrl+1 – Ctrl+8 |
+| Show or hide the sidebar | ⌥⌘S | Ctrl+Alt+S |
+| Evidence pane | ⌘E | Ctrl+E |
+| Run the evidence SQL | ⌘↩ | Ctrl+Enter |
+| Cancel | Esc | Esc |
 
 ## MCP
 
