@@ -75,7 +75,7 @@ pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
     }
     let bytes = resp.bytes().await.map_err(CoreError::network)?;
     let body: Json = serde_json::from_slice(&bytes).map_err(|e| {
-        CoreError::corrupt("iceberg", &shown, &format!("not a loadTable response: {e}"))
+        CoreError::corrupt("iceberg", &shown, format!("not a loadTable response: {e}"))
     })?;
     parse(&body).ok_or_else(|| {
         CoreError::corrupt("iceberg", &shown, "the response has no metadata-location")
