@@ -37,7 +37,9 @@ impl KeyKind {
 }
 
 /// Maximum number of value bytes kept for string/binary keys.
-pub const BYTES_PREFIX: usize = 32;
+/// Long enough for keys that share a prefix (URLs, object paths, tenant
+/// ids): Parquet writers truncate statistics at 64 bytes by default.
+pub const BYTES_PREFIX: usize = 128;
 
 /// Boolean.
 pub fn bool_key(v: bool) -> Vec<u8> {
@@ -192,7 +194,7 @@ mod tests {
 
     #[test]
     fn bytes_prefix_bounds_contain_value() {
-        let long = vec![b'a'; 40];
+        let long = vec![b'a'; BYTES_PREFIX + 8];
         let max = bytes_key(&long, true);
         let real = {
             let mut k = vec![KeyKind::Bytes.tag()];

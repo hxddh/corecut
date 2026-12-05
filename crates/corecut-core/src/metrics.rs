@@ -460,11 +460,16 @@ pub fn partition_overlap(groups: &[Vec<&ChunkRow>]) -> Option<PartitionOverlap> 
         return None;
     }
     let (mut w, mut e, mut d, mut ideal) = (0f64, 0f64, 0f64, 0f64);
-    let (mut max_ends, mut repeat) = (0, true);
+    let (mut max_ends, mut repeat, mut informative) = (0, true, false);
     for g in groups {
         let o = column_overlap(g);
         max_ends = max_ends.max(o.distinct_endpoints);
-        repeat &= o.distinct_endpoints < o.intervals;
+        // A group of one chunk says nothing about repeating endpoints (a
+        // fresh partition, a small bucket): only larger groups decide.
+        if o.intervals >= 2 {
+            informative = true;
+            repeat &= o.distinct_endpoints < o.intervals;
+        }
         let (Some(ge), Some(gd)) = (o.ebsf, o.mean_overlap_depth) else {
             continue;
         };
@@ -486,7 +491,7 @@ pub fn partition_overlap(groups: &[Vec<&ChunkRow>]) -> Option<PartitionOverlap> 
         mean_overlap_depth: mean(d),
         ideal_ebsf: mean(ideal),
         max_distinct_endpoints: max_ends,
-        endpoints_repeat: repeat,
+        endpoints_repeat: repeat && informative,
     })
 }
 
@@ -760,6 +765,36 @@ mod tests {
         assert_eq!(o.distinct_endpoints, 6);
         assert!((o.ebsf.unwrap() - 1.0 / 3.0).abs() < 1e-9, "{o:?}");
         assert!((o.mean_overlap_depth.unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_partition_of_one_chunk_does_not_hide_repeating_endpoints() {
+        let enum_like = vec![
+            chunk(0, 1, 10, 10),
+            chunk(0, 1, 10, 10),
+            chunk(0, 1, 10, 10),
+        ];
+        let fresh = vec![chunk(5, 9, 10, 10)];
+        let p = partition_overlap(&[refs(&enum_like), refs(&fresh)]).unwrap();
+        assert!(p.endpoints_repeat);
+        let only_fresh = partition_overlap(&[refs(&fresh), refs(&fresh)]).unwrap();
+        assert!(!only_fresh.endpoints_repeat, "nothing to judge from");
+    }
+
+    #[test]
+    fn sorted_strings_with_a_long_common_prefix_stay_apart() {
+        let prefix = "s3://bucket/warehouse/tenant-000042/events/2026/";
+        let mut cs = Vec::new();
+        for i in 0..8 {
+            let mut c = chunk(0, 0, 10, 10);
+            let lo = format!("{prefix}{:04}", i * 10);
+            let hi = format!("{prefix}{:04}", i * 10 + 9);
+            c.min_sort_key = Some(crate::keycodec::bytes_key(lo.as_bytes(), false));
+            c.max_sort_key = Some(crate::keycodec::bytes_key(hi.as_bytes(), true));
+            cs.push(c);
+        }
+        let o = column_overlap(&refs(&cs));
+        assert!(o.ebsf.unwrap() < 0.2, "{:?}", o.ebsf);
     }
 
     #[test]

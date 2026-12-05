@@ -761,6 +761,30 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         b.retention_fused = true;
     }
 
+    // Tags pin versions: cleanup keeps them, so their files are reachable
+    // from a ref (as Iceberg tags and branches are), not historical.
+    let mut tags: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for e in ctx.listing.iter() {
+        let Some(name) = ctx
+            .rel(&e.key)
+            .and_then(|r| r.strip_prefix("_refs/tags/"))
+            .and_then(|r| r.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let version = match super::iceberg::read_whole(ctx, &e.key).await {
+            Ok(raw) => serde_json::from_slice::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|j| j.get("version").and_then(serde_json::Value::as_u64)),
+            Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
+            Err(_) => None,
+        };
+        match version {
+            Some(v) => tags.entry(v).or_default().push(name.to_string()),
+            None => b.disable_orphans(format!("tag {name} could not be read")),
+        }
+    }
+
     // Snapshots
     for v in &versions {
         b.snapshots.push(SnapshotRow {
@@ -774,7 +798,19 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                 .map(|t| t.seconds * 1000 + i64::from(t.nanos) / 1_000_000),
             operation: v.detached.then(|| "detached".to_string()),
             is_current: !v.detached && v.version == latest,
-            refs: v.manifest.branch.iter().cloned().collect(),
+            refs: v
+                .manifest
+                .branch
+                .iter()
+                .cloned()
+                .chain(
+                    (!v.detached)
+                        .then(|| tags.get(&v.version).cloned())
+                        .flatten()
+                        .into_iter()
+                        .flatten(),
+                )
+                .collect(),
         });
     }
 
@@ -783,13 +819,20 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
 
     // Reachability
     let resolver = Resolver::new(ctx, m);
-    let cur_refs = resolver.refs(&cur);
+    let mut cur_refs = resolver.refs(&cur);
     let mut hist = Refs::default();
     for v in versions
         .iter()
         .filter(|v| !(v.version == latest && !v.detached))
     {
         let r = Resolver::new(ctx, &v.manifest).refs(v);
+        if !v.detached && tags.contains_key(&v.version) {
+            cur_refs.data.extend(r.data);
+            cur_refs.deletions.extend(r.deletions);
+            cur_refs.index_dirs.extend(r.index_dirs);
+            cur_refs.transactions.extend(r.transactions);
+            continue;
+        }
         hist.data.extend(r.data);
         hist.deletions.extend(r.deletions);
         hist.index_dirs.extend(r.index_dirs);
@@ -987,6 +1030,11 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     let known: BTreeSet<String> = b.files.iter().map(|f| f.path.clone()).collect();
     let fused = b.retention_fused;
     let cur_key = cur.key.clone();
+    let tagged_keys: BTreeSet<String> = versions
+        .iter()
+        .filter(|v| !v.detached && tags.contains_key(&v.version))
+        .map(|v| v.key.clone())
+        .collect();
     b.add_listed(
         ctx,
         Classifier(Arc::new(move |e, rel| {
@@ -1002,7 +1050,7 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                 "_versions" => (
                     FileKind::Manifest,
                     if referenced_manifests.contains(e.key.as_str()) {
-                        if e.key == cur_key {
+                        if e.key == cur_key || tagged_keys.contains(&e.key) {
                             Reachability::Active
                         } else {
                             Reachability::HistoricalOnly

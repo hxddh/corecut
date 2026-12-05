@@ -329,3 +329,26 @@ async fn dry_run_estimates_from_hints() {
         "only the latest manifest is read"
     );
 }
+
+/// A tag pins its version: cleanup keeps its files, so they are reachable
+/// from a ref and not reclaimable history.
+#[tokio::test]
+async fn tagged_versions_are_not_history() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut files, truth) = lance_gen::reference_dataset(DatasetOpts::default());
+    files.push(corecut_testkit::GenFile::new(
+        "_refs/tags/release.json",
+        br#"{"version": 1, "manifest_size": 100}"#.to_vec(),
+    ));
+    write_dir(d.path(), &files);
+    let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
+    let ds = &out.dataset;
+    for p in &truth.historical_data {
+        assert_eq!(file(ds, p).reachability, Reachability::Active, "{p}");
+    }
+    assert!(
+        ds.snapshots
+            .iter()
+            .any(|s| s.snapshot_id == 1 && s.refs == vec!["release".to_string()])
+    );
+}

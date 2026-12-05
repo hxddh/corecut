@@ -1,6 +1,6 @@
 //! Format parsers. Each turns probe results into rows of the unified model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::keycodec::KeyKind;
 use crate::model::FieldRow;
@@ -8,6 +8,9 @@ use crate::model::FieldRow;
 pub mod iceberg;
 pub mod lance;
 pub mod parquet;
+
+/// Ids from this value on are made up from a column path.
+const SYNTHETIC_BASE: i32 = 1_000_000;
 
 /// Assigns stable field ids by column path when a format has none, and keeps
 /// the first description seen for each field.
@@ -28,7 +31,7 @@ impl FieldRegistry {
                 Some(id) => *id,
                 None => {
                     // Synthetic ids start high to avoid clashing with explicit ones.
-                    let id = 1_000_000 + self.next_synthetic;
+                    let id = SYNTHETIC_BASE + self.next_synthetic;
                     self.next_synthetic += 1;
                     id
                 }
@@ -42,6 +45,23 @@ impl FieldRegistry {
 
     pub fn get(&self, id: i32) -> Option<&FieldRow> {
         self.rows.get(&id)
+    }
+
+    /// Every registered field id.
+    pub fn ids(&self) -> BTreeSet<i32> {
+        self.rows.keys().copied().collect()
+    }
+
+    /// Marks a field as dropped from the current schema.
+    pub fn mark_tombstoned(&mut self, id: i32) {
+        if let Some(r) = self.rows.get_mut(&id) {
+            r.is_tombstoned = true;
+        }
+    }
+
+    /// Whether `id` came from a file or table schema (not made up from a path).
+    pub fn is_explicit(id: i32) -> bool {
+        id < SYNTHETIC_BASE
     }
 
     pub fn id_for_path(&self, path: &str) -> Option<i32> {

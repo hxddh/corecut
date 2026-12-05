@@ -146,7 +146,9 @@ fn listed_row(
         Listed::Skip => return None,
         Listed::Fixed(k, r) => (k, r),
         Listed::Unreferenced(k) if orphans => {
-            let recent = e.mtime_ms.is_some_and(|t| now_ms - t < grace_ms);
+            // Without a modification time the file's age is unknown: keep it
+            // inside the grace period rather than call it an orphan.
+            let recent = e.mtime_ms.is_none_or(|t| now_ms - t < grace_ms);
             (
                 k,
                 if recent {
@@ -740,5 +742,31 @@ impl Builder {
             dry_run: self.dry_run,
             resume,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreferenced_file_of_unknown_age_is_never_an_orphan() {
+        let classify = Classifier(Arc::new(|_, _| Listed::Unreferenced(FileKind::Other)));
+        let entry = |mtime_ms| ListEntry {
+            key: "t/data/x".into(),
+            size: 1,
+            mtime_ms,
+            etag: None,
+        };
+        let hour = 3_600_000;
+        let row = |e| listed_row(&classify, &e, "data/x", true, 1000 * hour, 72 * hour).unwrap();
+        assert_eq!(
+            row(entry(None)).reachability,
+            Reachability::UnreferencedRecent
+        );
+        assert_eq!(
+            row(entry(Some(0))).reachability,
+            Reachability::UnreferencedOrphan
+        );
     }
 }

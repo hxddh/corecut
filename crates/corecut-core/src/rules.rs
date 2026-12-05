@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::keycodec::KeyKind;
 use crate::metrics::{self, ColumnOverlap, PartitionOverlap, fixed6};
-use crate::model::{ChunkRow, Dataset, FileKind, Format, OrphanAnalysis, Reachability};
+use crate::model::{
+    ChunkRow, Dataset, FileKind, FileRow, Format, OrphanAnalysis, ProbeStatus, Reachability,
+};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -299,6 +301,13 @@ fn median(mut v: Vec<u64>) -> Option<f64> {
     })
 }
 
+/// A delete file whose rows are not charged on their own: it applies to no
+/// live data file, or its rows are already charged to several.
+fn uncharged(f: &FileRow) -> bool {
+    use crate::formats::iceberg::{DANGLING, SPREAD};
+    matches!(&f.probe, ProbeStatus::Skipped(r) if r == DANGLING || r == SPREAD)
+}
+
 fn is_delete(k: FileKind) -> bool {
     matches!(
         k,
@@ -441,6 +450,8 @@ struct Ctx<'a> {
     cfg: &'a RuleConfig,
     t: &'a Totals,
     cols: &'a [ColumnStats],
+    /// Dropped or tombstoned columns: R7's, and no other rule's.
+    dead: BTreeSet<i32>,
 }
 
 fn finding(rule: RuleId, affected: u64, base: u64, x: f64) -> Finding {
@@ -487,6 +498,7 @@ fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             .filter(|x| {
                 x.data_page_plain_ratio.is_some_and(|r| r >= t)
                     && (x.dict_present || dict_fields.contains(&x.field_id))
+                    && !c.dead.contains(&x.field_id)
             })
             .collect();
     let ev = EvidenceQuery {
@@ -495,7 +507,7 @@ fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         sql: format!(
             "SELECT f.path AS column_path, c.file_id, c.unit_ordinal, c.compressed_bytes, c.data_page_plain_ratio\n\
              FROM chunks c JOIN fields f USING (field_id)\n\
-             WHERE c.data_page_plain_ratio >= {t}\n  \
+             WHERE c.data_page_plain_ratio >= {t} AND NOT f.is_tombstoned\n  \
              AND (c.dict_present OR c.field_id IN (SELECT field_id FROM chunks WHERE dict_present))\n\
              ORDER BY c.compressed_bytes DESC"
         ),
@@ -535,7 +547,7 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let mut bytes = 0u64;
     let mut files = BTreeSet::new();
     for (fid, cs) in &by_field {
-        if kinds.get(fid) == Some(&KeyKind::Bool) {
+        if kinds.get(fid) == Some(&KeyKind::Bool) || c.dead.contains(fid) {
             continue;
         }
         let comp: u64 = cs.iter().map(|x| x.compressed_bytes).sum();
@@ -564,7 +576,7 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             "SELECT f.path AS column_path, sum(c.compressed_bytes) AS compressed_bytes,\n       \
              sum(c.uncompressed_bytes) AS uncompressed_bytes, bool_and(c.codec = 'UNCOMPRESSED') AS all_uncompressed\n\
              FROM chunks c JOIN fields f USING (field_id)\n\
-             WHERE f.key_kind <> 'bool'\n\
+             WHERE f.key_kind <> 'bool' AND NOT f.is_tombstoned\n\
              GROUP BY f.path, c.field_id\n\
              HAVING bool_and(c.codec IS NOT NULL) AND count(c.uncompressed_bytes) = count(*)\n   \
              AND sum(c.compressed_bytes) >= {}\n   \
@@ -877,15 +889,35 @@ fn r5(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
 
 fn r6(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let attributed: u64 = c.ds.fragments.iter().map(|f| f.deleted_rows).sum();
-    let unattributed: u64 = c
+    let unattributed: u64 =
+        c.ds.files
+            .iter()
+            .filter(|f| {
+                is_delete(f.kind)
+                    && f.kind != FileKind::EqualityDelete
+                    && f.reachability == Reachability::Active
+                    && f.fragment_id.is_none()
+                    && !uncharged(f)
+            })
+            .filter_map(|f| f.row_count)
+            .sum();
+    // Equality deletes count delete keys, not rows: reported, not charged.
+    let equality: u64 = c
+        .ds
+        .files
+        .iter()
+        .filter(|f| f.kind == FileKind::EqualityDelete && f.reachability == Reachability::Active)
+        .filter_map(|f| f.row_count)
+        .sum();
+    let dangling = c
         .ds
         .files
         .iter()
         .filter(|f| {
-            is_delete(f.kind) && f.reachability == Reachability::Active && f.fragment_id.is_none()
+            f.reachability == Reachability::Active
+                && matches!(&f.probe, ProbeStatus::Skipped(r) if r == crate::formats::iceberg::DANGLING)
         })
-        .filter_map(|f| f.row_count)
-        .sum();
+        .count();
     let deleted = attributed + unattributed;
     let ev = EvidenceQuery {
         id: RuleId::R6.evidence_id(),
@@ -893,7 +925,8 @@ fn r6(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         sql: format!(
             "SELECT coalesce((SELECT sum(deleted_rows) FROM fragments), 0) AS attributed_deleted_rows,\n       \
              coalesce((SELECT sum(row_count) FROM files WHERE reachability = 'active'\n                 \
-             AND kind IN {DELETE_KINDS_SQL} AND fragment_id IS NULL), 0) AS unattributed_delete_rows,\n       \
+             AND kind IN {DELETE_KINDS_SQL} AND kind <> 'equality_delete' AND fragment_id IS NULL\n                 \
+             AND probe NOT IN ('skipped:dangling', 'skipped:spread')), 0) AS unattributed_delete_rows,\n       \
              (SELECT sum(row_count) FROM fragments) AS rows,\n       \
              (SELECT count(*) FROM files WHERE reachability = 'active' AND kind IN {DELETE_KINDS_SQL}) AS delete_files"
         ),
@@ -921,6 +954,8 @@ fn r6(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         "deleted_rows": deleted,
         "attributed_deleted_rows": attributed,
         "unattributed_delete_rows": unattributed,
+        "equality_delete_keys": equality,
+        "dangling_delete_files": dangling,
         "rows": c.t.rows,
         "delete_ratio": metrics::ratio_str(deleted as f64 / c.t.rows as f64),
     });
@@ -1044,6 +1079,12 @@ pub fn assess(ds: &Dataset, cfg: &RuleConfig) -> Assessment {
         cfg,
         t: &t,
         cols: &cols,
+        dead: ds
+            .fields
+            .iter()
+            .filter(|f| f.is_tombstoned)
+            .map(|f| f.field_id)
+            .collect(),
     };
     let mut findings = Vec::new();
     let mut evidence = base_evidence();

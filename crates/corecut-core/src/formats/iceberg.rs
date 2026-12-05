@@ -7,7 +7,7 @@ use apache_avro::types::Value as Avro;
 use bytes::{Bytes, BytesMut};
 use serde_json::Value as Json;
 
-use super::field_row;
+use super::{FieldRegistry, field_row};
 use crate::error::{CoreError, Result, warn};
 use crate::keycodec::KeyKind;
 use crate::model::{
@@ -79,6 +79,38 @@ pub fn metadata_file_number(name: &str) -> Option<u64> {
     (rest.starts_with('-') || rest.starts_with(".metadata.json")).then(|| digits.parse().ok())?
 }
 
+/// Whether every listed metadata file is `chosen` itself, in its
+/// `metadata-log`, or older than the log reaches (logs keep only the last
+/// `write.metadata.previous-versions-max` entries).
+fn descends_from_all(ctx: &ScanCtx<'_>, chosen: &str, md: &Json) -> bool {
+    let logged: BTreeSet<String> = md
+        .get("metadata-log")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("metadata-file").and_then(Json::as_str))
+        .filter_map(|p| ctx.resolve(p))
+        .collect();
+    let number = |k: &str| {
+        ctx.rel(k)
+            .and_then(|r| r.strip_prefix("metadata/"))
+            .and_then(metadata_file_number)
+    };
+    let oldest_logged = logged.iter().filter_map(|k| number(k)).min();
+    let Some(chosen_n) = number(chosen) else {
+        return false;
+    };
+    ctx.listing
+        .iter()
+        .filter(|e| ctx.rel(&e.key).is_some_and(is_metadata_json))
+        .all(|e| {
+            e.key == chosen
+                || logged.contains(&e.key)
+                || number(&e.key)
+                    .is_some_and(|n| n < chosen_n && oldest_logged.is_none_or(|o| n < o))
+        })
+}
+
 fn is_metadata_json(rel: &str) -> bool {
     rel.starts_with("metadata/")
         && (rel.ends_with(".metadata.json") || rel.ends_with(".metadata.json.gz"))
@@ -136,6 +168,7 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
             .and_then(|r| r.strip_prefix("metadata/"))
             .and_then(metadata_file_number)
     };
+    let ambiguous = candidates.len() > 1;
     let max_num = candidates.iter().filter_map(|e| num(e)).max();
     let pick: Vec<&crate::probe::ListEntry> = match max_num {
         Some(m) => candidates
@@ -167,6 +200,15 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
         warn::METADATA_HEURISTIC,
         "current metadata chosen heuristically; pass --metadata for catalog-managed tables",
     );
+    // Another branch or catalog may own a commit in the same place: files
+    // only it references would look like orphans. Orphan analysis stays on
+    // only when the chosen file descends from every other metadata file in
+    // its log window (none newer, none forked off).
+    if ambiguous && !descends_from_all(ctx, &key, &j) {
+        b.disable_orphans(
+            "metadata files outside the chosen file's history were found (another branch, catalog or failed commit?); pass --metadata or open the table through its catalog for orphan analysis",
+        );
+    }
     Ok((key, j))
 }
 
@@ -365,6 +407,33 @@ pub struct ManifestEntry {
     pub partition: Option<String>,
     pub referenced_data_file: Option<String>,
     pub content_offset: Option<u64>,
+    /// A position delete file's bounds on `file_path` (field 2147483546):
+    /// the data files it can apply to.
+    pub path_bounds: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// A manifest entry's identity: its file, and for deletion vectors the data
+/// file and offset it covers (a Puffin file holds many).
+type EntryKey = (String, Option<String>, Option<u64>);
+
+/// The reserved field ID of a position delete file's `file_path` column.
+const POS_DELETE_FILE_PATH: i32 = 2_147_483_546;
+
+/// An Iceberg `map<int, binary>` (written as an array of key/value records).
+fn int_bytes_map(v: Option<&Avro>) -> Vec<(i32, &[u8])> {
+    let Some(Avro::Array(items)) = v.map(unwrap_union) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|kv| {
+            let k = as_i64(rec(kv, "key"))? as i32;
+            match rec(kv, "value")? {
+                Avro::Bytes(b) | Avro::Fixed(_, b) => Some((k, b.as_slice())),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 pub fn parse_manifest_list(rows: &[Avro]) -> Vec<ManifestRef> {
@@ -399,6 +468,18 @@ pub fn parse_manifest(rows: &[Avro]) -> Vec<ManifestEntry> {
                 partition,
                 referenced_data_file: as_str(rec(df, "referenced_data_file")).map(str::to_string),
                 content_offset: as_i64(rec(df, "content_offset")).map(|v| v.max(0) as u64),
+                path_bounds: {
+                    let find = |m: &str| {
+                        int_bytes_map(rec(df, m))
+                            .into_iter()
+                            .find(|(k, _)| *k == POS_DELETE_FILE_PATH)
+                            .map(|(_, v)| v.to_vec())
+                    };
+                    match as_i64(rec(df, "content")) {
+                        Some(1) => find("lower_bounds").zip(find("upper_bounds")),
+                        _ => None,
+                    }
+                },
             })
         })
         .collect()
@@ -511,6 +592,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         }
     }
     register_schema(b, &md);
+    let schema_ids = b.fields.ids();
 
     let snaps = parse_snapshots(&md);
     let mut refs: BTreeMap<i64, Vec<String>> = BTreeMap::new();
@@ -630,7 +712,10 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     }
 
     // Live files per snapshot; active = heads, historical = others.
-    let mut entries: BTreeMap<String, ManifestEntry> = BTreeMap::new();
+    // A file appears once in `files`, but a Puffin file holds many deletion
+    // vectors: entries are told apart by referenced file and offset.
+    let mut entries: BTreeMap<EntryKey, ManifestEntry> = BTreeMap::new();
+    let mut active_entries: BTreeSet<EntryKey> = BTreeSet::new();
     let mut active: BTreeSet<String> = BTreeSet::new();
     let mut active_meta: BTreeSet<String> = BTreeSet::new();
     let mut all_meta: BTreeSet<String> = BTreeSet::new();
@@ -651,10 +736,16 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                 if e.status == 2 {
                     continue;
                 }
+                let k = (
+                    e.path.clone(),
+                    e.referenced_data_file.clone(),
+                    e.content_offset,
+                );
                 if is_head {
                     active.insert(e.path.clone());
+                    active_entries.insert(k.clone());
                 }
-                entries.entry(e.path.clone()).or_insert_with(|| e.clone());
+                entries.entry(k).or_insert_with(|| e.clone());
             }
         }
     }
@@ -664,12 +755,20 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     let mut probes = Vec::new();
     let mut ref_keys: BTreeSet<String> = BTreeSet::new();
     let mut seen_paths: BTreeSet<String> = BTreeSet::new();
-    let ordered: Vec<&ManifestEntry> = {
-        let mut v: Vec<&ManifestEntry> = entries.values().collect();
-        v.sort_by_key(|e| (e.content, e.path.clone()));
+    let ordered: Vec<(&EntryKey, &ManifestEntry)> = {
+        let mut v: Vec<(&EntryKey, &ManifestEntry)> = entries.iter().collect();
+        v.sort_by(|a, b| (a.1.content, &a.0).cmp(&(b.1.content, &b.0)));
         v
     };
-    for e in ordered {
+    // Rows a delete file holds across its (active) entries.
+    let mut delete_rows: HashMap<&str, u64> = HashMap::new();
+    for (k, e) in &ordered {
+        if e.content != 0 && (active_entries.contains(*k) || !active.contains(&e.path)) {
+            *delete_rows.entry(e.path.as_str()).or_default() += e.record_count;
+        }
+    }
+    let mut file_of: HashMap<&str, u64> = HashMap::new();
+    for &(_, e) in &ordered {
         if !seen_paths.insert(e.path.clone()) {
             continue;
         }
@@ -704,7 +803,11 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             reachability: reach,
             size_bytes: e.file_size,
             meta_bytes: None,
-            row_count: Some(e.record_count),
+            row_count: Some(if e.content == 0 {
+                e.record_count
+            } else {
+                delete_rows.get(e.path.as_str()).copied().unwrap_or(0)
+            }),
             mtime_ms: listed.and_then(|l| l.mtime_ms),
             writer: None,
             format_version: None,
@@ -740,18 +843,11 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     }
                 }
             }
-        } else if let Some(target) = &e.referenced_data_file
-            && let Some(fid) = fragment_of.get(target).copied()
-        {
-            b.files[id as usize].fragment_id = Some(fid);
-            if reach == Reachability::Active
-                && kind != FileKind::EqualityDelete
-                && let Some(frag) = b.fragments.iter_mut().find(|f| f.fragment_id == fid)
-            {
-                frag.deleted_rows += e.record_count;
-            }
+        } else {
+            file_of.insert(e.path.as_str(), id);
         }
     }
+    attribute_deletes(b, &ordered, &active_entries, &fragment_of, &file_of);
     // Metadata-type files.
     let mut active_meta_keys: BTreeSet<String> =
         active_meta.iter().filter_map(|p| resolve(p)).collect();
@@ -831,8 +927,112 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             Err(e) => b.record_failure(id, &e),
         }
     }
+    mark_dropped_columns(b, &schema_ids);
     Ok(())
 }
+
+/// Columns still stored in data files but dropped from the current schema
+/// (by field id) are dead bytes, as Lance's tombstoned columns are: they
+/// feed R7 and no other rule. Columns without a field id (files written
+/// before the table was Iceberg) are left alone.
+fn mark_dropped_columns(b: &mut Builder, schema_ids: &BTreeSet<i32>) {
+    if schema_ids.is_empty() {
+        return;
+    }
+    let mut dropped: BTreeSet<i32> = BTreeSet::new();
+    for c in &b.chunks {
+        if FieldRegistry::is_explicit(c.field_id) && !schema_ids.contains(&c.field_id) {
+            dropped.insert(c.field_id);
+            b.files[c.file_id as usize].tombstoned_bytes += c.compressed_bytes;
+        }
+    }
+    for id in dropped {
+        b.fields.mark_tombstoned(id);
+    }
+}
+
+/// Charges each active position delete or deletion vector to the data file
+/// it applies to. A delete whose target is no longer live (rewritten since)
+/// applies to nothing: its file is marked [`DANGLING`] and R6 ignores it.
+/// Equality deletes are never charged as rows: their count is of delete
+/// keys, which may match any number of rows (or none).
+fn attribute_deletes(
+    b: &mut Builder,
+    ordered: &[(&EntryKey, &ManifestEntry)],
+    active_entries: &BTreeSet<EntryKey>,
+    fragment_of: &HashMap<String, u64>,
+    file_of: &HashMap<&str, u64>,
+) {
+    let frag_idx: HashMap<u64, usize> = b
+        .fragments
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.fragment_id, i))
+        .collect();
+    // Live data paths, sorted, to test a delete file's path bounds.
+    let mut live: Vec<&str> = fragment_of
+        .iter()
+        .filter(|(_, id)| frag_idx.contains_key(id))
+        .map(|(p, _)| p.as_str())
+        .collect();
+    live.sort_unstable();
+    let mut targets: HashMap<u64, BTreeSet<u64>> = HashMap::new();
+    let mut applies: HashMap<u64, bool> = HashMap::new();
+    for &(k, e) in ordered {
+        if e.content != 1 || !active_entries.contains(k) {
+            continue;
+        }
+        let Some(&id) = file_of.get(e.path.as_str()) else {
+            continue;
+        };
+        let single = e.referenced_data_file.clone().or_else(|| {
+            let (lo, hi) = e.path_bounds.as_ref()?;
+            (lo == hi).then(|| String::from_utf8_lossy(lo).into_owned())
+        });
+        let hit = match &single {
+            Some(t) => match fragment_of.get(t).filter(|f| frag_idx.contains_key(f)) {
+                Some(&fid) => {
+                    b.fragments[frag_idx[&fid]].deleted_rows += e.record_count;
+                    targets.entry(id).or_default().insert(fid);
+                    true
+                }
+                None => false,
+            },
+            // Bounds on `file_path` (truncated bounds still enclose the
+            // true range): does any live data file fall inside?
+            None => match &e.path_bounds {
+                Some((lo, hi)) => {
+                    let (lo, hi) = (String::from_utf8_lossy(lo), String::from_utf8_lossy(hi));
+                    let i = live.partition_point(|p| *p < lo.as_ref());
+                    live.get(i).is_some_and(|p| *p <= hi.as_ref())
+                }
+                None => true,
+            },
+        };
+        let a = applies.entry(id).or_insert(false);
+        *a |= hit;
+    }
+    for (id, hit) in applies {
+        let f = &mut b.files[id as usize];
+        if !hit {
+            f.probe = ProbeStatus::Skipped(DANGLING.into());
+        } else if let Some(t) = targets.get(&id)
+            && t.len() == 1
+        {
+            f.fragment_id = t.iter().next().copied();
+        } else if targets.contains_key(&id) {
+            // A Puffin file spanning several data files: its rows are
+            // already charged to them.
+            f.probe = ProbeStatus::Skipped(SPREAD.into());
+        }
+    }
+}
+
+/// `files.probe` of a delete file that applies to no live data file.
+pub const DANGLING: &str = "dangling";
+/// `files.probe` of a deletion-vector file whose rows are charged to
+/// several data files.
+pub const SPREAD: &str = "spread";
 
 fn meta_kind(rel: &str) -> FileKind {
     if rel.ends_with(".avro") {

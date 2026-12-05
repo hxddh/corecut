@@ -388,8 +388,12 @@ pub fn chunk_rows(md: &ParquetMetaData, file_id: u64, field_ids: &[i32]) -> Vec<
             let kind = key_kind(d);
             let encodings: Vec<Encoding> = c.encodings().collect();
             let stats = c.statistics();
-            let usable =
-                stats.filter(|s| !s.is_min_max_deprecated() || s.is_min_max_backwards_compatible());
+            // Deprecated `min`/`max` were compared as signed values by old
+            // writers: only trustworthy where the type's order is signed
+            // (not strings, binary decimals, unsigned integers).
+            let usable = stats.filter(|s| {
+                !s.is_min_max_deprecated() || d.sort_order() == parquet::basic::SortOrder::SIGNED
+            });
             let (min, max) = match (usable, kind) {
                 (Some(s), k) if k != KeyKind::Unsupported => {
                     (bound_key(s, d, k, false), bound_key(s, d, k, true))
