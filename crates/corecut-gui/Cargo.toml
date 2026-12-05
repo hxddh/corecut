@@ -14,7 +14,7 @@ keywords = ["nshm"]
 name = "corecut_gui"
 
 [dependencies]
-corecut-core = { path = "../corecut-core", version = "2.5.0", features = ["sample"] }
+corecut-core = { path = "../corecut-core", version = "2.6.0", features = ["sample"] }
 nsh-core = { version = "0.8", features = ["svg"] }
 serde.workspace = true
 serde_json.workspace = true

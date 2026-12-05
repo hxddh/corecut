@@ -102,7 +102,7 @@
   "empty.open": "Open snapshot…",
   "empty.openHint": "A .corecut file saved by the app or the CLI.",
   "empty.options": "Connection settings…",
-  "empty.placeholder": "s3://bucket/warehouse/table or a local path",
+  "empty.placeholder": "s3://bucket/warehouse/table, a local path, or an Iceberg REST catalog's table URL",
   "empty.scan": "Scan",
   "empty.scanFolder": "Scan folder…",
   "empty.scanFolderHint": "A Parquet folder, an Iceberg table or a Lance dataset on disk.",

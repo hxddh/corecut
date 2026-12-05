@@ -81,6 +81,8 @@ corecut sim events.corecut --order-by event_time --rewrite dirty --query range:5
 corecut diff before.corecut after.corecut
 corecut report events.corecut -o events.html            # or .md: the diagnosis to share
 corecut scan s3://bucket/warehouse/events --fail-on high --annotations github   # a CI gate
+corecut scan s3://bucket/warehouse/events --keep-history ./history   # the app's History reads it
+CORECUT_CATALOG_TOKEN=… corecut scan https://catalog.example.com/api/catalog/v1/wh/namespaces/sales/tables/orders
 ```
 
 `--no-orphans` skips orphan analysis: Iceberg and Lance tables are then
@@ -95,6 +97,18 @@ resources; light and dark; printable).
 exits with status 6 when a finding is at least that severe, so a pipeline or
 a scheduled job can stop on it; `--annotations github` also reports each
 finding as a GitHub Actions annotation, on stderr.
+
+An Iceberg REST catalog's table URL (`…/v1/{prefix}/namespaces/{ns}/tables/{table}`)
+opens the table it names, in the CLI and in the app: Corecut asks the
+catalog for the table's location and current metadata file, then reads the
+table as usual. The only authentication is a bearer token in
+`CORECUT_CATALOG_TOKEN`; it is sent to the catalog only and never stored.
+Storage access uses the credentials below; catalogs that vend credentials,
+OAuth2 flows and SigV4-signed catalogs (Glue, S3 Tables) are not supported.
+
+`--keep-history <dir>` keeps every scan's snapshot in a folder, named after
+the dataset and the scan time, as the app's History page does: scheduled
+scans in CI build the same timeline.
 
 Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
 0 ok, 1 error, 2 usage, 3 partial (budget reached), 4 cancelled, 5 SQL

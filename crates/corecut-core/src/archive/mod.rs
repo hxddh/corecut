@@ -187,6 +187,43 @@ pub fn write(snapshot: &Snapshot, salt_fingerprint: Option<String>) -> Result<Ve
 
 /// Write archive bytes atomically (temp file + rename), so concurrent readers
 /// never observe a partial archive.
+/// Keeps a snapshot's `bytes` in the history folder `dir` as
+/// `<name>-<YYYYmmdd-HHMMSS>.corecut`, the name from the last part of
+/// `source` (scrubbed) and the time from `created_at_ms` (UTC). Returns
+/// the file written. The app's History page and `--keep-history` share it.
+pub fn keep_in_history(
+    dir: &Path,
+    source: &str,
+    created_at_ms: i64,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf> {
+    let name: String = crate::redact::scrub(source)
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or("dataset")
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stamp = chrono::DateTime::from_timestamp_millis(created_at_ms)
+        .map(|d| d.format("%Y%m%d-%H%M%S").to_string())
+        .unwrap_or_default();
+    std::fs::create_dir_all(dir).map_err(|e| CoreError::io(&dir.display().to_string(), e))?;
+    let path = dir.join(format!("{name}-{stamp}.corecut"));
+    write_file(&path, bytes)?;
+    Ok(path)
+}
+
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()

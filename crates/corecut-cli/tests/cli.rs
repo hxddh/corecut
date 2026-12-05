@@ -874,3 +874,33 @@ fn ci_gate_and_report() {
     assert!(page.contains("class=\"finding critical\""));
     assert!(!page.contains("<script"), "self-contained, no scripts");
 }
+
+#[test]
+fn keep_history_names_each_scan() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("orders");
+    shuffled(&data);
+    let hist = t.path().join("history");
+    let o = run(&["scan", &p(&data), "--keep-history", &p(&hist)]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(String::from_utf8_lossy(&o.stdout).contains("kept "));
+    let kept: Vec<String> = std::fs::read_dir(&hist)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    // orders-YYYYmmdd-HHMMSS.corecut, an archive inspect opens.
+    assert!(
+        kept[0].starts_with("orders-")
+            && kept[0].ends_with(".corecut")
+            && kept[0].len() == 7 + 15 + 8,
+        "{kept:?}"
+    );
+    let o = run(&["inspect", &p(&hist.join(&kept[0]))]);
+    assert_eq!(o.status.code(), Some(0));
+}

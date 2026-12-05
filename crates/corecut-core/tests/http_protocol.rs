@@ -453,3 +453,49 @@ async fn no_orphans_lists_only_the_metadata_directories() {
     assert_eq!(out.dataset.files.len(), 3);
     assert_eq!(s3.counters().list.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn rest_catalog_names_the_metadata_file() {
+    use corecut_core::catalog;
+    let s3 = MockS3::start().await;
+    let (files, truth) = iceberg_gen::reference_table_v2("s3://bkt/wh/tbl");
+    upload(&s3, "bkt", "wh/tbl", &files);
+    // The catalog's current version is v1, although version-hint.text says 2:
+    // the catalog wins.
+    let path = "api/catalog/v1/wh/namespaces/sales/tables/orders";
+    s3.put_json(
+        path,
+        Some("tok"),
+        r#"{"metadata-location":"s3://bkt/wh/tbl/metadata/v1.metadata.json","metadata":{"location":"s3://bkt/wh/tbl"}}"#,
+    );
+    let url = format!("{}/{path}", s3.endpoint());
+    assert!(catalog::is_table_url(&url));
+
+    let err = catalog::resolve(&url, None).await.unwrap_err();
+    assert!(err.to_string().contains("CORECUT_CATALOG_TOKEN"), "{err}");
+    let err = catalog::resolve(&url, Some("wrong")).await.unwrap_err();
+    assert!(matches!(err, CoreError::AccessDenied(_)), "{err}");
+    let missing = format!(
+        "{}/api/catalog/v1/wh/namespaces/sales/tables/nope",
+        s3.endpoint()
+    );
+    assert!(matches!(
+        catalog::resolve(&missing, Some("tok")).await.unwrap_err(),
+        CoreError::NotFound(_)
+    ));
+
+    let mut opts = s3_opts(&s3.endpoint());
+    let loc = catalog::locate(&url, Some("tok"), &mut opts).await.unwrap();
+    assert_eq!(loc.display_safe(), "s3://bkt/wh/tbl");
+    assert_eq!(
+        opts.metadata.as_deref(),
+        Some("s3://bkt/wh/tbl/metadata/v1.metadata.json")
+    );
+    let cx = ProbeCx::unlimited();
+    let out = run(&s3, &loc.display_safe(), &opts, &cx).await.unwrap();
+    // Snapshot 1 is current: b.parquet is live again.
+    assert_eq!(
+        file(&out.dataset, &truth.historical_data[0]).reachability,
+        Reachability::Active
+    );
+}

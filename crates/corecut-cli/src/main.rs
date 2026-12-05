@@ -68,11 +68,17 @@ pub struct StoreArgs {
 pub enum Command {
     /// Probe a dataset and optionally write a .corecut snapshot.
     Scan {
-        /// Local path, file://, s3:// or https:// location.
+        /// Local path, file://, s3:// or https:// location, or an Iceberg
+        /// REST catalog's table URL (…/v1/{prefix}/namespaces/{ns}/tables/{t};
+        /// a bearer token from CORECUT_CATALOG_TOKEN).
         uri: String,
         /// Write the snapshot archive here.
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Also keep the snapshot in this history folder, named after the
+        /// dataset and the scan time (the app's History page reads it).
+        #[arg(long, value_name = "DIR")]
+        keep_history: Option<PathBuf>,
         /// Explicit Iceberg metadata file.
         #[arg(long)]
         metadata: Option<String>,

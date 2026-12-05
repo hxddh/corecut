@@ -210,6 +210,14 @@
 | 原生 | 主窗口记住位置与大小；文件 › 最近打开；帮助 › 规则说明（独立窗口）；长任务在 Dock / 任务栏显示进度，App 在后台时完成后发系统通知（`notifications` 权限）；侧边栏可拖动调整宽度 |
 | 测试与 CI | 测试按 nsh.json 的权限运行，新增剪贴板内容、菜单、导出文件、计划、历史与规则窗口的断言（去掉剪贴板权限时测试失败）；CI 增加 `nsh check` 类型检查与规模基准（只报告） |
 
+### 0.16 v2.6：在表所在的地方打开它（2026-12-05）
+
+| 项 | 结论 |
+|---|---|
+| REST catalog | `corecut_core::catalog`：位置若是 Iceberg REST catalog 的 loadTable 地址（`…/v1/{prefix}/namespaces/{ns}/tables/{t}`），先以一次 GET 取得 `metadata-location` 与 `metadata.location`，再按显式 `--metadata` 扫描；CLI 与 App 共用（App 的位置输入框、最近打开与重新扫描都接受该地址）。认证只有 `CORECUT_CATALOG_TOKEN` 中的 bearer token，只发往 catalog、不写入快照或偏好；401/403 给出设置 token 的提示 |
+| 不做 | OAuth2、SigV4（Glue、S3 Tables）、catalog 下发的存储凭证、列出命名空间或表、App 中专门的 catalog 界面 |
+| 历史 | CLI `scan --keep-history <dir>`，与 App 共用 `archive::keep_in_history` 的命名（`<名称>-<时间>.corecut`），定时扫描与 App 的历史页同一条时间线 |
+
 ---
 
 ## 1. 产品定义
@@ -220,7 +228,7 @@
   - 对远端存储**严格只读**：代码中不存在任何 PUT / POST(写) / DELETE 请求路径。
   - **默认不泄露业务明文**：MCP 不返回任何原始统计值（min/max）或行数据；CLI 与 GUI 只显示截断后的统计值。
   - 无常驻守护进程、无外部数据库服务、无遥测外联。
-- **非目标（v1.1 明确不做）**：Iceberg REST/Hive/Glue Catalog 接入（通过 `--metadata` 显式指定元数据文件替代）；Delta Lake / Hudi 解析（只做识别与告警）；GCS / Azure 原生协议（S3 兼容端点可用）；任何对远端的写入或自动修复。
+- **非目标（v1.1 明确不做）**：Hive/Glue Catalog 接入（v2.6 起支持 Iceberg REST catalog 的表地址，只解析位置，见 §0.16；其余通过 `--metadata` 显式指定元数据文件）；Delta Lake / Hudi 解析（只做识别与告警）；GCS / Azure 原生协议（S3 兼容端点可用）；任何对远端的写入或自动修复。
 
 ---
 
