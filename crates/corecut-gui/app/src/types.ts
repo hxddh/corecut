@@ -240,6 +240,8 @@ export interface Forensics {
   timeline_basis: string;
   pinned: { name: string; snapshot_id: number; timestamp_ms: number | null; age_ms: number | null }[];
   historical_bytes: number;
+  /** The cohorts are of a sample (a table modelled from its manifests). */
+  writers_sampled?: boolean;
 }
 
 export interface FragmentCell { fragment_id: number; partition: string | null; rows: number; deleted_rows: number; delete_ratio: Ratio; data_files: number; data_bytes: number; tombstoned_bytes: number; columns: number; index_covered: boolean | null }
@@ -264,6 +266,8 @@ export interface State {
   projection: Projection | null;
   sample: SampleReport | null;
   diff: DiffReport | null;
+  /** The plan in view held against the rescan (after Rescan and Compare). */
+  prediction: PredictionCheck | null;
   diff_paths: [string | null, string | null];
   busy: Busy[];
   last_error: ErrorInfo | null;
@@ -345,4 +349,18 @@ export interface ColumnPhysics {
   widest: ChunkView[];
   page_index_ratio: Ratio | null;
   bloom_ratio: Ratio | null;
+}
+
+export interface Checked {
+  predicted: number;
+  actual: number;
+  error: string | null;
+}
+
+export interface PredictionCheck {
+  files: Checked;
+  data_bytes: Checked;
+  key_read?: Checked;
+  key?: string;
+  within: boolean;
 }

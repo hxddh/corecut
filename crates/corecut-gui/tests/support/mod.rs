@@ -55,7 +55,12 @@ pub fn archive_of(dir: &Path, out: &Path) -> PathBuf {
             &cx,
         ))
         .unwrap();
-    let snap = report::snapshot(o.dataset, &RuleConfig::default(), None);
+    // `id` is the column these tables' queries filter on.
+    let cfg = RuleConfig {
+        keys: vec!["id".into()],
+        ..RuleConfig::default()
+    };
+    let snap = report::snapshot(o.dataset, &cfg, None);
     archive::write_file(out, &archive::write(&snap, None).unwrap()).unwrap();
     out.to_path_buf()
 }

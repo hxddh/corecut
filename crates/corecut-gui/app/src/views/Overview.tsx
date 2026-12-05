@@ -74,15 +74,16 @@ function KeysCard() {
       <If
         when={k().keys.length > 0}
         else={
-          <>
+          <View class="flex-1 flex-row flex-wrap items-center gap-2">
             <Text testID="keys-none" class="text-[13px] text-foreground">{t("keys.none")}</Text>
             <Each of={k().candidates ?? []}>
-              {(c) => <Btn label={c()} size="sm" variant="secondary" testID={`key-candidate-${c()}`} onPress={() => setKeys([c()])} />}
+              {(c) => <Btn label={c()} size="sm" testID={`key-candidate-${c()}`} onPress={() => setKeys([c()])} />}
             </Each>
             <Btn label={t("keys.choose")} size="sm" variant="ghost" testID="keys-choose" onPress={() => show("columns")} />
-          </>
+          </View>
         }
       >
+        <View class="flex-1 flex-row flex-wrap items-center gap-2">
         <Text class="text-[13px] text-muted-foreground">{t("keys.judgedOn")}</Text>
         <Each of={k().keys}>
           {(q) => (
@@ -94,6 +95,7 @@ function KeysCard() {
         </Each>
         <View class="flex-1" />
         <Btn label={t("keys.change")} size="sm" variant="ghost" testID="keys-change" onPress={() => show("columns")} />
+        </View>
       </If>
       <If when={(k().unknown ?? []).length > 0}>
         <Text testID="keys-unknown" class="text-[12px] text-high">{t("keys.unknown", { names: (k().unknown ?? []).join(", ") })}</Text>

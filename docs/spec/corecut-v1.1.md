@@ -218,6 +218,23 @@
 | 不做 | OAuth2、SigV4（Glue、S3 Tables）、catalog 下发的存储凭证、列出命名空间或表、App 中专门的 catalog 界面 |
 | 历史 | CLI `scan --keep-history <dir>`，与 App 共用 `archive::keep_in_history` 的命名（`<名称>-<时间>.corecut`），定时扫描与 App 的历史页同一条时间线 |
 
+### 0.17 v3.0：按真实查询代价诊断（2026-12-05）
+
+评估见 `docs/evaluations/v3.0-evaluation.md`。
+
+| 项 | 结论 |
+|---|---|
+| 纠错 | v3 删除向量：一个 Puffin 文件中的每个 DV 都计入其数据文件（按 `(file_path, referenced_data_file, content_offset)` 区分条目）；目标数据文件已不在任何保留快照中的位置删除（按 `referenced_data_file` 或 `file_path` 字段 2147483546 的上下界判断）标为 `skipped:dangling`，不计删除行；跨多个数据文件的 Puffin 文件标为 `skipped:spread`；等值删除的 `record_count` 是删除键数，只在 R6 的 detail 中报告。当前 schema 已删除、但旧文件中仍有的 Iceberg 列（按字段 ID）计为死字节（R7），不进入其他规则。元数据靠编号启发式选出、且存在不在其 `metadata-log` 中又不比日志更旧的元数据文件时，关闭孤儿分析；没有修改时间的未引用文件视为在宽限期内。deprecated `min`/`max` 只对有符号排序的类型采信。字符串键保留 128 字节。低基数保护不再因单行组分区失效。Lance `_refs/tags/` 固定的版本视为被引用 |
+| 查询键 | `corecut_core::keys`：查询用来过滤的列。优先级：用户声明（`RuleConfig.keys`；CLI `--key`、MCP `keys`、App 列页开关，按数据集记在偏好里）＞ 表的声明（扫描时记入 `DatasetMeta.table_keys`：Iceberg 默认 sort order 的源列与 identifier 字段、Parquet 多数文件首个 `sorting_columns`、Lance 标量索引列）＞ 布局推断（判定 EBSF ≤ 0.5 的最有序可排序列，时间列优先）。都没有时 R3 不判定，评估给出候选列。`Assessment.keys` 记录所用的键；切片与分区判定沿用整表的键 |
+| R3 | 只判查询键；在行组与整文件两层上判定（`ColumnStats.files`：每个文件按其列块并集为一个区间、按文件字节加权，分区表在分区内计算）。`ratio` = 最差查询键上每次查询多读的数据占比（max(EBSF − 理想)），`affected` = ratio × 活跃数据字节 |
+| 严重度 | 按影响 `w × x` 定级后，再按受影响字节封顶：< 1 GiB 最高 Low，< 10 GiB 最高 Medium，< 100 GiB 最高 High；R4 按合并能减少的文件（或行组）数封顶：< 1000 Low，< 10000 Medium，< 100000 High |
+| R4 | 不再有整表规模保护（`r4_min_total_targets` 默认 0）；文件数 ≥ 4 × 理想文件数（每个分区 ⌈字节 / target⌉ 之和）才触发；小行组按文件内理想行组数判断。需重写的小文件只取能按 4:1 合并的分区中的文件 |
+| 旧快照 | `Assessment.rules_version`（3）。打开或 peek 2.x 归档时按 3.0 规则重新评估（沿用其阈值）。归档表新增列（`dataset_meta.table_keys`、`fields.extra_bytes`）在旧归档中缺失时取默认值 |
+| 大表 | 数据文件超过 1000 个的 Iceberg 表（按 manifest list 的文件计数）默认由 manifest 建模：对查询键与至多 6 个时间、整数列，按 manifest 的 `lower_bounds`/`upper_bounds`/`column_sizes`/`null_value_counts` 每个文件建一个列块（与 footer 同样的键编码，时间统一为微秒）；其他列的字节累计到 `fields.extra_bytes`；footer 只读按路径 FNV 哈希抽出的约 200 个文件（`--full-footers` 全读），文件 `probe` 记为 `skipped:manifest`，警告 `W_FOOTER_SAMPLE`。R1、R2 与小行组在有 footer 的文件上测量后按字节外推；写入方分组只含有 footer 的文件（`Forensics.writers_sampled`）。footer 改为流式处理（`ScanCtx::probe_each`），fragment 查找用索引。规模门禁：100 万文件 × 50 列、仅元数据，扫描加评估加归档 < 5 分钟、峰值 RSS < 4 GB |
+| 投射 | 编解码器系数按每种 codec 实际持有的字节加权；只有排序首列的读取比例（分区表取分区内）降到原来的 90% 以下才给出回本次数，否则说明不会减少读取；只合并文件的方案说明全表扫描打开的文件数变化 |
+| 预测与实际 | `sim::check(projection, after)`：文件数、数据量、排序首列读取比例的预测值与实际值及误差，均在 ±25%（读取比例另允许 5 个百分点）内为 `within`。CLI `sim … --check after.corecut`；App 的“重新扫描并对比”在有计划时于对比页显示 |
+| 减法 | CLI 列表只对查询键显示读取比例与文件比例，并附图例；`scan` 末尾给出下一步命令；修复计划输出改为“按 X 查找读取 A → B”，不适用的漏斗阶段不显示。App 修复计划默认只显示排序列、codec 与目标文件大小，其余收进“更多选项”；结果首格为读取比例 |
+
 ---
 
 ## 1. 产品定义
@@ -547,10 +564,10 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
 |---|---|---|---|---|
 | R1 | 字典退化 | 列块存在 `encoding_stats` 且数据页 `PLAIN` 占比 ≥ 0.5，同时该列在其他列块使用字典编码 | 退化列块字节 / 总字节 | 无 `encoding_stats` 时**不判定**（Parquet 1.0 字典页本身就是 PLAIN）；只看数据页 |
 | R2 | 未压缩高熵列 | codec = UNCOMPRESSED 且列字节 ≥ 64 MiB；或压缩比 < 1.05 且列字节 ≥ 64 MiB | 命中列字节 / 总字节 | 布尔与 dictionary-only 列豁免 |
-| R3 | 乱序重叠 | 未分区：$\mathrm{EBSF}_j > \max(0.25,\ 4/N_j)$ 且 $\bar d_j \ge 2$；有 ≥ 2 个分区时改用分区内指标（§5.1）：$\mathrm{EBSF}^{P}_j > \max(0.25,\ 4 \cdot \mathrm{ideal}^{P}_j)$ 且 $\bar d^{P}_j \ge 2$ | 被判定列字节 / 总字节 | 豁免：布尔列；`distinct_count` ≤ 16 的列；无该统计时，端点去重数（按原始键计）≤ 16 且少于列块数（端点在重复）的列，分区表按每个分区判断；块数 ≤ 2 的表；`keycodec_unsupported` 列。只在分区之间重叠的有序分区表不触发 |
-| R4 | 小文件 / 小行组风暴 | 活跃数据文件数 ≥ 8，中位数 < target/4（target 默认 512 MiB），且 $\lfloor \text{总字节}/\text{target} \rfloor \ge 2$；或行组中位数 < 16 MiB、行组数 ≥ 32 且列块总字节 ≥ 2 × target | 小文件字节 / 总字节 | 两个数量门槛共同防误报 |
+| R3 | 乱序重叠（v3.0 起只判查询键，见 §0.17） | 对每个查询键：行组层，未分区 $\mathrm{EBSF}_j > \max(0.25,\ 4/N_j)$ 且 $\bar d_j \ge 2$，≥ 2 个分区时用分区内指标（§5.1）；或文件层（每个文件一个区间，按文件字节加权）$\mathrm{EBSF}^{file}_j > \max(0.25,\ 4 \cdot \mathrm{ideal}^{file}_j)$ 且文件数 ≥ 3 | 最差查询键上的 max(EBSF − 理想) | 豁免：非查询键；布尔列；`distinct_count` ≤ 16 的列；无该统计时，端点去重数 ≤ 16 且少于列块数的列（分区表只看多于一个列块的分区）；`keycodec_unsupported` 列。只在分区之间重叠的有序分区表不触发 |
+| R4 | 小文件 / 小行组风暴 | 活跃数据文件数 ≥ 8，中位数 < target/4（target 默认 512 MiB），且文件数 ≥ 4 × Σ分区 ⌈分区字节 / target⌉；或行组中位数 < 16 MiB、行组数 ≥ 32 且 ≥ 4 × Σ文件 ⌈文件列块字节 / 64 MiB⌉ | 小文件字节 / 总字节 | 严重度按合并能减少的文件数封顶（§0.17） |
 | R5 | 索引覆盖缺口 | Lance：存在索引且未覆盖片段的行数 ≥ 5%；Parquet：被选为排序列 / Bloom 列的列缺少 page index 或 Bloom | 未覆盖片段字节 / 总字节 | 无任何索引时不触发（属于设计选择） |
-| R6 | 删除堆积 | 删除文件（位置 / 等值 / DV / Lance 删除）行数 ÷ 活跃行数 ≥ 10% | 受影响数据文件字节 / 总字节 | — |
+| R6 | 删除堆积 | 生效的删除行数（位置删除 / DV / Lance 删除）÷ 活跃行数 ≥ 10% | 受影响数据文件字节 / 总字节 | 等值删除（计数是删除键）与悬空删除不计（§0.17） |
 | R7 | 墓碑死字节 | Lance `tombstoned_bytes` ≥ 1% 或 ≥ 1 GiB | 墓碑字节 / 总字节 | 血缘列不算墓碑 |
 | R8 | 快照保留膨胀 | `historical_only` 字节 ≥ 20% 活跃字节 | historical_only / 总字节 | 被特性位或外部表格式熔断时不判定 |
 | R9 | 孤儿文件 | `unreferenced_orphan` 字节 > 0 | orphan / 总字节 | 默认 72h 宽限期；任何可达性证据不完整时禁用 |

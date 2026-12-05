@@ -5,7 +5,7 @@ import { Clipboard, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
-import { bytes, count, fixed, num, share } from "../format";
+import { bytes, count, fixed, num, pct, share } from "../format";
 import { tk } from "../i18n";
 import * as I from "../icons";
 import { act, busy, dataset, notify, projection, rescanAndCompare, run, sampleMb, simulateFix, state } from "../store";
@@ -79,8 +79,24 @@ export const note = (n: string) => {
   const pages = /^scalar indexes are modelled at page granularity \((\d+) rows a page\)$/.exec(n);
   if (pages) return t("sim.n.indexPages", { rows: pages[1] });
   const auto = /^no --order-by: the selected partitions are sorted by `(.+)`/.exec(n);
-  return auto ? t("sim.n.autoOrder", { column: auto[1] }) : n;
+  if (auto) return t("sim.n.autoOrder", { column: auto[1] });
+  const noRead = /^sorting by `(.+)` does not reduce what a query on it reads \(the target layout leaves (\d+)% of it to read\)$/.exec(n);
+  if (noRead) return t("sim.n.noRead", { column: noRead[1], pct: noRead[2] });
+  const opens = /^no sort column: what a query reads does not change; a full scan opens (\d+) files instead of (\d+)$/.exec(n);
+  if (opens) return t("sim.n.opens", { after: opens[1], before: opens[2] });
+  if (n === "no sort column: what a query reads does not change") return tk("sim.n.noOrder");
+  return n;
 };
+
+/** What a lookup on the first sort column reads of it, before and after
+ *  (inside partitions when there are two or more). */
+function leadRead(p: { columns: { sort_position: number | null; ebsf_before: string | null; ebsf_after: string | null; intra_ebsf_before?: string | null; intra_ebsf_after?: string | null; path: string }[] }) {
+  const c = p.columns.find((x) => x.sort_position === 0);
+  if (!c) return null;
+  const b = num(c.intra_ebsf_before ?? null) ?? num(c.ebsf_before);
+  const a = num(c.intra_ebsf_after ?? null) ?? num(c.ebsf_after);
+  return b === null || a === null ? null : { key: c.path, before: b, after: a };
+}
 
 /** An assumption in the app's language, by its key; the core's text otherwise. */
 function assumption(a: { key: string; value: string }): string {
@@ -137,9 +153,15 @@ function Suggestions() {
   );
 }
 
+/** Whether the plan's less common options show. */
+const moreOptions = signal(false);
+
 function PlanForm() {
   const lance = () => dataset()?.dataset.format === "lance";
   const plan = () => state().plan;
+  // Open when the plan already uses one of them.
+  const advanced = () =>
+    moreOptions() || plan().bloom.length > 0 || plan().rewrite !== "full" || plan().query.op !== "point" || plan().query.partition_filter;
   return (
     <Card title={t("sim.plan")} class="w-[340px]" testID="plan" pad={false}>
       <Scroll class="flex-1">
@@ -180,6 +202,15 @@ function PlanForm() {
           <Field label={t("sim.size")}>
             <Segmented items={SIZES.map((m) => ({ value: m, label: m >= 1024 ? "1 GiB" : `${m} MiB`, testID: `size-${m}` }))} value={plan().target_file_mb} onChange={(m) => setPlan((p) => ({ ...p, target_file_mb: m }))} />
           </Field>
+          <Btn
+            label={advanced() ? t("sim.lessOptions") : t("sim.moreOptions")}
+            icon={advanced() ? I.ChevronDown : I.ChevronRight}
+            variant="ghost"
+            size="sm"
+            testID="plan-more"
+            onPress={() => moreOptions.set(!advanced())}
+          />
+          <If when={advanced()}>
           <If when={!lance()} else={<Text testID="lance-note" class="text-[12px] text-muted-foreground">{t("sim.lanceNote")}</Text>}>
             <Field label={t("sim.bloom")} hint={t("sim.bloomHint")}>
               <ColumnChooser prefix="bloom" selected={plan().bloom} onPick={(c) => setPlan((p) => ({ ...p, bloom: toggle(p.bloom, c) }))} />
@@ -206,6 +237,7 @@ function PlanForm() {
             />
           </Field>
           <SwitchRow label={t("sim.queryPartition")} hint={t("sim.queryPartitionHint")} testID="query-partition" checked={plan().query.partition_filter} onChange={(on) => setPlan((p) => ({ ...p, query: { ...p.query, partition_filter: on } }))} />
+          </If>
         </View>
       </Scroll>
     </Card>
@@ -295,8 +327,8 @@ function Result() {
                 <Compare testID="cmp-files" label={t("sim.files")} before={p().before.files} after={p().after.files} fmt={count} />
                 <Compare testID="cmp-units" label={t("sim.units")} before={p().before.units} after={p().after.units} fmt={count} />
                 <Compare testID="cmp-bytes" label={t("sim.bytes")} before={p().before.data_bytes} after={p().after.data_bytes} fmt={bytes} />
-                <If when={p().scan_bytes_before !== null}>
-                  <Compare testID="cmp-scan" label={t("sim.scan")} before={p().scan_bytes_before ?? 0} after={p().scan_bytes_after ?? 0} fmt={bytes} />
+                <If when={leadRead(p())}>
+                  {(r) => <Compare testID="cmp-scan" label={t("sim.readShare", { key: r().key })} before={r().before} after={r().after} fmt={(v) => pct(v)} />}
                 </If>
               </View>
               <SavedPlans />

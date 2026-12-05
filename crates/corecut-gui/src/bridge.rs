@@ -238,6 +238,9 @@ pub struct StateView {
     pub projection: Option<Projection>,
     pub sample: Option<SampleReport>,
     pub diff: Option<report::DiffReport>,
+    /// The plan in view held against the rescan (what it predicted, what
+    /// the table shows now); only after Rescan and Compare.
+    pub prediction: Option<sim::PredictionCheck>,
     pub diff_paths: (Option<String>, Option<String>),
     pub busy: Vec<Busy>,
     pub last_error: Option<ErrorInfo>,
@@ -295,6 +298,7 @@ struct State {
     before: Option<Slot>,
     after: Option<Slot>,
     diff: Option<report::DiffReport>,
+    prediction: Option<sim::PredictionCheck>,
     running: BTreeMap<JobKind, Running>,
     last_error: Option<ErrorInfo>,
     drawer: Option<Drawer>,
@@ -334,9 +338,16 @@ fn show_rescan(
     req: &ScanRequest,
     source: &str,
 ) {
+    // The plan in view, if one was made, against what the table shows now.
+    let plan = s.0.plan.clone();
+    let prediction = (plan != SimPlan::default())
+        .then(|| sim::project(&before.snapshot, &plan, None).ok())
+        .flatten()
+        .map(|p| sim::check(&p, &after.snapshot));
     s.show_scan(Arc::clone(&after), partial, uri, req);
     let st = &mut *s.0;
     st.diff = Some(report::diff(before, &after));
+    st.prediction = prediction;
     st.before = Some(Slot {
         path: PathBuf::from(format!("{source} (before)")),
         archive: Arc::clone(before),
@@ -468,6 +479,7 @@ impl Default for State {
             before: None,
             after: None,
             diff: None,
+            prediction: None,
             running: BTreeMap::new(),
             last_error: None,
             drawer: None,
@@ -1129,6 +1141,7 @@ impl AppBridge {
             },
             move |s, (b, a)| {
                 s.0.diff = Some(report::diff(&b, &a));
+                s.0.prediction = None;
                 s.0.before = Some(Slot {
                     path: before,
                     archive: b,
@@ -1191,6 +1204,7 @@ impl AppBridge {
                     (Some(b), Some(a)) => Some(report::diff(&b.archive, &a.archive)),
                     _ => None,
                 };
+                s.0.prediction = None;
                 s.0.view = View::Diff;
             },
         )
@@ -1298,6 +1312,7 @@ impl AppBridge {
         if let (Some(b), Some(a)) = (&s.before, &s.after) {
             s.diff = Some(report::diff(&b.archive, &a.archive));
         }
+        s.prediction = None;
         s.revision += 1;
     }
 
@@ -1396,6 +1411,7 @@ impl AppBridge {
             projection: s.projection.clone(),
             sample: s.sample.clone(),
             diff: s.diff.clone(),
+            prediction: s.prediction.clone(),
             diff_paths: (
                 s.before.as_ref().map(|x| x.path.display().to_string()),
                 s.after.as_ref().map(|x| x.path.display().to_string()),
