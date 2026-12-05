@@ -437,6 +437,24 @@ fn avro_to_json(v: &Avro) -> Json {
     }
 }
 
+/// A manifest's entries, decoded one record at a time: a large manifest's
+/// statistics maps never sit in memory as a whole tree.
+fn read_manifest(
+    bytes: &[u8],
+    key: &str,
+    plan: Option<&StatsPlan>,
+    extra: &mut HashMap<i32, u64>,
+) -> Result<Vec<ManifestEntry>> {
+    let reader =
+        apache_avro::Reader::new(bytes).map_err(|e| CoreError::corrupt("iceberg", key, e))?;
+    let mut out = Vec::new();
+    for r in reader {
+        let r = r.map_err(|e| CoreError::corrupt("iceberg", key, e))?;
+        out.extend(parse_manifest_with(std::slice::from_ref(&r), plan, extra));
+    }
+    Ok(out)
+}
+
 fn read_avro(bytes: &[u8], key: &str) -> Result<Vec<Avro>> {
     let reader =
         apache_avro::Reader::new(bytes).map_err(|e| CoreError::corrupt("iceberg", key, e))?;
@@ -810,8 +828,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                 })?;
                 let bytes = read_whole(ctx, &key).await?;
                 let mut extra = HashMap::new();
-                let entries =
-                    parse_manifest_with(&read_avro(&bytes, &key)?, plan.as_deref(), &mut extra);
+                let entries = read_manifest(&bytes, &key, plan.as_deref(), &mut extra)?;
                 Ok((entries, extra))
             }
         })
@@ -848,6 +865,8 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     let mut active: BTreeSet<String> = BTreeSet::new();
     let mut active_meta: BTreeSet<String> = BTreeSet::new();
     let mut all_meta: BTreeSet<String> = BTreeSet::new();
+    // Which manifests a head snapshot lists.
+    let mut head_manifest: HashMap<String, bool> = HashMap::new();
     for s in &snaps {
         let is_head = heads.contains(&s.id);
         if let Some(l) = &s.manifest_list {
@@ -861,29 +880,47 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             if is_head {
                 active_meta.insert(m.path.clone());
             }
-            for e in manifest_map.get(&m.path).into_iter().flatten() {
-                if e.status == 2 {
-                    continue;
+            *head_manifest.entry(m.path).or_default() |= is_head;
+        }
+    }
+    // Entries are moved out of the manifests, not copied (a large table has
+    // millions). A file listed by several manifests keeps the copy that has
+    // statistics (those of a head manifest).
+    for (path, list) in manifest_map {
+        let Some(&is_head) = head_manifest.get(&path) else {
+            continue;
+        };
+        for e in list {
+            if e.status == 2 {
+                continue;
+            }
+            let k = (
+                e.path.clone(),
+                e.referenced_data_file.clone(),
+                e.content_offset,
+            );
+            if is_head {
+                active.insert(e.path.clone());
+                active_entries.insert(k.clone());
+            }
+            match entries.entry(k) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(e);
                 }
-                let k = (
-                    e.path.clone(),
-                    e.referenced_data_file.clone(),
-                    e.content_offset,
-                );
-                if is_head {
-                    active.insert(e.path.clone());
-                    active_entries.insert(k.clone());
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if o.get().stats.is_none() && e.stats.is_some() {
+                        o.insert(e);
+                    }
                 }
-                entries.entry(k).or_insert_with(|| e.clone());
             }
         }
     }
 
     // Data and delete files.
-    let mut fragment_of: HashMap<String, u64> = HashMap::new();
+    let mut fragment_of: HashMap<&str, u64> = HashMap::new();
     let mut probes = Vec::new();
     let mut ref_keys: BTreeSet<String> = BTreeSet::new();
-    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+    let mut last_path: Option<&str> = None;
     let ordered: Vec<(&EntryKey, &ManifestEntry)> = {
         let mut v: Vec<(&EntryKey, &ManifestEntry)> = entries.iter().collect();
         v.sort_by(|a, b| (a.1.content, &a.0).cmp(&(b.1.content, &b.0)));
@@ -898,9 +935,11 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     }
     let mut file_of: HashMap<&str, u64> = HashMap::new();
     for &(_, e) in &ordered {
-        if !seen_paths.insert(e.path.clone()) {
+        // Entries of one file are adjacent (sorted by content, then path).
+        if last_path == Some(e.path.as_str()) {
             continue;
         }
+        last_path = Some(e.path.as_str());
         let key = resolve(&e.path);
         if let Some(k) = &key {
             ref_keys.insert(k.clone());
@@ -946,7 +985,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             probe: ProbeStatus::NotProbed,
         });
         if kind == FileKind::Data {
-            fragment_of.insert(e.path.clone(), id);
+            fragment_of.insert(e.path.as_str(), id);
             b.files[id as usize].fragment_id = Some(id);
             if reach == Reachability::Active {
                 b.fragments.push(FragmentRow {
@@ -1191,7 +1230,7 @@ fn attribute_deletes(
     b: &mut Builder,
     ordered: &[(&EntryKey, &ManifestEntry)],
     active_entries: &BTreeSet<EntryKey>,
-    fragment_of: &HashMap<String, u64>,
+    fragment_of: &HashMap<&str, u64>,
     file_of: &HashMap<&str, u64>,
 ) {
     let frag_idx: HashMap<u64, usize> = b
@@ -1204,7 +1243,7 @@ fn attribute_deletes(
     let mut live: Vec<&str> = fragment_of
         .iter()
         .filter(|(_, id)| frag_idx.contains_key(id))
-        .map(|(p, _)| p.as_str())
+        .map(|(p, _)| *p)
         .collect();
     live.sort_unstable();
     let mut targets: HashMap<u64, BTreeSet<u64>> = HashMap::new();
@@ -1221,7 +1260,10 @@ fn attribute_deletes(
             (lo == hi).then(|| String::from_utf8_lossy(lo).into_owned())
         });
         let hit = match &single {
-            Some(t) => match fragment_of.get(t).filter(|f| frag_idx.contains_key(f)) {
+            Some(t) => match fragment_of
+                .get(t.as_str())
+                .filter(|f| frag_idx.contains_key(f))
+            {
                 Some(&fid) => {
                     b.fragments[frag_idx[&fid]].deleted_rows += e.record_count;
                     targets.entry(id).or_default().insert(fid);

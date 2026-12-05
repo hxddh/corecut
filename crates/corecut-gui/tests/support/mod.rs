@@ -113,10 +113,11 @@ pub fn app() -> Headless {
 /// Every laid-out view has finite, non-negative-size bounds.
 pub fn assert_finite_layout(app: &Headless) {
     for n in app.screen().layout_nodes() {
-        let b = format!("{:?}", n);
+        // The bounds only: a text may well say "inferred".
+        let b = format!("{:?}", n.bounds);
         assert!(
             !b.contains("NaN") && !b.contains("inf"),
-            "non-finite layout: {b}"
+            "non-finite layout: {n:?}"
         );
     }
 }

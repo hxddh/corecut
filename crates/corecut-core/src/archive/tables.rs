@@ -332,21 +332,41 @@ fn build_column(
 }
 
 /// Rows → record batch.
+/// Rows converted at a time: their JSON form is far larger than the rows.
+const TO_BATCH_CHUNK: usize = 16_384;
+
 pub fn to_batch<T: Serialize>(spec: &TableSpec, rows: &[T]) -> Result<RecordBatch> {
-    let maps: Vec<Map<String, Value>> = rows
-        .iter()
-        .map(|r| match serde_json::to_value(r) {
-            Ok(Value::Object(m)) => Ok(m),
-            Ok(_) => Err(bad(spec.name, "*", "row is not an object")),
-            Err(e) => Err(bad(spec.name, "*", e)),
-        })
-        .collect::<Result<_>>()?;
-    let cols = spec
-        .cols
-        .iter()
-        .map(|(n, c)| build_column(spec, n, *c, &maps))
-        .collect::<Result<Vec<_>>>()?;
-    RecordBatch::try_new(schema(spec), cols).map_err(|e| bad(spec.name, "*", e))
+    let mut parts = Vec::new();
+    for chunk in rows.chunks(TO_BATCH_CHUNK) {
+        let maps: Vec<Map<String, Value>> = chunk
+            .iter()
+            .map(|r| match serde_json::to_value(r) {
+                Ok(Value::Object(m)) => Ok(m),
+                Ok(_) => Err(bad(spec.name, "*", "row is not an object")),
+                Err(e) => Err(bad(spec.name, "*", e)),
+            })
+            .collect::<Result<_>>()?;
+        let cols = spec
+            .cols
+            .iter()
+            .map(|(n, c)| build_column(spec, n, *c, &maps))
+            .collect::<Result<Vec<_>>>()?;
+        parts.push(RecordBatch::try_new(schema(spec), cols).map_err(|e| bad(spec.name, "*", e))?);
+    }
+    match parts.len() {
+        0 => {
+            let empty: Vec<Map<String, Value>> = Vec::new();
+            let cols = spec
+                .cols
+                .iter()
+                .map(|(n, c)| build_column(spec, n, *c, &empty))
+                .collect::<Result<Vec<_>>>()?;
+            RecordBatch::try_new(schema(spec), cols).map_err(|e| bad(spec.name, "*", e))
+        }
+        1 => Ok(parts.remove(0)),
+        _ => arrow_select::concat::concat_batches(&schema(spec), &parts)
+            .map_err(|e| bad(spec.name, "*", e)),
+    }
 }
 
 fn cell(spec: &TableSpec, name: &str, col: Col, a: &dyn Array, i: usize) -> Result<Value> {

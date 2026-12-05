@@ -109,8 +109,22 @@ async fn a_million_files_scan_from_their_manifests() {
         },
     )
     .await;
+    let rss = || -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|st| {
+                st.lines()
+                    .find(|l| l.starts_with("VmHWM:"))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+            })
+            .unwrap_or(0)
+            / 1024
+    };
+    println!("after scan: peak {} MiB, {:?}", rss(), t.elapsed());
     let s = report::snapshot(out.dataset, &RuleConfig::default(), None);
+    println!("after assess: peak {} MiB, {:?}", rss(), t.elapsed());
     let bytes = corecut_core::archive::write(&s, None).unwrap();
+    println!("after archive: peak {} MiB, {:?}", rss(), t.elapsed());
     let took = t.elapsed();
     let peak_kb: u64 = std::fs::read_to_string("/proc/self/status")
         .ok()
