@@ -78,6 +78,7 @@ pub fn overview(o: &Overview) -> String {
             c.storage_per_month, c.currency, c.reclaimable_per_month, c.currency
         );
     }
+    let _ = writeln!(s, "{}", keys_line(&o.keys));
     if d.partial {
         let _ = writeln!(s, "PARTIAL: the probe budget stopped the scan early");
     }
@@ -155,6 +156,39 @@ pub fn overview(o: &Overview) -> String {
     }
     for w in &o.warnings {
         let _ = writeln!(s, "warning {}: {}", w.code, w.message);
+    }
+    s
+}
+
+/// Which columns order was judged on, and where they come from.
+pub fn keys_line(k: &corecut_core::keys::QueryKeys) -> String {
+    use corecut_core::keys::KeySource;
+    let mut s = if k.keys.is_empty() {
+        let mut line =
+            "Query keys: none known — order is not judged; declare them with --key".to_string();
+        if !k.candidates.is_empty() {
+            line.push_str(&format!(" (candidates: {})", k.candidates.join(", ")));
+        }
+        line
+    } else {
+        let names: Vec<String> = k
+            .keys
+            .iter()
+            .map(|q| {
+                let src = match q.source {
+                    KeySource::Declared => "declared",
+                    KeySource::SortOrder => "table sort order",
+                    KeySource::Identifier => "identifier field",
+                    KeySource::Index => "scalar index",
+                    KeySource::Inferred => "inferred from the layout",
+                };
+                format!("{} ({src})", q.path)
+            })
+            .collect();
+        format!("Query keys: {}", names.join(", "))
+    };
+    if !k.unknown.is_empty() {
+        s.push_str(&format!("; no such column: {}", k.unknown.join(", ")));
     }
     s
 }

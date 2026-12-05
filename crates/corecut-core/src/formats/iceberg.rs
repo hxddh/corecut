@@ -301,6 +301,66 @@ fn walk_type(b: &mut Builder, ty: &Json, id: Option<i32>, name: &str, path: &str
     }
 }
 
+/// The query keys the table declares: its default sort order's source
+/// columns, then its identifier fields.
+fn table_keys(md: &Json) -> Vec<crate::keys::TableKey> {
+    use crate::keys::{KeySource, TableKey};
+    let mut out: Vec<TableKey> = Vec::new();
+    let mut push = |id: i64, source| {
+        let id = id as i32;
+        if !out.iter().any(|k| k.field_id == id) {
+            out.push(TableKey {
+                field_id: id,
+                source,
+            });
+        }
+    };
+    let default = md.get("default-sort-order-id").and_then(Json::as_i64);
+    let order = md
+        .get("sort-orders")
+        .and_then(Json::as_array)
+        .and_then(|v| {
+            v.iter()
+                .find(|o| o.get("order-id").and_then(Json::as_i64) == default)
+        });
+    for f in order
+        .and_then(|o| o.get("fields"))
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let ids = f.get("source-id").and_then(Json::as_i64).into_iter().chain(
+            f.get("source-ids")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Json::as_i64),
+        );
+        for id in ids {
+            push(id, KeySource::SortOrder);
+        }
+    }
+    let current = md.get("current-schema-id").and_then(Json::as_i64);
+    let schema = md
+        .get("schemas")
+        .and_then(Json::as_array)
+        .and_then(|s| {
+            s.iter()
+                .find(|x| x.get("schema-id").and_then(Json::as_i64) == current)
+        })
+        .or_else(|| md.get("schema"));
+    for id in schema
+        .and_then(|s| s.get("identifier-field-ids"))
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Json::as_i64)
+    {
+        push(id, KeySource::Identifier);
+    }
+    out
+}
+
 fn register_schema(b: &mut Builder, md: &Json) {
     let current = md.get("current-schema-id").and_then(Json::as_i64);
     let schema = md
@@ -593,6 +653,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     }
     register_schema(b, &md);
     let schema_ids = b.fields.ids();
+    b.table_keys = table_keys(&md);
 
     let snaps = parse_snapshots(&md);
     let mut refs: BTreeMap<i64, Vec<String>> = BTreeMap::new();
@@ -1055,6 +1116,37 @@ mod tests {
             Some(12)
         );
         assert_eq!(metadata_file_number("abc.metadata.json"), None);
+    }
+
+    #[test]
+    fn sort_order_and_identifier_fields_are_table_keys() {
+        use crate::keys::KeySource;
+        let md = serde_json::json!({
+            "current-schema-id": 1,
+            "schemas": [{"schema-id": 1, "identifier-field-ids": [1], "fields": []}],
+            "default-sort-order-id": 3,
+            "sort-orders": [
+                {"order-id": 0, "fields": []},
+                {"order-id": 3, "fields": [
+                    {"source-id": 4, "transform": "day", "direction": "asc"},
+                    {"source-ids": [1, 2], "transform": "bucket[8]"}
+                ]}
+            ]
+        });
+        let keys: Vec<(i32, KeySource)> = table_keys(&md)
+            .into_iter()
+            .map(|k| (k.field_id, k.source))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (4, KeySource::SortOrder),
+                (1, KeySource::SortOrder),
+                (2, KeySource::SortOrder)
+            ]
+        );
+        let unsorted = serde_json::json!({"sort-orders": [{"order-id": 0, "fields": []}]});
+        assert!(table_keys(&unsorted).is_empty());
     }
 
     #[test]

@@ -554,6 +554,11 @@ pub struct Builder {
     pub files: Vec<FileRow>,
     pub chunks: Vec<ChunkRow>,
     pub indices: Vec<TableIndexRow>,
+    /// Query keys the table declares about itself.
+    pub table_keys: Vec<crate::keys::TableKey>,
+    /// Data files whose footer declares each field as its first sorting
+    /// column.
+    pub sort_votes: BTreeMap<i32, u64>,
     pub partial: bool,
     /// Set when historical-only classification cannot be trusted (R8 fused).
     pub retention_fused: bool,
@@ -585,6 +590,8 @@ impl Builder {
             files: Vec::new(),
             chunks: Vec::new(),
             indices: Vec::new(),
+            table_keys: Vec::new(),
+            sort_votes: BTreeMap::new(),
             partial: false,
             retention_fused: false,
             dry_run: None,
@@ -643,6 +650,48 @@ impl Builder {
             self.orphan_analysis = OrphanAnalysis::Disabled(reason.into());
         } else {
             self.suppress(reason.into(), false);
+        }
+    }
+
+    /// Keys the files declare (a sorting column most of them share) and
+    /// Lance scalar indices, after what the table metadata declared.
+    fn finish_table_keys(&mut self) {
+        use crate::keys::{KeySource, TableKey};
+        let probed = self
+            .files
+            .iter()
+            .filter(|f| f.kind == FileKind::Data && f.probe == ProbeStatus::Ok)
+            .count() as u64;
+        let add = |keys: &mut Vec<TableKey>, id: i32, source| {
+            if !keys.iter().any(|k| k.field_id == id) {
+                keys.push(TableKey {
+                    field_id: id,
+                    source,
+                });
+            }
+        };
+        for (id, n) in &self.sort_votes {
+            if probed > 0 && 2 * n >= probed {
+                add(&mut self.table_keys, *id, KeySource::SortOrder);
+            }
+        }
+        for idx in &self.indices {
+            let k = idx.kind.to_ascii_lowercase();
+            let scalar = [
+                "btree",
+                "bitmap",
+                "labellist",
+                "zonemap",
+                "ngram",
+                "inverted",
+            ]
+            .iter()
+            .any(|s| k.contains(s));
+            if scalar {
+                for id in &idx.fields {
+                    add(&mut self.table_keys, *id, KeySource::Index);
+                }
+            }
         }
     }
 
@@ -705,6 +754,7 @@ impl Builder {
             }
             _ => None,
         };
+        self.finish_table_keys();
         let location = ctx.loc.display_safe();
         let mut h = Sha256::new();
         h.update(location.as_bytes());
@@ -726,6 +776,7 @@ impl Builder {
             telemetry: ctx.cx.telemetry.snapshot(),
             partial: self.partial,
             redaction: "safe".into(),
+            table_keys: self.table_keys,
         };
         ScanOutput {
             dataset: Dataset {

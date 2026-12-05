@@ -22,7 +22,14 @@ use tokio_util::sync::CancellationToken;
 
 async fn snap(dir: &Path) -> Snapshot {
     let (out, _) = scan_local(dir, &ScanOptions::default()).await;
-    report::snapshot(out.dataset, &RuleConfig::default(), None)
+    report::snapshot(
+        out.dataset,
+        &RuleConfig {
+            keys: vec!["id".into()],
+            ..RuleConfig::default()
+        },
+        None,
+    )
 }
 
 /// 8 files, every file spanning the whole id range.

@@ -32,6 +32,11 @@ pub struct GateArgs {
     /// Report findings as CI annotations: github.
     #[arg(long, value_name = "FORMAT")]
     pub annotations: Option<String>,
+    /// A column queries filter on (repeatable). Order is judged on query
+    /// keys only; without any, the table's own sort order or its layout
+    /// decides.
+    #[arg(long = "key", value_name = "COLUMN")]
+    pub keys: Vec<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -171,6 +176,10 @@ pub enum Command {
     /// Simulate a relayout; optionally calibrate by sampling and emit a maintenance script.
     Sim {
         archive: PathBuf,
+        /// A column queries filter on (repeatable): picks the sort key when
+        /// `--order-by` is not given.
+        #[arg(long = "key", value_name = "COLUMN")]
+        keys: Vec<String>,
         /// Sort columns, comma separated.
         #[arg(long, value_delimiter = ',')]
         order_by: Vec<String>,

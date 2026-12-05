@@ -291,7 +291,11 @@ impl Redactor {
             f.path = self.path(&f.path);
             f.writer = f.writer.as_ref().map(|w| self.h(w));
             if let crate::model::ProbeStatus::Skipped(r) = &mut f.probe {
-                *r = "(redacted)".into();
+                use crate::formats::iceberg::{DANGLING, SPREAD};
+                // How a delete file is charged carries no name: kept.
+                if r != DANGLING && r != SPREAD {
+                    *r = "(redacted)".into();
+                }
             }
         }
         for i in &mut ds.indices {
@@ -303,6 +307,19 @@ impl Redactor {
                 .get(&c.field_id)
                 .cloned()
                 .unwrap_or_else(|| self.h(&c.path));
+        }
+        let keys = &mut assessment.keys;
+        for k in &mut keys.keys {
+            k.path = names
+                .get(&k.field_id)
+                .cloned()
+                .unwrap_or_else(|| self.column_path(&k.path));
+        }
+        for p in keys.candidates.iter_mut().chain(keys.unknown.iter_mut()) {
+            *p = self.column_path(p);
+        }
+        for p in &mut assessment.config.keys {
+            *p = self.column_path(p);
         }
     }
 }

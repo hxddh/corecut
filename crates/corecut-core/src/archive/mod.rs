@@ -67,6 +67,22 @@ pub struct Snapshot {
     pub assessment: Assessment,
 }
 
+impl Snapshot {
+    /// Judges the snapshot again with `keys` as its query keys (the stored
+    /// thresholds otherwise); an empty list leaves it as it is.
+    pub fn with_keys(&mut self, keys: &[String]) {
+        if keys.is_empty() || self.assessment.config.keys == keys {
+            return;
+        }
+        let cfg = crate::rules::RuleConfig {
+            keys: keys.to_vec(),
+            ..self.assessment.config.clone()
+        };
+        self.assessment = crate::rules::assess(&self.dataset, &cfg);
+        crate::scope::ensure_partitions(&self.dataset, &mut self.assessment);
+    }
+}
+
 /// An opened archive.
 #[derive(Debug, Clone)]
 pub struct Archive {
@@ -322,6 +338,11 @@ pub fn read(bytes: Bytes) -> Result<Archive> {
             .ok_or_else(|| CoreError::ArchiveCorrupt("missing findings.json".into()))?,
     )
     .map_err(|e| CoreError::ArchiveCorrupt(format!("findings.json: {e}")))?;
+    // Made with older rules: judged again with the rules of this version,
+    // keeping its thresholds.
+    if assessment.rules_version < crate::rules::RULES_VERSION {
+        assessment = crate::rules::assess(&dataset, &assessment.config);
+    }
     crate::scope::ensure_partitions(&dataset, &mut assessment);
     Ok(Archive {
         manifest,
@@ -385,8 +406,12 @@ pub fn peek(path: &Path) -> Result<ArchivePeek> {
             "findings.json fails its checksum".into(),
         ));
     }
-    let a: Assessment = serde_json::from_slice(&findings)
+    let mut a: Assessment = serde_json::from_slice(&findings)
         .map_err(|e| CoreError::ArchiveCorrupt(format!("findings.json: {e}")))?;
+    // Older rules: open it fully, so a timeline compares like with like.
+    if a.rules_version < crate::rules::RULES_VERSION {
+        a = open(path, DEFAULT_MEM_BUDGET)?.snapshot.assessment;
+    }
     Ok(ArchivePeek {
         created_at_ms: manifest.created_at_ms,
         dataset_ids: manifest.dataset_ids,

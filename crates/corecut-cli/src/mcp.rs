@@ -61,6 +61,7 @@ fn tools() -> Value {
                 "max_requests": {"type": "integer", "minimum": 1},
                 "max_transfer_mb": {"type": "integer", "minimum": 1},
                 "skip_orphans": {"type": "boolean", "description": "Skip orphan analysis; Iceberg and Lance tables are listed by their metadata directories only (much faster on large tables)"},
+                "keys": {"type": "array", "items": {"type": "string"}, "description": "Columns queries filter on: order is judged on these only (default: the table's sort order, else the column it is visibly written by)"},
                 "redact": {"type": "boolean"}
             })), "required": ["uri"]}
         },
@@ -234,7 +235,20 @@ impl Server {
                 } else {
                     None
                 };
-                let snap = report::snapshot(out.dataset, &RuleConfig::default(), redactor.as_ref());
+                let cfg = RuleConfig {
+                    keys: args
+                        .get("keys")
+                        .and_then(Value::as_array)
+                        .map(|v| {
+                            v.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    ..RuleConfig::default()
+                };
+                let snap = report::snapshot(out.dataset, &cfg, redactor.as_ref());
                 let bytes = archive::write(&snap, redactor.as_ref().map(Redactor::fingerprint))?;
                 if let Some(p) = &output {
                     archive::write_file(p, &bytes)?;

@@ -46,6 +46,9 @@ pub struct RuleConfig {
     pub r2_min_partition_column_bytes: u64,
     /// R4 fires only on data at least this many target files large.
     pub r4_min_total_targets: u64,
+    /// Query keys declared by the user (column paths): the columns queries
+    /// filter on. Empty: the table's own declarations, else its layout.
+    pub keys: Vec<String>,
 }
 
 impl RuleConfig {
@@ -86,7 +89,8 @@ impl Default for RuleConfig {
             r8_min_ratio: 0.20,
             partition_scaled: true,
             r2_min_partition_column_bytes: 4 * MIB,
-            r4_min_total_targets: 2,
+            r4_min_total_targets: 0,
+            keys: Vec::new(),
         }
     }
 }
@@ -163,6 +167,33 @@ pub enum Severity {
 }
 
 impl Severity {
+    /// The most a finding about `bytes` can be: impact alone would rank a
+    /// kilobyte table above a large one.
+    pub fn cap_for_bytes(bytes: u64) -> Self {
+        if bytes < GIB {
+            Self::Low
+        } else if bytes < 10 * GIB {
+            Self::Medium
+        } else if bytes < 100 * GIB {
+            Self::High
+        } else {
+            Self::Critical
+        }
+    }
+
+    /// The most a finding about `n` surplus files can be.
+    pub fn cap_for_files(n: u64) -> Self {
+        if n < 1_000 {
+            Self::Low
+        } else if n < 10_000 {
+            Self::Medium
+        } else if n < 100_000 {
+            Self::High
+        } else {
+            Self::Critical
+        }
+    }
+
     pub fn from_impact(v: f64) -> Self {
         if v >= 0.2 {
             Self::Critical
@@ -239,6 +270,24 @@ pub struct ColumnStats {
     /// Overlap inside partitions, when the dataset has two or more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intra: Option<PartitionOverlap>,
+    /// Overlap of whole files (inside partitions when there are two or
+    /// more): the share of data a query filtering on this column opens
+    /// when files are pruned by their bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<FileOverlap>,
+}
+
+/// Overlap of whole files on one column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileOverlap {
+    /// Files with bounds on the column.
+    pub files: usize,
+    /// Expected share of data bytes in the files a query opens.
+    #[serde(with = "fixed6::opt")]
+    pub ebsf: Option<f64>,
+    /// The share when files do not overlap.
+    #[serde(with = "fixed6::opt")]
+    pub ideal: Option<f64>,
 }
 
 /// Everything derived from a dataset.
@@ -255,7 +304,18 @@ pub struct Assessment {
     pub evidence: Vec<EvidenceQuery>,
     pub totals: Totals,
     pub config: RuleConfig,
+    /// The query keys order was judged on.
+    #[serde(default)]
+    pub keys: crate::keys::QueryKeys,
+    /// The rules this assessment was made with ([`RULES_VERSION`]); older
+    /// assessments are made again when their archive is opened.
+    #[serde(default)]
+    pub rules_version: u32,
 }
+
+/// Version of the rules: 3 judges order on query keys only and caps
+/// severity by size (Corecut 3.0).
+pub const RULES_VERSION: u32 = 3;
 
 /// Dataset-level byte and row totals.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -385,6 +445,12 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
         ds.fields.iter().map(|f| (f.field_id, f)).collect();
     let partition_of = file_partitions(ds);
     let partitioned = partition_of.values().collect::<BTreeSet<_>>().len() >= 2;
+    let file_bytes: BTreeMap<u64, u64> = ds
+        .files
+        .iter()
+        .filter(|f| f.kind == FileKind::Data)
+        .map(|f| (f.file_id, f.size_bytes))
+        .collect();
     let mut out: Vec<ColumnStats> = by_field
         .into_iter()
         .map(|(fid, cs)| {
@@ -424,6 +490,9 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
                 } else {
                     metrics::column_overlap(&[])
                 },
+                files: sortable
+                    .then(|| file_overlap(&cs, &file_bytes, &partition_of, partitioned))
+                    .flatten(),
                 intra: (sortable && partitioned)
                     .then(|| {
                         let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
@@ -445,6 +514,67 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
     out
 }
 
+/// [`FileOverlap`] of one column's chunks: each file becomes one interval
+/// (its chunks' union) weighted by the file's bytes.
+fn file_overlap(
+    cs: &[&ChunkRow],
+    file_bytes: &BTreeMap<u64, u64>,
+    partition_of: &BTreeMap<u64, String>,
+    partitioned: bool,
+) -> Option<FileOverlap> {
+    let mut per_file: BTreeMap<u64, ChunkRow> = BTreeMap::new();
+    let mut unknown: BTreeSet<u64> = BTreeSet::new();
+    for c in cs {
+        let (Some(lo), Some(hi)) = (&c.min_sort_key, &c.max_sort_key) else {
+            unknown.insert(c.file_id);
+            continue;
+        };
+        let e = per_file.entry(c.file_id).or_insert_with(|| ChunkRow {
+            unit_ordinal: 0,
+            row_count: 0,
+            compressed_bytes: file_bytes.get(&c.file_id).copied().unwrap_or(0),
+            min_sort_key: Some(lo.clone()),
+            max_sort_key: Some(hi.clone()),
+            distinct_count: None,
+            ..(*c).clone()
+        });
+        e.row_count += c.row_count;
+        if e.min_sort_key.as_ref().is_some_and(|m| lo < m) {
+            e.min_sort_key = Some(lo.clone());
+        }
+        if e.max_sort_key.as_ref().is_some_and(|m| hi > m) {
+            e.max_sort_key = Some(hi.clone());
+        }
+    }
+    for id in &unknown {
+        if let Some(e) = per_file.get_mut(id) {
+            e.min_sort_key = None;
+            e.max_sort_key = None;
+        }
+    }
+    let rows: Vec<&ChunkRow> = per_file.values().collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let (ebsf, ideal) = if partitioned {
+        let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
+        for c in &rows {
+            let p = partition_of.get(&c.file_id).map_or("", String::as_str);
+            groups.entry(p).or_default().push(c);
+        }
+        let p = metrics::partition_overlap(&groups.into_values().collect::<Vec<_>>())?;
+        (p.ebsf, p.ideal_ebsf)
+    } else {
+        let o = metrics::column_overlap(&rows);
+        (o.ebsf, Some(1.0 / o.intervals.max(1) as f64))
+    };
+    Some(FileOverlap {
+        files: rows.len(),
+        ebsf,
+        ideal,
+    })
+}
+
 struct Ctx<'a> {
     ds: &'a Dataset,
     cfg: &'a RuleConfig,
@@ -452,13 +582,15 @@ struct Ctx<'a> {
     cols: &'a [ColumnStats],
     /// Dropped or tombstoned columns: R7's, and no other rule's.
     dead: BTreeSet<i32>,
+    /// The columns R3 judges.
+    keys: &'a crate::keys::QueryKeys,
 }
 
 fn finding(rule: RuleId, affected: u64, base: u64, x: f64) -> Finding {
     Finding {
         rule,
         title: rule.title().into(),
-        severity: Severity::from_impact(rule.weight() * x),
+        severity: Severity::from_impact(rule.weight() * x).min(Severity::cap_for_bytes(affected)),
         affected_bytes: affected,
         base_bytes: base,
         ratio: x.clamp(0.0, 1.0),
@@ -635,8 +767,13 @@ fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let cfg = c.cfg;
     let mut hits = Vec::new();
     let mut detail = Vec::new();
+    // The share of data a query on the worst key reads beyond the ideal.
+    let mut excess = 0f64;
     for col in c.cols {
-        if !r3_eligible(col) {
+        // Order only matters for the columns queries filter on: a table is
+        // sorted by one key, and every other high-cardinality column looks
+        // out of order.
+        if !c.keys.contains(col.field_id) || !r3_eligible(col) {
             continue;
         }
         let o = &col.overlap;
@@ -652,9 +789,6 @@ fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
                 o.distinct_endpoints as u64 <= cfg.r3_low_cardinality && o.distinct_endpoints < n
             }
         };
-        if n < cfg.r3_min_chunks || repeated_few {
-            continue;
-        }
         let max_distinct =
             c.ds.chunks
                 .iter()
@@ -662,38 +796,69 @@ fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
                 .map(|x| x.distinct_count)
                 .collect::<Option<Vec<u64>>>()
                 .and_then(|v| v.into_iter().max());
-        if max_distinct.is_some_and(|d| d <= cfg.r3_low_cardinality) {
+        if repeated_few || max_distinct.is_some_and(|d| d <= cfg.r3_low_cardinality) {
             continue;
         }
-        // On a partitioned table, order is judged inside partitions: ranges
-        // that overlap only across partitions are pruned by the partition
-        // filter, not by zone maps.
+        let threshold = |ideal: f64| cfg.r3_ebsf_floor.max(cfg.r3_ebsf_chunk_factor * ideal);
+        // Row groups (zone maps). On a partitioned table, order is judged
+        // inside partitions: ranges that overlap only across partitions are
+        // pruned by the partition filter, not by zone maps.
         let (e, d, ideal) = match &col.intra {
             Some(p) => (p.ebsf, p.mean_overlap_depth, p.ideal_ebsf),
-            None => (o.ebsf, o.mean_overlap_depth, Some(1.0 / n as f64)),
+            None => (o.ebsf, o.mean_overlap_depth, Some(1.0 / n.max(1) as f64)),
         };
-        let (Some(e), Some(d), Some(ideal)) = (e, d, ideal) else {
-            continue;
-        };
-        let threshold = cfg.r3_ebsf_floor.max(cfg.r3_ebsf_chunk_factor * ideal);
-        if e > threshold && d >= cfg.r3_min_depth {
-            hits.push(col);
-            let mut item = serde_json::json!({
-                "field_id": col.field_id,
-                "ebsf": metrics::ratio_str(e),
-                "mean_overlap_depth": metrics::ratio_str(d),
-                "intervals": n,
-                "threshold": metrics::ratio_str(threshold),
-            });
-            if let Some(p) = &col.intra {
-                item["scope"] = "partition".into();
-                item["partitions"] = p.partitions.into();
-                if let Some(g) = o.ebsf {
-                    item["global_ebsf"] = metrics::ratio_str(g).into();
-                }
+        let units = match (e, d, ideal) {
+            (Some(e), Some(d), Some(i)) if n >= cfg.r3_min_chunks => {
+                (e > threshold(i) && d >= cfg.r3_min_depth).then_some((e, i))
             }
-            detail.push(item);
+            _ => None,
+        };
+        // Whole files: what file pruning (manifest bounds) opens. Files
+        // sorted inside but spanning the whole range keep row groups apart
+        // and still open every file.
+        let files = col.files.as_ref().and_then(|f| {
+            let (fe, fi) = (f.ebsf?, f.ideal?);
+            (f.files >= cfg.r3_min_chunks && fe > threshold(fi)).then_some((fe, fi))
+        });
+        if units.is_none() && files.is_none() {
+            continue;
         }
+        let col_excess = units
+            .iter()
+            .chain(files.iter())
+            .map(|(e, i)| (e - i).max(0.0))
+            .fold(0.0, f64::max);
+        excess = excess.max(col_excess);
+        hits.push(col);
+        let mut item = serde_json::json!({
+            "field_id": col.field_id,
+            "intervals": n,
+            "excess": metrics::ratio_str(col_excess),
+        });
+        if let (Some(e), Some(i)) = (e, ideal) {
+            item["ebsf"] = metrics::ratio_str(e).into();
+            item["threshold"] = metrics::ratio_str(threshold(i)).into();
+        }
+        if let Some(d) = d {
+            item["mean_overlap_depth"] = metrics::ratio_str(d).into();
+        }
+        if let Some(f) = &col.files {
+            item["files"] = f.files.into();
+            if let Some(fe) = f.ebsf {
+                item["file_ebsf"] = metrics::ratio_str(fe).into();
+            }
+        }
+        if let Some(k) = c.keys.keys.iter().find(|k| k.field_id == col.field_id) {
+            item["key_source"] = serde_json::to_value(k.source).unwrap_or_default();
+        }
+        if let Some(p) = &col.intra {
+            item["scope"] = "partition".into();
+            item["partitions"] = p.partitions.into();
+            if let Some(g) = o.ebsf {
+                item["global_ebsf"] = metrics::ratio_str(g).into();
+            }
+        }
+        detail.push(item);
     }
     let ids: Vec<i32> = hits.iter().map(|h| h.field_id).collect();
     let id_list = if ids.is_empty() {
@@ -706,7 +871,7 @@ fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     };
     let ev = EvidenceQuery {
         id: RuleId::R3.evidence_id(),
-        title: "Zone-map intervals of the out-of-order columns, by rank".into(),
+        title: "Zone-map intervals of the query keys out of order, by rank".into(),
         sql: format!(
             "SELECT f.path AS column_path, c.file_id, c.unit_ordinal, c.min_rank, c.max_rank, c.compressed_bytes\n\
              FROM chunks c JOIN fields f USING (field_id)\n\
@@ -717,13 +882,9 @@ fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     if hits.is_empty() {
         return (None, ev);
     }
-    let bytes: u64 = hits.iter().map(|h| h.compressed_bytes).sum();
-    let mut f = finding(
-        RuleId::R3,
-        bytes,
-        c.t.chunk_bytes,
-        ratio(bytes, c.t.chunk_bytes),
-    );
+    let base = c.t.active_data_bytes;
+    let x = excess.clamp(0.0, 1.0);
+    let mut f = finding(RuleId::R3, (x * base as f64) as u64, base, x);
     f.field_ids = ids.clone();
     f.detail = serde_json::Value::Array(detail);
     let files =
@@ -745,8 +906,12 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             .collect();
     let total: u64 = data.iter().map(|f| f.size_bytes).sum();
     let med = median(data.iter().map(|f| f.size_bytes).collect());
+    // Files compaction would leave (it never merges across partitions):
+    // worth it when it merges at least 4:1.
+    let ideal_files = ideal_file_count(c.ds, target);
     let files_hit = data.len() >= cfg.r4_min_files
         && med.is_some_and(|m| m < small_limit as f64)
+        && data.len() as u64 >= 4 * ideal_files
         && total / target.max(1) >= cfg.r4_min_total_targets;
     let small: Vec<&&crate::model::FileRow> =
         data.iter().filter(|f| f.size_bytes < small_limit).collect();
@@ -766,9 +931,20 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         }
     }
     let rg_med = median(units.values().copied().collect());
-    // Same size guard as for files: the table must be large enough to fill
-    // at least two target files before small row groups matter.
+    // Row groups are merged inside their file: one per started 4 × the
+    // small-row-group size in each file (a file of one row group is a
+    // small-file matter, not a row-group one).
+    let mut file_unit_bytes: BTreeMap<u64, u64> = BTreeMap::new();
+    for ((fid, _), b) in &units {
+        *file_unit_bytes.entry(*fid).or_default() += b;
+    }
+    let ideal_units: u64 = file_unit_bytes
+        .values()
+        .map(|b| b.div_ceil((4 * cfg.r4_small_row_group_bytes).max(1)).max(1))
+        .sum::<u64>()
+        .max(1);
     let rg_hit = units.len() >= cfg.r4_min_row_groups
+        && units.len() as u64 >= 4 * ideal_units
         && rg_med.is_some_and(|m| m < cfg.r4_small_row_group_bytes as f64)
         && c.t.chunk_bytes / target.max(1) >= cfg.r4_min_total_targets;
     let small_rg: u64 = units
@@ -809,7 +985,17 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         (small_rg, c.t.chunk_bytes, x_rg)
     };
     let mut f = finding(RuleId::R4, affected, base, x);
+    // Small files cost requests and planning, not bytes: rank by how many
+    // files (or row groups) compaction would remove.
+    let surplus = if x_files >= x_rg {
+        (data.len() as u64).saturating_sub(ideal_files)
+    } else {
+        (units.len() as u64).saturating_sub(ideal_units)
+    };
+    f.severity =
+        Severity::from_impact(RuleId::R4.weight() * x).min(Severity::cap_for_files(surplus));
     f.detail = serde_json::json!({
+        "surplus": surplus,
         "active_files": data.len(),
         "median_file_bytes": med,
         "small_files": small.len(),
@@ -829,6 +1015,52 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             .collect()
     };
     (Some(with_files(f, ids)), ev)
+}
+
+/// Files a compaction to `target` would leave: one per started target in
+/// each partition.
+pub fn ideal_file_count(ds: &Dataset, target: u64) -> u64 {
+    compactable_groups(ds, target)
+        .values()
+        .map(|g| g.ideal)
+        .sum::<u64>()
+        .max(1)
+}
+
+/// The active data files of one partition, and how many a compaction would
+/// leave.
+#[derive(Debug, Default)]
+pub struct CompactionGroup {
+    pub files: Vec<u64>,
+    pub bytes: u64,
+    pub ideal: u64,
+}
+
+impl CompactionGroup {
+    /// Compaction merges at least 4:1 (and touches several files).
+    pub fn worth_it(&self, min_files: usize) -> bool {
+        self.files.len() >= min_files.max(2) && self.files.len() as u64 >= 4 * self.ideal
+    }
+}
+
+/// Active data files grouped by partition (`""` when unpartitioned).
+pub fn compactable_groups(ds: &Dataset, target: u64) -> BTreeMap<String, CompactionGroup> {
+    let parts = file_partitions(ds);
+    let mut out: BTreeMap<String, CompactionGroup> = BTreeMap::new();
+    for f in &ds.files {
+        if f.kind != FileKind::Data || f.reachability != Reachability::Active {
+            continue;
+        }
+        let g = out
+            .entry(parts.get(&f.file_id).cloned().unwrap_or_default())
+            .or_default();
+        g.files.push(f.file_id);
+        g.bytes += f.size_bytes;
+    }
+    for g in out.values_mut() {
+        g.ideal = g.bytes.div_ceil(target.max(1)).max(1);
+    }
+    out
 }
 
 fn data_bytes_of_fragments(ds: &Dataset, frags: &BTreeSet<u64>) -> (u64, Vec<u64>) {
@@ -1072,9 +1304,24 @@ fn base_evidence() -> Vec<EvidenceQuery> {
 
 /// Run all rules.
 pub fn assess(ds: &Dataset, cfg: &RuleConfig) -> Assessment {
+    assess_with(ds, cfg, None)
+}
+
+/// Run all rules, judging order on `keys` when given (a slice of a dataset
+/// keeps the keys of the whole), else on the keys resolved for `ds`.
+pub fn assess_with(
+    ds: &Dataset,
+    cfg: &RuleConfig,
+    keys: Option<&crate::keys::QueryKeys>,
+) -> Assessment {
     let t = totals(ds);
     let cols = column_stats(ds);
+    let keys = match keys {
+        Some(k) => k.clone(),
+        None => crate::keys::resolve(ds, cfg, &cols),
+    };
     let ctx = Ctx {
+        keys: &keys,
         ds,
         cfg,
         t: &t,
@@ -1120,6 +1367,8 @@ pub fn assess(ds: &Dataset, cfg: &RuleConfig) -> Assessment {
         evidence,
         totals: t,
         config: cfg.clone(),
+        keys,
+        rules_version: RULES_VERSION,
     }
 }
 

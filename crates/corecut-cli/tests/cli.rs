@@ -47,7 +47,16 @@ fn shuffled(dir: &Path) {
 
 fn scan_to(dir: &Path, out: &Path, extra: &[&str]) -> Output {
     let (d, o) = (p(dir), p(out));
-    let mut args = vec!["scan", d.as_str(), "-o", o.as_str(), "--json"];
+    // `id` is what these tables' queries filter on.
+    let mut args = vec![
+        "scan",
+        d.as_str(),
+        "-o",
+        o.as_str(),
+        "--json",
+        "--key",
+        "id",
+    ];
     args.extend_from_slice(extra);
     run(&args)
 }
@@ -298,12 +307,13 @@ fn diff_order_and_shared_salt_redaction() {
     let o = run(&["diff", &p(&ba), &p(&aa), "--json"]);
     let env = json_of(&o);
     assert_eq!(env["data"]["delta"]["active_data_files"], -6);
-    assert_eq!(env["data"]["resolved"], json!(["R3"]));
+    // Compaction sorted the key and merged the small files.
+    assert_eq!(env["data"]["resolved"], json!(["R3", "R4"]));
     assert!(!env["data"]["columns"].as_array().unwrap().is_empty());
     let o = run(&["diff", &p(&aa), &p(&ba), "--json"]);
     let env = json_of(&o);
     assert_eq!(env["data"]["delta"]["active_data_files"], 6);
-    assert_eq!(env["data"]["introduced"], json!(["R3"]));
+    assert_eq!(env["data"]["introduced"], json!(["R3", "R4"]));
     // Redacted archives contain no column names or paths.
     let o = run(&[
         "sql",
@@ -476,7 +486,7 @@ fn mcp_session() {
     let out_path = root.join("snap.corecut");
     let r = m.tool(
         "scan_dataset",
-        json!({"uri": p(&data), "output": p(&out_path)}),
+        json!({"uri": p(&data), "output": p(&out_path), "keys": ["id"]}),
     );
     assert_eq!(r["isError"], false, "{r}");
     let handle = r["structuredContent"]["archive"]
@@ -827,11 +837,12 @@ fn ci_gate_and_report() {
     let data = t.path().join("data");
     shuffled(&data);
     let arc = t.path().join("s.corecut");
-    // R3 is critical here: the gate closes at high, stays open above it.
+    // R3 is out of order but the table is tiny: Low. The gate closes at
+    // low and stays open above it.
     let o = scan_to(
         &data,
         &arc,
-        &["--fail-on", "high", "--annotations", "github"],
+        &["--fail-on", "low", "--annotations", "github"],
     );
     assert_eq!(
         o.status.code(),
@@ -841,11 +852,10 @@ fn ci_gate_and_report() {
     );
     json_of(&o); // stdout stays the JSON envelope
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        err.contains("::error title=Corecut R3 (Critical)::"),
-        "{err}"
-    );
-    let o = run(&["inspect", &p(&arc), "--fail-on", "critical"]);
+    assert!(err.contains("::notice title=Corecut R3 (Low)::"), "{err}");
+    let o = run(&["inspect", &p(&arc), "--fail-on", "medium"]);
+    assert_eq!(o.status.code(), Some(0));
+    let o = run(&["inspect", &p(&arc), "--fail-on", "low"]);
     assert_eq!(o.status.code(), Some(6));
     let o = run(&["inspect", &p(&arc)]);
     assert_eq!(o.status.code(), Some(0));
@@ -871,7 +881,7 @@ fn ci_gate_and_report() {
     assert_eq!(o.status.code(), Some(6));
     let page = std::fs::read_to_string(&html).unwrap();
     assert!(page.starts_with("<!doctype html>"));
-    assert!(page.contains("class=\"finding critical\""));
+    assert!(page.contains("class=\"finding low\""));
     assert!(!page.contains("<script"), "self-contained, no scripts");
 }
 

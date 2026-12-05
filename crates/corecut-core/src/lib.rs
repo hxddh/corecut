@@ -10,6 +10,7 @@ pub mod error;
 pub mod forensics;
 pub mod formats;
 pub mod keycodec;
+pub mod keys;
 pub mod location;
 pub mod metrics;
 pub mod model;

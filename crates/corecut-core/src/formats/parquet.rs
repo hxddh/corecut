@@ -704,6 +704,17 @@ pub fn add_footer(b: &mut Builder, file_id: u64, size: u64, footer: ParquetFoote
             b.decimal_scales.insert((file_id, *id), d.type_scale());
         }
     }
+    // The writer's declared sort order (`sorting_columns` of the first row
+    // group): a vote for the table's query key.
+    if let Some(first) = md
+        .row_groups()
+        .first()
+        .and_then(|rg| rg.sorting_columns())
+        .and_then(|s| s.first())
+        && let Some(id) = ids.get(first.column_idx as usize)
+    {
+        *b.sort_votes.entry(*id).or_default() += 1;
+    }
     b.chunks.extend(chunk_rows(&md, file_id, &ids));
     facts.format_version
 }

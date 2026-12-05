@@ -240,7 +240,11 @@ pub async fn run(cli: Cli) -> u8 {
                 } else {
                     None
                 };
-                let snap = report::snapshot(out.dataset, &RuleConfig::default(), redactor.as_ref());
+                let cfg = RuleConfig {
+                    keys: gate_args.keys.clone(),
+                    ..RuleConfig::default()
+                };
+                let snap = report::snapshot(out.dataset, &cfg, redactor.as_ref());
                 let mut kept = None;
                 if output.is_some() || keep_history.is_some() {
                     let bytes =
@@ -292,7 +296,8 @@ pub async fn run(cli: Cli) -> u8 {
             json,
         } => {
             let r: Result<u8> = async {
-                let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                let mut a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                a.snapshot.with_keys(&gate_args.keys);
                 let mut verdict = None;
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 let sliced = scope_mod::slice(&a.snapshot, &sc)?;
@@ -369,7 +374,8 @@ pub async fn run(cli: Cli) -> u8 {
                         .unwrap_or(DocFormat::Markdown),
                     (None, None) => DocFormat::Markdown,
                 };
-                let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                let mut a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                a.snapshot.with_keys(&gate_args.keys);
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 let s = scope_mod::slice(&a.snapshot, &sc)?;
                 let ov = report::overview(&s, None);
@@ -394,6 +400,7 @@ pub async fn run(cli: Cli) -> u8 {
         }
         Command::Sim {
             archive: path,
+            keys,
             order_by,
             curve,
             codec,
@@ -412,6 +419,7 @@ pub async fn run(cli: Cli) -> u8 {
         } => {
             let r: Result<u8> = async {
                 let mut a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                a.snapshot.with_keys(&keys);
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 a.snapshot = scope_mod::slice(&a.snapshot, &sc)?;
                 let plan = SimPlan {

@@ -51,6 +51,10 @@ pub struct DatasetMeta {
     /// `"safe"` or `"redacted"`.
     #[serde(default = "default_redaction")]
     pub redaction: String,
+    /// Query keys the table declares about itself (sort order, identifier
+    /// fields, scalar indices).
+    #[serde(default)]
+    pub table_keys: Vec<crate::keys::TableKey>,
 }
 
 fn default_redaction() -> String {

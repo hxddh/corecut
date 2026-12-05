@@ -13,7 +13,7 @@ use corecut_core::CoreError;
 use corecut_core::archive::{self, Archive, Snapshot};
 use corecut_core::redact::Redactor;
 use corecut_core::report;
-use corecut_core::rules::{Finding, RuleConfig, RuleId};
+use corecut_core::rules::{Finding, RuleConfig, RuleId, Severity};
 use corecut_core::scan::ScanOptions;
 use corecut_core::sql::{Exposure, SandboxOptions, SandboxSession};
 use corecut_testkit::{GenFile, iceberg_gen, lance_gen, parquet_gen, write_dir};
@@ -64,8 +64,17 @@ fn evidence_sum(a: &Archive, f: &Finding, col: &str) -> u64 {
 fn small_targets() -> RuleConfig {
     RuleConfig {
         r2_min_column_bytes: 0,
-        r4_target_file_bytes: 16 * 1024,
+        r4_target_file_bytes: 16 << 20,
         r6_delete_ratio: 0.01,
+        keys: vec!["id".into()],
+        ..RuleConfig::default()
+    }
+}
+
+/// Default thresholds, with `id` as the query key.
+fn keyed() -> RuleConfig {
+    RuleConfig {
+        keys: vec!["id".into()],
         ..RuleConfig::default()
     }
 }
@@ -121,9 +130,12 @@ async fn parquet_rules_and_evidence_agree() {
 
     let r3 = rule(&s, RuleId::R3).expect("R3 on shuffled ids");
     assert_eq!(r3.field_ids, vec![field("id")]);
-    assert_eq!(evidence_sum(&a, r3, "compressed_bytes"), r3.affected_bytes);
+    // R3 is the share of the data a query on the key reads in excess.
+    assert_eq!(r3.base_bytes, s.assessment.totals.active_data_bytes);
+    assert_eq!(r3.affected_bytes, (r3.ratio * r3.base_bytes as f64) as u64);
+    assert!(evidence_sum(&a, r3, "compressed_bytes") > 0);
 
-    let r4 = rule(&s, RuleId::R4).expect("R4 with a 16 KiB target");
+    let r4 = rule(&s, RuleId::R4).expect("R4: eleven files that fit in one");
     let ev = a
         .snapshot
         .assessment
@@ -161,7 +173,7 @@ async fn sorted_data_is_not_flagged_out_of_order() {
         })
         .collect();
     write_dir(d.path(), &files);
-    let s = snapshot_of(d.path(), &RuleConfig::default()).await;
+    let s = snapshot_of(d.path(), &keyed()).await;
     assert!(rule(&s, RuleId::R3).is_none());
     let id = s
         .assessment
@@ -174,8 +186,9 @@ async fn sorted_data_is_not_flagged_out_of_order() {
         "{:?}",
         id.overlap
     );
-    // Small table guard: R4 does not fire with default targets.
-    assert!(rule(&s, RuleId::R4).is_none());
+    // Eight tiny files could be one: R4 says so, but a table this small
+    // is never more than Low.
+    assert!(rule(&s, RuleId::R4).is_none_or(|f| f.severity == Severity::Low));
 }
 
 #[tokio::test]
@@ -481,12 +494,13 @@ async fn diff_respects_order_and_salts() {
         .collect();
     write_dir(before_dir.path(), &shuffled);
     write_dir(after_dir.path(), &sorted);
-    let b = roundtrip(&snapshot_of(before_dir.path(), &RuleConfig::default()).await);
-    let a = roundtrip(&snapshot_of(after_dir.path(), &RuleConfig::default()).await);
+    let b = roundtrip(&snapshot_of(before_dir.path(), &keyed()).await);
+    let a = roundtrip(&snapshot_of(after_dir.path(), &keyed()).await);
     let d = report::diff(&b, &a);
     assert_eq!(d.delta.active_data_files, -6);
     assert!(d.delta.health_score > 0, "{:?}", d.delta);
-    assert_eq!(d.resolved, vec![RuleId::R3]);
+    assert!(d.resolved.contains(&RuleId::R3), "{:?}", d.resolved);
+    assert!(d.introduced.is_empty(), "{:?}", d.introduced);
     let id = d.columns.iter().find(|c| c.path == "id").unwrap();
     assert!(
         id.ebsf_delta.unwrap() < 0.0,
@@ -496,7 +510,7 @@ async fn diff_respects_order_and_salts() {
     let r = report::diff(&a, &b);
     assert_eq!(r.delta.active_data_files, 6);
     assert_eq!(r.delta.health_score, -d.delta.health_score);
-    assert_eq!(r.introduced, vec![RuleId::R3]);
+    assert!(r.introduced.contains(&RuleId::R3));
 
     // Redacted with different salts: totals only.
     let red = |dir: &Path, salt: &[u8]| {

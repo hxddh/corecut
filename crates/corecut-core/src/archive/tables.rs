@@ -66,6 +66,7 @@ pub const DATASET_META: TableSpec = TableSpec {
         ("telemetry", Json),
         ("partial", Bool),
         ("redaction", Str),
+        ("table_keys", Json),
     ],
 };
 
@@ -388,15 +389,24 @@ fn cell(spec: &TableSpec, name: &str, col: Col, a: &dyn Array, i: usize) -> Resu
     })
 }
 
+/// Columns added after `corecut.archive/v1` was first written, which older
+/// archives lack.
+const ADDED_COLUMNS: &[(&str, &str)] = &[("dataset_meta", "table_keys")];
+
 /// Record batch → rows.
 pub fn from_batch<T: DeserializeOwned>(spec: &TableSpec, batch: &RecordBatch) -> Result<Vec<T>> {
     let mut out = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
         let mut m = Map::new();
         for (name, col) in spec.cols {
-            let a = batch
-                .column_by_name(name)
-                .ok_or_else(|| bad(spec.name, name, "missing column"))?;
+            // Columns added since the archive was written are absent:
+            // their fields take their serde defaults.
+            let Some(a) = batch.column_by_name(name) else {
+                if ADDED_COLUMNS.contains(&(spec.name, *name)) {
+                    continue;
+                }
+                return Err(bad(spec.name, name, "missing column"));
+            };
             m.insert((*name).to_string(), cell(spec, name, *col, a.as_ref(), i)?);
         }
         out.push(serde_json::from_value(Value::Object(m)).map_err(|e| bad(spec.name, "*", e))?);

@@ -100,6 +100,9 @@ pub struct Overview {
     /// may not show them), most bytes first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hotspots: Vec<Hotspot>,
+    /// The query keys order was judged on.
+    #[serde(default)]
+    pub keys: crate::keys::QueryKeys,
 }
 
 /// One partition where rules fire on its own.
@@ -191,6 +194,7 @@ pub fn overview(s: &Snapshot, prices: Option<&PriceProfile>) -> Overview {
         reclaimable: r,
         warnings: s.dataset.meta.warnings.clone(),
         hotspots: hotspots(s),
+        keys: a.keys.clone(),
     }
 }
 
