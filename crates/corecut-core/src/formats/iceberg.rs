@@ -7,11 +7,12 @@ use apache_avro::types::Value as Avro;
 use bytes::{Bytes, BytesMut};
 use serde_json::Value as Json;
 
+use super::manifest_stats::{self, EntryStats, MANIFEST, StatsPlan};
 use super::{FieldRegistry, field_row};
 use crate::error::{CoreError, Result, warn};
 use crate::keycodec::KeyKind;
 use crate::model::{
-    Encryption, FileKind, FileRow, FragmentRow, ProbeStatus, Reachability, SnapshotRow,
+    ChunkRow, Encryption, FileKind, FileRow, FragmentRow, ProbeStatus, Reachability, SnapshotRow,
 };
 use crate::probe::tail::{FetchOpts, fetch_tail};
 use crate::redact::scrub;
@@ -451,6 +452,8 @@ pub struct ManifestRef {
     pub length: Option<u64>,
     /// 0 data, 1 deletes.
     pub content: i64,
+    /// Live files it lists (added + existing), when the list records it.
+    pub files: Option<u64>,
 }
 
 /// One live or deleted entry of a manifest.
@@ -470,6 +473,9 @@ pub struct ManifestEntry {
     /// A position delete file's bounds on `file_path` (field 2147483546):
     /// the data files it can apply to.
     pub path_bounds: Option<(Vec<u8>, Vec<u8>)>,
+    /// A live data file of a table modelled from its manifests whose footer
+    /// is not read: its column statistics from the manifest.
+    pub stats: Option<Box<EntryStats>>,
 }
 
 /// A manifest entry's identity: its file, and for deletion vectors the data
@@ -503,23 +509,46 @@ pub fn parse_manifest_list(rows: &[Avro]) -> Vec<ManifestRef> {
                 path: as_str(rec(r, "manifest_path"))?.to_string(),
                 length: as_i64(rec(r, "manifest_length")).map(|v| v.max(0) as u64),
                 content: as_i64(rec(r, "content")).unwrap_or(0),
+                files: {
+                    let n = |a: &str, b: &str| as_i64(rec(r, a).or_else(|| rec(r, b)));
+                    n("added_files_count", "added_data_files_count")
+                        .zip(n("existing_files_count", "existing_data_files_count"))
+                        .map(|(a, e)| (a.max(0) + e.max(0)) as u64)
+                },
             })
         })
         .collect()
 }
 
 pub fn parse_manifest(rows: &[Avro]) -> Vec<ManifestEntry> {
+    parse_manifest_with(rows, None, &mut HashMap::new())
+}
+
+/// [`parse_manifest`], keeping the column statistics `plan` asks for of
+/// live data files not sampled; the bytes of the other columns go to
+/// `extra`.
+pub fn parse_manifest_with(
+    rows: &[Avro],
+    plan: Option<&StatsPlan>,
+    extra: &mut HashMap<i32, u64>,
+) -> Vec<ManifestEntry> {
     rows.iter()
         .filter_map(|r| {
             let df = rec(r, "data_file")?;
+            let status = as_i64(rec(r, "status")).unwrap_or(1);
+            let content = as_i64(rec(df, "content")).unwrap_or(0);
+            let path = as_str(rec(df, "file_path"))?;
+            let stats = plan
+                .filter(|p| status != 2 && content == 0 && !manifest_stats::sampled(path, p.rate))
+                .map(|p| Box::new(manifest_stats::entry_stats(df, p, extra)));
             let partition = rec(df, "partition")
                 .map(avro_to_json)
                 .filter(|j| j.as_object().is_some_and(|o| !o.is_empty()))
                 .map(|j| j.to_string());
             Some(ManifestEntry {
-                status: as_i64(rec(r, "status")).unwrap_or(1),
-                content: as_i64(rec(df, "content")).unwrap_or(0),
-                path: as_str(rec(df, "file_path"))?.to_string(),
+                status,
+                content,
+                path: path.to_string(),
                 file_format: as_str(rec(df, "file_format"))
                     .unwrap_or("PARQUET")
                     .to_ascii_uppercase(),
@@ -535,11 +564,12 @@ pub fn parse_manifest(rows: &[Avro]) -> Vec<ManifestEntry> {
                             .find(|(k, _)| *k == POS_DELETE_FILE_PATH)
                             .map(|(_, v)| v.to_vec())
                     };
-                    match as_i64(rec(df, "content")) {
-                        Some(1) => find("lower_bounds").zip(find("upper_bounds")),
+                    match content {
+                        1 => find("lower_bounds").zip(find("upper_bounds")),
                         _ => None,
                     }
                 },
+                stats,
             })
         })
         .collect()
@@ -725,6 +755,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     path: p.clone(),
                     length: None,
                     content: 0,
+                    files: None,
                 })
                 .collect(),
         }
@@ -743,19 +774,56 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         });
         return Ok(());
     }
+    // A large table is modelled from its manifests (only their live data
+    // files' statistics are kept; footers are read for a sample).
+    let head_manifests: BTreeSet<String> = snaps
+        .iter()
+        .filter(|s| heads.contains(&s.id))
+        .flat_map(|s| manifests_of(s).into_iter())
+        .filter(|m| m.content == 0)
+        .map(|m| m.path)
+        .collect();
+    let live_files: Option<u64> = snaps
+        .iter()
+        .filter(|s| heads.contains(&s.id))
+        .flat_map(|s| manifests_of(s).into_iter())
+        .filter(|m| m.content == 0)
+        .map(|m| (m.path.clone(), m.files))
+        .collect::<BTreeMap<String, Option<u64>>>()
+        .into_values()
+        .sum();
+    let plan: Option<std::sync::Arc<StatsPlan>> = live_files
+        .filter(|n| !ctx.opts.full_footers && *n > manifest_stats::MANIFEST_FIRST_FILES)
+        .map(|n| {
+            std::sync::Arc::new(StatsPlan {
+                cols: ordered_columns(b, &ctx.opts.keys),
+                rate: (ctx.opts.footer_sample as f64 / n as f64).min(1.0),
+            })
+        });
+    let head_manifests = std::sync::Arc::new(head_manifests);
     let manifests = ctx
-        .probe_all(manifest_paths.iter().cloned().collect(), |p| async move {
-            let key = resolve(&p).ok_or_else(|| {
-                CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
-            })?;
-            let bytes = read_whole(ctx, &key).await?;
-            Ok(parse_manifest(&read_avro(&bytes, &key)?))
+        .probe_all(manifest_paths.iter().cloned().collect(), |p| {
+            let plan = plan.clone().filter(|_| head_manifests.contains(&p));
+            async move {
+                let key = resolve(&p).ok_or_else(|| {
+                    CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
+                })?;
+                let bytes = read_whole(ctx, &key).await?;
+                let mut extra = HashMap::new();
+                let entries =
+                    parse_manifest_with(&read_avro(&bytes, &key)?, plan.as_deref(), &mut extra);
+                Ok((entries, extra))
+            }
         })
         .await?;
     let mut manifest_map: HashMap<String, Vec<ManifestEntry>> = HashMap::new();
+    let mut extra_bytes: HashMap<i32, u64> = HashMap::new();
     for (p, r) in manifests {
         match r {
-            Ok(v) => {
+            Ok((v, extra)) => {
+                for (k, b) in extra {
+                    *extra_bytes.entry(k).or_default() += b;
+                }
                 manifest_map.insert(p, v);
             }
             Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
@@ -889,6 +957,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     has_index_coverage: None,
                 });
                 match (e.file_format.as_str(), &key) {
+                    (_, _) if e.stats.is_some() => {
+                        add_manifest_chunks(b, id, e);
+                    }
                     ("PARQUET", Some(k)) => probes.push((id, k.clone(), e.file_size)),
                     ("PARQUET", None) => {
                         b.files[id as usize].probe =
@@ -954,9 +1025,10 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         })),
     );
 
-    // Probe active Parquet data files.
-    let results = ctx
-        .probe_all(probes, |(_, key, size)| async move {
+    // Probe active Parquet data files, folding each footer in as it comes.
+    ctx.probe_each(
+        probes,
+        |(_, key, size)| async move {
             let tail = fetch_tail(
                 ctx.reader,
                 &key,
@@ -977,19 +1049,117 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     super::parquet::parse_footer(&t, &key)?,
                 ))),
             }
-        })
-        .await?;
-    for ((id, _, _), r) in results {
-        match r {
+        },
+        |(id, _, _), r| match r {
             Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
             Ok(Some((size, footer))) => {
                 super::parquet::add_footer(b, id, size, footer);
             }
             Err(e) => b.record_failure(id, &e),
+        },
+    )
+    .await?;
+    mark_dropped_columns(b, &schema_ids);
+    if let Some(plan) = &plan {
+        for (k, bytes) in extra_bytes {
+            b.fields.add_extra_bytes(k, bytes);
+        }
+        let modelled = b
+            .files
+            .iter()
+            .filter(|f| matches!(&f.probe, ProbeStatus::Skipped(r) if r == MANIFEST))
+            .count();
+        b.warn(
+            warn::FOOTER_SAMPLE,
+            format!(
+                "{modelled} data files modelled from their manifests; footers read for a {:.2}% sample (encodings, codecs and row groups are estimated from it; --full-footers reads all)",
+                plan.rate * 100.0
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// Columns that get per-file intervals on a table modelled from its
+/// manifests: query keys (declared and the table's own), then time and
+/// integer columns, at most [`manifest_stats::MAX_ORDERED_COLUMNS`] besides
+/// the keys.
+fn ordered_columns(b: &Builder, declared: &[String]) -> HashMap<i32, manifest_stats::ColType> {
+    let fields: Vec<&crate::model::FieldRow> = b
+        .fields
+        .ids()
+        .into_iter()
+        .filter_map(|id| b.fields.get(id))
+        .collect();
+    let col = |f: &crate::model::FieldRow| {
+        let ty = f.logical_type.clone().unwrap_or_default();
+        manifest_stats::col_type(&ty, f.key_kind).map(|t| (f.field_id, t))
+    };
+    let mut out: HashMap<i32, manifest_stats::ColType> = HashMap::new();
+    for f in &fields {
+        let key = declared.iter().any(|d| d.eq_ignore_ascii_case(&f.path))
+            || b.table_keys.iter().any(|k| k.field_id == f.field_id);
+        if key && let Some((id, t)) = col(f) {
+            out.insert(id, t);
         }
     }
-    mark_dropped_columns(b, &schema_ids);
-    Ok(())
+    let mut rest: Vec<&&crate::model::FieldRow> = fields
+        .iter()
+        .filter(|f| !out.contains_key(&f.field_id))
+        .filter(|f| {
+            matches!(
+                f.key_kind,
+                KeyKind::Temporal | KeyKind::Int | KeyKind::Decimal
+            )
+        })
+        .collect();
+    rest.sort_by_key(|f| (f.key_kind != KeyKind::Temporal, f.field_id));
+    for f in rest.into_iter().take(manifest_stats::MAX_ORDERED_COLUMNS) {
+        if let Some((id, t)) = col(f) {
+            out.insert(id, t);
+        }
+    }
+    out
+}
+
+/// One chunk per planned column of a data file modelled from its manifest
+/// entry: the file's interval and bytes on that column.
+fn add_manifest_chunks(b: &mut Builder, id: u64, e: &ManifestEntry) {
+    let Some(st) = &e.stats else { return };
+    b.files[id as usize].probe = ProbeStatus::Skipped(MANIFEST.into());
+    for c in &st.cols {
+        if let Some(f) = b.fields.get(c.field_id)
+            && f.key_kind == KeyKind::Decimal
+            && let Some(t) = f
+                .logical_type
+                .as_deref()
+                .and_then(|t| manifest_stats::col_type(t, KeyKind::Decimal))
+        {
+            b.decimal_scales.insert((id, c.field_id), t.scale);
+        }
+        b.chunks.push(ChunkRow {
+            file_id: id,
+            unit_ordinal: 0,
+            field_id: c.field_id,
+            row_count: e.record_count,
+            compressed_bytes: c.bytes,
+            uncompressed_bytes: None,
+            codec: None,
+            encodings: Vec::new(),
+            data_page_plain_ratio: None,
+            dict_present: false,
+            null_count: c.nulls,
+            distinct_count: None,
+            min_sort_key: c.lo.clone(),
+            max_sort_key: c.hi.clone(),
+            min_display: None,
+            max_display: None,
+            has_bloom: false,
+            has_page_index: false,
+            min_rank: None,
+            max_rank: None,
+        });
+    }
 }
 
 /// Columns still stored in data files but dropped from the current schema

@@ -94,6 +94,7 @@ pub const FIELDS: TableSpec = TableSpec {
         ("is_system_lineage", Bool),
         ("is_tombstoned", Bool),
         ("key_kind", Str),
+        ("extra_bytes", U64),
     ],
 };
 
@@ -391,7 +392,7 @@ fn cell(spec: &TableSpec, name: &str, col: Col, a: &dyn Array, i: usize) -> Resu
 
 /// Columns added after `corecut.archive/v1` was first written, which older
 /// archives lack.
-const ADDED_COLUMNS: &[(&str, &str)] = &[("dataset_meta", "table_keys")];
+const ADDED_COLUMNS: &[(&str, &str)] = &[("dataset_meta", "table_keys"), ("fields", "extra_bytes")];
 
 /// Record batch → rows.
 pub fn from_batch<T: DeserializeOwned>(spec: &TableSpec, batch: &RecordBatch) -> Result<Vec<T>> {

@@ -112,6 +112,11 @@ pub enum Command {
         /// metadata directories only, never data/.
         #[arg(long)]
         no_orphans: bool,
+        /// Read every data file's footer. By default an Iceberg table of more
+        /// than 1,000 data files is modelled from its manifests, with the
+        /// footers of a 200-file sample.
+        #[arg(long)]
+        full_footers: bool,
         /// TOML price profile for cost estimates.
         #[arg(long)]
         price_profile: Option<PathBuf>,
@@ -219,6 +224,11 @@ pub enum Command {
         /// Snapshot retention used by expiry statements.
         #[arg(long, default_value_t = 168)]
         retention_hours: u64,
+        /// The snapshot taken after the rewrite ran: compare the projection
+        /// with what it shows (files, bytes, what a query on the sort column
+        /// reads).
+        #[arg(long, value_name = "AFTER.corecut")]
+        check: Option<PathBuf>,
         #[command(flatten)]
         store: StoreArgs,
         #[arg(long)]

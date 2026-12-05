@@ -497,6 +497,17 @@ impl Corecut {
         outcome_json(bridge().set_scope_async(sc).await)
     }
 
+    /// Judges the open dataset again with these query keys (a JSON array of
+    /// column paths; empty: the table's own, else its layout).
+    pub async fn set_keys(keys: String) -> Result<String, String> {
+        let keys: Vec<String> =
+            serde_json::from_str(&keys).map_err(|e| format!("invalid keys: {e}"))?;
+        match bridge().set_keys(keys) {
+            Ok(rx) => outcome_json(rx.await),
+            Err(e) => Err(err(e)),
+        }
+    }
+
     /// Writer cohorts, commits and pinned refs of the snapshot in view (JSON, `null` without one).
     pub fn forensics() -> String {
         serde_json::to_string(&bridge().forensics()).unwrap_or_else(|_| "null".into())

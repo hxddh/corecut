@@ -33,6 +33,19 @@ struct Server {
     cancel: CancellationToken,
 }
 
+/// A JSON array of strings argument (empty when absent).
+fn str_list(args: &Value, name: &str) -> Vec<String> {
+    args.get(name)
+        .and_then(Value::as_array)
+        .map(|v| {
+            v.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn tools() -> Value {
     let archive = json!({"type": "string", "description": "Archive handle returned by scan_dataset (mem:N) or a .corecut path under an allowed root"});
     // S3 connection, shared by every tool that reads the dataset.
@@ -227,6 +240,7 @@ impl Server {
                     metadata: str_arg(args, "metadata").map(str::to_string),
                     store: store_opts(args)?,
                     skip_orphans: args.get("skip_orphans").and_then(Value::as_bool) == Some(true),
+                    keys: str_list(args, "keys"),
                     ..ScanOptions::default()
                 };
                 let out = scan(&loc, &opts, self.cancel.child_token()).await?;
@@ -236,16 +250,7 @@ impl Server {
                     None
                 };
                 let cfg = RuleConfig {
-                    keys: args
-                        .get("keys")
-                        .and_then(Value::as_array)
-                        .map(|v| {
-                            v.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
+                    keys: str_list(args, "keys"),
                     ..RuleConfig::default()
                 };
                 let snap = report::snapshot(out.dataset, &cfg, redactor.as_ref());

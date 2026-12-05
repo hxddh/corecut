@@ -1,7 +1,7 @@
 //! Scan orchestration: list once, detect the format, probe files
 //! concurrently, assemble the unified model.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -44,6 +44,17 @@ pub struct ScanOptions {
     /// their metadata directories only (`metadata/`; `_versions/`,
     /// `_indices/`, `_deletions/`), never `data/`.
     pub skip_orphans: bool,
+    /// Read the footer of every data file, however large the table. By
+    /// default an Iceberg table of more than
+    /// [`MANIFEST_FIRST_FILES`](crate::formats::manifest_stats::MANIFEST_FIRST_FILES)
+    /// data files is modelled from its manifests, with the footers of
+    /// `footer_sample` files.
+    pub full_footers: bool,
+    /// Data files whose footers are read on a large Iceberg table.
+    pub footer_sample: usize,
+    /// Declared query keys (column paths): they always get per-file
+    /// intervals on a table modelled from its manifests.
+    pub keys: Vec<String>,
 }
 
 impl Default for ScanOptions {
@@ -59,6 +70,9 @@ impl Default for ScanOptions {
             max_pending: 1024,
             rewrite_prefixes: Vec::new(),
             skip_orphans: false,
+            full_footers: false,
+            footer_sample: crate::formats::manifest_stats::DEFAULT_FOOTER_SAMPLE,
+            keys: Vec::new(),
         }
     }
 }
@@ -477,6 +491,34 @@ impl ScanCtx<'_> {
         (self.opts.orphan_grace_hours as i64).saturating_mul(3_600_000)
     }
 
+    /// Run `f` over `items` with bounded pending futures and hand each result
+    /// to `sink` as it arrives, so nothing waits in memory (a footer is
+    /// folded into the model and dropped). Cancellation aborts everything.
+    pub async fn probe_each<T, R, F, Fut>(
+        &self,
+        items: Vec<T>,
+        f: F,
+        mut sink: impl FnMut(T, Result<R>),
+    ) -> Result<()>
+    where
+        T: Clone,
+        F: Fn(T) -> Fut,
+        Fut: Future<Output = Result<R>>,
+    {
+        let mut stream = futures::stream::iter(items.into_iter().map(|t| {
+            let fut = f(t.clone());
+            async move { (t, fut.await) }
+        }))
+        .buffer_unordered(self.opts.max_pending.max(1));
+        while let Some((t, r)) = stream.next().await {
+            if matches!(r, Err(CoreError::Cancelled)) || self.cx.cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            sink(t, r);
+        }
+        Ok(())
+    }
+
     /// Run `f` over `items` with bounded pending futures, preserving order.
     /// Cancellation aborts everything (all in-flight futures are dropped).
     pub async fn probe_all<T, R, F, Fut>(&self, items: Vec<T>, f: F) -> Result<Vec<(T, Result<R>)>>
@@ -570,6 +612,8 @@ pub struct Builder {
     listed: Option<(Classifier, usize)>,
     /// First reason to disable orphan analysis after `--no-orphans` did.
     suppressed: Option<(String, bool)>,
+    /// Position of each fragment in `fragments` (kept up to date lazily).
+    frag_index: HashMap<u64, usize>,
 }
 
 impl Builder {
@@ -599,7 +643,22 @@ impl Builder {
             failures: BTreeMap::new(),
             listed: None,
             suppressed: None,
+            frag_index: HashMap::new(),
         }
+    }
+
+    /// The fragment `id`, found without a scan of every fragment.
+    pub fn fragment_mut(&mut self, id: u64) -> Option<&mut FragmentRow> {
+        if self.frag_index.len() != self.fragments.len() {
+            self.frag_index = self
+                .fragments
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (f.fragment_id, i))
+                .collect();
+        }
+        let i = *self.frag_index.get(&id)?;
+        self.fragments.get_mut(i)
     }
 
     /// Add a row for each listed object `classify` does not skip, and keep
@@ -715,6 +774,8 @@ impl Builder {
     }
 
     fn finish(mut self, ctx: &ScanCtx<'_>) -> ScanOutput {
+        // Footers arrive in any order: the model does not.
+        self.chunks.sort_by_key(|c| c.file_id);
         align_decimal_scales(&mut self.chunks, &self.decimal_scales);
         for (code, n) in std::mem::take(&mut self.failures) {
             self.warn(

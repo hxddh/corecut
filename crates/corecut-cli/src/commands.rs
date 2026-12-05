@@ -191,6 +191,7 @@ pub async fn run(cli: Cli) -> u8 {
             orphan_grace,
             rewrite_prefix,
             no_orphans,
+            full_footers,
             price_profile,
             store,
             gate: gate_args,
@@ -215,6 +216,8 @@ pub async fn run(cli: Cli) -> u8 {
                     store: store.options(),
                     rewrite_prefixes: parse_rewrites(&rewrite_prefix)?,
                     skip_orphans: no_orphans,
+                    full_footers,
+                    keys: gate_args.keys.clone(),
                     ..ScanOptions::default()
                 };
                 let prices = load_prices(price_profile.as_deref())?;
@@ -414,6 +417,7 @@ pub async fn run(cli: Cli) -> u8 {
             emit_sql,
             table,
             retention_hours,
+            check,
             store,
             json,
         } => {
@@ -472,9 +476,19 @@ pub async fn run(cli: Cli) -> u8 {
                         )
                     })
                     .transpose()?;
-                let data = serde_json::json!({ "projection": projection, "sample": sample, "script": script });
+                let checked = check
+                    .map(|p| -> Result<_> {
+                        let after = archive::open(&p, DEFAULT_MEM_BUDGET)?;
+                        Ok(corecut_core::sim::check(&projection, &after.snapshot))
+                    })
+                    .transpose()?;
+                let data = serde_json::json!({ "projection": projection, "sample": sample, "script": script, "check": checked });
                 emit(json, &ok("sim", &data), || {
                     let mut t = human::projection(&projection, sample.as_ref());
+                    if let Some(c) = &checked {
+                        t.push('\n');
+                        t.push_str(&human::prediction_check(c));
+                    }
                     if let Some(sc) = &script {
                         t.push('\n');
                         t.push_str(sc);

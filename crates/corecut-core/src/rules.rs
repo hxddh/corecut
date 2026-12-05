@@ -436,10 +436,20 @@ pub fn file_partitions(ds: &Dataset) -> BTreeMap<u64, String> {
 
 /// Per-column statistics, ordered by compressed bytes (largest first).
 pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
-    let total: u64 = ds.chunks.iter().map(|c| c.compressed_bytes).sum();
+    let extra: BTreeMap<i32, u64> = ds
+        .fields
+        .iter()
+        .filter(|f| f.extra_bytes > 0)
+        .map(|f| (f.field_id, f.extra_bytes))
+        .collect();
+    let total: u64 =
+        ds.chunks.iter().map(|c| c.compressed_bytes).sum::<u64>() + extra.values().sum::<u64>();
     let mut by_field: BTreeMap<i32, Vec<&ChunkRow>> = BTreeMap::new();
     for c in &ds.chunks {
         by_field.entry(c.field_id).or_default().push(c);
+    }
+    for id in extra.keys() {
+        by_field.entry(*id).or_default();
     }
     let fields: BTreeMap<i32, &crate::model::FieldRow> =
         ds.fields.iter().map(|f| (f.field_id, f)).collect();
@@ -456,7 +466,8 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
         .map(|(fid, cs)| {
             let f = fields.get(&fid);
             let kind = f.map(|f| f.key_kind).unwrap_or(KeyKind::Unsupported);
-            let compressed: u64 = cs.iter().map(|c| c.compressed_bytes).sum();
+            let compressed: u64 = cs.iter().map(|c| c.compressed_bytes).sum::<u64>()
+                + extra.get(&fid).copied().unwrap_or(0);
             let uncompressed = cs.iter().map(|c| c.uncompressed_bytes).sum::<Option<u64>>();
             let (mut pn, mut pd) = (0f64, 0f64);
             for c in &cs {
@@ -584,6 +595,42 @@ struct Ctx<'a> {
     dead: BTreeSet<i32>,
     /// The columns R3 judges.
     keys: &'a crate::keys::QueryKeys,
+    /// Data files modelled from manifest statistics (no footer read):
+    /// encoding rules judge the files with footers and scale to the table.
+    modelled: BTreeSet<u64>,
+}
+
+impl Ctx<'_> {
+    /// Whether the chunk comes from a footer (encodings, codecs, pages).
+    fn detailed(&self, c: &ChunkRow) -> bool {
+        !self.modelled.contains(&c.file_id)
+    }
+
+    /// Bytes of every column of every live data file.
+    fn all_column_bytes(&self) -> u64 {
+        self.t.chunk_bytes + self.ds.fields.iter().map(|f| f.extra_bytes).sum::<u64>()
+    }
+
+    /// All column bytes over the bytes of the chunks that have footer
+    /// detail: what a finding measured on the detailed chunks scales by.
+    fn detail_scale(&self) -> f64 {
+        if self.modelled.is_empty() {
+            return 1.0;
+        }
+        let detail: u64 = self
+            .ds
+            .chunks
+            .iter()
+            .filter(|c| self.detailed(c))
+            .map(|c| c.compressed_bytes)
+            .sum();
+        let all = self.all_column_bytes();
+        if detail == 0 {
+            0.0
+        } else {
+            all as f64 / detail as f64
+        }
+    }
 }
 
 fn finding(rule: RuleId, affected: u64, base: u64, x: f64) -> Finding {
@@ -647,13 +694,12 @@ fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     if hits.is_empty() {
         return (None, ev);
     }
-    let bytes: u64 = hits.iter().map(|x| x.compressed_bytes).sum();
-    let mut f = finding(
-        RuleId::R1,
-        bytes,
-        c.t.chunk_bytes,
-        ratio(bytes, c.t.chunk_bytes),
-    );
+    let measured: u64 = hits.iter().map(|x| x.compressed_bytes).sum();
+    // Measured on the files with footers, scaled to the table.
+    let scale = c.detail_scale();
+    let base = c.all_column_bytes();
+    let bytes = ((measured as f64 * scale).round() as u64).min(base);
+    let mut f = finding(RuleId::R1, bytes, base, ratio(bytes, base));
     f.field_ids = hits
         .iter()
         .map(|x| x.field_id)
@@ -667,9 +713,10 @@ fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
 fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let cfg = c.cfg;
     let mut by_field: BTreeMap<i32, Vec<&ChunkRow>> = BTreeMap::new();
-    for x in &c.ds.chunks {
+    for x in c.ds.chunks.iter().filter(|x| c.detailed(x)) {
         by_field.entry(x.field_id).or_default().push(x);
     }
+    let scale = c.detail_scale();
     let kinds: BTreeMap<i32, KeyKind> =
         c.ds.fields
             .iter()
@@ -686,7 +733,10 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         let Some(unc) = cs.iter().map(|x| x.uncompressed_bytes).sum::<Option<u64>>() else {
             continue;
         };
-        if cs.iter().any(|x| x.codec.is_none()) || comp < cfg.r2_min_column_bytes {
+        // The column's size in the whole table (measured on the files
+        // with footers when the rest are modelled from manifests).
+        let col_bytes = (comp as f64 * scale).round() as u64;
+        if cs.iter().any(|x| x.codec.is_none()) || col_bytes < cfg.r2_min_column_bytes {
             continue;
         }
         let all_unc = cs
@@ -696,7 +746,7 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         let dict_only = cs.iter().all(|x| x.data_page_plain_ratio == Some(0.0));
         if (all_unc || weak) && !dict_only {
             hit_fields.push(*fid);
-            bytes += comp;
+            bytes += col_bytes;
             files.extend(cs.iter().map(|x| x.file_id));
         }
     }
@@ -721,12 +771,9 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     if hit_fields.is_empty() {
         return (None, ev);
     }
-    let mut f = finding(
-        RuleId::R2,
-        bytes,
-        c.t.chunk_bytes,
-        ratio(bytes, c.t.chunk_bytes),
-    );
+    let base = c.all_column_bytes();
+    let bytes = bytes.min(base);
+    let mut f = finding(RuleId::R2, bytes, base, ratio(bytes, base));
     f.field_ids = hit_fields;
     (Some(with_files(f, files)), ev)
 }
@@ -925,8 +972,9 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     };
 
     let mut units: BTreeMap<(u64, u32), u64> = BTreeMap::new();
+    // Row groups are known where footers were read.
     if matches!(c.ds.meta.format, Format::Parquet | Format::Iceberg) {
-        for x in &c.ds.chunks {
+        for x in c.ds.chunks.iter().filter(|x| c.detailed(x)) {
             *units.entry((x.file_id, x.unit_ordinal)).or_default() += x.compressed_bytes;
         }
     }
@@ -951,8 +999,9 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         .values()
         .filter(|b| **b < cfg.r4_small_row_group_bytes)
         .sum();
+    let unit_bytes: u64 = units.values().sum();
     let x_rg = if rg_hit {
-        ratio(small_rg, c.t.chunk_bytes)
+        ratio(small_rg, unit_bytes)
     } else {
         0.0
     };
@@ -982,7 +1031,8 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             x_files,
         )
     } else {
-        (small_rg, c.t.chunk_bytes, x_rg)
+        let all = c.all_column_bytes();
+        ((x_rg * all as f64).round() as u64, all, x_rg)
     };
     let mut f = finding(RuleId::R4, affected, base, x);
     // Small files cost requests and planning, not bytes: rank by how many
@@ -990,7 +1040,11 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let surplus = if x_files >= x_rg {
         (data.len() as u64).saturating_sub(ideal_files)
     } else {
-        (units.len() as u64).saturating_sub(ideal_units)
+        // Measured on the files with footers, scaled to every data file.
+        let detailed_files = file_unit_bytes.len().max(1) as f64;
+        (((units.len() as u64).saturating_sub(ideal_units)) as f64 * data.len() as f64
+            / detailed_files)
+            .round() as u64
     };
     f.severity =
         Severity::from_impact(RuleId::R4.weight() * x).min(Severity::cap_for_files(surplus));
@@ -1322,6 +1376,15 @@ pub fn assess_with(
     };
     let ctx = Ctx {
         keys: &keys,
+        modelled: ds
+            .files
+            .iter()
+            .filter(|f| {
+                matches!(&f.probe, ProbeStatus::Skipped(r)
+                    if r == crate::formats::manifest_stats::MANIFEST)
+            })
+            .map(|f| f.file_id)
+            .collect(),
         ds,
         cfg,
         t: &t,

@@ -6,12 +6,12 @@ import { DataTable, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, fixed, num, share } from "../format";
 import * as I from "../icons";
-import { contextMenu, copyText, dataset, inspectChunks, openColumn, sortable, sortBy, state } from "../store";
+import { contextMenu, copyText, dataset, inspectChunks, openColumn, queryKeys, sortable, sortBy, state, toggleKey } from "../store";
 import type { ColumnStats } from "../types";
 import { Btn, INPUT, PageHeader, TABLE_CLASSES, Keyed } from "../ui";
 import { datasetLine } from "./Overview";
 
-type Key = "path" | "kind" | "bytes" | "share" | "ratio" | "encoding" | "ebsf" | "intra";
+type Key = "path" | "key" | "kind" | "bytes" | "share" | "ratio" | "encoding" | "ebsf" | "intra";
 
 function tags(c: ColumnStats): string[] {
   const plain = num(c.plain_ratio);
@@ -23,11 +23,19 @@ function tags(c: ColumnStats): string[] {
   ].filter((x): x is string => x !== null);
 }
 
+/** How `c` is a query key ("" when it is not one). */
+function keyLabel(c: ColumnStats): string {
+  const k = dataset()?.keys.keys.find((q) => q.field_id === c.field_id);
+  return k ? t(`keys.src.${k.source}` as "keys.src.declared") : "";
+}
+
 /** What a column's row sorts by, per key. */
 function raw(c: ColumnStats, k: Key): number | string {
   switch (k) {
     case "path":
       return c.path.toLowerCase();
+    case "key":
+      return keyLabel(c) ? 0 : 1;
     case "kind":
       return c.key_kind;
     case "bytes":
@@ -56,6 +64,7 @@ export function columnMenu(c: ColumnStats) {
           { label: t("ctx.sortBy"), onSelect: () => sortBy(c.path) },
         ]
       : []),
+    ...(canSort ? [{ label: queryKeys().includes(c.path) ? t("keys.unmark") : t("keys.mark"), onSelect: () => toggleKey(c.path) }] : []),
     { label: t("ctx.chunks"), onSelect: () => inspectChunks(c) },
     { label: t("ctx.copyName"), onSelect: () => void copyText(c.path) },
   ]);
@@ -82,6 +91,7 @@ export function ColumnsPage() {
   const data = computed(() =>
     rows().map((c) => ({
       path: c.path,
+      key: keyLabel(c) || "–",
       kind: c.key_kind,
       bytes: bytes(c.compressed_bytes),
       share: share(c.share),
@@ -95,9 +105,12 @@ export function ColumnsPage() {
   const cellClasses = computed(() => {
     const out: { row: number; column: number; class: string }[] = [];
     rows().forEach((c, row) => {
-      if (tags(c).length > 0) out.push({ row, column: 5, class: "text-high" });
-      if (!partitioned() && (num(c.overlap.ebsf) ?? 0) > 0.5) out.push({ row, column: 6, class: "text-high" });
-      if ((num(c.intra?.ebsf ?? null) ?? 0) > 0.5) out.push({ row, column: 7, class: "text-high" });
+      // Overlap only matters on query keys.
+      const key = !!keyLabel(c);
+      if (key) out.push({ row, column: 1, class: "text-foreground font-medium" });
+      if (tags(c).length > 0) out.push({ row, column: 6, class: "text-high" });
+      if (key && !partitioned() && (num(c.overlap.ebsf) ?? 0) > 0.5) out.push({ row, column: 7, class: "text-high" });
+      if (key && (num(c.intra?.ebsf ?? null) ?? 0) > 0.5) out.push({ row, column: 8, class: "text-high" });
       if (c.is_dead) out.push({ row, column: 0, class: "text-dead" });
     });
     return out;
@@ -106,6 +119,7 @@ export function ColumnsPage() {
   const canSort = () => !!picked() && sortable().includes(picked()!.path);
   const columns = () => [
     { key: "path", title: t("cols.h.column"), width: 250, fixed: true, sortable: true, minWidth: 120 },
+    { key: "key", title: t("cols.h.key"), width: 120, sortable: true },
     { key: "kind", title: t("cols.h.kind"), width: 84, sortable: true },
     { key: "bytes", title: t("cols.h.bytes"), width: 92, align: "end" as const, sortable: true },
     { key: "share", title: t("cols.h.share"), width: 72, align: "end" as const, sortable: true },
@@ -129,6 +143,15 @@ export function ColumnsPage() {
         <Text class="flex-1 text-[12px] text-muted-foreground line-clamp-2">{t("cols.hint")}</Text>
         <Btn label={t("ctx.openZones")} icon={I.ChartNoAxesGantt} size="sm" testID="col-open" disabled={!canSort()} onPress={() => picked() && openColumn(picked()!.path)} />
         <Btn label={t("cols.chunks")} icon={I.SquareTerminal} size="sm" testID="col-chunks" disabled={!picked()} onPress={() => picked() && inspectChunks(picked()!)} />
+        <Btn
+          label={picked() && queryKeys().includes(picked()!.path) ? t("keys.unmark") : t("keys.mark")}
+          icon={I.ListFilter}
+          size="sm"
+          testID="col-key"
+          disabled={!canSort()}
+          tooltip={t("keys.markHint")}
+          onPress={() => picked() && toggleKey(picked()!.path)}
+        />
         <Btn label={t("cols.sortBy")} icon={I.Wrench} size="sm" testID="col-sort" disabled={!canSort()} onPress={() => picked() && sortBy(picked()!.path)} />
       </View>
       <View class="flex-1 px-6 pb-4">

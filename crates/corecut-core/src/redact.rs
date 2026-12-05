@@ -292,8 +292,9 @@ impl Redactor {
             f.writer = f.writer.as_ref().map(|w| self.h(w));
             if let crate::model::ProbeStatus::Skipped(r) = &mut f.probe {
                 use crate::formats::iceberg::{DANGLING, SPREAD};
-                // How a delete file is charged carries no name: kept.
-                if r != DANGLING && r != SPREAD {
+                use crate::formats::manifest_stats::MANIFEST;
+                // How a file was modelled carries no name: kept.
+                if r != DANGLING && r != SPREAD && r != MANIFEST {
                     *r = "(redacted)".into();
                 }
             }

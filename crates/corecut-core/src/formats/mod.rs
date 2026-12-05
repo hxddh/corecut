@@ -7,6 +7,7 @@ use crate::model::FieldRow;
 
 pub mod iceberg;
 pub mod lance;
+pub mod manifest_stats;
 pub mod parquet;
 
 /// Ids from this value on are made up from a column path.
@@ -52,6 +53,13 @@ impl FieldRegistry {
         self.rows.keys().copied().collect()
     }
 
+    /// Adds bytes of a column that has no chunk in some data files.
+    pub fn add_extra_bytes(&mut self, id: i32, bytes: u64) {
+        if let Some(r) = self.rows.get_mut(&id) {
+            r.extra_bytes += bytes;
+        }
+    }
+
     /// Marks a field as dropped from the current schema.
     pub fn mark_tombstoned(&mut self, id: i32) {
         if let Some(r) = self.rows.get_mut(&id) {
@@ -90,5 +98,6 @@ pub fn field_row(
         is_system_lineage: false,
         is_tombstoned: false,
         key_kind: kind,
+        extra_bytes: 0,
     }
 }

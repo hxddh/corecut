@@ -6,6 +6,7 @@ import { Clipboard, computed, signal, untracked } from "nsh";
 import { Corecut } from "corecut-native";
 import { Menu } from "nsh/desktop";
 import { t } from "nsh/i18n";
+import { saveKeys, savedKeys } from "./prefs";
 import type { ColumnPhysics, ColumnStats, Finding, Forensics, FragmentMatrix, ScanRequest, Scope, SimPlan, State, ViewName } from "./types";
 
 /** The heavy parts last read, by name: kept (the same objects) while their
@@ -178,6 +179,40 @@ export const matrix = computed<FragmentMatrix | null>(() => {
   void scopeKey();
   return untracked(() => JSON.parse(Corecut.matrix()) as FragmentMatrix);
 });
+
+/** The query keys order is judged on. */
+export function queryKeys(): string[] {
+  return (dataset()?.keys.keys ?? []).map((k) => k.path);
+}
+
+/** Judges the dataset with `keys` as its query keys and keeps them for it
+ *  (an empty list goes back to the table's own keys or its layout). */
+export function setKeys(keys: string[]) {
+  const d = dataset();
+  if (!d) return;
+  saveKeys(d.dataset.dataset_id, keys);
+  void run(Corecut.setKeys(JSON.stringify(keys)));
+}
+
+/** Makes `path` a query key, or stops it being one. */
+export function toggleKey(path: string) {
+  const current = queryKeys();
+  setKeys(current.includes(path) ? current.filter((k) => k !== path) : [...current, path]);
+}
+
+let keysTried = "";
+/** A dataset that opens is judged with the keys declared for it before
+ *  (once per dataset and list: a name that matches nothing is not retried). */
+export function applySavedKeys() {
+  const d = dataset();
+  if (!d) return;
+  const saved = savedKeys(d.dataset.dataset_id);
+  const judged = [...d.keys.keys.filter((k) => k.source === "declared").map((k) => k.path), ...(d.keys.unknown ?? [])];
+  const attempt = `${d.dataset.dataset_id}|${JSON.stringify(saved)}`;
+  if (saved.length === 0 || [...saved].sort().join("\n") === [...judged].sort().join("\n") || attempt === keysTried) return;
+  keysTried = attempt;
+  void run(Corecut.setKeys(JSON.stringify(saved)));
+}
 
 /** Shows part of the dataset. */
 export function setScope(scope: Scope) {

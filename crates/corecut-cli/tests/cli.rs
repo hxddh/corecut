@@ -163,7 +163,7 @@ fn scan_inspect_sql_contract() {
         4
     );
     let o = run(&["sim", &p(&arc), "--order-by", "id", "--query", "range:10"]);
-    assert!(String::from_utf8_lossy(&o.stdout).contains("pruning funnel for id in a 10% range"));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("bytes left for id in a 10% range"));
 
     // --no-orphans on a plain Parquet directory: the same data files.
     let quick = t.path().join("q.corecut");
@@ -913,4 +913,42 @@ fn keep_history_names_each_scan() {
     );
     let o = run(&["inspect", &p(&hist.join(&kept[0]))]);
     assert_eq!(o.status.code(), Some(0));
+}
+
+/// A plan held against the snapshot taken after the rewrite ran.
+#[test]
+fn sim_checks_a_prediction_against_the_snapshot_after() {
+    let t = tempfile::tempdir().unwrap();
+    let (before, after) = (t.path().join("before"), t.path().join("after"));
+    shuffled(&before);
+    // What the rewrite left: one file, sorted by id.
+    write_dir(
+        &after,
+        &[GenFile::new(
+            "p0.parquet",
+            parquet_gen::int_file(&(0..8000).collect::<Vec<_>>(), 4, 1000),
+        )],
+    );
+    let (ba, aa) = (t.path().join("b.corecut"), t.path().join("a.corecut"));
+    assert_eq!(scan_to(&before, &ba, &[]).status.code(), Some(0));
+    assert_eq!(scan_to(&after, &aa, &[]).status.code(), Some(0));
+    let o = run(&[
+        "sim",
+        &p(&ba),
+        "--order-by",
+        "id",
+        "--check",
+        &p(&aa),
+        "--json",
+    ]);
+    let env = json_of(&o);
+    let c = &env["data"]["check"];
+    assert_eq!(c["files"]["predicted"], 1.0, "{c}");
+    assert_eq!(c["files"]["actual"], 1.0, "{c}");
+    assert_eq!(c["key"], "id");
+    assert!(c["key_read"]["actual"].as_f64().unwrap() < 0.2, "{c}");
+    let o = run(&["sim", &p(&ba), "--order-by", "id", "--check", &p(&aa)]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("Prediction vs the snapshot after"), "{text}");
+    assert!(text.contains("a lookup on id reads"), "{text}");
 }

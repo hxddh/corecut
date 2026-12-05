@@ -628,8 +628,10 @@ pub async fn scan_files(ctx: &ScanCtx<'_>, b: &mut Builder, files: &[ListEntry])
         });
         return Ok(());
     }
-    let results = ctx
-        .probe_all(ids, |(_, e)| async move {
+    let mut versions = BTreeMap::<String, u64>::new();
+    ctx.probe_each(
+        ids,
+        |(_, e)| async move {
             let known = (e.size > 0).then_some(e.size);
             let tail = fetch_tail(
                 ctx.reader,
@@ -648,19 +650,17 @@ pub async fn scan_files(ctx: &ScanCtx<'_>, b: &mut Builder, files: &[ListEntry])
                 None => Ok(None),
                 Some(t) => Ok(Some((t.total_size, parse_footer(&t, &e.key)?))),
             }
-        })
-        .await?;
-    let mut versions = BTreeMap::<String, u64>::new();
-    for ((id, _), r) in results {
-        match r {
+        },
+        |(id, _), r| match r {
             Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
             Ok(Some((size, footer))) => {
                 let added = add_footer(b, id, size, footer);
                 *versions.entry(added).or_default() += 1;
             }
             Err(e) => b.record_failure(id, &e),
-        }
-    }
+        },
+    )
+    .await?;
     if let Some((v, _)) = versions.into_iter().max_by_key(|(_, n)| *n) {
         b.format_version = v;
     }
@@ -692,10 +692,7 @@ pub fn add_footer(b: &mut Builder, file_id: u64, size: u64, footer: ParquetFoote
     f.row_count = Some(facts.row_count);
     f.writer = facts.writer.clone();
     f.format_version = Some(facts.format_version.clone());
-    if let Some(frag) = f
-        .fragment_id
-        .and_then(|fid| b.fragments.iter_mut().find(|x| x.fragment_id == fid))
-    {
+    if let Some(frag) = f.fragment_id.and_then(|fid| b.fragment_mut(fid)) {
         frag.row_count = facts.row_count;
     }
     let ids = register_fields(&md, &mut b.fields, &|_| None);

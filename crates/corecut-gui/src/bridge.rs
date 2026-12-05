@@ -135,6 +135,9 @@ pub struct ScanRequest {
     pub profile: Option<String>,
     /// A folder that keeps a snapshot of every scan (the History page).
     pub history_dir: Option<String>,
+    /// The columns queries filter on (the Columns page's query keys); empty:
+    /// the table's own sort order, else its layout.
+    pub keys: Vec<String>,
 }
 
 fn non_blank(v: &Option<String>) -> Option<String> {
@@ -192,6 +195,7 @@ impl ScanRequest {
             store: self.store()?,
             rewrite_prefixes,
             skip_orphans: self.skip_orphans,
+            keys: self.keys.clone(),
             ..defaults
         })
     }
@@ -510,8 +514,12 @@ pub type ColumnView = ColumnPhysics;
 
 /// A scanned dataset, assessed and round-tripped through the archive format
 /// (what the views read is what an export writes).
-fn archive_of(ds: corecut_core::model::Dataset) -> Result<Arc<Archive>> {
-    let snap = report::snapshot(ds, &RuleConfig::default(), None);
+fn archive_of(ds: corecut_core::model::Dataset, keys: &[String]) -> Result<Arc<Archive>> {
+    let cfg = RuleConfig {
+        keys: keys.to_vec(),
+        ..RuleConfig::default()
+    };
+    let snap = report::snapshot(ds, &cfg, None);
     let bytes = archive::write(&snap, None)?;
     Ok(Arc::new(archive::read(bytes::Bytes::from(bytes))?))
 }
@@ -748,7 +756,7 @@ impl AppBridge {
                     let first = scan_with(&loc, Arc::clone(&reader), &fast, &cx).await?;
                     let partial = first.partial;
                     let table = first.resume.is_some();
-                    let archive = archive_of(first.dataset.clone())?;
+                    let archive = archive_of(first.dataset.clone(), &req2.keys)?;
                     if !table {
                         return Ok(Scanned::Dataset { archive, partial });
                     }
@@ -773,7 +781,7 @@ impl AppBridge {
                         }
                         Err(e) => return Err(e),
                     };
-                    let archive = archive_of(full.dataset)?;
+                    let archive = archive_of(full.dataset, &req2.keys)?;
                     keep_history(&state, &req2, &u2, &archive);
                     return Ok(Scanned::Reconciled {
                         partial: full.partial,
@@ -784,7 +792,7 @@ impl AppBridge {
                 if let Some(est) = out.dry_run {
                     return Ok(Scanned::DryRun(est));
                 }
-                let archive = archive_of(out.dataset)?;
+                let archive = archive_of(out.dataset, &req2.keys)?;
                 keep_history(&state, &req2, &u2, &archive);
                 Ok(Scanned::Dataset {
                     partial: out.partial,
@@ -1213,6 +1221,13 @@ impl AppBridge {
         let state = Arc::clone(&self.state);
         let (b2, src2) = (Arc::clone(&before), source.clone());
         let (u3, r3) = (uri.clone(), req.clone());
+        // Judged with the keys the dataset was judged with, unless new ones
+        // are given: a comparison compares like with like.
+        let keys = if req.keys.is_empty() {
+            before.snapshot.assessment.config.keys.clone()
+        } else {
+            req.keys.clone()
+        };
         Ok(self.submit(
             JobKind::Load,
             &format!("Scanning {}", corecut_core::redact::scrub(&uri)),
@@ -1239,7 +1254,7 @@ impl AppBridge {
                     };
                     let first = scan_with(&loc, Arc::clone(&reader), &fast, &cx).await?;
                     if first.resume.is_some() {
-                        let a1 = archive_of(first.dataset.clone())?;
+                        let a1 = archive_of(first.dataset.clone(), &keys)?;
                         {
                             let mut s = lock(&state);
                             if cancel.is_cancelled() {
@@ -1260,15 +1275,15 @@ impl AppBridge {
                             s.revision += 1;
                         }
                         return match reconcile(&loc, reader, &first, &cx).await {
-                            Ok(full) => Ok((full.partial, archive_of(full.dataset)?)),
+                            Ok(full) => Ok((full.partial, archive_of(full.dataset, &keys)?)),
                             Err(CoreError::BudgetExceeded(_)) => Ok((first.partial, a1)),
                             Err(e) => Err(e),
                         };
                     }
-                    return Ok((first.partial, archive_of(first.dataset)?));
+                    return Ok((first.partial, archive_of(first.dataset, &keys)?));
                 }
                 let out = scan_with(&loc, reader, &opts, &cx).await?;
-                Ok((out.partial, archive_of(out.dataset)?))
+                Ok((out.partial, archive_of(out.dataset, &keys)?))
             },
             move |s, (partial, after)| show_rescan(s, &before, after, partial, &uri, &req, &source),
         ))
@@ -1464,6 +1479,38 @@ impl AppBridge {
                 }
             },
         )
+    }
+
+    /// Judges the open dataset again with `keys` as its query keys (empty:
+    /// the table's own, else its layout); the view, scope and plan stay.
+    pub fn set_keys(&self, keys: Vec<String>) -> Result<oneshot::Receiver<Outcome>> {
+        let current = lock(&self.state)
+            .current
+            .clone()
+            .ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
+        let before = Arc::clone(&current);
+        Ok(self.submit(
+            JobKind::Scope,
+            "Judging",
+            None,
+            move |_| async move {
+                tokio::task::spawn_blocking(move || {
+                    archive_of(current.snapshot.dataset.clone(), &keys)
+                })
+                .await
+                .map_err(|e| CoreError::Io(e.to_string()))?
+            },
+            move |s, a| {
+                if s.0
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &before))
+                {
+                    s.0.scan_options.keys = a.snapshot.assessment.config.keys.clone();
+                    s.replace_current(a);
+                }
+            },
+        ))
     }
 
     pub fn set_scope(&self, sc: Scope) -> Result<()> {

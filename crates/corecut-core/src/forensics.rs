@@ -102,6 +102,10 @@ pub struct Forensics {
     /// Historical bytes that snapshot expiry cannot free while refs pin
     /// old snapshots (all historical bytes when any ref is pinned).
     pub historical_bytes: u64,
+    /// The cohorts are of the files whose footers were read, a sample of a
+    /// table modelled from its manifests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writers_sampled: bool,
 }
 
 const BUCKETS: i64 = 48;
@@ -121,6 +125,10 @@ fn active_data(ds: &Dataset) -> impl Iterator<Item = &crate::model::FileRow> {
 
 /// The largest sortable column (not Boolean, not a lineage column).
 fn key_column(s: &Snapshot) -> Option<(i32, String)> {
+    // The first query key; else the largest sortable column.
+    if let Some(k) = s.assessment.keys.keys.first() {
+        return Some((k.field_id, k.path.clone()));
+    }
     s.assessment
         .columns
         .iter()
@@ -159,7 +167,14 @@ pub fn forensics(s: &Snapshot) -> Forensics {
     let parquet = matches!(ds.meta.format, Format::Parquet | Format::Iceberg);
 
     let mut by_writer: BTreeMap<String, Vec<&crate::model::FileRow>> = BTreeMap::new();
-    for f in active_data(ds) {
+    // Writers are known where footers were read: files modelled from their
+    // manifests are left out of the cohorts (a sample of a large table).
+    let modelled = |f: &crate::model::FileRow| {
+        matches!(&f.probe, crate::model::ProbeStatus::Skipped(r)
+            if r == crate::formats::manifest_stats::MANIFEST)
+    };
+    let writers_sampled = active_data(ds).any(modelled);
+    for f in active_data(ds).filter(|f| !modelled(f)) {
         by_writer
             .entry(f.writer.clone().unwrap_or_else(|| UNKNOWN_WRITER.into()))
             .or_default()
@@ -354,6 +369,7 @@ pub fn forensics(s: &Snapshot) -> Forensics {
             s.assessment.totals.historical_bytes
         },
         pinned,
+        writers_sampled,
     }
 }
 

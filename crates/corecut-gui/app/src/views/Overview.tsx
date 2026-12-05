@@ -5,7 +5,7 @@ import { t } from "nsh/i18n";
 import { bytes, count, num, pct, share } from "../format";
 import { plural } from "../i18n";
 import * as I from "../icons";
-import { dataset, openColumn, openFinding, setScope, show, sortable, state } from "../store";
+import { dataset, openColumn, openFinding, setKeys, setScope, show, sortable, state } from "../store";
 import type { Finding } from "../types";
 import { Badge, Bar, Btn, Card, EmptyState, Icon, PageHeader, severityText, severityTone, Stat, tip } from "../ui";
 import { scopeTitle } from "./ScopeMenu";
@@ -60,6 +60,44 @@ function FindingRow(props: { f: Finding }) {
       </View>
       <Text class={`text-[11px] font-medium ${severityText[f.severity]}`}>{t(`severity.${f.severity}` as "severity.low")}</Text>
       <Icon icon={I.ChevronRight} size={14} class="text-muted-foreground" />
+    </View>
+  );
+}
+
+/** Which columns order is judged on; with none known, a way to say. */
+function KeysCard() {
+  const k = () => dataset()?.keys ?? { keys: [] };
+  const sourceLabel = (src: string) => t(`keys.src.${src}` as "keys.src.declared");
+  return (
+    <View testID="query-keys" class="flex-row flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2">
+      <Icon icon={I.ListFilter} size={14} class="text-muted-foreground" />
+      <If
+        when={k().keys.length > 0}
+        else={
+          <>
+            <Text testID="keys-none" class="text-[13px] text-foreground">{t("keys.none")}</Text>
+            <Each of={k().candidates ?? []}>
+              {(c) => <Btn label={c()} size="sm" variant="secondary" testID={`key-candidate-${c()}`} onPress={() => setKeys([c()])} />}
+            </Each>
+            <Btn label={t("keys.choose")} size="sm" variant="ghost" testID="keys-choose" onPress={() => show("columns")} />
+          </>
+        }
+      >
+        <Text class="text-[13px] text-muted-foreground">{t("keys.judgedOn")}</Text>
+        <Each of={k().keys}>
+          {(q) => (
+            <View class="flex-row items-center gap-1" tooltip={tip(sourceLabel(q().source))}>
+              <Text testID={`key-${q().path}`} class="text-[13px] font-medium text-foreground">{q().path}</Text>
+              <Text class="text-[11px] text-muted-foreground">{sourceLabel(q().source)}</Text>
+            </View>
+          )}
+        </Each>
+        <View class="flex-1" />
+        <Btn label={t("keys.change")} size="sm" variant="ghost" testID="keys-change" onPress={() => show("columns")} />
+      </If>
+      <If when={(k().unknown ?? []).length > 0}>
+        <Text testID="keys-unknown" class="text-[12px] text-high">{t("keys.unknown", { names: (k().unknown ?? []).join(", ") })}</Text>
+      </If>
     </View>
   );
 }
@@ -120,6 +158,8 @@ export function Overview() {
               </View>
             </Card>
           </View>
+
+          <KeysCard />
 
           <Card
             title={t("ov.attention")}

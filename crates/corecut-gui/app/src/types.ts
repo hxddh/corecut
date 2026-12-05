@@ -47,6 +47,8 @@ export interface ColumnStats {
   overlap: Overlap;
   /** Overlap inside partitions, on tables with two or more. */
   intra?: { partitions: number; ebsf: number | null; mean_overlap_depth: number | null; ideal_ebsf: number | null };
+  /** Overlap of whole files: the share of data a filter on this column opens. */
+  files?: { files: number; ebsf: number | null; ideal: number | null };
 }
 
 export interface Finding {
@@ -81,6 +83,18 @@ export interface Overview {
   reclaimable: { orphan_bytes: number; historical_bytes: number; dead_column_bytes: number; total_bytes: number };
   warnings: Warning[];
   hotspots?: Hotspot[];
+  /** The query keys order was judged on. */
+  keys: QueryKeys;
+}
+
+export type KeySource = "declared" | "sort_order" | "identifier" | "index" | "inferred";
+
+export interface QueryKeys {
+  keys: { field_id: number; path: string; source: KeySource }[];
+  /** Declared names that match no column. */
+  unknown?: string[];
+  /** With no key known: columns worth declaring. */
+  candidates?: string[];
 }
 
 export interface QueryShape { op: "point" | "range"; range_pct: number; partition_filter: boolean }
@@ -292,6 +306,8 @@ export interface ScanRequest {
   profile: string | null;
   /** A folder that keeps a snapshot of every scan (the History page). */
   history_dir?: string | null;
+  /** Query keys (column paths); empty: the table's own, else its layout. */
+  keys?: string[];
 }
 
 /** One snapshot of a history folder (Rust `HistoryEntry`). */
