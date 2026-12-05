@@ -102,7 +102,7 @@
   "empty.open": "打开快照…",
   "empty.openHint": "由 App 或命令行保存的 .corecut 文件。",
   "empty.options": "连接设置…",
-  "empty.placeholder": "s3://bucket/warehouse/table 或本地路径",
+  "empty.placeholder": "s3://bucket/warehouse/table、本地路径，或 Iceberg REST catalog 的表地址",
   "empty.scan": "扫描",
   "empty.scanFolder": "扫描文件夹…",
   "empty.scanFolderHint": "本地磁盘上的 Parquet 目录、Iceberg 表或 Lance 数据集。",

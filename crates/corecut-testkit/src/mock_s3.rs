@@ -50,6 +50,9 @@ pub struct Counters {
 #[derive(Debug, Default)]
 struct State {
     objects: Mutex<BTreeMap<String, Obj>>,
+    /// JSON documents by path (a REST catalog's endpoints), with the bearer
+    /// token each requires.
+    json: Mutex<BTreeMap<String, (Option<String>, String)>>,
     modes: Modes,
     counters: Counters,
     page_size: AtomicU64,
@@ -110,6 +113,16 @@ impl MockS3 {
                 etag,
                 last_modified: last_modified.to_string(),
             },
+        );
+    }
+
+    /// Serves `body` as JSON at `path` (no leading `/`), answering 401
+    /// unless the request carries `Authorization: Bearer <bearer>` when one
+    /// is given.
+    pub fn put_json(&self, path: &str, bearer: Option<&str>, body: &str) {
+        self.state.json.lock().expect("lock").insert(
+            path.to_string(),
+            (bearer.map(str::to_string), body.to_string()),
         );
     }
 
@@ -218,6 +231,33 @@ async fn handle(mut sock: TcpStream, st: &State) -> std::io::Result<()> {
             st.counters.other.fetch_add(1, Ordering::SeqCst);
             return respond(&mut sock, 405, &[], b"", st).await;
         }
+    }
+
+    let json = st.json.lock().expect("lock").get(&path).cloned();
+    if let Some((bearer, body)) = json {
+        st.counters.other.fetch_add(1, Ordering::SeqCst);
+        let ok = bearer.is_none_or(|b| {
+            headers.get("authorization").map(String::as_str) == Some(&format!("Bearer {b}"))
+        });
+        return if ok {
+            respond(
+                &mut sock,
+                200,
+                &[("content-type", "application/json".into())],
+                body.as_bytes(),
+                st,
+            )
+            .await
+        } else {
+            respond(
+                &mut sock,
+                401,
+                &[],
+                b"{\"error\":{\"message\":\"unauthorized\"}}",
+                st,
+            )
+            .await
+        };
     }
 
     if q.get("list-type").map(String::as_str) == Some("2") {

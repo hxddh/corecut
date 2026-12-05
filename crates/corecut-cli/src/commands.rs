@@ -181,6 +181,7 @@ pub async fn run(cli: Cli) -> u8 {
         Command::Scan {
             uri,
             output,
+            keep_history,
             metadata,
             max_requests,
             max_transfer_mb,
@@ -204,9 +205,8 @@ pub async fn run(cli: Cli) -> u8 {
                     },
                     &[],
                 )?;
-                let loc = Location::parse(&uri)?;
                 let grace = parse_duration(&orphan_grace, 3600)?;
-                let opts = ScanOptions {
+                let mut opts = ScanOptions {
                     max_requests,
                     max_transfer_bytes: max_transfer_mb.map(|m| m << 20),
                     dry_run,
@@ -218,6 +218,10 @@ pub async fn run(cli: Cli) -> u8 {
                     ..ScanOptions::default()
                 };
                 let prices = load_prices(price_profile.as_deref())?;
+                // A REST catalog's table URL names the table's location
+                // and current metadata file.
+                let token = corecut_core::catalog::token_from_env();
+                let loc = corecut_core::catalog::locate(&uri, token.as_deref(), &mut opts).await?;
                 let out = scan(&loc, &opts, cancel.clone()).await?;
                 if let Some(est) = &out.dry_run {
                     let mut env = ok("scan", est);
@@ -237,10 +241,17 @@ pub async fn run(cli: Cli) -> u8 {
                     None
                 };
                 let snap = report::snapshot(out.dataset, &RuleConfig::default(), redactor.as_ref());
-                if let Some(path) = &output {
+                let mut kept = None;
+                if output.is_some() || keep_history.is_some() {
                     let bytes =
                         archive::write(&snap, redactor.as_ref().map(Redactor::fingerprint))?;
-                    archive::write_file(path, &bytes)?;
+                    if let Some(path) = &output {
+                        archive::write_file(path, &bytes)?;
+                    }
+                    if let Some(dir) = &keep_history {
+                        let at = snap.dataset.meta.scanned_at_ms;
+                        kept = Some(archive::keep_in_history(dir, &uri, at, &bytes)?);
+                    }
                 }
                 let ov = report::overview(&snap, prices.as_ref());
                 let mut env = ok("scan", &ov);
@@ -251,6 +262,9 @@ pub async fn run(cli: Cli) -> u8 {
                     let mut s = human::overview(&ov);
                     if let Some(p) = &output {
                         s.push_str(&format!("\nwrote {}\n", p.display()));
+                    }
+                    if let Some(p) = &kept {
+                        s.push_str(&format!("kept {}\n", p.display()));
                     }
                     s
                 });

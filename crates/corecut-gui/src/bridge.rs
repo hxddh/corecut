@@ -522,28 +522,10 @@ fn keep_history(state: &Mutex<State>, req: &ScanRequest, uri: &str, a: &Archive)
     let Some(dir) = non_blank(&req.history_dir) else {
         return;
     };
-    let name: String = corecut_core::redact::scrub(uri)
-        .trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("dataset")
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let stamp = chrono::DateTime::from_timestamp_millis(a.manifest.created_at_ms)
-        .map(|d| d.format("%Y%m%d-%H%M%S").to_string())
-        .unwrap_or_default();
-    let path = Path::new(&dir).join(format!("{name}-{stamp}.corecut"));
-    let written = std::fs::create_dir_all(&dir)
-        .map_err(|e| CoreError::io(&dir, e))
-        .and_then(|()| archive::write(&a.snapshot, a.manifest.salt_fingerprint.clone()))
-        .and_then(|bytes| archive::write_file(&path, &bytes));
+    let written =
+        archive::write(&a.snapshot, a.manifest.salt_fingerprint.clone()).and_then(|bytes| {
+            archive::keep_in_history(Path::new(&dir), uri, a.manifest.created_at_ms, &bytes)
+        });
     if let Err(e) = written {
         let mut s = lock(state);
         s.last_error = Some(e.to_info());
@@ -744,8 +726,9 @@ impl AppBridge {
             &format!("{label} {}", corecut_core::redact::scrub(&uri)),
             Some(telemetry),
             move |cancel| async move {
-                let opts = req2.options()?;
-                let loc = Location::parse(&u2)?;
+                let mut opts = req2.options()?;
+                let token = corecut_core::catalog::token_from_env();
+                let loc = corecut_core::catalog::locate(&u2, token.as_deref(), &mut opts).await?;
                 let reader = reader_for(&loc, &opts.store)?;
                 let mut cx = ProbeCx::new(
                     Budget::new(opts.max_requests, opts.max_transfer_bytes),
@@ -1235,11 +1218,12 @@ impl AppBridge {
             &format!("Scanning {}", corecut_core::redact::scrub(&uri)),
             Some(telemetry),
             move |cancel| async move {
-                let opts = ScanOptions {
+                let mut opts = ScanOptions {
                     dry_run: false,
                     ..req2.options()?
                 };
-                let loc = Location::parse(&u2)?;
+                let token = corecut_core::catalog::token_from_env();
+                let loc = corecut_core::catalog::locate(&u2, token.as_deref(), &mut opts).await?;
                 let reader = reader_for(&loc, &opts.store)?;
                 let mut cx = ProbeCx::new(
                     Budget::new(opts.max_requests, opts.max_transfer_bytes),
