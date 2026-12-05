@@ -4,6 +4,7 @@
 
 mod support;
 
+use corecut_core::keys::KeySource;
 use corecut_core::rules::RuleId;
 use corecut_core::sim::SimPlan;
 use corecut_gui::bridge::{AppBridge, Outcome, ScanRequest};
@@ -30,17 +31,27 @@ fn declared_keys_judge_order_and_rescans_check_the_plan() {
         wait(b.scan(data.display().to_string(), ScanRequest::default())),
         Outcome::Applied
     );
-    // Nothing says which column queries filter on: order is not judged.
-    assert!(!rules(&b).contains(&RuleId::R3), "{:?}", rules(&b));
+    // Each file is written in `id` order, so `id` is inferred as the key;
+    // the files overlap one another, which R3 reports.
     let keys = b.current().unwrap().snapshot.assessment.keys.clone();
-    assert!(
-        keys.keys.is_empty() && !keys.candidates.is_empty(),
-        "{keys:?}"
+    assert_eq!(keys.keys[0].path, "id");
+    assert_eq!(keys.keys[0].source, KeySource::Inferred);
+    assert!(rules(&b).contains(&RuleId::R3), "{:?}", rules(&b));
+
+    // Queries filter on `tag` (a handful of values): order is not a problem.
+    assert_eq!(
+        wait(b.set_keys(vec!["tag".into()]).unwrap()),
+        Outcome::Applied
     );
+    assert!(!rules(&b).contains(&RuleId::R3), "{:?}", rules(&b));
 
     assert_eq!(
         wait(b.set_keys(vec!["id".into()]).unwrap()),
         Outcome::Applied
+    );
+    assert_eq!(
+        b.current().unwrap().snapshot.assessment.keys.keys[0].source,
+        KeySource::Declared
     );
     assert!(rules(&b).contains(&RuleId::R3), "{:?}", rules(&b));
     assert_eq!(b.state().scan_options.keys, vec!["id".to_string()]);
