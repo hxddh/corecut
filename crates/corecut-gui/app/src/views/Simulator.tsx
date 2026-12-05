@@ -210,8 +210,11 @@ function PlanForm() {
             testID="plan-more"
             onPress={() => moreOptions.set(!advanced())}
           />
+          <If when={lance()}>
+            <Text testID="lance-note" class="text-[12px] text-muted-foreground">{t("sim.lanceNote")}</Text>
+          </If>
           <If when={advanced()}>
-          <If when={!lance()} else={<Text testID="lance-note" class="text-[12px] text-muted-foreground">{t("sim.lanceNote")}</Text>}>
+          <If when={!lance()}>
             <Field label={t("sim.bloom")} hint={t("sim.bloomHint")}>
               <ColumnChooser prefix="bloom" selected={plan().bloom} onPick={(c) => setPlan((p) => ({ ...p, bloom: toggle(p.bloom, c) }))} />
             </Field>
