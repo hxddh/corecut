@@ -36,7 +36,11 @@ const MANIFEST_SCHEMA: &str = r#"{"type":"record","name":"manifest_entry","field
    {"name":"file_size_in_bytes","type":"long"},
    {"name":"referenced_data_file","type":["null","string"],"default":null},
    {"name":"content_offset","type":["null","long"],"default":null},
-   {"name":"content_size_in_bytes","type":["null","long"],"default":null}]}}]}"#;
+   {"name":"content_size_in_bytes","type":["null","long"],"default":null},
+   {"name":"column_sizes","type":["null",{"type":"array","items":{"type":"record","name":"k117_v118","fields":[{"name":"key","type":"int"},{"name":"value","type":"long"}]}}],"default":null},
+   {"name":"null_value_counts","type":["null",{"type":"array","items":"k117_v118"}],"default":null},
+   {"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k126_v127","fields":[{"name":"key","type":"int"},{"name":"value","type":"bytes"}]}}],"default":null},
+   {"name":"upper_bounds","type":["null",{"type":"array","items":"k126_v127"}],"default":null}]}}]}"#;
 
 fn write_avro(schema: &str, rows: Vec<Value>) -> Vec<u8> {
     let schema = Schema::parse_str(schema).expect("schema");
@@ -68,6 +72,11 @@ fn opt_str(v: Option<&str>) -> Value {
 
 /// One manifest list row.
 fn list_row(path: &str, len: usize, content: i32, seq: i64, snap: i64) -> Value {
+    list_row_n(path, len, content, seq, snap, 0)
+}
+
+/// One manifest list row listing `files` live files.
+fn list_row_n(path: &str, len: usize, content: i32, seq: i64, snap: i64, files: i32) -> Value {
     Value::Record(vec![
         ("manifest_path".into(), Value::String(path.into())),
         ("manifest_length".into(), Value::Long(len as i64)),
@@ -76,7 +85,7 @@ fn list_row(path: &str, len: usize, content: i32, seq: i64, snap: i64) -> Value 
         ("sequence_number".into(), Value::Long(seq)),
         ("min_sequence_number".into(), Value::Long(seq)),
         ("added_snapshot_id".into(), Value::Long(snap)),
-        ("added_files_count".into(), Value::Int(0)),
+        ("added_files_count".into(), Value::Int(files)),
         ("existing_files_count".into(), Value::Int(0)),
         ("deleted_files_count".into(), Value::Int(0)),
         ("added_rows_count".into(), Value::Long(0)),
@@ -86,7 +95,7 @@ fn list_row(path: &str, len: usize, content: i32, seq: i64, snap: i64) -> Value 
 }
 
 /// A manifest entry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Entry {
     pub status: i32,
     pub snapshot: i64,
@@ -97,6 +106,50 @@ pub struct Entry {
     pub size: i64,
     pub referenced: Option<String>,
     pub offset: Option<i64>,
+    /// Lower and upper bounds by field id.
+    pub bounds: Vec<(i32, Vec<u8>, Vec<u8>)>,
+    /// Compressed bytes by field id.
+    pub sizes: Vec<(i32, i64)>,
+}
+
+fn long_map(items: &[(i32, i64)]) -> Value {
+    if items.is_empty() {
+        return Value::Union(0, Box::new(Value::Null));
+    }
+    Value::Union(
+        1,
+        Box::new(Value::Array(
+            items
+                .iter()
+                .map(|(k, v)| {
+                    Value::Record(vec![
+                        ("key".into(), Value::Int(*k)),
+                        ("value".into(), Value::Long(*v)),
+                    ])
+                })
+                .collect(),
+        )),
+    )
+}
+
+fn bounds_map(e: &Entry, upper: bool) -> Value {
+    if e.bounds.is_empty() {
+        return Value::Union(0, Box::new(Value::Null));
+    }
+    let items = e
+        .bounds
+        .iter()
+        .map(|(k, lo, hi)| {
+            Value::Record(vec![
+                ("key".into(), Value::Int(*k)),
+                (
+                    "value".into(),
+                    Value::Bytes(if upper { hi.clone() } else { lo.clone() }),
+                ),
+            ])
+        })
+        .collect();
+    Value::Union(1, Box::new(Value::Array(items)))
 }
 
 fn entry_row(e: &Entry) -> Value {
@@ -123,6 +176,13 @@ fn entry_row(e: &Entry) -> Value {
                     "content_size_in_bytes".into(),
                     opt_long(e.offset.map(|_| 40)),
                 ),
+                ("column_sizes".into(), long_map(&e.sizes)),
+                (
+                    "null_value_counts".into(),
+                    long_map(&e.sizes.iter().map(|(k, _)| (*k, 0)).collect::<Vec<_>>()),
+                ),
+                ("lower_bounds".into(), bounds_map(e, false)),
+                ("upper_bounds".into(), bounds_map(e, true)),
             ]),
         ),
     ])
@@ -206,6 +266,8 @@ pub fn reference_table_v2(base: &str) -> (Vec<GenFile>, TableTruth) {
                 size: bytes.len() as i64,
                 referenced,
                 offset: None,
+                bounds: Vec::new(),
+                sizes: Vec::new(),
             }
         };
     let m1 = manifest(&[
@@ -301,6 +363,8 @@ pub fn dv_table_v3(base: &str) -> (Vec<GenFile>, TableTruth) {
         size: d.len() as i64,
         referenced: None,
         offset: None,
+        bounds: Vec::new(),
+        sizes: Vec::new(),
     }]);
     let m_del = manifest(&[Entry {
         status: 1,
@@ -312,6 +376,8 @@ pub fn dv_table_v3(base: &str) -> (Vec<GenFile>, TableTruth) {
         size: puffin.len() as i64,
         referenced: Some(p("data/d.parquet")),
         offset: Some(4),
+        bounds: Vec::new(),
+        sizes: Vec::new(),
     }]);
     let list = write_avro(
         MANIFEST_LIST_SCHEMA,
@@ -342,4 +408,271 @@ pub fn dv_table_v3(base: &str) -> (Vec<GenFile>, TableTruth) {
         ..TableTruth::default()
     };
     (files, truth)
+}
+
+/// A v3 merge-on-read table with the cases a naive reader gets wrong:
+/// - one Puffin file holding deletion vectors for two live data files and
+///   for one that was since rewritten (the last applies to nothing);
+/// - a v2-style position delete file whose `file_path` bounds name only the
+///   rewritten file (dangling);
+/// - an equality delete file of 1000 keys;
+/// - data files that still store a column (field 3) dropped from the schema.
+pub fn mor_table_v3(base: &str) -> (Vec<GenFile>, TableTruth) {
+    let p = |rel: &str| format!("{base}/{rel}");
+    let d1 = parquet_gen::int_file_with_dropped(&(0..100).collect::<Vec<_>>());
+    let d2 = parquet_gen::int_file_with_dropped(&(100..200).collect::<Vec<_>>());
+    let gone = parquet_gen::int_file_with_dropped(&(0..200).collect::<Vec<_>>());
+    let puffin = vec![0x50u8; 256];
+    let pd = parquet_gen::int_file(&[1, 2, 3, 4], 1, 10);
+    let eq = parquet_gen::int_file(&(0..1000).collect::<Vec<_>>(), 1, 1000);
+    let data = |status, snap, rel: &str, bytes: &Vec<u8>| Entry {
+        status,
+        snapshot: snap,
+        content: 0,
+        path: p(rel),
+        format: "PARQUET",
+        records: 100,
+        size: bytes.len() as i64,
+        ..Entry::default()
+    };
+    let dv = |target: &str, records, offset| Entry {
+        status: 1,
+        snapshot: 2,
+        content: 1,
+        path: p("data/dvs.puffin"),
+        format: "PUFFIN",
+        records,
+        size: puffin.len() as i64,
+        referenced: Some(p(target)),
+        offset: Some(offset),
+        ..Entry::default()
+    };
+    let m1 = manifest(&[data(1, 1, "data/gone.parquet", &gone)]);
+    let m2 = manifest(&[
+        data(2, 2, "data/gone.parquet", &gone),
+        data(1, 2, "data/d1.parquet", &d1),
+        data(1, 2, "data/d2.parquet", &d2),
+    ]);
+    let gone_path = p("data/gone.parquet").into_bytes();
+    let m3 = manifest(&[
+        dv("data/d1.parquet", 5, 4),
+        dv("data/d2.parquet", 6, 60),
+        dv("data/gone.parquet", 9, 120),
+        Entry {
+            status: 1,
+            snapshot: 2,
+            content: 1,
+            path: p("data/pd.parquet"),
+            format: "PARQUET",
+            records: 4,
+            size: pd.len() as i64,
+            bounds: vec![(2_147_483_546, gone_path.clone(), gone_path)],
+            ..Entry::default()
+        },
+        Entry {
+            status: 1,
+            snapshot: 2,
+            content: 2,
+            path: p("data/eq.parquet"),
+            format: "PARQUET",
+            records: 1000,
+            size: eq.len() as i64,
+            ..Entry::default()
+        },
+    ]);
+    let l1 = write_avro(
+        MANIFEST_LIST_SCHEMA,
+        vec![list_row(&p("metadata/m1.avro"), m1.len(), 0, 1, 1)],
+    );
+    let l2 = write_avro(
+        MANIFEST_LIST_SCHEMA,
+        vec![
+            list_row(&p("metadata/m2.avro"), m2.len(), 0, 2, 2),
+            list_row(&p("metadata/m3.avro"), m3.len(), 1, 2, 2),
+        ],
+    );
+    let s1 = snapshot(1, None, &p("metadata/snap-1.avro"), "append");
+    let s2 = snapshot(2, Some(1), &p("metadata/snap-2.avro"), "overwrite");
+    let v1 = metadata(base, 3, vec![s1.clone()], 1, vec![]);
+    let v1_path = p("metadata/v1.metadata.json");
+    let v2 = metadata(base, 3, vec![s1, s2], 2, vec![&v1_path]);
+    let old = 200 * 3600;
+    let files = vec![
+        GenFile::new("data/d1.parquet", d1).aged(old),
+        GenFile::new("data/d2.parquet", d2).aged(old),
+        GenFile::new("data/gone.parquet", gone).aged(old),
+        GenFile::new("data/dvs.puffin", puffin).aged(old),
+        GenFile::new("data/pd.parquet", pd).aged(old),
+        GenFile::new("data/eq.parquet", eq).aged(old),
+        GenFile::new("metadata/m1.avro", m1).aged(old),
+        GenFile::new("metadata/m2.avro", m2).aged(old),
+        GenFile::new("metadata/m3.avro", m3).aged(old),
+        GenFile::new("metadata/snap-1.avro", l1).aged(old),
+        GenFile::new("metadata/snap-2.avro", l2).aged(old),
+        GenFile::new("metadata/v1.metadata.json", v1).aged(old),
+        GenFile::new("metadata/v2.metadata.json", v2).aged(old),
+        GenFile::new("metadata/version-hint.text", b"2".to_vec()).aged(old),
+    ];
+    let truth = TableTruth {
+        active_data: vec!["data/d1.parquet".into(), "data/d2.parquet".into()],
+        historical_data: vec!["data/gone.parquet".into()],
+        deletion_vectors: vec!["data/dvs.puffin".into()],
+        position_deletes: vec!["data/pd.parquet".into()],
+        current_snapshot: 2,
+        snapshots: 2,
+        deleted_rows: vec![("data/d1.parquet".into(), 5), ("data/d2.parquet".into(), 6)],
+        ..TableTruth::default()
+    };
+    (files, truth)
+}
+
+/// A table of `files` data files with `cols` columns, as only its metadata
+/// describes it (no data file is written): `ts` (field 1, a timestamp)
+/// grows with the file number, so the table is written in `ts` order;
+/// `id` (field 2) spans the whole range in every file; the other columns
+/// are strings. `manifests` manifests, each listing its share of files.
+/// The files are written to `dir` one manifest at a time.
+pub fn write_metadata_only_table(
+    dir: &std::path::Path,
+    base: &str,
+    files: usize,
+    cols: usize,
+    manifests: usize,
+) {
+    let p = |rel: &str| format!("{base}/{rel}");
+    let mut fields = vec![
+        json!({"id":1,"name":"ts","required":true,"type":"timestamp"}),
+        json!({"id":2,"name":"id","required":true,"type":"long"}),
+    ];
+    for c in 3..=cols {
+        fields.push(json!({"id": c, "name": format!("c{c}"), "required": false, "type": "string"}));
+    }
+    let per = files.div_ceil(manifests.max(1));
+    let mut rows = Vec::new();
+    std::fs::create_dir_all(dir.join("metadata")).expect("mkdir");
+    for m in 0..manifests {
+        let lo = m * per;
+        let hi = ((m + 1) * per).min(files);
+        if lo >= hi {
+            break;
+        }
+        let schema = Schema::parse_str(MANIFEST_SCHEMA).expect("schema");
+        let mut w = Writer::with_codec(
+            &schema,
+            Vec::new(),
+            Codec::Deflate(DeflateSettings::default()),
+        )
+        .expect("writer");
+        for f in lo..hi {
+            let t0 = 1_700_000_000_000_000i64 + f as i64 * 1_000_000;
+            let mut sizes: Vec<(i32, i64)> = vec![(1, 8_000), (2, 8_000)];
+            let mut bounds = vec![
+                (
+                    1,
+                    t0.to_le_bytes().to_vec(),
+                    (t0 + 999_999).to_le_bytes().to_vec(),
+                ),
+                (
+                    2,
+                    0i64.to_le_bytes().to_vec(),
+                    1_000_000i64.to_le_bytes().to_vec(),
+                ),
+            ];
+            for c in 3..=cols as i32 {
+                sizes.push((c, 20_000));
+                bounds.push((c, b"aaaa".to_vec(), b"zzzz".to_vec()));
+            }
+            let e = Entry {
+                status: 0,
+                snapshot: 1,
+                content: 0,
+                path: p(&format!("data/part-{f:07}.parquet")),
+                format: "PARQUET",
+                records: 1_000,
+                size: 8_000 * 2 + 20_000 * (cols as i64 - 2),
+                bounds,
+                sizes,
+                ..Entry::default()
+            };
+            w.append_value(entry_row(&e)).expect("append");
+        }
+        let bytes = w.into_inner().expect("finish");
+        let rel = format!("metadata/m{m:05}.avro");
+        std::fs::write(dir.join(&rel), &bytes).expect("write");
+        rows.push(list_row_n(&p(&rel), bytes.len(), 0, 1, 1, (hi - lo) as i32));
+    }
+    let list = write_avro(MANIFEST_LIST_SCHEMA, rows);
+    std::fs::write(dir.join("metadata/snap-1.avro"), list).expect("write");
+    let s1 = snapshot(1, None, &p("metadata/snap-1.avro"), "append");
+    let md = json!({
+        "format-version": 2, "table-uuid": "5d1f5a3c-1111-4693-9a96-a0705ddf69c1", "location": base,
+        "last-sequence-number": 1, "last-updated-ms": 1_700_000_000_001i64, "last-column-id": cols,
+        "current-schema-id": 0, "schemas": [{"type":"struct","schema-id":0,"fields": fields}],
+        "default-spec-id": 0, "partition-specs": [{"spec-id":0,"fields":[]}], "last-partition-id": 999,
+        "default-sort-order-id": 0, "sort-orders": [{"order-id":0,"fields":[]}],
+        "properties": {}, "current-snapshot-id": 1,
+        "refs": {"main": {"snapshot-id": 1, "type": "branch"}},
+        "snapshots": [s1], "metadata-log": [],
+    });
+    std::fs::write(
+        dir.join("metadata/v1.metadata.json"),
+        serde_json::to_vec(&md).expect("json"),
+    )
+    .expect("write");
+    std::fs::write(dir.join("metadata/version-hint.text"), b"1").expect("write");
+}
+
+/// A table of `files` real data files (`id` and `tag`, ten rows each,
+/// written in `id` order) whose manifests record each file's column sizes
+/// and bounds, as Iceberg writers do.
+pub fn many_files_table(base: &str, files: usize) -> Vec<GenFile> {
+    let p = |rel: &str| format!("{base}/{rel}");
+    let mut out = Vec::new();
+    let mut entries = Vec::new();
+    for f in 0..files {
+        let ids: Vec<i64> = (f as i64 * 10..f as i64 * 10 + 10).collect();
+        let bytes = parquet_gen::int_file(&ids, 2, 10);
+        let md = parquet_gen::metadata(&bytes);
+        let size_of = |col: usize| -> i64 {
+            md.row_groups()
+                .iter()
+                .map(|rg| rg.column(col).compressed_size())
+                .sum()
+        };
+        let (lo, hi) = (ids[0], ids[9]);
+        let rel = format!("data/part-{f:05}.parquet");
+        entries.push(Entry {
+            status: 1,
+            snapshot: 1,
+            content: 0,
+            path: p(&rel),
+            format: "PARQUET",
+            records: 10,
+            size: bytes.len() as i64,
+            bounds: vec![(1, lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())],
+            sizes: vec![(1, size_of(0)), (2, size_of(1))],
+            ..Entry::default()
+        });
+        out.push(GenFile::new(&rel, bytes).aged(200 * 3600));
+    }
+    let m = manifest(&entries);
+    let list = write_avro(
+        MANIFEST_LIST_SCHEMA,
+        vec![list_row_n(
+            &p("metadata/m1.avro"),
+            m.len(),
+            0,
+            1,
+            1,
+            files as i32,
+        )],
+    );
+    let s1 = snapshot(1, None, &p("metadata/snap-1.avro"), "append");
+    let v1 = metadata(base, 2, vec![s1], 1, vec![]);
+    let old = 200 * 3600;
+    out.push(GenFile::new("metadata/m1.avro", m).aged(old));
+    out.push(GenFile::new("metadata/snap-1.avro", list).aged(old));
+    out.push(GenFile::new("metadata/v1.metadata.json", v1).aged(old));
+    out.push(GenFile::new("metadata/version-hint.text", b"1".to_vec()).aged(old));
+    out
 }

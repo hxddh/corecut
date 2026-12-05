@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use common::scan_local;
@@ -375,13 +376,23 @@ async fn partition_sized_thresholds_find_small_hot_partitions() {
     assert_eq!(o.hotspots[0].rules, [RuleId::R4]);
     assert_eq!(o.hotspots[0].files, 25);
 
-    // Off: partitions are judged as the table is.
+    // Off: partitions are judged as the table is. Small files have no
+    // table-size guard any more (severity is capped by size instead), so
+    // the hot partition is still the only dirty one.
     let off = RuleConfig {
         partition_scaled: false,
         ..RuleConfig::default()
     };
     let s = report::snapshot(out.dataset, &off, None);
-    assert!(scope::dirty_files(&s.dataset, &s.assessment).is_empty());
+    let hot_files: BTreeSet<u64> = s
+        .dataset
+        .files
+        .iter()
+        .filter(|f| f.path.starts_with("dt=hot/"))
+        .map(|f| f.file_id)
+        .collect();
+    let dirty = scope::dirty_files(&s.dataset, &s.assessment);
+    assert!(dirty.keys().all(|id| hot_files.contains(id)), "{dirty:?}");
 }
 
 #[tokio::test]

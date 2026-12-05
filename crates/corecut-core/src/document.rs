@@ -66,6 +66,11 @@ pub const LABELS: &[(&str, &str)] = &[
     ("report.rows", "Rows"),
     ("report.files", "Files"),
     ("report.rowGroups", "Row groups"),
+    ("report.keys", "Query keys"),
+    (
+        "report.keysNone",
+        "none known: the order of the data was not judged",
+    ),
     ("report.reclaimable", "Reclaimable"),
     (
         "report.reclaimParts",
@@ -103,7 +108,7 @@ pub const LABELS: &[(&str, &str)] = &[
     ("report.overlap", "Overlap"),
     (
         "report.overlapHint",
-        "Overlap is the share of row groups a lookup on the column cannot skip: 0 when sorted, 1 when every row group spans the whole range.",
+        "Overlap is the share of the column a lookup on it reads: 1/N when sorted into N row groups, 1 when every row group spans the whole range. It matters on query keys, the columns queries filter on.",
     ),
     ("report.plan", "Fix plan"),
     ("report.sortBy", "Sort by"),
@@ -345,6 +350,19 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
         (l.get("report.rows"), count(t.rows)),
         (l.get("report.files"), count(t.active_data_files)),
         (l.get("report.rowGroups"), count(t.units)),
+        (
+            l.get("report.keys"),
+            if o.keys.keys.is_empty() {
+                l.get("report.keysNone")
+            } else {
+                o.keys
+                    .keys
+                    .iter()
+                    .map(|k| k.path.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+        ),
     ];
     let r = &o.reclaimable;
     summary.push((

@@ -55,7 +55,12 @@ pub fn archive_of(dir: &Path, out: &Path) -> PathBuf {
             &cx,
         ))
         .unwrap();
-    let snap = report::snapshot(o.dataset, &RuleConfig::default(), None);
+    // `id` is the column these tables' queries filter on.
+    let cfg = RuleConfig {
+        keys: vec!["id".into()],
+        ..RuleConfig::default()
+    };
+    let snap = report::snapshot(o.dataset, &cfg, None);
     archive::write_file(out, &archive::write(&snap, None).unwrap()).unwrap();
     out.to_path_buf()
 }
@@ -108,10 +113,11 @@ pub fn app() -> Headless {
 /// Every laid-out view has finite, non-negative-size bounds.
 pub fn assert_finite_layout(app: &Headless) {
     for n in app.screen().layout_nodes() {
-        let b = format!("{:?}", n);
+        // The bounds only: a text may well say "inferred".
+        let b = format!("{:?}", n.bounds);
         assert!(
             !b.contains("NaN") && !b.contains("inf"),
-            "non-finite layout: {b}"
+            "non-finite layout: {n:?}"
         );
     }
 }

@@ -1,0 +1,175 @@
+//! Order is judged on query keys only (3.0): a table sorted by its key is
+//! healthy however random its other columns are; with no key known, R3
+//! names candidates instead of firing; whole files that overlap are caught
+//! even when their row groups do not; severity is capped by size.
+
+mod common;
+
+use std::path::Path;
+
+use common::scan_local;
+use corecut_core::archive::Snapshot;
+use corecut_core::keys::KeySource;
+use corecut_core::report;
+use corecut_core::rules::{RuleConfig, RuleId, Severity};
+use corecut_core::scan::ScanOptions;
+use corecut_testkit::{GenFile, parquet_gen, write_dir};
+
+/// A pseudo-random identifier (a hash), the same on every run.
+fn uid(i: i64) -> i64 {
+    (i.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64)).rotate_left(17)
+}
+
+async fn snap(dir: &Path, keys: &[&str]) -> Snapshot {
+    let (out, _) = scan_local(dir, &ScanOptions::default()).await;
+    let cfg = RuleConfig {
+        keys: keys.iter().map(|k| k.to_string()).collect(),
+        ..RuleConfig::default()
+    };
+    report::snapshot(out.dataset, &cfg, None)
+}
+
+fn r3(s: &Snapshot) -> Option<&corecut_core::rules::Finding> {
+    s.assessment.findings.iter().find(|f| f.rule == RuleId::R3)
+}
+
+/// Four files, sorted by `id`, with a random `uid`.
+fn sorted_table(dir: &Path) {
+    let files: Vec<GenFile> = (0..4i64)
+        .map(|f| {
+            let ids: Vec<i64> = (f * 4000..(f + 1) * 4000).collect();
+            let uids: Vec<i64> = ids.iter().map(|i| uid(*i)).collect();
+            GenFile::new(
+                &format!("part-{f}.parquet"),
+                parquet_gen::two_int_file(&ids, &uids, 500),
+            )
+        })
+        .collect();
+    write_dir(dir, &files);
+}
+
+/// The same rows, every file spanning the whole range.
+fn shuffled_table(dir: &Path) {
+    let files: Vec<GenFile> = (0..4i64)
+        .map(|f| {
+            let ids: Vec<i64> = (0..4000).map(|r| r * 4 + f).collect();
+            // Rows in an order unrelated to either column.
+            let mut rows: Vec<(i64, i64)> = ids.iter().map(|i| (uid(i * 31 + 7), *i)).collect();
+            rows.sort();
+            let ids: Vec<i64> = rows.iter().map(|r| r.1).collect();
+            let uids: Vec<i64> = ids.iter().map(|i| uid(*i)).collect();
+            GenFile::new(
+                &format!("part-{f}.parquet"),
+                parquet_gen::two_int_file(&ids, &uids, 500),
+            )
+        })
+        .collect();
+    write_dir(dir, &files);
+}
+
+#[tokio::test]
+async fn a_table_sorted_by_its_key_is_not_out_of_order() {
+    let d = tempfile::tempdir().unwrap();
+    sorted_table(d.path());
+    let s = snap(d.path(), &[]).await;
+    assert!(r3(&s).is_none(), "{:?}", s.assessment.findings);
+    let keys = &s.assessment.keys;
+    assert_eq!(keys.keys.len(), 1);
+    assert_eq!(keys.keys[0].path, "id");
+    assert_eq!(keys.keys[0].source, KeySource::Inferred);
+    // `uid` is as random as can be, and does not matter.
+    let uid_col = s
+        .assessment
+        .columns
+        .iter()
+        .find(|c| c.path == "uid")
+        .unwrap();
+    assert!(uid_col.overlap.ebsf.unwrap() > 0.9);
+    assert!(
+        corecut_core::scope::dirty_files(&s.dataset, &s.assessment)
+            .values()
+            .all(|r| !r.contains(&corecut_core::scope::DirtyReason::Overlap))
+    );
+}
+
+#[tokio::test]
+async fn without_a_known_key_r3_names_candidates() {
+    let d = tempfile::tempdir().unwrap();
+    shuffled_table(d.path());
+    let s = snap(d.path(), &[]).await;
+    assert!(r3(&s).is_none());
+    assert!(s.assessment.keys.is_empty());
+    assert!(!s.assessment.keys.candidates.is_empty());
+
+    // Declared: out of order, and small enough to stay Low.
+    let s = snap(d.path(), &["id"]).await;
+    let f = r3(&s).expect("R3 on the declared key");
+    assert_eq!(f.severity, Severity::Low);
+    assert!(f.ratio > 0.5, "{}", f.ratio);
+    assert_eq!(s.assessment.keys.keys[0].source, KeySource::Declared);
+
+    // A name that matches nothing is reported, not guessed.
+    let s = snap(d.path(), &["nope"]).await;
+    assert_eq!(s.assessment.keys.unknown, vec!["nope".to_string()]);
+}
+
+/// Each file sorted inside (its row groups apart) but spanning the whole
+/// range: zone maps prune row groups, yet every query opens every file.
+#[tokio::test]
+async fn files_that_overlap_are_out_of_order_even_when_row_groups_are_not() {
+    let d = tempfile::tempdir().unwrap();
+    let files: Vec<GenFile> = (0..8i64)
+        .map(|f| {
+            let ids: Vec<i64> = (0..2000).map(|r| r * 8 + f).collect();
+            let uids: Vec<i64> = ids.iter().map(|i| uid(*i)).collect();
+            GenFile::new(
+                &format!("part-{f}.parquet"),
+                parquet_gen::two_int_file(&ids, &uids, 100),
+            )
+        })
+        .collect();
+    write_dir(d.path(), &files);
+    let s = snap(d.path(), &["id"]).await;
+    let col = s
+        .assessment
+        .columns
+        .iter()
+        .find(|c| c.path == "id")
+        .unwrap();
+    let files = col.files.as_ref().unwrap();
+    assert!(files.ebsf.unwrap() > 0.9, "{files:?}");
+    let f = r3(&s).expect("R3 from file overlap");
+    assert!(f.detail[0]["file_ebsf"].is_string());
+}
+
+#[tokio::test]
+async fn severity_is_capped_by_size() {
+    assert_eq!(Severity::cap_for_bytes(891), Severity::Low);
+    assert_eq!(Severity::cap_for_bytes(5 << 30), Severity::Medium);
+    assert_eq!(Severity::cap_for_bytes(50 << 30), Severity::High);
+    assert_eq!(Severity::cap_for_bytes(500 << 30), Severity::Critical);
+    assert_eq!(Severity::cap_for_files(239), Severity::Low);
+    assert_eq!(Severity::cap_for_files(20_000), Severity::High);
+}
+
+/// Archives made with 2.x rules are judged again when opened.
+#[tokio::test]
+async fn old_assessments_are_made_again() {
+    let d = tempfile::tempdir().unwrap();
+    sorted_table(d.path());
+    let mut s = snap(d.path(), &[]).await;
+    s.assessment.rules_version = 0;
+    s.assessment.keys = Default::default();
+    let out = tempfile::tempdir().unwrap();
+    let path = out.path().join("old.corecut");
+    let bytes = corecut_core::archive::write(&s, None).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let a = corecut_core::archive::open(&path, corecut_core::archive::DEFAULT_MEM_BUDGET).unwrap();
+    assert_eq!(
+        a.snapshot.assessment.rules_version,
+        corecut_core::rules::RULES_VERSION
+    );
+    assert_eq!(a.snapshot.assessment.keys.keys[0].path, "id");
+    let p = corecut_core::archive::peek(&path).unwrap();
+    assert_eq!(p.health_score, a.snapshot.assessment.health_score);
+}

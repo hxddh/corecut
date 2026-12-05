@@ -78,6 +78,7 @@ pub fn overview(o: &Overview) -> String {
             c.storage_per_month, c.currency, c.reclaimable_per_month, c.currency
         );
     }
+    let _ = writeln!(s, "{}", keys_line(&o.keys));
     if d.partial {
         let _ = writeln!(s, "PARTIAL: the probe budget stopped the scan early");
     }
@@ -127,34 +128,118 @@ pub fn overview(o: &Overview) -> String {
         }
     }
     let _ = writeln!(s, "\nColumns (largest {})", o.columns.len().min(20));
-    if o.columns.iter().any(|c| c.intra.is_some()) {
-        let _ = writeln!(s, "  p.ebsf: EBSF inside partitions, which R3 judges");
-    }
     let _ = writeln!(
         s,
-        "  {:<32} {:>10} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
-        "column", "bytes", "share", "ratio", "plain", "ebsf", "depth", "p.ebsf"
+        "  read: share of the column a lookup on it reads (query keys only; 1/N when sorted, 100% when not)\n  files: share of the data such a lookup opens, file by file; † dropped column"
+    );
+    let _ = writeln!(
+        s,
+        "  {:<32} {:>10} {:>7} {:>7} {:>7} {:>5} {:>7} {:>7}",
+        "column", "bytes", "share", "compr", "plain", "key", "read", "files"
     );
     for c in o.columns.iter().take(20) {
         let mut name = c.path.clone();
         if c.is_dead {
             name.push_str(" †");
         }
+        let key = o.keys.contains(c.field_id);
+        let read = c.intra.as_ref().and_then(|p| p.ebsf).or(c.overlap.ebsf);
+        let files = c.files.as_ref().and_then(|f| f.ebsf);
         let _ = writeln!(
             s,
-            "  {:<32} {:>10} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
+            "  {:<32} {:>10} {:>7} {:>7} {:>7} {:>5} {:>7} {:>7}",
             truncate(&name, 32),
             bytes(c.compressed_bytes),
             pct(c.share),
-            opt(c.compression_ratio),
+            c.compression_ratio
+                .map(|r| format!("{r:.1}×"))
+                .unwrap_or_else(|| "–".into()),
             c.plain_ratio.map(pct).unwrap_or_else(|| "–".into()),
-            opt(c.overlap.ebsf),
-            opt(c.overlap.mean_overlap_depth),
-            opt(c.intra.as_ref().and_then(|p| p.ebsf))
+            if key { "●" } else { "" },
+            if key {
+                read.map(pct).unwrap_or_else(|| "–".into())
+            } else {
+                "–".into()
+            },
+            if key {
+                files.map(pct).unwrap_or_else(|| "–".into())
+            } else {
+                "–".into()
+            },
         );
+    }
+    if let Some(next) = next_step(o) {
+        let _ = writeln!(s, "\nNext: {next}");
     }
     for w in &o.warnings {
         let _ = writeln!(s, "warning {}: {}", w.code, w.message);
+    }
+    s
+}
+
+/// The command worth running next, from the findings.
+fn next_step(o: &Overview) -> Option<String> {
+    use corecut_core::rules::RuleId;
+    let fired = |r: RuleId| o.findings.iter().any(|f| f.rule == r);
+    let key = o.keys.keys.first().map(|k| k.path.clone());
+    if o.keys.keys.is_empty() && !o.keys.candidates.is_empty() {
+        return Some(format!(
+            "corecut inspect <archive> --key {}   (say which column queries filter on)",
+            o.keys.candidates[0]
+        ));
+    }
+    let rewrite = [
+        RuleId::R1,
+        RuleId::R2,
+        RuleId::R3,
+        RuleId::R4,
+        RuleId::R6,
+        RuleId::R7,
+    ]
+    .iter()
+    .any(|r| fired(*r));
+    if !rewrite {
+        return None;
+    }
+    let mut cmd = "corecut sim <archive> --rewrite dirty".to_string();
+    if fired(RuleId::R3)
+        && let Some(k) = key
+    {
+        cmd.push_str(&format!(" --order-by {k}"));
+    }
+    cmd.push_str(" --emit-sql spark");
+    Some(cmd)
+}
+
+/// Which columns order was judged on, and where they come from.
+pub fn keys_line(k: &corecut_core::keys::QueryKeys) -> String {
+    use corecut_core::keys::KeySource;
+    let mut s = if k.keys.is_empty() {
+        let mut line =
+            "Query keys: none known — order is not judged; declare them with --key".to_string();
+        if !k.candidates.is_empty() {
+            line.push_str(&format!(" (candidates: {})", k.candidates.join(", ")));
+        }
+        line
+    } else {
+        let names: Vec<String> = k
+            .keys
+            .iter()
+            .map(|q| {
+                let src = match q.source {
+                    KeySource::Declared => "declared",
+                    KeySource::SortOrder => "table sort order",
+                    KeySource::Identifier => "identifier field",
+                    KeySource::Index => "scalar index",
+                    KeySource::Inferred => "inferred from the layout",
+                };
+                format!("{} ({src})", q.path)
+            })
+            .collect();
+        format!("Query keys: {}", names.join(", "))
+    };
+    if !k.unknown.is_empty() {
+        s.push_str(&format!("; no such column: {}", k.unknown.join(", ")));
     }
     s
 }
@@ -378,7 +463,19 @@ pub fn dry_run(e: &DryRunEstimate) -> String {
 
 pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "Relayout projection ({:?})", p.basis);
+    let _ = writeln!(
+        s,
+        "Fix plan — {}",
+        match (p.basis, sample) {
+            (corecut_core::sim::Basis::Measured, Some(r)) => format!(
+                "estimate calibrated on a {} sample ({} row groups)",
+                bytes(r.sample_wire_bytes),
+                r.sampled_row_groups
+            ),
+            (corecut_core::sim::Basis::Measured, None) => "estimate calibrated on a sample".into(),
+            _ => "estimate (not calibrated; --sample-mb measures it)".into(),
+        }
+    );
     let _ = writeln!(
         s,
         "  files {} → {}   row groups {} → {}   data {} → {}",
@@ -390,82 +487,57 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
         bytes(p.after.data_bytes)
     );
     let f = &p.freed;
-    let _ = writeln!(
-        s,
-        "  freed {} (dead columns {}, deleted rows {}, delete files {}, orphans {}, historical {})",
-        bytes(f.total_bytes),
-        bytes(f.dead_column_bytes),
-        bytes(f.deleted_row_bytes),
-        bytes(f.delete_file_bytes),
-        bytes(f.orphan_bytes),
-        bytes(f.historical_bytes)
-    );
-    if let (Some(b), Some(a)) = (p.scan_bytes_before, p.scan_bytes_after) {
-        let _ = writeln!(s, "  point-lookup scan {} → {}", bytes(b), bytes(a));
+    if f.total_bytes > 0 {
+        let parts: Vec<String> = [
+            ("dead columns", f.dead_column_bytes),
+            ("deleted rows", f.deleted_row_bytes),
+            ("delete files", f.delete_file_bytes),
+            ("orphans", f.orphan_bytes),
+            ("history", f.historical_bytes),
+        ]
+        .iter()
+        .filter(|(_, b)| *b > 0)
+        .map(|(n, b)| format!("{n} {}", bytes(*b)))
+        .collect();
+        let _ = writeln!(s, "  frees {} ({})", bytes(f.total_bytes), parts.join(", "));
+    }
+    // What a query on the sort key reads: the number that matters.
+    for c in p.columns.iter().filter(|c| c.sort_position.is_some()) {
+        let (b, a, inside) = match (c.intra_ebsf_before, c.intra_ebsf_after) {
+            (Some(b), Some(a)) => (Some(b), Some(a), " inside a partition"),
+            _ => (c.ebsf_before, c.ebsf_after, ""),
+        };
+        if let (Some(b), Some(a)) = (b, a) {
+            let _ = writeln!(
+                s,
+                "  a lookup on {}{} reads {} → {} of it",
+                c.path,
+                inside,
+                pct(b),
+                pct(a)
+            );
+        }
     }
     match (p.payback_queries, &p.payback_note) {
         (Some(q), _) => {
             let _ = writeln!(
                 s,
-                "  rewrite {} pays back after ~{q} queries",
+                "  the rewrite ({} read and written) pays back after ~{q} such lookups",
                 bytes(p.rewrite_bytes)
             );
         }
         (None, Some(n)) => {
-            let _ = writeln!(s, "  payback: {n}");
+            let _ = writeln!(s, "  {n}");
         }
         _ => {}
     }
-    for c in p
-        .columns
-        .iter()
-        .filter(|c| c.sort_position.is_some() || c.bloom)
-    {
-        let _ = writeln!(
-            s,
-            "  {:<28} {:>10} → {:>10}  ebsf {} → {}{}{}",
-            truncate(&c.path, 28),
-            bytes(c.bytes_before),
-            bytes(c.bytes_after),
-            opt(c.ebsf_before),
-            opt(c.ebsf_after),
-            if c.intra_ebsf_before.is_some() || c.intra_ebsf_after.is_some() {
-                format!(
-                    "  intra-partition {} → {}",
-                    opt(c.intra_ebsf_before),
-                    opt(c.intra_ebsf_after)
-                )
-            } else {
-                String::new()
-            },
-            if c.bloom { "  bloom" } else { "" }
-        );
-    }
-    if let Some(r) = sample {
-        let _ = writeln!(
-            s,
-            "  sample: {} row groups from {} files, {} rows, read {}",
-            r.sampled_row_groups,
-            r.sampled_files,
-            r.sample_rows,
-            bytes(r.sample_wire_bytes)
-        );
-    }
-    if !p.assumptions.is_empty() {
-        let _ = writeln!(s, "  assumes:");
-        for a in &p.assumptions {
-            let _ = writeln!(
-                s,
-                "    {}{}",
-                a.value,
-                if a.measured { "  (measured)" } else { "" }
-            );
-        }
+    for c in p.columns.iter().filter(|c| c.bloom) {
+        let _ = writeln!(s, "  Bloom filter on {}", c.path);
     }
     if let Some(sg) = &p.surgical {
         let _ = writeln!(
             s,
-            "  surgical: {} of {} {} ({} files, {} of the bytes): excess scan −{}, deleted rows −{}",
+            "  rewrites {} of {} {} ({} files, {} of the data), most worth it first:",
             sg.selected.len(),
             sg.partitions,
             if sg.partitioned {
@@ -474,17 +546,14 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
                 "groups"
             },
             sg.selected_files,
-            pct(sg.share),
-            pct(sg.overlap_removed),
-            pct(sg.deleted_rows_removed)
+            pct(sg.share)
         );
         for r in sg.selected.iter().take(10) {
             let _ = writeln!(
                 s,
-                "    {:<36} {:>10}  return {}",
+                "    {:<36} {:>10}",
                 truncate(&r.label, 36),
-                bytes(r.bytes),
-                ratio_str(r.roi)
+                bytes(r.bytes)
             );
         }
     }
@@ -497,14 +566,22 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
         };
         let _ = writeln!(
             s,
-            "  pruning funnel for {q}{} (before → after):",
+            "  bytes left for {q}{} (before → after):",
             if f.query.partition_filter {
                 " and one partition"
             } else {
                 ""
             }
         );
-        for st in &f.stages {
+        // Stages that do nothing for this table (no partition filter, no
+        // index) are left out.
+        for (i, st) in f.stages.iter().enumerate() {
+            let prev = i.checked_sub(1).and_then(|j| f.stages.get(j));
+            if matches!(st.stage.as_str(), "partitions" | "indexes")
+                && prev.is_some_and(|p| p.before == st.before && p.after == st.after)
+            {
+                continue;
+            }
             let _ = writeln!(
                 s,
                 "    {:<11} {:>10} → {:>10}",
@@ -517,8 +594,52 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
             let _ = writeln!(s, "    ({n})");
         }
     }
+    if !p.assumptions.is_empty() {
+        let _ = writeln!(s, "  assumes:");
+        for a in &p.assumptions {
+            let _ = writeln!(
+                s,
+                "    {}{}",
+                a.value,
+                if a.measured { "  (measured)" } else { "" }
+            );
+        }
+    }
     for n in &p.notes {
         let _ = writeln!(s, "  note: {n}");
+    }
+    s
+}
+
+/// Predicted against actual, after a rewrite.
+pub fn prediction_check(c: &corecut_core::sim::PredictionCheck) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Prediction vs the snapshot after: {}",
+        if c.within {
+            "within 25%"
+        } else {
+            "off by more than 25%"
+        }
+    );
+    let row =
+        |s: &mut String, name: &str, c: &corecut_core::sim::Checked, f: &dyn Fn(f64) -> String| {
+            let _ = writeln!(
+                s,
+                "  {:<22} predicted {:>12}   actual {:>12}   {}",
+                name,
+                f(c.predicted),
+                f(c.actual),
+                c.error
+                    .map(|e| format!("{:+.0}%", e * 100.0))
+                    .unwrap_or_else(|| "–".into())
+            );
+        };
+    row(&mut s, "data files", &c.files, &|v| format!("{v:.0}"));
+    row(&mut s, "data", &c.data_bytes, &|v| bytes(v.max(0.0) as u64));
+    if let (Some(k), Some(key)) = (&c.key_read, &c.key) {
+        row(&mut s, &format!("read on {key}"), k, &|v| pct(v));
     }
     s
 }

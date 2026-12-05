@@ -33,6 +33,19 @@ struct Server {
     cancel: CancellationToken,
 }
 
+/// A JSON array of strings argument (empty when absent).
+fn str_list(args: &Value, name: &str) -> Vec<String> {
+    args.get(name)
+        .and_then(Value::as_array)
+        .map(|v| {
+            v.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn tools() -> Value {
     let archive = json!({"type": "string", "description": "Archive handle returned by scan_dataset (mem:N) or a .corecut path under an allowed root"});
     // S3 connection, shared by every tool that reads the dataset.
@@ -61,6 +74,7 @@ fn tools() -> Value {
                 "max_requests": {"type": "integer", "minimum": 1},
                 "max_transfer_mb": {"type": "integer", "minimum": 1},
                 "skip_orphans": {"type": "boolean", "description": "Skip orphan analysis; Iceberg and Lance tables are listed by their metadata directories only (much faster on large tables)"},
+                "keys": {"type": "array", "items": {"type": "string"}, "description": "Columns queries filter on: order is judged on these only (default: the table's sort order, else the column it is visibly written by)"},
                 "redact": {"type": "boolean"}
             })), "required": ["uri"]}
         },
@@ -226,6 +240,7 @@ impl Server {
                     metadata: str_arg(args, "metadata").map(str::to_string),
                     store: store_opts(args)?,
                     skip_orphans: args.get("skip_orphans").and_then(Value::as_bool) == Some(true),
+                    keys: str_list(args, "keys"),
                     ..ScanOptions::default()
                 };
                 let out = scan(&loc, &opts, self.cancel.child_token()).await?;
@@ -234,7 +249,11 @@ impl Server {
                 } else {
                     None
                 };
-                let snap = report::snapshot(out.dataset, &RuleConfig::default(), redactor.as_ref());
+                let cfg = RuleConfig {
+                    keys: str_list(args, "keys"),
+                    ..RuleConfig::default()
+                };
+                let snap = report::snapshot(out.dataset, &cfg, redactor.as_ref());
                 let bytes = archive::write(&snap, redactor.as_ref().map(Redactor::fingerprint))?;
                 if let Some(p) = &output {
                     archive::write_file(p, &bytes)?;

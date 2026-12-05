@@ -241,3 +241,75 @@ async fn no_orphans_reads_the_same_table_from_its_metadata_directory() {
         OrphanAnalysis::Disabled(_)
     ));
 }
+
+/// Deletes and dropped columns as a v3 merge-on-read table really has
+/// them: every deletion vector in a shared Puffin file counts, deletes of
+/// rewritten files and equality-delete keys do not count as deleted rows,
+/// and dropped columns are dead bytes rather than live columns.
+#[tokio::test]
+async fn v3_merge_on_read_deletes_and_dropped_columns() {
+    use corecut_core::rules::{RuleConfig, RuleId, assess};
+    let d = tempfile::tempdir().unwrap();
+    let (files, truth) = iceberg_gen::mor_table_v3(&base_uri(d.path()));
+    write_dir(d.path(), &files);
+    let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
+    let ds = &out.dataset;
+    for (p, rows) in &truth.deleted_rows {
+        let f = file(ds, p);
+        let frag = ds
+            .fragments
+            .iter()
+            .find(|x| Some(x.fragment_id) == f.fragment_id)
+            .unwrap();
+        assert_eq!(frag.deleted_rows, *rows, "{p}");
+    }
+    let puffin = file(ds, "data/dvs.puffin");
+    assert_eq!(puffin.row_count, Some(5 + 6 + 9));
+    assert_eq!(puffin.probe, ProbeStatus::Skipped("spread".into()));
+    assert_eq!(
+        file(ds, "data/pd.parquet").probe,
+        ProbeStatus::Skipped("dangling".into())
+    );
+    assert_eq!(file(ds, "data/eq.parquet").kind, FileKind::EqualityDelete);
+
+    let dropped = ds.fields.iter().find(|f| f.field_id == 3).expect("field 3");
+    assert!(dropped.is_tombstoned);
+    assert!(file(ds, "data/d1.parquet").tombstoned_bytes > 0);
+
+    let a = assess(ds, &RuleConfig::default());
+    let fired: Vec<RuleId> = a.findings.iter().map(|f| f.rule).collect();
+    // 11 deleted rows of 200: below R6's 10%, whatever the 1000 equality
+    // keys and the dangling deletes say.
+    assert!(!fired.contains(&RuleId::R6), "{fired:?}");
+    assert!(fired.contains(&RuleId::R7), "{fired:?}");
+    assert!(
+        a.findings
+            .iter()
+            .all(|f| f.rule == RuleId::R7 || !f.field_ids.contains(&3)),
+        "a dropped column only feeds R7"
+    );
+}
+
+/// A metadata file newer than the one chosen by number (another branch's
+/// commit, a failed commit) turns orphan analysis off: files only it
+/// references must never be called orphans on a guess.
+#[tokio::test]
+async fn forked_metadata_disables_orphans() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut files, _) = iceberg_gen::dv_table_v3(&base_uri(d.path()));
+    let fork = files
+        .iter()
+        .find(|f| f.rel == "metadata/00001-9f8e.metadata.json")
+        .unwrap()
+        .clone();
+    files.push(corecut_testkit::GenFile {
+        rel: "metadata/00001-aaaa.metadata.json".into(),
+        ..fork
+    });
+    write_dir(d.path(), &files);
+    let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
+    assert!(matches!(
+        out.dataset.meta.orphan_analysis,
+        OrphanAnalysis::Disabled(_)
+    ));
+}

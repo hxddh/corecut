@@ -1,7 +1,7 @@
 // Corecut workbench: one window — a title bar with the dataset, its scope and
 // the toolbar; a sidebar of pages in the order of an investigation; the page;
 // and the evidence pane below it. Settings live in a window of their own.
-import { effect, keymap, mount, Notifications, setColorScheme, setTheme, signal, Text, View } from "nsh";
+import { effect, keymap, mount, Notifications, setColorScheme, setTheme, signal, Text, untracked, View } from "nsh";
 import { AlertDialog, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Application, currentWindow, focusedWindow, Menu } from "nsh/desktop";
 import { setLocale, t } from "nsh/i18n";
@@ -13,7 +13,7 @@ import { History } from "./src/views/History";
 import { reopen } from "./src/views/Recent";
 import { openRules } from "./src/views/Rules";
 import { scopeTitle } from "./src/views/ScopeMenu";
-import { cancelAll, copyText, drawerOpen, errorText, openSettings, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, settingsRequest, show, sidebarOpen, state, switcherOpen, toast } from "./src/store";
+import { applySavedKeys, cancelAll, copyText, drawerOpen, errorText, openSettings, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, settingsRequest, show, sidebarOpen, state, switcherOpen, toast } from "./src/store";
 import { PAPER } from "./src/themes";
 import { Btn, Icon, IS_MAC } from "./src/ui";
 import { ColumnsPage } from "./src/views/ColumnsPage";
@@ -80,6 +80,11 @@ function restorePrefs() {
     last = src;
     const kind = !s.can_rescan ? "archive" : /^[a-z][a-z0-9+.-]*:\/\//i.test(src) ? "uri" : "folder";
     remember(src, kind, s.dataset.dataset.format);
+  });
+  // Judge every dataset that opens with the query keys declared for it.
+  effect(() => {
+    if (!restored() || !state().dataset) return;
+    untracked(() => applySavedKeys());
   });
 }
 

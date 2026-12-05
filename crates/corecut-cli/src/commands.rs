@@ -191,6 +191,7 @@ pub async fn run(cli: Cli) -> u8 {
             orphan_grace,
             rewrite_prefix,
             no_orphans,
+            full_footers,
             price_profile,
             store,
             gate: gate_args,
@@ -215,6 +216,8 @@ pub async fn run(cli: Cli) -> u8 {
                     store: store.options(),
                     rewrite_prefixes: parse_rewrites(&rewrite_prefix)?,
                     skip_orphans: no_orphans,
+                    full_footers,
+                    keys: gate_args.keys.clone(),
                     ..ScanOptions::default()
                 };
                 let prices = load_prices(price_profile.as_deref())?;
@@ -240,7 +243,11 @@ pub async fn run(cli: Cli) -> u8 {
                 } else {
                     None
                 };
-                let snap = report::snapshot(out.dataset, &RuleConfig::default(), redactor.as_ref());
+                let cfg = RuleConfig {
+                    keys: gate_args.keys.clone(),
+                    ..RuleConfig::default()
+                };
+                let snap = report::snapshot(out.dataset, &cfg, redactor.as_ref());
                 let mut kept = None;
                 if output.is_some() || keep_history.is_some() {
                     let bytes =
@@ -292,7 +299,8 @@ pub async fn run(cli: Cli) -> u8 {
             json,
         } => {
             let r: Result<u8> = async {
-                let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                let mut a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                a.snapshot.with_keys(&gate_args.keys);
                 let mut verdict = None;
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 let sliced = scope_mod::slice(&a.snapshot, &sc)?;
@@ -369,7 +377,8 @@ pub async fn run(cli: Cli) -> u8 {
                         .unwrap_or(DocFormat::Markdown),
                     (None, None) => DocFormat::Markdown,
                 };
-                let a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                let mut a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                a.snapshot.with_keys(&gate_args.keys);
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 let s = scope_mod::slice(&a.snapshot, &sc)?;
                 let ov = report::overview(&s, None);
@@ -394,6 +403,7 @@ pub async fn run(cli: Cli) -> u8 {
         }
         Command::Sim {
             archive: path,
+            keys,
             order_by,
             curve,
             codec,
@@ -407,11 +417,13 @@ pub async fn run(cli: Cli) -> u8 {
             emit_sql,
             table,
             retention_hours,
+            check,
             store,
             json,
         } => {
             let r: Result<u8> = async {
                 let mut a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
+                a.snapshot.with_keys(&keys);
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 a.snapshot = scope_mod::slice(&a.snapshot, &sc)?;
                 let plan = SimPlan {
@@ -464,9 +476,19 @@ pub async fn run(cli: Cli) -> u8 {
                         )
                     })
                     .transpose()?;
-                let data = serde_json::json!({ "projection": projection, "sample": sample, "script": script });
+                let checked = check
+                    .map(|p| -> Result<_> {
+                        let after = archive::open(&p, DEFAULT_MEM_BUDGET)?;
+                        Ok(corecut_core::sim::check(&projection, &after.snapshot))
+                    })
+                    .transpose()?;
+                let data = serde_json::json!({ "projection": projection, "sample": sample, "script": script, "check": checked });
                 emit(json, &ok("sim", &data), || {
                     let mut t = human::projection(&projection, sample.as_ref());
+                    if let Some(c) = &checked {
+                        t.push('\n');
+                        t.push_str(&human::prediction_check(c));
+                    }
                     if let Some(sc) = &script {
                         t.push('\n');
                         t.push_str(sc);

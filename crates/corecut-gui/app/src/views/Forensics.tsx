@@ -69,6 +69,9 @@ export function Forensics() {
               <Text class="flex-1 text-[13px] font-semibold text-foreground" tooltip={tip(t("fx.cohortsHint"))}>
                 {f()!.key_column ? t("fx.cohortsOn", { column: f()!.key_column! }) : t("fx.cohorts")}
               </Text>
+              <If when={f()!.writers_sampled}>
+                <Text testID="writers-sampled" class="text-[12px] text-muted-foreground">{t("fx.sampled")}</Text>
+              </If>
               <Btn label={t("fx.scope")} icon={I.ListFilter} size="sm" testID="writer-scope" disabled={!current()} onPress={() => current() && setScope({ kind: "writer", value: current()!.writer })} />
               <Btn label={t("parts.plan")} icon={I.Wrench} size="sm" testID="writer-plan" disabled={!current()} onPress={() => current() && simulateScope({ kind: "writer", value: current()!.writer })} />
             </View>

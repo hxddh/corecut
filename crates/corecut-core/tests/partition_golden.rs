@@ -37,7 +37,14 @@ async fn table(parts: usize, groups: usize, sorted: bool) -> Snapshot {
         .collect();
     write_dir(d.path(), &files);
     let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
-    report::snapshot(out.dataset, &RuleConfig::default(), None)
+    report::snapshot(
+        out.dataset,
+        &RuleConfig {
+            keys: vec!["id".into()],
+            ..RuleConfig::default()
+        },
+        None,
+    )
 }
 
 fn id_column(s: &Snapshot) -> &ColumnStats {

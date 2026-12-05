@@ -134,6 +134,7 @@ fn scopes_forensics_matrix_and_surgery() {
     // The fix plan: rewrite only what needs it, model a range query.
     app.press("id:nav-simulator").unwrap();
     app.press("id:order-id").unwrap();
+    app.press("id:plan-more").unwrap();
     app.press("id:rewrite-dirty").unwrap();
     app.wait_for("id:surgical").unwrap();
     app.press("id:query-range-10").unwrap();

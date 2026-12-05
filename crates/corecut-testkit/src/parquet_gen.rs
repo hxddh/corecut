@@ -54,6 +54,68 @@ pub fn int_file(values: &[i64], tags: usize, rows_per_group: usize) -> Vec<u8> {
     )
 }
 
+/// Two int64 columns, `id` and `uid` (say, a time key and a random
+/// identifier). Row groups of `rows_per_group` rows.
+pub fn two_int_file(id: &[i64], uid: &[i64], rows_per_group: usize) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("uid", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(id.to_vec())),
+            Arc::new(Int64Array::from(uid.to_vec())),
+        ],
+    )
+    .expect("batch");
+    write(
+        &batch,
+        base_props()
+            .set_max_row_group_row_count(Some(rows_per_group))
+            .build(),
+    )
+}
+
+/// Iceberg-style columns with field ids: `id` (1), `tag` (2) and `old` (3),
+/// a column the table's current schema no longer has.
+pub fn int_file_with_dropped(values: &[i64]) -> Vec<u8> {
+    let with_id = |f: Field, id: i32| {
+        f.with_metadata(std::collections::HashMap::from([(
+            "PARQUET:field_id".to_string(),
+            id.to_string(),
+        )]))
+    };
+    let schema = Arc::new(Schema::new(vec![
+        with_id(Field::new("id", DataType::Int64, false), 1),
+        with_id(Field::new("tag", DataType::Utf8, false), 2),
+        with_id(Field::new("old", DataType::Utf8, false), 3),
+    ]));
+    let text: Vec<String> = values
+        .iter()
+        .map(|v| format!("payload-{v:08}-xxxxxxxxxxxxxxxx"))
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(values.to_vec())),
+            Arc::new(StringArray::from(
+                values
+                    .iter()
+                    .map(|v| format!("tag-{}", v % 4))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(text)),
+        ],
+    )
+    .expect("batch");
+    let mut out = Vec::new();
+    let mut w = ArrowWriter::try_new(&mut out, schema, Some(base_props().build())).expect("writer");
+    w.write(&batch).expect("write");
+    w.close().expect("close");
+    out
+}
+
 fn int_file_props(values: &[i64], tags: usize, props: WriterProperties) -> Vec<u8> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),

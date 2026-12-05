@@ -598,7 +598,22 @@ fn compose(
             let sb = c.ebsf_before.unwrap_or(1.0) * c.bytes_before as f64 + b.metadata_bytes as f64;
             let sa =
                 c.ebsf_after.unwrap_or(1.0) * c.bytes_after as f64 + after.metadata_bytes as f64;
-            if sb <= sa {
+            let (fb, fa) = match (c.intra_ebsf_before, c.intra_ebsf_after) {
+                (Some(b), Some(a)) => (b, a),
+                _ => (c.ebsf_before.unwrap_or(1.0), c.ebsf_after.unwrap_or(1.0)),
+            };
+            if fa > 0.9 * fb {
+                (
+                    Some(sb as u64),
+                    Some(sa as u64),
+                    None,
+                    Some(format!(
+                        "sorting by `{}` does not reduce what a query on it reads (the target layout leaves {:.0}% of it to read)",
+                        c.path,
+                        fa * 100.0
+                    )),
+                )
+            } else if sb <= sa {
                 (
                     Some(sb as u64),
                     Some(sa as u64),
@@ -687,6 +702,18 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
         .iter()
         .filter_map(|o| find(&s.assessment.columns, o).map(|c| c.field_id))
         .collect();
+    // Each column's bytes by codec (where footers say), so a rewrite to
+    // ZSTD shrinks only what is uncompressed today.
+    let mut by_codec: BTreeMap<i32, BTreeMap<&str, u64>> = BTreeMap::new();
+    for c in &ds.chunks {
+        if let Some(codec) = c.codec.as_deref() {
+            *by_codec
+                .entry(c.field_id)
+                .or_default()
+                .entry(codec)
+                .or_default() += c.compressed_bytes;
+        }
+    }
     let mut cols = Vec::new();
     let mut after_bytes_total = 0f64;
     let chunk_total = t.chunk_bytes.max(1) as f64;
@@ -698,15 +725,24 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
         let gamma = match measured.and_then(|m| m.gamma.get(&c.path)) {
             Some(g) => *g,
             None => {
-                let current = c.codecs.first().map(String::as_str).unwrap_or("ZSTD");
-                match &plan.codec {
+                let factor = |current: &str| match &plan.codec {
                     Some(k) => codec_factor(&k.name) / codec_factor(current),
                     // Without --codec the scripts write ZSTD: uncompressed
-                    // columns shrink, compressed ones are left as they are.
+                    // bytes shrink, compressed ones are left as they are.
                     None if current == "UNCOMPRESSED" && ds.meta.format != Format::Lance => {
                         codec_factor("ZSTD") / codec_factor(current)
                     }
                     None => 1.0,
+                };
+                match by_codec.get(&c.field_id) {
+                    Some(m) if !m.is_empty() => {
+                        let total: u64 = m.values().sum();
+                        m.iter()
+                            .map(|(codec, b)| factor(codec) * *b as f64)
+                            .sum::<f64>()
+                            / total.max(1) as f64
+                    }
+                    _ => factor(c.codecs.first().map(String::as_str).unwrap_or("ZSTD")),
                 }
             }
         };
@@ -821,20 +857,44 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
         footer_requests: files_after,
     };
 
-    // Payback against the first sort column.
+    // Payback against the first sort column, only when a query on it reads
+    // a clearly smaller share (inside partitions when there are two or
+    // more): savings from compression alone are not a query getting faster.
     let lead = cols.iter().find(|c| c.sort_position == Some(0));
     let (scan_before, scan_after, payback, note) = match lead {
         None => (
             None,
             None,
             None,
-            Some("no --order-by column: scans do not change".to_string()),
+            Some(if files_after < before.files {
+                format!(
+                    "no sort column: what a query reads does not change; a full scan opens {} files instead of {}",
+                    files_after, before.files
+                )
+            } else {
+                "no sort column: what a query reads does not change".to_string()
+            }),
         ),
         Some(c) => {
             let sb = c.ebsf_before.unwrap_or(1.0) * c.bytes_before as f64 + meta_before as f64;
             let sa = c.ebsf_after.unwrap_or(1.0) * c.bytes_after as f64 + meta_after as f64;
             let rewrite = (before.data_bytes + after.data_bytes) as f64;
-            if sb <= sa {
+            let (fb, fa) = match (c.intra_ebsf_before, c.intra_ebsf_after) {
+                (Some(b), Some(a)) => (b, a),
+                _ => (c.ebsf_before.unwrap_or(1.0), c.ebsf_after.unwrap_or(1.0)),
+            };
+            if fa > 0.9 * fb {
+                (
+                    Some(sb as u64),
+                    Some(sa as u64),
+                    None,
+                    Some(format!(
+                        "sorting by `{}` does not reduce what a query on it reads (the target layout leaves {:.0}% of it to read)",
+                        c.path,
+                        fa * 100.0
+                    )),
+                )
+            } else if sb <= sa {
                 (
                     Some(sb as u64),
                     Some(sa as u64),
@@ -868,6 +928,73 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
         funnel: None,
         assumptions: Vec::new(),
     })
+}
+
+/// One predicted number next to what the next snapshot shows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Checked {
+    pub predicted: f64,
+    pub actual: f64,
+    /// `(actual − predicted) / predicted` (`None` when nothing was predicted).
+    #[serde(with = "crate::metrics::fixed6::opt")]
+    pub error: Option<f64>,
+}
+
+impl Checked {
+    fn of(predicted: f64, actual: f64) -> Self {
+        Checked {
+            predicted,
+            actual,
+            error: (predicted.abs() > f64::EPSILON).then(|| (actual - predicted) / predicted),
+        }
+    }
+}
+
+/// A projection held against the snapshot taken after the rewrite: did
+/// the maintenance do what the plan said? Works whoever ran it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PredictionCheck {
+    pub files: Checked,
+    pub data_bytes: Checked,
+    /// The share of data a query on the first sort column reads (inside
+    /// partitions when there are two or more).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_read: Option<Checked>,
+    /// The sort column `key_read` is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Every number within ±25% of the prediction.
+    pub within: bool,
+}
+
+/// Bound for [`PredictionCheck::within`].
+pub const CHECK_TOLERANCE: f64 = 0.25;
+
+/// Holds `p` (projected on the snapshot before) against `after`.
+pub fn check(p: &Projection, after: &Snapshot) -> PredictionCheck {
+    let t = &after.assessment.totals;
+    let files = Checked::of(p.after.files as f64, t.active_data_files as f64);
+    let data_bytes = Checked::of(p.after.data_bytes as f64, t.active_data_bytes as f64);
+    let lead = p.columns.iter().find(|c| c.sort_position == Some(0));
+    let key_read = lead.and_then(|c| {
+        let now = after.assessment.columns.iter().find(|x| x.path == c.path)?;
+        match (c.intra_ebsf_after, now.intra.as_ref().and_then(|i| i.ebsf)) {
+            (Some(pred), Some(act)) => Some(Checked::of(pred, act)),
+            _ => Some(Checked::of(c.ebsf_after?, now.overlap.ebsf?)),
+        }
+    });
+    let ok = |c: &Checked| c.error.is_none_or(|e| e.abs() <= CHECK_TOLERANCE);
+    // A read share is judged in points: 0.01 → 0.02 doubles but is fine.
+    let key_ok = key_read
+        .as_ref()
+        .is_none_or(|c| (c.actual - c.predicted).abs() <= 0.05 || ok(c));
+    PredictionCheck {
+        within: ok(&files) && ok(&data_bytes) && key_ok,
+        files,
+        data_bytes,
+        key: lead.map(|c| c.path.clone()),
+        key_read,
+    }
 }
 
 #[cfg(test)]

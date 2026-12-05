@@ -1,7 +1,7 @@
 //! Scan orchestration: list once, detect the format, probe files
 //! concurrently, assemble the unified model.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -44,6 +44,17 @@ pub struct ScanOptions {
     /// their metadata directories only (`metadata/`; `_versions/`,
     /// `_indices/`, `_deletions/`), never `data/`.
     pub skip_orphans: bool,
+    /// Read the footer of every data file, however large the table. By
+    /// default an Iceberg table of more than
+    /// [`MANIFEST_FIRST_FILES`](crate::formats::manifest_stats::MANIFEST_FIRST_FILES)
+    /// data files is modelled from its manifests, with the footers of
+    /// `footer_sample` files.
+    pub full_footers: bool,
+    /// Data files whose footers are read on a large Iceberg table.
+    pub footer_sample: usize,
+    /// Declared query keys (column paths): they always get per-file
+    /// intervals on a table modelled from its manifests.
+    pub keys: Vec<String>,
 }
 
 impl Default for ScanOptions {
@@ -59,6 +70,9 @@ impl Default for ScanOptions {
             max_pending: 1024,
             rewrite_prefixes: Vec::new(),
             skip_orphans: false,
+            full_footers: false,
+            footer_sample: crate::formats::manifest_stats::DEFAULT_FOOTER_SAMPLE,
+            keys: Vec::new(),
         }
     }
 }
@@ -146,7 +160,9 @@ fn listed_row(
         Listed::Skip => return None,
         Listed::Fixed(k, r) => (k, r),
         Listed::Unreferenced(k) if orphans => {
-            let recent = e.mtime_ms.is_some_and(|t| now_ms - t < grace_ms);
+            // Without a modification time the file's age is unknown: keep it
+            // inside the grace period rather than call it an orphan.
+            let recent = e.mtime_ms.is_none_or(|t| now_ms - t < grace_ms);
             (
                 k,
                 if recent {
@@ -475,6 +491,34 @@ impl ScanCtx<'_> {
         (self.opts.orphan_grace_hours as i64).saturating_mul(3_600_000)
     }
 
+    /// Run `f` over `items` with bounded pending futures and hand each result
+    /// to `sink` as it arrives, so nothing waits in memory (a footer is
+    /// folded into the model and dropped). Cancellation aborts everything.
+    pub async fn probe_each<T, R, F, Fut>(
+        &self,
+        items: Vec<T>,
+        f: F,
+        mut sink: impl FnMut(T, Result<R>),
+    ) -> Result<()>
+    where
+        T: Clone,
+        F: Fn(T) -> Fut,
+        Fut: Future<Output = Result<R>>,
+    {
+        let mut stream = futures::stream::iter(items.into_iter().map(|t| {
+            let fut = f(t.clone());
+            async move { (t, fut.await) }
+        }))
+        .buffer_unordered(self.opts.max_pending.max(1));
+        while let Some((t, r)) = stream.next().await {
+            if matches!(r, Err(CoreError::Cancelled)) || self.cx.cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            sink(t, r);
+        }
+        Ok(())
+    }
+
     /// Run `f` over `items` with bounded pending futures, preserving order.
     /// Cancellation aborts everything (all in-flight futures are dropped).
     pub async fn probe_all<T, R, F, Fut>(&self, items: Vec<T>, f: F) -> Result<Vec<(T, Result<R>)>>
@@ -552,6 +596,11 @@ pub struct Builder {
     pub files: Vec<FileRow>,
     pub chunks: Vec<ChunkRow>,
     pub indices: Vec<TableIndexRow>,
+    /// Query keys the table declares about itself.
+    pub table_keys: Vec<crate::keys::TableKey>,
+    /// Data files whose footer declares each field as its first sorting
+    /// column.
+    pub sort_votes: BTreeMap<i32, u64>,
     pub partial: bool,
     /// Set when historical-only classification cannot be trusted (R8 fused).
     pub retention_fused: bool,
@@ -563,6 +612,8 @@ pub struct Builder {
     listed: Option<(Classifier, usize)>,
     /// First reason to disable orphan analysis after `--no-orphans` did.
     suppressed: Option<(String, bool)>,
+    /// Position of each fragment in `fragments` (kept up to date lazily).
+    frag_index: HashMap<u64, usize>,
 }
 
 impl Builder {
@@ -583,6 +634,8 @@ impl Builder {
             files: Vec::new(),
             chunks: Vec::new(),
             indices: Vec::new(),
+            table_keys: Vec::new(),
+            sort_votes: BTreeMap::new(),
             partial: false,
             retention_fused: false,
             dry_run: None,
@@ -590,7 +643,22 @@ impl Builder {
             failures: BTreeMap::new(),
             listed: None,
             suppressed: None,
+            frag_index: HashMap::new(),
         }
+    }
+
+    /// The fragment `id`, found without a scan of every fragment.
+    pub fn fragment_mut(&mut self, id: u64) -> Option<&mut FragmentRow> {
+        if self.frag_index.len() != self.fragments.len() {
+            self.frag_index = self
+                .fragments
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (f.fragment_id, i))
+                .collect();
+        }
+        let i = *self.frag_index.get(&id)?;
+        self.fragments.get_mut(i)
     }
 
     /// Add a row for each listed object `classify` does not skip, and keep
@@ -644,6 +712,48 @@ impl Builder {
         }
     }
 
+    /// Keys the files declare (a sorting column most of them share) and
+    /// Lance scalar indices, after what the table metadata declared.
+    fn finish_table_keys(&mut self) {
+        use crate::keys::{KeySource, TableKey};
+        let probed = self
+            .files
+            .iter()
+            .filter(|f| f.kind == FileKind::Data && f.probe == ProbeStatus::Ok)
+            .count() as u64;
+        let add = |keys: &mut Vec<TableKey>, id: i32, source| {
+            if !keys.iter().any(|k| k.field_id == id) {
+                keys.push(TableKey {
+                    field_id: id,
+                    source,
+                });
+            }
+        };
+        for (id, n) in &self.sort_votes {
+            if probed > 0 && 2 * n >= probed {
+                add(&mut self.table_keys, *id, KeySource::SortOrder);
+            }
+        }
+        for idx in &self.indices {
+            let k = idx.kind.to_ascii_lowercase();
+            let scalar = [
+                "btree",
+                "bitmap",
+                "labellist",
+                "zonemap",
+                "ngram",
+                "inverted",
+            ]
+            .iter()
+            .any(|s| k.contains(s));
+            if scalar {
+                for id in &idx.fields {
+                    add(&mut self.table_keys, *id, KeySource::Index);
+                }
+            }
+        }
+    }
+
     /// Append a file row, assigning its id.
     pub fn add_file(&mut self, mut row: FileRow) -> u64 {
         let id = self.files.len() as u64;
@@ -664,6 +774,8 @@ impl Builder {
     }
 
     fn finish(mut self, ctx: &ScanCtx<'_>) -> ScanOutput {
+        // Footers arrive in any order: the model does not.
+        self.chunks.sort_by_key(|c| c.file_id);
         align_decimal_scales(&mut self.chunks, &self.decimal_scales);
         for (code, n) in std::mem::take(&mut self.failures) {
             self.warn(
@@ -703,6 +815,7 @@ impl Builder {
             }
             _ => None,
         };
+        self.finish_table_keys();
         let location = ctx.loc.display_safe();
         let mut h = Sha256::new();
         h.update(location.as_bytes());
@@ -724,6 +837,7 @@ impl Builder {
             telemetry: ctx.cx.telemetry.snapshot(),
             partial: self.partial,
             redaction: "safe".into(),
+            table_keys: self.table_keys,
         };
         ScanOutput {
             dataset: Dataset {
@@ -740,5 +854,31 @@ impl Builder {
             dry_run: self.dry_run,
             resume,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreferenced_file_of_unknown_age_is_never_an_orphan() {
+        let classify = Classifier(Arc::new(|_, _| Listed::Unreferenced(FileKind::Other)));
+        let entry = |mtime_ms| ListEntry {
+            key: "t/data/x".into(),
+            size: 1,
+            mtime_ms,
+            etag: None,
+        };
+        let hour = 3_600_000;
+        let row = |e| listed_row(&classify, &e, "data/x", true, 1000 * hour, 72 * hour).unwrap();
+        assert_eq!(
+            row(entry(None)).reachability,
+            Reachability::UnreferencedRecent
+        );
+        assert_eq!(
+            row(entry(Some(0))).reachability,
+            Reachability::UnreferencedOrphan
+        );
     }
 }

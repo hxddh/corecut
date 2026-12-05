@@ -7,11 +7,12 @@ use apache_avro::types::Value as Avro;
 use bytes::{Bytes, BytesMut};
 use serde_json::Value as Json;
 
-use super::field_row;
+use super::manifest_stats::{self, EntryStats, MANIFEST, StatsPlan};
+use super::{FieldRegistry, field_row};
 use crate::error::{CoreError, Result, warn};
 use crate::keycodec::KeyKind;
 use crate::model::{
-    Encryption, FileKind, FileRow, FragmentRow, ProbeStatus, Reachability, SnapshotRow,
+    ChunkRow, Encryption, FileKind, FileRow, FragmentRow, ProbeStatus, Reachability, SnapshotRow,
 };
 use crate::probe::tail::{FetchOpts, fetch_tail};
 use crate::redact::scrub;
@@ -79,6 +80,38 @@ pub fn metadata_file_number(name: &str) -> Option<u64> {
     (rest.starts_with('-') || rest.starts_with(".metadata.json")).then(|| digits.parse().ok())?
 }
 
+/// Whether every listed metadata file is `chosen` itself, in its
+/// `metadata-log`, or older than the log reaches (logs keep only the last
+/// `write.metadata.previous-versions-max` entries).
+fn descends_from_all(ctx: &ScanCtx<'_>, chosen: &str, md: &Json) -> bool {
+    let logged: BTreeSet<String> = md
+        .get("metadata-log")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("metadata-file").and_then(Json::as_str))
+        .filter_map(|p| ctx.resolve(p))
+        .collect();
+    let number = |k: &str| {
+        ctx.rel(k)
+            .and_then(|r| r.strip_prefix("metadata/"))
+            .and_then(metadata_file_number)
+    };
+    let oldest_logged = logged.iter().filter_map(|k| number(k)).min();
+    let Some(chosen_n) = number(chosen) else {
+        return false;
+    };
+    ctx.listing
+        .iter()
+        .filter(|e| ctx.rel(&e.key).is_some_and(is_metadata_json))
+        .all(|e| {
+            e.key == chosen
+                || logged.contains(&e.key)
+                || number(&e.key)
+                    .is_some_and(|n| n < chosen_n && oldest_logged.is_none_or(|o| n < o))
+        })
+}
+
 fn is_metadata_json(rel: &str) -> bool {
     rel.starts_with("metadata/")
         && (rel.ends_with(".metadata.json") || rel.ends_with(".metadata.json.gz"))
@@ -136,6 +169,7 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
             .and_then(|r| r.strip_prefix("metadata/"))
             .and_then(metadata_file_number)
     };
+    let ambiguous = candidates.len() > 1;
     let max_num = candidates.iter().filter_map(|e| num(e)).max();
     let pick: Vec<&crate::probe::ListEntry> = match max_num {
         Some(m) => candidates
@@ -167,6 +201,15 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
         warn::METADATA_HEURISTIC,
         "current metadata chosen heuristically; pass --metadata for catalog-managed tables",
     );
+    // Another branch or catalog may own a commit in the same place: files
+    // only it references would look like orphans. Orphan analysis stays on
+    // only when the chosen file descends from every other metadata file in
+    // its log window (none newer, none forked off).
+    if ambiguous && !descends_from_all(ctx, &key, &j) {
+        b.disable_orphans(
+            "metadata files outside the chosen file's history were found (another branch, catalog or failed commit?); pass --metadata or open the table through its catalog for orphan analysis",
+        );
+    }
     Ok((key, j))
 }
 
@@ -259,6 +302,66 @@ fn walk_type(b: &mut Builder, ty: &Json, id: Option<i32>, name: &str, path: &str
     }
 }
 
+/// The query keys the table declares: its default sort order's source
+/// columns, then its identifier fields.
+fn table_keys(md: &Json) -> Vec<crate::keys::TableKey> {
+    use crate::keys::{KeySource, TableKey};
+    let mut out: Vec<TableKey> = Vec::new();
+    let mut push = |id: i64, source| {
+        let id = id as i32;
+        if !out.iter().any(|k| k.field_id == id) {
+            out.push(TableKey {
+                field_id: id,
+                source,
+            });
+        }
+    };
+    let default = md.get("default-sort-order-id").and_then(Json::as_i64);
+    let order = md
+        .get("sort-orders")
+        .and_then(Json::as_array)
+        .and_then(|v| {
+            v.iter()
+                .find(|o| o.get("order-id").and_then(Json::as_i64) == default)
+        });
+    for f in order
+        .and_then(|o| o.get("fields"))
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let ids = f.get("source-id").and_then(Json::as_i64).into_iter().chain(
+            f.get("source-ids")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Json::as_i64),
+        );
+        for id in ids {
+            push(id, KeySource::SortOrder);
+        }
+    }
+    let current = md.get("current-schema-id").and_then(Json::as_i64);
+    let schema = md
+        .get("schemas")
+        .and_then(Json::as_array)
+        .and_then(|s| {
+            s.iter()
+                .find(|x| x.get("schema-id").and_then(Json::as_i64) == current)
+        })
+        .or_else(|| md.get("schema"));
+    for id in schema
+        .and_then(|s| s.get("identifier-field-ids"))
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Json::as_i64)
+    {
+        push(id, KeySource::Identifier);
+    }
+    out
+}
+
 fn register_schema(b: &mut Builder, md: &Json) {
     let current = md.get("current-schema-id").and_then(Json::as_i64);
     let schema = md
@@ -334,6 +437,24 @@ fn avro_to_json(v: &Avro) -> Json {
     }
 }
 
+/// A manifest's entries, decoded one record at a time: a large manifest's
+/// statistics maps never sit in memory as a whole tree.
+fn read_manifest(
+    bytes: &[u8],
+    key: &str,
+    plan: Option<&StatsPlan>,
+    extra: &mut HashMap<i32, u64>,
+) -> Result<Vec<ManifestEntry>> {
+    let reader =
+        apache_avro::Reader::new(bytes).map_err(|e| CoreError::corrupt("iceberg", key, e))?;
+    let mut out = Vec::new();
+    for r in reader {
+        let r = r.map_err(|e| CoreError::corrupt("iceberg", key, e))?;
+        out.extend(parse_manifest_with(std::slice::from_ref(&r), plan, extra));
+    }
+    Ok(out)
+}
+
 fn read_avro(bytes: &[u8], key: &str) -> Result<Vec<Avro>> {
     let reader =
         apache_avro::Reader::new(bytes).map_err(|e| CoreError::corrupt("iceberg", key, e))?;
@@ -349,6 +470,8 @@ pub struct ManifestRef {
     pub length: Option<u64>,
     /// 0 data, 1 deletes.
     pub content: i64,
+    /// Live files it lists (added + existing), when the list records it.
+    pub files: Option<u64>,
 }
 
 /// One live or deleted entry of a manifest.
@@ -365,6 +488,36 @@ pub struct ManifestEntry {
     pub partition: Option<String>,
     pub referenced_data_file: Option<String>,
     pub content_offset: Option<u64>,
+    /// A position delete file's bounds on `file_path` (field 2147483546):
+    /// the data files it can apply to.
+    pub path_bounds: Option<(Vec<u8>, Vec<u8>)>,
+    /// A live data file of a table modelled from its manifests whose footer
+    /// is not read: its column statistics from the manifest.
+    pub stats: Option<Box<EntryStats>>,
+}
+
+/// A manifest entry's identity: its file, and for deletion vectors the data
+/// file and offset it covers (a Puffin file holds many).
+type EntryKey = (String, Option<String>, Option<u64>);
+
+/// The reserved field ID of a position delete file's `file_path` column.
+const POS_DELETE_FILE_PATH: i32 = 2_147_483_546;
+
+/// An Iceberg `map<int, binary>` (written as an array of key/value records).
+fn int_bytes_map(v: Option<&Avro>) -> Vec<(i32, &[u8])> {
+    let Some(Avro::Array(items)) = v.map(unwrap_union) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|kv| {
+            let k = as_i64(rec(kv, "key"))? as i32;
+            match rec(kv, "value")? {
+                Avro::Bytes(b) | Avro::Fixed(_, b) => Some((k, b.as_slice())),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 pub fn parse_manifest_list(rows: &[Avro]) -> Vec<ManifestRef> {
@@ -374,23 +527,46 @@ pub fn parse_manifest_list(rows: &[Avro]) -> Vec<ManifestRef> {
                 path: as_str(rec(r, "manifest_path"))?.to_string(),
                 length: as_i64(rec(r, "manifest_length")).map(|v| v.max(0) as u64),
                 content: as_i64(rec(r, "content")).unwrap_or(0),
+                files: {
+                    let n = |a: &str, b: &str| as_i64(rec(r, a).or_else(|| rec(r, b)));
+                    n("added_files_count", "added_data_files_count")
+                        .zip(n("existing_files_count", "existing_data_files_count"))
+                        .map(|(a, e)| (a.max(0) + e.max(0)) as u64)
+                },
             })
         })
         .collect()
 }
 
 pub fn parse_manifest(rows: &[Avro]) -> Vec<ManifestEntry> {
+    parse_manifest_with(rows, None, &mut HashMap::new())
+}
+
+/// [`parse_manifest`], keeping the column statistics `plan` asks for of
+/// live data files not sampled; the bytes of the other columns go to
+/// `extra`.
+pub fn parse_manifest_with(
+    rows: &[Avro],
+    plan: Option<&StatsPlan>,
+    extra: &mut HashMap<i32, u64>,
+) -> Vec<ManifestEntry> {
     rows.iter()
         .filter_map(|r| {
             let df = rec(r, "data_file")?;
+            let status = as_i64(rec(r, "status")).unwrap_or(1);
+            let content = as_i64(rec(df, "content")).unwrap_or(0);
+            let path = as_str(rec(df, "file_path"))?;
+            let stats = plan
+                .filter(|p| status != 2 && content == 0 && !manifest_stats::sampled(path, p.rate))
+                .map(|p| Box::new(manifest_stats::entry_stats(df, p, extra)));
             let partition = rec(df, "partition")
                 .map(avro_to_json)
                 .filter(|j| j.as_object().is_some_and(|o| !o.is_empty()))
                 .map(|j| j.to_string());
             Some(ManifestEntry {
-                status: as_i64(rec(r, "status")).unwrap_or(1),
-                content: as_i64(rec(df, "content")).unwrap_or(0),
-                path: as_str(rec(df, "file_path"))?.to_string(),
+                status,
+                content,
+                path: path.to_string(),
                 file_format: as_str(rec(df, "file_format"))
                     .unwrap_or("PARQUET")
                     .to_ascii_uppercase(),
@@ -399,6 +575,19 @@ pub fn parse_manifest(rows: &[Avro]) -> Vec<ManifestEntry> {
                 partition,
                 referenced_data_file: as_str(rec(df, "referenced_data_file")).map(str::to_string),
                 content_offset: as_i64(rec(df, "content_offset")).map(|v| v.max(0) as u64),
+                path_bounds: {
+                    let find = |m: &str| {
+                        int_bytes_map(rec(df, m))
+                            .into_iter()
+                            .find(|(k, _)| *k == POS_DELETE_FILE_PATH)
+                            .map(|(_, v)| v.to_vec())
+                    };
+                    match content {
+                        1 => find("lower_bounds").zip(find("upper_bounds")),
+                        _ => None,
+                    }
+                },
+                stats,
             })
         })
         .collect()
@@ -511,6 +700,8 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         }
     }
     register_schema(b, &md);
+    let schema_ids = b.fields.ids();
+    b.table_keys = table_keys(&md);
 
     let snaps = parse_snapshots(&md);
     let mut refs: BTreeMap<i64, Vec<String>> = BTreeMap::new();
@@ -582,6 +773,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     path: p.clone(),
                     length: None,
                     content: 0,
+                    files: None,
                 })
                 .collect(),
         }
@@ -600,19 +792,55 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         });
         return Ok(());
     }
+    // A large table is modelled from its manifests (only their live data
+    // files' statistics are kept; footers are read for a sample).
+    let head_manifests: BTreeSet<String> = snaps
+        .iter()
+        .filter(|s| heads.contains(&s.id))
+        .flat_map(|s| manifests_of(s).into_iter())
+        .filter(|m| m.content == 0)
+        .map(|m| m.path)
+        .collect();
+    let live_files: Option<u64> = snaps
+        .iter()
+        .filter(|s| heads.contains(&s.id))
+        .flat_map(|s| manifests_of(s).into_iter())
+        .filter(|m| m.content == 0)
+        .map(|m| (m.path.clone(), m.files))
+        .collect::<BTreeMap<String, Option<u64>>>()
+        .into_values()
+        .sum();
+    let plan: Option<std::sync::Arc<StatsPlan>> = live_files
+        .filter(|n| !ctx.opts.full_footers && *n > manifest_stats::MANIFEST_FIRST_FILES)
+        .map(|n| {
+            std::sync::Arc::new(StatsPlan {
+                cols: ordered_columns(b, &ctx.opts.keys),
+                rate: (ctx.opts.footer_sample as f64 / n as f64).min(1.0),
+            })
+        });
+    let head_manifests = std::sync::Arc::new(head_manifests);
     let manifests = ctx
-        .probe_all(manifest_paths.iter().cloned().collect(), |p| async move {
-            let key = resolve(&p).ok_or_else(|| {
-                CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
-            })?;
-            let bytes = read_whole(ctx, &key).await?;
-            Ok(parse_manifest(&read_avro(&bytes, &key)?))
+        .probe_all(manifest_paths.iter().cloned().collect(), |p| {
+            let plan = plan.clone().filter(|_| head_manifests.contains(&p));
+            async move {
+                let key = resolve(&p).ok_or_else(|| {
+                    CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
+                })?;
+                let bytes = read_whole(ctx, &key).await?;
+                let mut extra = HashMap::new();
+                let entries = read_manifest(&bytes, &key, plan.as_deref(), &mut extra)?;
+                Ok((entries, extra))
+            }
         })
         .await?;
     let mut manifest_map: HashMap<String, Vec<ManifestEntry>> = HashMap::new();
+    let mut extra_bytes: HashMap<i32, u64> = HashMap::new();
     for (p, r) in manifests {
         match r {
-            Ok(v) => {
+            Ok((v, extra)) => {
+                for (k, b) in extra {
+                    *extra_bytes.entry(k).or_default() += b;
+                }
                 manifest_map.insert(p, v);
             }
             Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
@@ -630,10 +858,15 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     }
 
     // Live files per snapshot; active = heads, historical = others.
-    let mut entries: BTreeMap<String, ManifestEntry> = BTreeMap::new();
+    // A file appears once in `files`, but a Puffin file holds many deletion
+    // vectors: entries are told apart by referenced file and offset.
+    let mut entries: BTreeMap<EntryKey, ManifestEntry> = BTreeMap::new();
+    let mut active_entries: BTreeSet<EntryKey> = BTreeSet::new();
     let mut active: BTreeSet<String> = BTreeSet::new();
     let mut active_meta: BTreeSet<String> = BTreeSet::new();
     let mut all_meta: BTreeSet<String> = BTreeSet::new();
+    // Which manifests a head snapshot lists.
+    let mut head_manifest: HashMap<String, bool> = HashMap::new();
     for s in &snaps {
         let is_head = heads.contains(&s.id);
         if let Some(l) = &s.manifest_list {
@@ -647,32 +880,66 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             if is_head {
                 active_meta.insert(m.path.clone());
             }
-            for e in manifest_map.get(&m.path).into_iter().flatten() {
-                if e.status == 2 {
-                    continue;
+            *head_manifest.entry(m.path).or_default() |= is_head;
+        }
+    }
+    // Entries are moved out of the manifests, not copied (a large table has
+    // millions). A file listed by several manifests keeps the copy that has
+    // statistics (those of a head manifest).
+    for (path, list) in manifest_map {
+        let Some(&is_head) = head_manifest.get(&path) else {
+            continue;
+        };
+        for e in list {
+            if e.status == 2 {
+                continue;
+            }
+            let k = (
+                e.path.clone(),
+                e.referenced_data_file.clone(),
+                e.content_offset,
+            );
+            if is_head {
+                active.insert(e.path.clone());
+                active_entries.insert(k.clone());
+            }
+            match entries.entry(k) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(e);
                 }
-                if is_head {
-                    active.insert(e.path.clone());
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if o.get().stats.is_none() && e.stats.is_some() {
+                        o.insert(e);
+                    }
                 }
-                entries.entry(e.path.clone()).or_insert_with(|| e.clone());
             }
         }
     }
 
     // Data and delete files.
-    let mut fragment_of: HashMap<String, u64> = HashMap::new();
+    let mut fragment_of: HashMap<&str, u64> = HashMap::new();
     let mut probes = Vec::new();
     let mut ref_keys: BTreeSet<String> = BTreeSet::new();
-    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
-    let ordered: Vec<&ManifestEntry> = {
-        let mut v: Vec<&ManifestEntry> = entries.values().collect();
-        v.sort_by_key(|e| (e.content, e.path.clone()));
+    let mut last_path: Option<&str> = None;
+    let ordered: Vec<(&EntryKey, &ManifestEntry)> = {
+        let mut v: Vec<(&EntryKey, &ManifestEntry)> = entries.iter().collect();
+        v.sort_by(|a, b| (a.1.content, &a.0).cmp(&(b.1.content, &b.0)));
         v
     };
-    for e in ordered {
-        if !seen_paths.insert(e.path.clone()) {
+    // Rows a delete file holds across its (active) entries.
+    let mut delete_rows: HashMap<&str, u64> = HashMap::new();
+    for (k, e) in &ordered {
+        if e.content != 0 && (active_entries.contains(*k) || !active.contains(&e.path)) {
+            *delete_rows.entry(e.path.as_str()).or_default() += e.record_count;
+        }
+    }
+    let mut file_of: HashMap<&str, u64> = HashMap::new();
+    for &(_, e) in &ordered {
+        // Entries of one file are adjacent (sorted by content, then path).
+        if last_path == Some(e.path.as_str()) {
             continue;
         }
+        last_path = Some(e.path.as_str());
         let key = resolve(&e.path);
         if let Some(k) = &key {
             ref_keys.insert(k.clone());
@@ -704,7 +971,11 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             reachability: reach,
             size_bytes: e.file_size,
             meta_bytes: None,
-            row_count: Some(e.record_count),
+            row_count: Some(if e.content == 0 {
+                e.record_count
+            } else {
+                delete_rows.get(e.path.as_str()).copied().unwrap_or(0)
+            }),
             mtime_ms: listed.and_then(|l| l.mtime_ms),
             writer: None,
             format_version: None,
@@ -714,7 +985,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             probe: ProbeStatus::NotProbed,
         });
         if kind == FileKind::Data {
-            fragment_of.insert(e.path.clone(), id);
+            fragment_of.insert(e.path.as_str(), id);
             b.files[id as usize].fragment_id = Some(id);
             if reach == Reachability::Active {
                 b.fragments.push(FragmentRow {
@@ -725,6 +996,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     has_index_coverage: None,
                 });
                 match (e.file_format.as_str(), &key) {
+                    (_, _) if e.stats.is_some() => {
+                        add_manifest_chunks(b, id, e);
+                    }
                     ("PARQUET", Some(k)) => probes.push((id, k.clone(), e.file_size)),
                     ("PARQUET", None) => {
                         b.files[id as usize].probe =
@@ -740,18 +1014,11 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     }
                 }
             }
-        } else if let Some(target) = &e.referenced_data_file
-            && let Some(fid) = fragment_of.get(target).copied()
-        {
-            b.files[id as usize].fragment_id = Some(fid);
-            if reach == Reachability::Active
-                && kind != FileKind::EqualityDelete
-                && let Some(frag) = b.fragments.iter_mut().find(|f| f.fragment_id == fid)
-            {
-                frag.deleted_rows += e.record_count;
-            }
+        } else {
+            file_of.insert(e.path.as_str(), id);
         }
     }
+    attribute_deletes(b, &ordered, &active_entries, &fragment_of, &file_of);
     // Metadata-type files.
     let mut active_meta_keys: BTreeSet<String> =
         active_meta.iter().filter_map(|p| resolve(p)).collect();
@@ -797,9 +1064,10 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         })),
     );
 
-    // Probe active Parquet data files.
-    let results = ctx
-        .probe_all(probes, |(_, key, size)| async move {
+    // Probe active Parquet data files, folding each footer in as it comes.
+    ctx.probe_each(
+        probes,
+        |(_, key, size)| async move {
             let tail = fetch_tail(
                 ctx.reader,
                 &key,
@@ -820,19 +1088,224 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     super::parquet::parse_footer(&t, &key)?,
                 ))),
             }
-        })
-        .await?;
-    for ((id, _, _), r) in results {
-        match r {
+        },
+        |(id, _, _), r| match r {
             Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
             Ok(Some((size, footer))) => {
                 super::parquet::add_footer(b, id, size, footer);
             }
             Err(e) => b.record_failure(id, &e),
+        },
+    )
+    .await?;
+    mark_dropped_columns(b, &schema_ids);
+    if let Some(plan) = &plan {
+        for (k, bytes) in extra_bytes {
+            b.fields.add_extra_bytes(k, bytes);
         }
+        let modelled = b
+            .files
+            .iter()
+            .filter(|f| matches!(&f.probe, ProbeStatus::Skipped(r) if r == MANIFEST))
+            .count();
+        b.warn(
+            warn::FOOTER_SAMPLE,
+            format!(
+                "{modelled} data files modelled from their manifests; footers read for a {:.2}% sample (encodings, codecs and row groups are estimated from it; --full-footers reads all)",
+                plan.rate * 100.0
+            ),
+        );
     }
     Ok(())
 }
+
+/// Columns that get per-file intervals on a table modelled from its
+/// manifests: query keys (declared and the table's own), then time and
+/// integer columns, at most [`manifest_stats::MAX_ORDERED_COLUMNS`] besides
+/// the keys.
+fn ordered_columns(b: &Builder, declared: &[String]) -> HashMap<i32, manifest_stats::ColType> {
+    let fields: Vec<&crate::model::FieldRow> = b
+        .fields
+        .ids()
+        .into_iter()
+        .filter_map(|id| b.fields.get(id))
+        .collect();
+    let col = |f: &crate::model::FieldRow| {
+        let ty = f.logical_type.clone().unwrap_or_default();
+        manifest_stats::col_type(&ty, f.key_kind).map(|t| (f.field_id, t))
+    };
+    let mut out: HashMap<i32, manifest_stats::ColType> = HashMap::new();
+    for f in &fields {
+        let key = declared.iter().any(|d| d.eq_ignore_ascii_case(&f.path))
+            || b.table_keys.iter().any(|k| k.field_id == f.field_id);
+        if key && let Some((id, t)) = col(f) {
+            out.insert(id, t);
+        }
+    }
+    let mut rest: Vec<&&crate::model::FieldRow> = fields
+        .iter()
+        .filter(|f| !out.contains_key(&f.field_id))
+        .filter(|f| {
+            matches!(
+                f.key_kind,
+                KeyKind::Temporal | KeyKind::Int | KeyKind::Decimal
+            )
+        })
+        .collect();
+    rest.sort_by_key(|f| (f.key_kind != KeyKind::Temporal, f.field_id));
+    for f in rest.into_iter().take(manifest_stats::MAX_ORDERED_COLUMNS) {
+        if let Some((id, t)) = col(f) {
+            out.insert(id, t);
+        }
+    }
+    out
+}
+
+/// One chunk per planned column of a data file modelled from its manifest
+/// entry: the file's interval and bytes on that column.
+fn add_manifest_chunks(b: &mut Builder, id: u64, e: &ManifestEntry) {
+    let Some(st) = &e.stats else { return };
+    b.files[id as usize].probe = ProbeStatus::Skipped(MANIFEST.into());
+    for c in &st.cols {
+        if let Some(f) = b.fields.get(c.field_id)
+            && f.key_kind == KeyKind::Decimal
+            && let Some(t) = f
+                .logical_type
+                .as_deref()
+                .and_then(|t| manifest_stats::col_type(t, KeyKind::Decimal))
+        {
+            b.decimal_scales.insert((id, c.field_id), t.scale);
+        }
+        b.chunks.push(ChunkRow {
+            file_id: id,
+            unit_ordinal: 0,
+            field_id: c.field_id,
+            row_count: e.record_count,
+            compressed_bytes: c.bytes,
+            uncompressed_bytes: None,
+            codec: None,
+            encodings: Vec::new(),
+            data_page_plain_ratio: None,
+            dict_present: false,
+            null_count: c.nulls,
+            distinct_count: None,
+            min_sort_key: c.lo.clone(),
+            max_sort_key: c.hi.clone(),
+            min_display: None,
+            max_display: None,
+            has_bloom: false,
+            has_page_index: false,
+            min_rank: None,
+            max_rank: None,
+        });
+    }
+}
+
+/// Columns still stored in data files but dropped from the current schema
+/// (by field id) are dead bytes, as Lance's tombstoned columns are: they
+/// feed R7 and no other rule. Columns without a field id (files written
+/// before the table was Iceberg) are left alone.
+fn mark_dropped_columns(b: &mut Builder, schema_ids: &BTreeSet<i32>) {
+    if schema_ids.is_empty() {
+        return;
+    }
+    let mut dropped: BTreeSet<i32> = BTreeSet::new();
+    for c in &b.chunks {
+        if FieldRegistry::is_explicit(c.field_id) && !schema_ids.contains(&c.field_id) {
+            dropped.insert(c.field_id);
+            b.files[c.file_id as usize].tombstoned_bytes += c.compressed_bytes;
+        }
+    }
+    for id in dropped {
+        b.fields.mark_tombstoned(id);
+    }
+}
+
+/// Charges each active position delete or deletion vector to the data file
+/// it applies to. A delete whose target is no longer live (rewritten since)
+/// applies to nothing: its file is marked [`DANGLING`] and R6 ignores it.
+/// Equality deletes are never charged as rows: their count is of delete
+/// keys, which may match any number of rows (or none).
+fn attribute_deletes(
+    b: &mut Builder,
+    ordered: &[(&EntryKey, &ManifestEntry)],
+    active_entries: &BTreeSet<EntryKey>,
+    fragment_of: &HashMap<&str, u64>,
+    file_of: &HashMap<&str, u64>,
+) {
+    let frag_idx: HashMap<u64, usize> = b
+        .fragments
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.fragment_id, i))
+        .collect();
+    // Live data paths, sorted, to test a delete file's path bounds.
+    let mut live: Vec<&str> = fragment_of
+        .iter()
+        .filter(|(_, id)| frag_idx.contains_key(id))
+        .map(|(p, _)| *p)
+        .collect();
+    live.sort_unstable();
+    let mut targets: HashMap<u64, BTreeSet<u64>> = HashMap::new();
+    let mut applies: HashMap<u64, bool> = HashMap::new();
+    for &(k, e) in ordered {
+        if e.content != 1 || !active_entries.contains(k) {
+            continue;
+        }
+        let Some(&id) = file_of.get(e.path.as_str()) else {
+            continue;
+        };
+        let single = e.referenced_data_file.clone().or_else(|| {
+            let (lo, hi) = e.path_bounds.as_ref()?;
+            (lo == hi).then(|| String::from_utf8_lossy(lo).into_owned())
+        });
+        let hit = match &single {
+            Some(t) => match fragment_of
+                .get(t.as_str())
+                .filter(|f| frag_idx.contains_key(f))
+            {
+                Some(&fid) => {
+                    b.fragments[frag_idx[&fid]].deleted_rows += e.record_count;
+                    targets.entry(id).or_default().insert(fid);
+                    true
+                }
+                None => false,
+            },
+            // Bounds on `file_path` (truncated bounds still enclose the
+            // true range): does any live data file fall inside?
+            None => match &e.path_bounds {
+                Some((lo, hi)) => {
+                    let (lo, hi) = (String::from_utf8_lossy(lo), String::from_utf8_lossy(hi));
+                    let i = live.partition_point(|p| *p < lo.as_ref());
+                    live.get(i).is_some_and(|p| *p <= hi.as_ref())
+                }
+                None => true,
+            },
+        };
+        let a = applies.entry(id).or_insert(false);
+        *a |= hit;
+    }
+    for (id, hit) in applies {
+        let f = &mut b.files[id as usize];
+        if !hit {
+            f.probe = ProbeStatus::Skipped(DANGLING.into());
+        } else if let Some(t) = targets.get(&id)
+            && t.len() == 1
+        {
+            f.fragment_id = t.iter().next().copied();
+        } else if targets.contains_key(&id) {
+            // A Puffin file spanning several data files: its rows are
+            // already charged to them.
+            f.probe = ProbeStatus::Skipped(SPREAD.into());
+        }
+    }
+}
+
+/// `files.probe` of a delete file that applies to no live data file.
+pub const DANGLING: &str = "dangling";
+/// `files.probe` of a deletion-vector file whose rows are charged to
+/// several data files.
+pub const SPREAD: &str = "spread";
 
 fn meta_kind(rel: &str) -> FileKind {
     if rel.ends_with(".avro") {
@@ -855,6 +1328,37 @@ mod tests {
             Some(12)
         );
         assert_eq!(metadata_file_number("abc.metadata.json"), None);
+    }
+
+    #[test]
+    fn sort_order_and_identifier_fields_are_table_keys() {
+        use crate::keys::KeySource;
+        let md = serde_json::json!({
+            "current-schema-id": 1,
+            "schemas": [{"schema-id": 1, "identifier-field-ids": [1], "fields": []}],
+            "default-sort-order-id": 3,
+            "sort-orders": [
+                {"order-id": 0, "fields": []},
+                {"order-id": 3, "fields": [
+                    {"source-id": 4, "transform": "day", "direction": "asc"},
+                    {"source-ids": [1, 2], "transform": "bucket[8]"}
+                ]}
+            ]
+        });
+        let keys: Vec<(i32, KeySource)> = table_keys(&md)
+            .into_iter()
+            .map(|k| (k.field_id, k.source))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (4, KeySource::SortOrder),
+                (1, KeySource::SortOrder),
+                (2, KeySource::SortOrder)
+            ]
+        );
+        let unsorted = serde_json::json!({"sort-orders": [{"order-id": 0, "fields": []}]});
+        assert!(table_keys(&unsorted).is_empty());
     }
 
     #[test]

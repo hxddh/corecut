@@ -55,7 +55,14 @@ fn table(dir: &Path) {
 
 async fn snapshot(dir: &Path) -> Snapshot {
     let (out, _) = scan_local(dir, &ScanOptions::default()).await;
-    report::snapshot(out.dataset, &RuleConfig::default(), None)
+    report::snapshot(
+        out.dataset,
+        &RuleConfig {
+            keys: vec!["id".into()],
+            ..RuleConfig::default()
+        },
+        None,
+    )
 }
 
 fn part(day: u32) -> Scope {

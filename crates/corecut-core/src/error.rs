@@ -176,6 +176,7 @@ pub mod warn {
     pub const PARTIAL_RESULT: &str = "W_PARTIAL_RESULT";
     pub const DIFF_UNMATCHED_IDENTIFIERS: &str = "W_DIFF_UNMATCHED_IDENTIFIERS";
     pub const DIFF_FORMAT_CHANGED: &str = "W_DIFF_FORMAT_CHANGED";
+    pub const FOOTER_SAMPLE: &str = "W_FOOTER_SAMPLE";
 }
 
 #[cfg(test)]

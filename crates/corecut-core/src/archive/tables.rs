@@ -66,6 +66,7 @@ pub const DATASET_META: TableSpec = TableSpec {
         ("telemetry", Json),
         ("partial", Bool),
         ("redaction", Str),
+        ("table_keys", Json),
     ],
 };
 
@@ -93,6 +94,7 @@ pub const FIELDS: TableSpec = TableSpec {
         ("is_system_lineage", Bool),
         ("is_tombstoned", Bool),
         ("key_kind", Str),
+        ("extra_bytes", U64),
     ],
 };
 
@@ -330,21 +332,41 @@ fn build_column(
 }
 
 /// Rows → record batch.
+/// Rows converted at a time: their JSON form is far larger than the rows.
+const TO_BATCH_CHUNK: usize = 16_384;
+
 pub fn to_batch<T: Serialize>(spec: &TableSpec, rows: &[T]) -> Result<RecordBatch> {
-    let maps: Vec<Map<String, Value>> = rows
-        .iter()
-        .map(|r| match serde_json::to_value(r) {
-            Ok(Value::Object(m)) => Ok(m),
-            Ok(_) => Err(bad(spec.name, "*", "row is not an object")),
-            Err(e) => Err(bad(spec.name, "*", e)),
-        })
-        .collect::<Result<_>>()?;
-    let cols = spec
-        .cols
-        .iter()
-        .map(|(n, c)| build_column(spec, n, *c, &maps))
-        .collect::<Result<Vec<_>>>()?;
-    RecordBatch::try_new(schema(spec), cols).map_err(|e| bad(spec.name, "*", e))
+    let mut parts = Vec::new();
+    for chunk in rows.chunks(TO_BATCH_CHUNK) {
+        let maps: Vec<Map<String, Value>> = chunk
+            .iter()
+            .map(|r| match serde_json::to_value(r) {
+                Ok(Value::Object(m)) => Ok(m),
+                Ok(_) => Err(bad(spec.name, "*", "row is not an object")),
+                Err(e) => Err(bad(spec.name, "*", e)),
+            })
+            .collect::<Result<_>>()?;
+        let cols = spec
+            .cols
+            .iter()
+            .map(|(n, c)| build_column(spec, n, *c, &maps))
+            .collect::<Result<Vec<_>>>()?;
+        parts.push(RecordBatch::try_new(schema(spec), cols).map_err(|e| bad(spec.name, "*", e))?);
+    }
+    match parts.len() {
+        0 => {
+            let empty: Vec<Map<String, Value>> = Vec::new();
+            let cols = spec
+                .cols
+                .iter()
+                .map(|(n, c)| build_column(spec, n, *c, &empty))
+                .collect::<Result<Vec<_>>>()?;
+            RecordBatch::try_new(schema(spec), cols).map_err(|e| bad(spec.name, "*", e))
+        }
+        1 => Ok(parts.remove(0)),
+        _ => arrow_select::concat::concat_batches(&schema(spec), &parts)
+            .map_err(|e| bad(spec.name, "*", e)),
+    }
 }
 
 fn cell(spec: &TableSpec, name: &str, col: Col, a: &dyn Array, i: usize) -> Result<Value> {
@@ -388,15 +410,24 @@ fn cell(spec: &TableSpec, name: &str, col: Col, a: &dyn Array, i: usize) -> Resu
     })
 }
 
+/// Columns added after `corecut.archive/v1` was first written, which older
+/// archives lack.
+const ADDED_COLUMNS: &[(&str, &str)] = &[("dataset_meta", "table_keys"), ("fields", "extra_bytes")];
+
 /// Record batch → rows.
 pub fn from_batch<T: DeserializeOwned>(spec: &TableSpec, batch: &RecordBatch) -> Result<Vec<T>> {
     let mut out = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
         let mut m = Map::new();
         for (name, col) in spec.cols {
-            let a = batch
-                .column_by_name(name)
-                .ok_or_else(|| bad(spec.name, name, "missing column"))?;
+            // Columns added since the archive was written are absent:
+            // their fields take their serde defaults.
+            let Some(a) = batch.column_by_name(name) else {
+                if ADDED_COLUMNS.contains(&(spec.name, *name)) {
+                    continue;
+                }
+                return Err(bad(spec.name, name, "missing column"));
+            };
             m.insert((*name).to_string(), cell(spec, name, *col, a.as_ref(), i)?);
         }
         out.push(serde_json::from_value(Value::Object(m)).map_err(|e| bad(spec.name, "*", e))?);

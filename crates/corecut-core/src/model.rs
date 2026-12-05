@@ -51,6 +51,10 @@ pub struct DatasetMeta {
     /// `"safe"` or `"redacted"`.
     #[serde(default = "default_redaction")]
     pub redaction: String,
+    /// Query keys the table declares about itself (sort order, identifier
+    /// fields, scalar indices).
+    #[serde(default)]
+    pub table_keys: Vec<crate::keys::TableKey>,
 }
 
 fn default_redaction() -> String {
@@ -82,6 +86,10 @@ pub struct FieldRow {
     pub is_system_lineage: bool,
     pub is_tombstoned: bool,
     pub key_kind: KeyKind,
+    /// Bytes of this column in data files modelled from their manifest
+    /// entries without a chunk for it (large Iceberg tables).
+    #[serde(default)]
+    pub extra_bytes: u64,
 }
 
 /// `fragments` (Parquet: one per file; Iceberg: one per data file with its

@@ -22,7 +22,12 @@ const ROWS: i128 = 100;
 
 async fn snapshot_of(dir: &Path) -> Snapshot {
     let (out, _) = scan_local(dir, &ScanOptions::default()).await;
-    report::snapshot(out.dataset, &RuleConfig::default(), None)
+    // Every column is a query key: these tests are about the axis.
+    let cfg = RuleConfig {
+        keys: out.dataset.fields.iter().map(|f| f.path.clone()).collect(),
+        ..RuleConfig::default()
+    };
+    report::snapshot(out.dataset, &cfg, None)
 }
 
 fn column<'a>(s: &'a Snapshot, name: &str) -> (Option<f64>, usize, Vec<&'a ChunkRow>) {

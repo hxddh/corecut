@@ -156,11 +156,22 @@ pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<Dirty
     let frags: BTreeMap<u64, &crate::model::FragmentRow> =
         ds.fragments.iter().map(|f| (f.fragment_id, f)).collect();
 
+    // Small files are worth rewriting where compaction merges them at least
+    // 4:1 (inside their partition), not wherever a file is under target.
+    if fired.contains_key(&RuleId::R4) {
+        let small = cfg.r4_target_file_bytes / 4;
+        for g in rules::compactable_groups(ds, cfg.r4_target_file_bytes).values() {
+            if g.worth_it(2) {
+                for id in &g.files {
+                    if active.get(id).is_some_and(|f| f.size_bytes < small) {
+                        mark(*id, DirtyReason::SmallFile);
+                    }
+                }
+            }
+        }
+    }
     for f in active.values() {
         let frag = f.fragment_id.and_then(|i| frags.get(&i));
-        if fired.contains_key(&RuleId::R4) && f.size_bytes < cfg.r4_target_file_bytes / 4 {
-            mark(f.file_id, DirtyReason::SmallFile);
-        }
         if fired.contains_key(&RuleId::R7) && f.tombstoned_bytes > 0 {
             mark(f.file_id, DirtyReason::DeadColumns);
         }
@@ -209,7 +220,7 @@ pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<Dirty
     let local: &[(String, rules::Finding)] = match &a.partitions {
         Some(v) => v,
         None => {
-            computed = partition_findings(ds, &a.config);
+            computed = partition_findings(ds, &a.config, &a.keys);
             &computed
         }
     };
@@ -258,14 +269,18 @@ pub static PARTITION_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// Fills `a.partitions` for `ds` when it is not computed.
 pub fn ensure_partitions(ds: &Dataset, a: &mut Assessment) {
     if a.partitions.is_none() {
-        a.partitions = Some(partition_findings(ds, &a.config));
+        a.partitions = Some(partition_findings(ds, &a.config, &a.keys));
     }
 }
 
 /// Rules R1–R4, R6 and R7 that fire inside each partition taken alone,
 /// assessed exactly as [`slice`] assesses `Scope::Partition` (on a table
 /// of two or more partitions). One pass groups the rows by partition.
-pub fn partition_findings(ds: &Dataset, cfg: &rules::RuleConfig) -> Vec<(String, rules::Finding)> {
+pub fn partition_findings(
+    ds: &Dataset,
+    cfg: &rules::RuleConfig,
+    keys: &crate::keys::QueryKeys,
+) -> Vec<(String, rules::Finding)> {
     let cfg = cfg.for_partition();
     let parts = partition_datasets(ds);
     if !parts.is_empty() {
@@ -273,7 +288,7 @@ pub fn partition_findings(ds: &Dataset, cfg: &rules::RuleConfig) -> Vec<(String,
     }
     let mut out = Vec::new();
     for (p, d) in parts {
-        for f in rules::assess(&d, &cfg).findings {
+        for f in rules::assess_with(&d, &cfg, Some(keys)).findings {
             if matches!(
                 f.rule,
                 RuleId::R1 | RuleId::R2 | RuleId::R3 | RuleId::R4 | RuleId::R6 | RuleId::R7
@@ -413,6 +428,9 @@ fn local_in<'a>(groups: &Groups<'a>, a: &Assessment) -> Vec<LocalOverlap<'a>> {
     let mut out = Vec::new();
     for (fid, by_part) in groups {
         if by_part.len() < 2 {
+            continue;
+        }
+        if !a.keys.contains(*fid) {
             continue;
         }
         for (p, g) in by_part {
@@ -557,8 +575,8 @@ fn subset_with(s: &Snapshot, keep: &BTreeSet<u64>, cfg: &rules::RuleConfig) -> S
     };
     // Probe counters belong to the whole scan.
     ds.meta.telemetry = Default::default();
-    let mut assessment = rules::assess(&ds, cfg);
-    assessment.partitions = Some(partition_findings(&ds, cfg));
+    let mut assessment = rules::assess_with(&ds, cfg, Some(&s.assessment.keys));
+    assessment.partitions = Some(partition_findings(&ds, cfg, &s.assessment.keys));
     Snapshot {
         dataset: ds,
         assessment,

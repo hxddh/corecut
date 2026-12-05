@@ -7,6 +7,13 @@ every format to one model of files, row groups (fragments) and column chunks.
 
 ## What it measures
 
+- **Query keys.** Order only matters for the columns queries filter on: a
+  table can be sorted by one key, so every other high-cardinality column
+  looks out of order. Corecut judges order on query keys only — declared
+  (`--key`, the app's Columns page), else the table's own (an Iceberg sort
+  order or identifier fields, Parquet `sorting_columns`, Lance scalar
+  indices), else the column the data is visibly written by. With none
+  known, it names candidates instead of guessing.
 - **Zone-map overlap.** Every column chunk's `[min, max]` is an interval on
   the column's value axis. The **EBSF** (expected byte scan fraction) is the
   share of the column's bytes a random equality predicate has to read after
@@ -18,7 +25,7 @@ every format to one model of files, row groups (fragments) and column chunks.
   pages that fell back to PLAIN, dead (dropped or tombstoned) columns,
   deleted rows, orphan and historical files.
 - **Rules R1–R9.** Dictionary degradation, uncompressed columns, out-of-order
-  data, small files, index gaps, accumulated deletes, dead columns, snapshot
+  data on a query key (row groups and whole files), small files, index gaps, accumulated deletes, dead columns, snapshot
   retention and orphans. Each finding links to the SQL that proves it.
 - **Relayout simulation.** Projects a rewrite (ORDER BY, Z-order or Hilbert,
   codec, Bloom filters, target file size): stage 1 from statistics alone,
@@ -37,6 +44,15 @@ every format to one model of files, row groups (fragments) and column chunks.
   worth it, ranked by return, with scripts that name them; follow a point or
   range query through partition, zone-map and Bloom/index pruning. Every
   projection lists the assumptions it rests on.
+
+Severity weighs size: a finding about less than 1 GiB is at most Low (10 GiB
+Medium, 100 GiB High), small files by how many compaction would remove. A
+scan says what a lookup on the key reads — "41% → 3%" — rather than an index.
+
+**Large tables.** An Iceberg table of more than 1,000 data files is modelled
+from its manifests: per-file bounds and column sizes, with the footers of a
+200-file sample for encodings and row groups (`--full-footers` reads them
+all). A million files of fifty columns scan in minutes within 4 GB.
 
 Snapshots are `.corecut` archives: deterministic, optionally redacted with
 a salt, comparable with `corecut diff` or in the app.
@@ -78,6 +94,8 @@ corecut sim events.corecut --order-by event_time --curve zorder --codec zstd:3 \
   --sample-mb 256 --emit-sql iceberg --table prod.db.events
 corecut sim events.corecut --order-by event_time --rewrite dirty --query range:5+partition \
   --emit-sql iceberg --table prod.db.events
+corecut scan s3://bucket/warehouse/events --key event_time  # the column queries filter on
+corecut sim before.corecut --order-by event_time --check after.corecut   # did the rewrite do what it said?
 corecut diff before.corecut after.corecut
 corecut report events.corecut -o events.html            # or .md: the diagnosis to share
 corecut scan s3://bucket/warehouse/events --fail-on high --annotations github   # a CI gate
@@ -105,6 +123,16 @@ table as usual. The only authentication is a bearer token in
 `CORECUT_CATALOG_TOKEN`; it is sent to the catalog only and never stored.
 Storage access uses the credentials below; catalogs that vend credentials,
 OAuth2 flows and SigV4-signed catalogs (Glue, S3 Tables) are not supported.
+
+`--key <column>` (repeatable, on `scan`, `inspect`, `report` and `sim`)
+names the columns queries filter on; order is judged on them only. Without
+it, the table's own sort order or its layout decides, and the overview says
+which.
+
+`sim … --check after.corecut` holds a fix plan against the snapshot taken
+after the rewrite ran, whoever ran it (Spark, S3 Tables, Glue, a managed
+optimizer): predicted and actual files, data and what a lookup on the sort
+key reads. In the app, Rescan and Compare shows the same next to the plan.
 
 `--keep-history <dir>` keeps every scan's snapshot in a folder, named after
 the dataset and the scan time, as the app's History page does: scheduled
@@ -189,7 +217,7 @@ directories; statistic values never leave the server.
 
 `scan_dataset` and `simulate_relayout` take `profile`, `endpoint`, `region`,
 `path_style` and `anonymous` for S3; `scan_dataset` also takes
-`skip_orphans`. The inspection and simulation tools and `run_evidence_sql`
+`skip_orphans` and `keys` (the columns queries filter on). The inspection and simulation tools and `run_evidence_sql`
 take `scope`; `simulate_relayout` takes `rewrite` and `query`.
 
 ## Build

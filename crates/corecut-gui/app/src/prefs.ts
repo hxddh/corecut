@@ -23,6 +23,8 @@ export interface Prefs {
   recent: Recent[];
   /** Plans saved for each dataset (by its id), at most `MAX_PLANS`. */
   plans: Record<string, SavedPlan[]>;
+  /** Query keys declared for each dataset (by its id). */
+  keys: Record<string, string[]>;
 }
 
 /** A fix plan kept to compare with others. */
@@ -39,7 +41,7 @@ const MAX_RECENT = 10;
 /** Scan options kept across launches; budgets and one-off flags are not. */
 const KEPT: (keyof ScanRequest)[] = ["endpoint", "region", "path_style", "anonymous", "profile", "orphan_grace_hours", "skip_orphans", "history_dir"];
 
-export const prefs = signal<Prefs>({ appearance: "system", language: "system", scan: {}, recent: [], plans: {} });
+export const prefs = signal<Prefs>({ appearance: "system", language: "system", scan: {}, recent: [], plans: {}, keys: {} });
 /** Set once the stored preferences are read. */
 export const prefsLoaded = signal(false);
 
@@ -54,6 +56,7 @@ export async function loadPrefs(): Promise<Prefs> {
         scan: p.scan ?? {},
         recent: Array.isArray(p.recent) ? p.recent.slice(0, MAX_RECENT) : [],
         plans: p.plans && typeof p.plans === "object" ? p.plans : {},
+        keys: p.keys && typeof p.keys === "object" ? p.keys : {},
       });
     }
   } catch {
@@ -114,4 +117,19 @@ export function savePlan(datasetId: string, name: string, plan: SimPlan) {
 
 export function deletePlan(datasetId: string, name: string) {
   updatePrefs((p) => ({ ...p, plans: { ...p.plans, [datasetId]: (p.plans[datasetId] ?? []).filter((x) => x.name !== name) } }));
+}
+
+/** The query keys declared for `datasetId` (empty: none declared). */
+export function savedKeys(datasetId: string): string[] {
+  return prefs().keys[datasetId] ?? [];
+}
+
+/** Keeps the query keys declared for `datasetId` (an empty list forgets them). */
+export function saveKeys(datasetId: string, keys: string[]) {
+  updatePrefs((p) => {
+    const next = { ...p.keys };
+    if (keys.length > 0) next[datasetId] = keys;
+    else delete next[datasetId];
+    return { ...p, keys: next };
+  });
 }

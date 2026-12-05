@@ -23,6 +23,7 @@ fn sampling_result_of_an_old_plan_is_dropped() {
     app.wait_for("text:Estimated").unwrap();
     // Start sampling, then change the plan before it can finish.
     app.press("id:sample").unwrap();
+    app.press("id:plan-more").unwrap();
     app.press("id:bloom-tag").unwrap();
     app.wait_until("condition", Duration::from_secs(60), |s| {
         !s.texts().iter().any(|t| t.starts_with("Sampling"))
