@@ -823,8 +823,16 @@ pub fn forensics(f: &Forensics) -> String {
     } else {
         let _ = writeln!(
             s,
-            "\nPinned refs (expiry keeps {} of historical files while they exist)",
-            bytes(f.historical_bytes)
+            "\nPinned refs (expiry keeps {} of historical files while they exist{})",
+            bytes(f.historical_bytes),
+            if f.ref_pinned_bytes > 0 {
+                format!(
+                    ", plus {} pinned exclusively by non-main refs",
+                    bytes(f.ref_pinned_bytes)
+                )
+            } else {
+                String::new()
+            }
         );
         for r in &f.pinned {
             let _ = writeln!(
@@ -836,6 +844,46 @@ pub fn forensics(f: &Forensics) -> String {
                 r.age_ms.map(span).unwrap_or_else(|| "–".into())
             );
         }
+    }
+    s
+}
+
+pub fn rank(rows: &[corecut_core::archive::RankedDataset], dir: &std::path::Path) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Corecut rank · {} ({} dataset{})",
+        dir.display(),
+        rows.len(),
+        if rows.len() == 1 { "" } else { "s" }
+    );
+    if rows.is_empty() {
+        let _ = writeln!(s, "  no .corecut snapshots found");
+        return s;
+    }
+    let _ = writeln!(
+        s,
+        "  {:<34} {:>6} {:>10} {:>10} {:>7} {:>8}  top finding",
+        "dataset", "health", "reclaim", "affected", "surplus", "severity"
+    );
+    for r in rows {
+        let sev = r
+            .peek
+            .max_severity
+            .map(|x| format!("{x:?}").to_uppercase())
+            .unwrap_or_else(|| "OK".into());
+        let top = r.peek.top_title.as_deref().unwrap_or("–");
+        let _ = writeln!(
+            s,
+            "  {:<34} {:>6} {:>10} {:>10} {:>7} {:>8}  {}",
+            truncate(&r.label, 34),
+            format!("{}/100", r.peek.health_score),
+            bytes(r.peek.reclaimable_bytes),
+            bytes(r.peek.affected_bytes),
+            r.peek.surplus_files,
+            sev,
+            truncate(top, 44)
+        );
     }
     s
 }

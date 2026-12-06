@@ -254,6 +254,26 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Rank datasets in a history directory by reclaimable waste or health score.
+    Rank {
+        /// History directory written by `scan --keep-history`.
+        dir: PathBuf,
+        /// Show only the top N datasets.
+        #[arg(long)]
+        top: Option<usize>,
+        /// Sort order: waste, reclaimable, files, or health.
+        #[arg(long, default_value = "waste")]
+        sort: String,
+        /// Exit with status 6 when any dataset has a finding at or above this severity.
+        #[arg(long, value_name = "SEVERITY")]
+        fail_on: Option<String>,
+        /// Report datasets with findings as CI annotations: github.
+        #[arg(long, value_name = "FORMAT")]
+        annotations: Option<String>,
+        /// Print the corecut.report/v1 JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
     /// Serve the Model Context Protocol on stdio.
     Mcp {
         /// Local directories the agent may scan and read archives from (repeatable).

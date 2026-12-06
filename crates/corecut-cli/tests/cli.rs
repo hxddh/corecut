@@ -952,3 +952,165 @@ fn sim_checks_a_prediction_against_the_snapshot_after() {
     assert!(text.contains("Prediction vs the snapshot after"), "{text}");
     assert!(text.contains("a lookup on id reads"), "{text}");
 }
+
+#[test]
+fn rank_command_sorts_dedups_and_gates() {
+    let t = tempfile::tempdir().unwrap();
+    let hist = t.path().join("history");
+    let clean = t.path().join("clean_orders");
+    let dirty = t.path().join("dirty_events");
+    write_dir(
+        &clean,
+        &[GenFile::new(
+            "p0.parquet",
+            parquet_gen::int_file(&(0..800).collect::<Vec<_>>(), 4, 200),
+        )],
+    );
+    shuffled(&dirty);
+
+    // Keep two snapshots of clean_orders and one of dirty_events.
+    assert_eq!(
+        run(&[
+            "scan",
+            &p(&clean),
+            "--key",
+            "id",
+            "--keep-history",
+            &p(&hist)
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run(&[
+            "scan",
+            &p(&dirty),
+            "--key",
+            "id",
+            "--keep-history",
+            &p(&hist)
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let all = run(&["rank", &p(&hist), "--json", "--sort", "waste"]);
+    assert_eq!(all.status.code(), Some(0));
+    let all_env = json_of(&all);
+    assert_eq!(
+        all_env["data"]["datasets"].as_array().unwrap().len(),
+        2,
+        "{all_env}"
+    );
+
+    let o = run(&["rank", &p(&hist), "--json", "--sort", "waste", "--top", "1"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let env = json_of(&o);
+    assert_eq!(env["ok"], true);
+    let rows = env["data"]["datasets"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{env}");
+    assert!(
+        rows[0]["label"].as_str().unwrap().contains("dirty_events"),
+        "{env}"
+    );
+
+    // --fail-on + --annotations github
+    let o = run(&[
+        "rank",
+        &p(&hist),
+        "--fail-on",
+        "low",
+        "--annotations",
+        "github",
+    ]);
+    assert_eq!(o.status.code(), Some(6));
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(out.contains("dirty_events"), "{out}");
+    assert!(err.contains("::notice title=Corecut"), "{err}");
+}
+
+#[test]
+fn invalid_annotations_fails_before_json_and_redacted_history_hides_dir_name() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("super_secret_customer_db");
+    shuffled(&data);
+    let arc = t.path().join("s.corecut");
+    assert_eq!(scan_to(&data, &arc, &[]).status.code(), Some(0));
+
+    // Invalid --annotations must fail cleanly with a single JSON error envelope.
+    let o = run(&["inspect", &p(&arc), "--json", "--annotations", "bogus"]);
+    assert_eq!(o.status.code(), Some(2));
+    let env = json_of(&o);
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["code"], "E_INVALID_ARGUMENT");
+
+    // Redacted --keep-history must not leak raw directory name into the filename.
+    let hist = t.path().join("redacted_hist");
+    let o = run(&["scan", &p(&data), "--redact", "--keep-history", &p(&hist)]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let names: Vec<String> = std::fs::read_dir(&hist)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1);
+    assert!(
+        !names[0].contains("super_secret_customer_db"),
+        "raw directory name leaked into redacted history filename: {names:?}"
+    );
+}
+
+#[test]
+fn mcp_blocks_signed_custom_endpoint_and_symlink_escape() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("allowed");
+    let outside = t.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    shuffled(&outside);
+    let mut m = Mcp::start(&root);
+    m.request(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+
+    // Signed custom endpoint is refused (SSRF / credential exfiltration protection).
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": "s3://bkt/tbl", "endpoint": "http://127.0.0.1:9"}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(r["structuredContent"]["error"]["code"], "E_ACCESS_DENIED");
+
+    // Local metadata path outside --allow-root is refused.
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": p(&root), "metadata": p(&outside.join("p0.parquet"))}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(r["structuredContent"]["error"]["code"], "E_ACCESS_DENIED");
+
+    // Symlink inside --allow-root pointing outside cannot be read.
+    #[cfg(unix)]
+    {
+        let link = root.join("escape");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let r = m.tool("scan_dataset", json!({"uri": p(&link)}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(r["structuredContent"]["error"]["code"], "E_ACCESS_DENIED");
+    }
+
+    drop(m.child.stdin.take());
+    assert!(m.child.wait().unwrap().success());
+}
