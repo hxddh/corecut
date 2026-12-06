@@ -4,9 +4,9 @@ set -euo pipefail
 
 fail=0
 check() { # crate, forbidden regex, rule
-  local crate="$1" pattern="$2" rule="$3" hits
-  hits=$(cargo tree -p "$crate" -e normal --prefix none --no-dedupe 2>/dev/null \
-    | awk '{print $1}' | sort -u | grep -E "^(${pattern})$" || true)
+  local crate="$1" pattern="$2" rule="$3" tree hits
+  tree=$(cargo tree -p "$crate" -e normal --prefix none --no-dedupe)
+  hits=$(echo "$tree" | awk '{print $1}' | sort -u | grep -E "^(${pattern})$" || true)
   if [[ -n "$hits" ]]; then
     echo "::error::${rule}: ${crate} depends on: $(echo "$hits" | tr '\n' ' ')"
     fail=1

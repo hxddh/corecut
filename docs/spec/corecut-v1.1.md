@@ -235,6 +235,20 @@
 | 预测与实际 | `sim::check(projection, after)`：文件数、数据量、排序首列读取比例的预测值与实际值及误差，均在 ±25%（读取比例另允许 5 个百分点）内为 `within`。CLI `sim … --check after.corecut`；App 的“重新扫描并对比”在有计划时于对比页显示 |
 | 减法 | CLI 列表只对查询键显示读取比例与文件比例，并附图例；`scan` 末尾给出下一步命令；修复计划输出改为“按 X 查找读取 A → B”，不适用的漏斗阶段不显示。App 修复计划默认只显示排序列、codec 与目标文件大小，其余收进“更多选项”；结果首格为读取比例 |
 
+### 0.18 v3.1：全面加固、多表分诊与清理安全护栏（2026-12-05）
+
+评估见 `docs/evaluations/v3.1-evaluation.md`。
+
+| 项 | 结论 |
+|---|---|
+| Manifest-First 一致性 | `fields.extra_bytes` 贯穿 `rules::column_stats` 压缩比、`sim::project` 非列块占比与 `meta_after` 分母、`scope::slice` / `partition_datasets` 按比例缩放、`forensics` 写入端占比、`sim::funnel` 仅统计探测文件的 Bloom/页索引覆盖率，以及 R2/R4 证据 SQL |
+| 格式纠错 | Iceberg 将当前主快照与非主分支/标签 `refs` 严格隔离，后者不计入活跃数据与列块，通过 `Forensics.ref_pinned_bytes` 报告；支持 `vN.gz.metadata.json` 与裸 UUID 元数据文件；Parquet `TIME_MILLIS`/`TIME_MICROS` 对齐 `KeyKind::Temporal`（微秒）、deprecated `min`/`max` 仅限 `INT32`/`INT64`、零分配 Thrift field-8 加密检查；Lance v2.0 空 `column_indices` 回退、`--no-orphans` 纳入 `_refs/`、排除系统索引并合并 delta 索引段 |
+| 查询键与规则 | 复合 Iceberg sort order 只取首列；Lance 自动查询键只采信有序标量索引（`btree`/`zonemap`）；R3 整文件重叠增加 `mean_overlap_depth` 守卫；修复 `byte_gap` 127 字节前缀下溢与 `pieces` `i128` 累加器；写入端 EBSF 支持分区表分区内计算 |
+| 安全加固 | MCP 使用 `ConfinedLocalReader` 强制限制本地读/符号链接与 `--metadata` 在 `--allow-root` 内，自定义 `endpoint` 强制 `anonymous: true` 防凭证外泄，限制输入行长（4 MiB）、缓存数（64）、抽样上限（512 MiB）与预算；SQL 沙箱支持嵌套块注释、`$$` 字面量、拦截 `EXPLAIN ANALYZE` 写语句并流式限流（16 MiB）；HTTP/Catalog/IMDS 禁用自动重定向并校验字节数；清理脚本注释与 GitHub 注解防换行注入；`archive::peek` 改用 `File` 实现 O(1) 定位并强制 `STORED` 与大小上限 |
+| 多表分诊 | 复用 `--keep-history <dir>` 目录与 O(1) `archive::peek`，零新依赖、零新页面：CLI 新增 `corecut rank <dir>`（支持 `--sort`、`--top`、`--fail-on`、`--annotations github`、`--json`）；App 历史页新增“当前数据集 / 全部数据集”切换，按可回收浪费排序并点击即开 |
+| 清理安全护栏 | 未启用或未完成孤儿分析时脚本自动省略 `remove_orphan_files` 并输出 `SAFETY:` 预警；对宽限期内未引用文件、短保留期与非主引用锁定快照发出预警；修正 Spark/Iceberg/Trino 编解码器名、Parquet 全表重写保留 Hive 分区与单文件 DuckDB 路径 |
+| 兼容 | 归档格式保持 `corecut.archive/v1`；新增字段均可选；零新依赖 |
+
 ---
 
 ## 1. 产品定义

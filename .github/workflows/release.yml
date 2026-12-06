@@ -15,7 +15,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -96,9 +96,6 @@ jobs:
       - name: Collect
         shell: bash
         run: ./scripts/collect-app.sh "${{ matrix.target }}" build dist
-      - name: Checksums
-        shell: bash
-        run: ./scripts/checksums.sh dist
       - uses: actions/upload-artifact@v4
         with:
           name: app-${{ matrix.target }}
@@ -106,6 +103,8 @@ jobs:
 
   publish:
     needs: [cli, gui]
+    permissions:
+      contents: write
     # A pushed v* tag, or a manual run that names the tag to create. Runs only
     # after every CLI and app build has succeeded.
     if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
@@ -132,6 +131,8 @@ jobs:
           fi
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [[ "$tag" == "v$version" ]] || { echo "::error::tag $tag does not match the workspace version $version"; exit 1; }
+          nsh_version=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' crates/corecut-gui/nsh.json | head -1)
+          [[ "$nsh_version" == "$version" ]] || { echo "::error::nsh.json version $nsh_version does not match workspace version $version"; exit 1; }
           notes="docs/releases/$tag.md"
           [[ -f "$notes" ]] || { echo "::error::missing release notes $notes"; exit 1; }
           gh release create "$tag" dist/* --target "$GITHUB_SHA" "${draft[@]}" \
