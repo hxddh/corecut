@@ -88,7 +88,7 @@ pub fn decimal_key(unscaled: i128, scale: i32, target_scale: i32) -> Option<Vec<
         unscaled.checked_mul(10i128.checked_pow(diff as u32)?)?
     } else {
         // Truncation towards −∞ keeps the order (not strictness) of bounds.
-        unscaled.div_euclid(10i128.checked_pow((-diff) as u32)?)
+        unscaled.div_euclid(10i128.checked_pow(diff.unsigned_abs())?)
     };
     let mut out = Vec::with_capacity(17);
     out.push(KeyKind::Decimal.tag());

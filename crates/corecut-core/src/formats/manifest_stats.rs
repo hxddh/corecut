@@ -36,6 +36,9 @@ pub struct ColType {
 pub struct StatsPlan {
     /// Columns that get per-file intervals.
     pub cols: HashMap<i32, ColType>,
+    /// Field IDs present in the current schema (column_sizes for IDs outside
+    /// this set count as dropped/tombstoned dead bytes).
+    pub schema_ids: std::collections::BTreeSet<i32>,
     /// Share of data files whose footers are read.
     pub rate: f64,
 }
@@ -54,6 +57,8 @@ pub struct ManifestCol {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryStats {
     pub cols: Vec<ManifestCol>,
+    /// Bytes belonging to columns dropped from the current schema.
+    pub tombstoned_bytes: u64,
 }
 
 /// Whether the footer of `path` is read, at `rate` (FNV-1a of the path).
@@ -109,7 +114,14 @@ pub fn bound_key(t: &ColType, raw: &[u8], is_max: bool) -> Option<Vec<u8>> {
             Some(keycodec::int_key(KeyKind::Temporal, us))
         }
         KeyKind::Int => Some(keycodec::int_key(KeyKind::Int, le_i64(raw)?)),
-        KeyKind::UInt => Some(keycodec::uint_key(le_i64(raw)? as u64)),
+        KeyKind::UInt => {
+            let v = match raw.len() {
+                4 => u64::from(u32::from_le_bytes(raw.try_into().ok()?)),
+                8 => u64::from_le_bytes(raw.try_into().ok()?),
+                _ => return None,
+            };
+            Some(keycodec::uint_key(v))
+        }
         KeyKind::Float => {
             let v = match raw.len() {
                 4 => f64::from(f32::from_le_bytes(raw.try_into().ok()?)),
@@ -179,34 +191,37 @@ fn as_bytes(v: &Avro) -> Option<&[u8]> {
 /// columns; the bytes of every other column go to `extra`.
 pub fn entry_stats(df: &Avro, plan: &StatsPlan, extra: &mut HashMap<i32, u64>) -> EntryStats {
     let mut cols: HashMap<i32, ManifestCol> = HashMap::new();
+    let mut tombstoned_bytes = 0u64;
+    let empty_col = |field_id: i32| ManifestCol {
+        field_id,
+        bytes: 0,
+        nulls: None,
+        lo: None,
+        hi: None,
+    };
     for (k, v) in int_map(field(df, "column_sizes")) {
         let Some(b) = as_u64(v) else { continue };
-        if plan.cols.contains_key(&k) {
-            cols.entry(k)
-                .or_insert_with(|| ManifestCol {
-                    field_id: k,
-                    bytes: 0,
-                    nulls: None,
-                    lo: None,
-                    hi: None,
-                })
-                .bytes = b;
+        if !plan.schema_ids.is_empty() && !plan.schema_ids.contains(&k) {
+            tombstoned_bytes = tombstoned_bytes.saturating_add(b);
+            *extra.entry(k).or_default() += b;
+        } else if plan.cols.contains_key(&k) {
+            cols.entry(k).or_insert_with(|| empty_col(k)).bytes = b;
         } else {
             *extra.entry(k).or_default() += b;
         }
     }
     for (k, v) in int_map(field(df, "null_value_counts")) {
-        if let Some(c) = cols.get_mut(&k) {
-            c.nulls = as_u64(v);
+        if plan.cols.contains_key(&k) {
+            cols.entry(k).or_insert_with(|| empty_col(k)).nulls = as_u64(v);
         }
     }
     for (name, is_max) in [("lower_bounds", false), ("upper_bounds", true)] {
         for (k, v) in int_map(field(df, name)) {
-            let (Some(c), Some(t), Some(raw)) = (cols.get_mut(&k), plan.cols.get(&k), as_bytes(v))
-            else {
+            let (Some(t), Some(raw)) = (plan.cols.get(&k), as_bytes(v)) else {
                 continue;
             };
             let key = bound_key(t, raw, is_max);
+            let c = cols.entry(k).or_insert_with(|| empty_col(k));
             if is_max {
                 c.hi = key;
             } else {
@@ -216,7 +231,10 @@ pub fn entry_stats(df: &Avro, plan: &StatsPlan, extra: &mut HashMap<i32, u64>) -
     }
     let mut cols: Vec<ManifestCol> = cols.into_values().collect();
     cols.sort_by_key(|c| c.field_id);
-    EntryStats { cols }
+    EntryStats {
+        cols,
+        tombstoned_bytes,
+    }
 }
 
 #[cfg(test)]

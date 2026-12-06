@@ -147,8 +147,6 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
             .and_then(|i| frags.get(&i))
             .map_or((0, 0), |fr| (fr.deleted_rows, fr.row_count))
     };
-    // Recompression: the plan's codec, or ZSTD (what the scripts write).
-    let target_codec = plan.codec.as_ref().map_or("ZSTD", |c| c.name.as_str());
     let lance = ds.meta.format == crate::model::Format::Lance;
     let mut chunks_by_file: BTreeMap<u64, Vec<&ChunkRow>> = BTreeMap::new();
     for c in &ds.chunks {
@@ -172,11 +170,26 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
                     continue;
                 }
                 for c in chunks_by_file.get(&f.file_id).into_iter().flatten() {
-                    let current = c.codec.as_deref().unwrap_or("UNCOMPRESSED");
-                    let by_codec =
-                        1.0 - super::codec_factor(target_codec) / super::codec_factor(current);
+                    let by_codec = if lance {
+                        0.0
+                    } else {
+                        match (&plan.codec, c.codec.as_deref()) {
+                            (Some(target), Some(current)) => {
+                                1.0 - super::codec_factor(&target.name)
+                                    / super::codec_factor(current)
+                            }
+                            (None, Some("UNCOMPRESSED")) => {
+                                1.0 - super::codec_factor("ZSTD")
+                                    / super::codec_factor("UNCOMPRESSED")
+                            }
+                            _ => 0.0,
+                        }
+                    };
                     // A dictionary regained on PLAIN pages (assumed 25 %).
-                    let by_dict = if plain && c.data_page_plain_ratio.is_some_and(|x| x > 0.0) {
+                    let by_dict = if plain
+                        && c.dict_present
+                        && c.data_page_plain_ratio.is_some_and(|x| x > 0.0)
+                    {
                         DICT_GAIN * c.data_page_plain_ratio.unwrap_or(0.0)
                     } else {
                         0.0
@@ -225,7 +238,7 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
                 .map(|f| {
                     let (d, r) = deleted_of(f);
                     let del = if r > 0 {
-                        (f.size_bytes as f64 * d as f64 / r as f64) as u64
+                        (f.size_bytes as f64 * (d as f64 / r as f64).min(1.0)) as u64
                     } else {
                         0
                     };
@@ -280,12 +293,22 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
         .collect();
     let excess_all: u64 = ranking.iter().map(|r| r.excess_scan_bytes).sum();
     let excess_sel: u64 = selected.iter().map(|r| r.excess_scan_bytes).sum();
-    let del_all: u64 = active.iter().map(|f| deleted_of(f).0).sum();
-    let del_sel: u64 = active
-        .iter()
-        .filter(|f| file_ids.contains(&f.file_id))
-        .map(|f| deleted_of(f).0)
-        .sum();
+    let del_unique = |iter: Box<dyn Iterator<Item = &&crate::model::FileRow> + '_>| -> u64 {
+        let mut seen = BTreeSet::new();
+        let mut total = 0u64;
+        for f in iter {
+            if let Some(fid) = f.fragment_id
+                && seen.insert(fid)
+            {
+                total += deleted_of(f).0;
+            }
+        }
+        total
+    };
+    let del_all = del_unique(Box::new(active.iter()));
+    let del_sel = del_unique(Box::new(
+        active.iter().filter(|f| file_ids.contains(&f.file_id)),
+    ));
     let selected_bytes: u64 = selected.iter().map(|r| r.bytes).sum();
     let ratio = |a: u64, b: u64| if b > 0 { a as f64 / b as f64 } else { 0.0 };
     ranking.truncate(50);

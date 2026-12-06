@@ -205,7 +205,10 @@ let keysTried = "";
  *  (once per dataset and list: a name that matches nothing is not retried). */
 export function applySavedKeys() {
   const d = dataset();
-  if (!d) return;
+  if (!d) {
+    keysTried = "";
+    return;
+  }
   const saved = savedKeys(d.dataset.dataset_id);
   const judged = [...d.keys.keys.filter((k) => k.source === "declared").map((k) => k.path), ...(d.keys.unknown ?? [])];
   const attempt = `${d.dataset.dataset_id}|${JSON.stringify(saved)}`;

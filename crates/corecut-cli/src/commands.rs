@@ -44,19 +44,28 @@ pub fn parse_duration(s: &str, default_unit_secs: u64) -> Result<Duration> {
     let n: u64 = num
         .parse()
         .map_err(|_| CoreError::InvalidArgument(format!("invalid duration `{s}`")))?;
+    let mul = |factor: u64| {
+        n.checked_mul(factor)
+            .ok_or_else(|| CoreError::InvalidArgument(format!("duration `{s}` is too large")))
+    };
     Ok(match unit {
-        "" => Duration::from_secs(n * default_unit_secs),
+        "" => Duration::from_secs(mul(default_unit_secs)?),
         "ms" => Duration::from_millis(n),
         "s" => Duration::from_secs(n),
-        "m" => Duration::from_secs(n * 60),
-        "h" => Duration::from_secs(n * 3600),
-        "d" => Duration::from_secs(n * 86_400),
+        "m" => Duration::from_secs(mul(60)?),
+        "h" => Duration::from_secs(mul(3600)?),
+        "d" => Duration::from_secs(mul(86_400)?),
         _ => {
             return Err(CoreError::InvalidArgument(format!(
                 "invalid duration unit in `{s}`"
             )));
         }
     })
+}
+
+fn parse_mb_bytes(mb: u64, flag: &str) -> Result<u64> {
+    mb.checked_shl(20)
+        .ok_or_else(|| CoreError::InvalidArgument(format!("{flag}: value `{mb}` is too large")))
 }
 
 pub fn parse_rewrites(v: &[String]) -> Result<Vec<(String, String)>> {
@@ -92,53 +101,92 @@ fn exit_code_for(e: &CoreError) -> u8 {
     }
 }
 
-/// The gate's verdict on `findings`: `Some(exit::FINDINGS)` when one is at
-/// least `--fail-on`'s severity; annotations printed first when asked.
-fn gate(args: &crate::GateArgs, findings: &[corecut_core::rules::Finding]) -> Result<Option<u8>> {
+fn parse_severity(s: &str) -> Result<corecut_core::rules::Severity> {
     use corecut_core::rules::Severity;
-    let parse = |s: &str| -> Result<Severity> {
-        match s.to_ascii_lowercase().as_str() {
-            "low" => Ok(Severity::Low),
-            "medium" => Ok(Severity::Medium),
-            "high" => Ok(Severity::High),
-            "critical" => Ok(Severity::Critical),
-            other => Err(CoreError::InvalidArgument(format!(
-                "--fail-on: unknown severity `{other}` (low, medium, high or critical)"
-            ))),
-        }
-    };
-    let threshold = args.fail_on.as_deref().map(parse).transpose()?;
-    match args.annotations.as_deref() {
-        None => {}
-        Some("github") => {
-            for f in findings {
-                let level = match f.severity {
-                    Severity::Critical | Severity::High => "error",
-                    Severity::Medium => "warning",
-                    Severity::Low => "notice",
-                };
-                let cols = if f.columns.is_empty() {
-                    String::new()
-                } else {
-                    format!(" Columns: {}.", f.columns.join(", "))
-                };
-                eprintln!(
-                    "::{level} title=Corecut {:?} ({:?})::{} — {} of {} affected ({:.0}%) in {} file{}.{cols}",
-                    f.rule,
-                    f.severity,
-                    f.title,
-                    corecut_core::document::bytes(f.affected_bytes),
-                    corecut_core::document::bytes(f.base_bytes),
-                    f.ratio * 100.0,
-                    f.file_count,
-                    if f.file_count == 1 { "" } else { "s" }
-                );
-            }
-        }
+    match s.to_ascii_lowercase().as_str() {
+        "low" => Ok(Severity::Low),
+        "medium" => Ok(Severity::Medium),
+        "high" => Ok(Severity::High),
+        "critical" => Ok(Severity::Critical),
+        other => Err(CoreError::InvalidArgument(format!(
+            "--fail-on: unknown severity `{other}` (low, medium, high or critical)"
+        ))),
+    }
+}
+
+fn validate_gate(
+    fail_on: Option<&str>,
+    annotations: Option<&str>,
+) -> Result<(Option<corecut_core::rules::Severity>, bool)> {
+    let threshold = fail_on.map(parse_severity).transpose()?;
+    let gh = match annotations {
+        None => false,
+        Some("github") => true,
         Some(other) => {
             return Err(CoreError::InvalidArgument(format!(
                 "--annotations: unknown format `{other}` (github)"
             )));
+        }
+    };
+    Ok((threshold, gh))
+}
+
+fn gh_escape_prop(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            ':' => out.push_str("%3A"),
+            ',' => out.push_str("%2C"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn gh_escape_data(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// The gate's verdict on `findings`: `Some(exit::FINDINGS)` when one is at
+/// least `--fail-on`'s severity; annotations printed first when asked.
+fn gate(args: &crate::GateArgs, findings: &[corecut_core::rules::Finding]) -> Result<Option<u8>> {
+    use corecut_core::rules::Severity;
+    let (threshold, gh) = validate_gate(args.fail_on.as_deref(), args.annotations.as_deref())?;
+    if gh {
+        for f in findings {
+            let level = match f.severity {
+                Severity::Critical | Severity::High => "error",
+                Severity::Medium => "warning",
+                Severity::Low => "notice",
+            };
+            let cols = if f.columns.is_empty() {
+                String::new()
+            } else {
+                format!(" Columns: {}.", f.columns.join(", "))
+            };
+            let title = gh_escape_prop(&format!("Corecut {:?} ({:?})", f.rule, f.severity));
+            let msg = gh_escape_data(&format!(
+                "{} — {} of {} affected ({:.0}%) in {} file{}.{cols}",
+                f.title,
+                corecut_core::document::bytes(f.affected_bytes),
+                corecut_core::document::bytes(f.base_bytes),
+                f.ratio * 100.0,
+                f.file_count,
+                if f.file_count == 1 { "" } else { "s" }
+            ));
+            eprintln!("::{level} title={title}::{msg}");
         }
     }
     Ok(threshold
@@ -198,18 +246,18 @@ pub async fn run(cli: Cli) -> u8 {
             json,
         } => {
             let r: Result<u8> = async {
-                // An invalid gate fails before any request.
-                gate(
-                    &crate::GateArgs {
-                        annotations: None,
-                        ..gate_args.clone()
-                    },
-                    &[],
+                // Validate gate flags before making any network request or writing stdout.
+                validate_gate(
+                    gate_args.fail_on.as_deref(),
+                    gate_args.annotations.as_deref(),
                 )?;
                 let grace = parse_duration(&orphan_grace, 3600)?;
+                let max_transfer_bytes = max_transfer_mb
+                    .map(|m| parse_mb_bytes(m, "--max-transfer-mb"))
+                    .transpose()?;
                 let mut opts = ScanOptions {
                     max_requests,
-                    max_transfer_bytes: max_transfer_mb.map(|m| m << 20),
+                    max_transfer_bytes,
                     dry_run,
                     orphan_grace_hours: grace.as_secs() / 3600,
                     metadata,
@@ -257,7 +305,12 @@ pub async fn run(cli: Cli) -> u8 {
                     }
                     if let Some(dir) = &keep_history {
                         let at = snap.dataset.meta.scanned_at_ms;
-                        kept = Some(archive::keep_in_history(dir, &uri, at, &bytes)?);
+                        let name_src = if redact {
+                            snap.dataset.meta.location.as_str()
+                        } else {
+                            uri.as_str()
+                        };
+                        kept = Some(archive::keep_in_history(dir, name_src, at, &bytes)?);
                     }
                 }
                 let ov = report::overview(&snap, prices.as_ref());
@@ -299,6 +352,10 @@ pub async fn run(cli: Cli) -> u8 {
             json,
         } => {
             let r: Result<u8> = async {
+                validate_gate(
+                    gate_args.fail_on.as_deref(),
+                    gate_args.annotations.as_deref(),
+                )?;
                 let mut a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
                 a.snapshot.with_keys(&gate_args.keys);
                 let mut verdict = None;
@@ -365,6 +422,10 @@ pub async fn run(cli: Cli) -> u8 {
         } => {
             let r: Result<u8> = async {
                 use corecut_core::document::{self, DocFormat, DocInput};
+                validate_gate(
+                    gate_args.fail_on.as_deref(),
+                    gate_args.annotations.as_deref(),
+                )?;
                 let fmt: DocFormat = match (&format, &output) {
                     (Some(f), _) => f.parse()?,
                     (None, Some(p)) => p
@@ -539,6 +600,66 @@ pub async fn run(cli: Cli) -> u8 {
                 Ok(exit::OK)
             })();
             r.unwrap_or_else(|e| fail("sql", json, &e))
+        }
+        Command::Rank {
+            dir,
+            top,
+            sort,
+            fail_on,
+            annotations,
+            json,
+        } => {
+            let r: Result<u8> = (|| {
+                use corecut_core::rules::Severity;
+                let (threshold, gh) = validate_gate(fail_on.as_deref(), annotations.as_deref())?;
+                let sort: archive::RankSort = sort.parse()?;
+                let mut rows = archive::rank_dir(&dir, sort)?;
+                if let Some(n) = top {
+                    rows.truncate(n);
+                }
+                let data = serde_json::json!({
+                    "dir": dir.display().to_string(),
+                    "sort": sort,
+                    "datasets": rows,
+                });
+                emit(json, &ok("rank", &data), || human::rank(&rows, &dir));
+                if gh {
+                    for r in &rows {
+                        let Some(sev) = r.peek.max_severity else {
+                            continue;
+                        };
+                        let level = match sev {
+                            Severity::Critical | Severity::High => "error",
+                            Severity::Medium => "warning",
+                            Severity::Low => "notice",
+                        };
+                        let title = gh_escape_prop(&format!("Corecut rank ({:?})", sev));
+                        let top_msg = r
+                            .peek
+                            .top_title
+                            .as_deref()
+                            .map(|t| format!(" · {t}"))
+                            .unwrap_or_default();
+                        let msg = gh_escape_data(&format!(
+                            "{}: health {}/100, reclaimable {}, affected {}{top_msg}",
+                            r.label,
+                            r.peek.health_score,
+                            corecut_core::document::bytes(r.peek.reclaimable_bytes),
+                            corecut_core::document::bytes(r.peek.affected_bytes),
+                        ));
+                        eprintln!("::{level} title={title}::{msg}");
+                    }
+                }
+                if let Some(t) = threshold
+                    && rows
+                        .iter()
+                        .any(|r| r.peek.max_severity.is_some_and(|s| s >= t))
+                {
+                    return Ok(exit::FINDINGS);
+                }
+                Ok(exit::OK)
+            })();
+            r.unwrap_or_else(|e| fail("rank", json, &e))
         }
         Command::Mcp { allow_root } => match crate::mcp::serve(allow_root, cancel).await {
             Ok(()) => exit::OK,

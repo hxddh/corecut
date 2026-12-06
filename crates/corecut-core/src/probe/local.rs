@@ -142,7 +142,7 @@ impl RangeReader for LocalReader {
             if md.is_file() {
                 out.push(entry(&root, &md));
             } else {
-                walk(&root, &mut out, &cancel)?;
+                walk(&root, None, &mut out, &cancel)?;
             }
             out.sort_by(|a, b| a.key.cmp(&b.key));
             Ok((out, 0))
@@ -162,6 +162,7 @@ fn entry(p: &Path, md: &std::fs::Metadata) -> ListEntry {
 
 fn walk(
     dir: &Path,
+    roots: Option<&[PathBuf]>,
     out: &mut Vec<ListEntry>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
@@ -174,12 +175,23 @@ fn walk(
         let ft = e.file_type().map_err(|err| map_io(&key, err))?;
         let p = e.path();
         if ft.is_dir() {
-            walk(&p, out, cancel)?;
+            walk(&p, roots, out, cancel)?;
         } else if ft.is_file() {
+            if let Some(rs) = roots
+                && check_confined(&p, rs).is_err()
+            {
+                continue;
+            }
             let md = e.metadata().map_err(|err| map_io(&key, err))?;
             out.push(entry(&p, &md));
         } else if ft.is_symlink() {
             // Follow symlinks to files only; never into directories (no cycles).
+            // Under root confinement, skip symlinks whose target escapes the allowed roots.
+            if let Some(rs) = roots
+                && check_confined(&p, rs).is_err()
+            {
+                continue;
+            }
             if let Ok(md) = std::fs::metadata(&p)
                 && md.is_file()
             {
@@ -188,6 +200,121 @@ fn walk(
         }
     }
     Ok(())
+}
+
+fn check_confined(path: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
+    let canon = path.canonicalize().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CoreError::not_found(&path.display().to_string())
+        } else {
+            CoreError::access_denied(&path.display().to_string())
+        }
+    })?;
+    if roots.iter().any(|r| canon.starts_with(r)) {
+        Ok(canon)
+    } else {
+        Err(CoreError::AccessDenied(format!(
+            "{} is outside the allowed roots",
+            crate::redact::scrub(&path.display().to_string())
+        )))
+    }
+}
+
+/// A local reader confined to a canonicalized set of root directories (MCP).
+/// Every open, range read, listing, and symlink target is checked against
+/// `roots` at I/O time so metadata URIs, `..` segments, and symlinks cannot escape.
+#[derive(Debug, Clone)]
+pub struct ConfinedLocalReader {
+    roots: std::sync::Arc<Vec<PathBuf>>,
+}
+
+impl ConfinedLocalReader {
+    pub fn new(roots: &[PathBuf]) -> Self {
+        let canon = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
+        Self {
+            roots: std::sync::Arc::new(canon),
+        }
+    }
+}
+
+#[async_trait]
+impl RangeReader for ConfinedLocalReader {
+    async fn get_suffix(&self, key: &str, n: u64, cx: &ProbeCx) -> Result<SuffixRead> {
+        let k = key.to_string();
+        let roots = std::sync::Arc::clone(&self.roots);
+        cx.telemetry.add(&cx.telemetry.get, 1);
+        LocalReader
+            .run(cx, n, move || {
+                let path = check_confined(Path::new(&k), &roots)?;
+                let f = File::open(&path).map_err(|e| map_io(&k, e))?;
+                let md = f.metadata().map_err(|e| map_io(&k, e))?;
+                let total = md.len();
+                let take = n.min(total);
+                let mut buf = vec![0u8; take as usize];
+                read_exact_at(&f, &mut buf, total - take).map_err(|e| map_io(&k, e))?;
+                Ok((
+                    SuffixRead {
+                        bytes: Bytes::from(buf),
+                        total_size: total,
+                        etag: Some(local_etag(&md)),
+                    },
+                    take,
+                ))
+            })
+            .await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        if_match: Option<&str>,
+        cx: &ProbeCx,
+    ) -> Result<Bytes> {
+        let k = key.to_string();
+        let want = if_match.map(str::to_string);
+        let len = range.end.saturating_sub(range.start);
+        let roots = std::sync::Arc::clone(&self.roots);
+        cx.telemetry.add(&cx.telemetry.get, 1);
+        LocalReader
+            .run(cx, len, move || {
+                let path = check_confined(Path::new(&k), &roots)?;
+                let f = File::open(&path).map_err(|e| map_io(&k, e))?;
+                let md = f.metadata().map_err(|e| map_io(&k, e))?;
+                if want.as_deref().is_some_and(|w| w != local_etag(&md)) {
+                    return Err(CoreError::ObjectChanged(crate::redact::scrub(&k)));
+                }
+                if range.end > md.len() || range.start > range.end {
+                    return Err(CoreError::http(416, &k));
+                }
+                let mut buf = vec![0u8; len as usize];
+                read_exact_at(&f, &mut buf, range.start).map_err(|e| map_io(&k, e))?;
+                Ok((Bytes::from(buf), len))
+            })
+            .await
+    }
+
+    async fn list_prefix(&self, prefix: &str, cx: &ProbeCx) -> Result<Vec<ListEntry>> {
+        let root = PathBuf::from(prefix);
+        let k = prefix.to_string();
+        let roots = std::sync::Arc::clone(&self.roots);
+        cx.telemetry.add(&cx.telemetry.list, 1);
+        let cancel = cx.cancel.clone();
+        LocalReader
+            .run(cx, 0, move || {
+                let _ = check_confined(&root, &roots)?;
+                let mut out = Vec::new();
+                let md = std::fs::metadata(&root).map_err(|e| map_io(&k, e))?;
+                if md.is_file() {
+                    out.push(entry(&root, &md));
+                } else {
+                    walk(&root, Some(&roots), &mut out, &cancel)?;
+                }
+                out.sort_by(|a, b| a.key.cmp(&b.key));
+                Ok((out, 0))
+            })
+            .await
+    }
 }
 
 #[cfg(test)]

@@ -314,9 +314,24 @@ async fn handle(mut sock: TcpStream, st: &State) -> std::io::Result<()> {
     if delay > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
     }
-    let throttle = st.modes.throttle_next.load(Ordering::SeqCst);
-    if throttle > 0 {
-        st.modes.throttle_next.fetch_sub(1, Ordering::SeqCst);
+    let throttled = {
+        let mut cur = st.modes.throttle_next.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = cur.checked_sub(1) else {
+                break false;
+            };
+            match st.modes.throttle_next.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break true,
+                Err(actual) => cur = actual,
+            }
+        }
+    };
+    if throttled {
         st.counters.throttled.fetch_add(1, Ordering::SeqCst);
         let code = if st.modes.throttle_with_429.load(Ordering::SeqCst) {
             429

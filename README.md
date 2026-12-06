@@ -100,6 +100,7 @@ corecut diff before.corecut after.corecut
 corecut report events.corecut -o events.html            # or .md: the diagnosis to share
 corecut scan s3://bucket/warehouse/events --fail-on high --annotations github   # a CI gate
 corecut scan s3://bucket/warehouse/events --keep-history ./history   # the app's History reads it
+corecut rank ./history --top 10 --sort waste --fail-on high          # rank every dataset in the folder
 CORECUT_CATALOG_TOKEN=… corecut scan https://catalog.example.com/api/catalog/v1/wh/namespaces/sales/tables/orders
 ```
 
@@ -111,10 +112,10 @@ faster on tables with millions of objects.
 Markdown, or one self-contained HTML page (no scripts, no external
 resources; light and dark; printable).
 
-`--fail-on <low|medium|high|critical>` (on `scan`, `inspect` and `report`)
-exits with status 6 when a finding is at least that severe, so a pipeline or
-a scheduled job can stop on it; `--annotations github` also reports each
-finding as a GitHub Actions annotation, on stderr.
+`--fail-on <low|medium|high|critical>` (on `scan`, `inspect`, `report` and
+`rank`) exits with status 6 when a finding is at least that severe, so a
+pipeline or a scheduled job can stop on it; `--annotations github` also
+reports each finding as a GitHub Actions annotation, on stderr.
 
 An Iceberg REST catalog's table URL (`…/v1/{prefix}/namespaces/{ns}/tables/{table}`)
 opens the table it names, in the CLI and in the app: Corecut asks the
@@ -136,7 +137,9 @@ key reads. In the app, Rescan and Compare shows the same next to the plan.
 
 `--keep-history <dir>` keeps every scan's snapshot in a folder, named after
 the dataset and the scan time, as the app's History page does: scheduled
-scans in CI build the same timeline.
+scans in CI build the same timeline, and `corecut rank <dir>` ranks every
+dataset in that folder by reclaimable waste, affected bytes, surplus files,
+or health score without decoding Parquet tables.
 
 Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
 0 ok, 1 error, 2 usage, 3 partial (budget reached), 4 cancelled, 5 SQL
@@ -169,9 +172,10 @@ one `.corecut` to open it, two to compare them in drop order.
 findings, where they are, how to fix them, and the fix plan with its
 script — as a web page or Markdown, in the app's language. The Fix Plan
 saves plans to compare side by side and saves its script to a file.
-**History** keeps a snapshot of every scan in a folder you choose and shows
-the dataset's health and size over time; any two points compare in one
-press.
+**History** keeps a snapshot of every scan in a folder you choose, shows
+the dataset's health and size over time (comparing any two points in one
+press), and switches to **All datasets** to rank every dataset in the same
+folder by reclaimable waste.
 
 Settings (⌘, / Ctrl+,) open in a window of their own: appearance and
 language, the scan budget, the history folder and table metadata, S3

@@ -476,7 +476,10 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
     let redacted = |x: &Archive| x.manifest.redaction == "redacted";
     let comparable_names = match (redacted(before), redacted(after)) {
         (false, false) => true,
-        (true, true) => before.manifest.salt_fingerprint == after.manifest.salt_fingerprint,
+        (true, true) => {
+            before.manifest.salt_fingerprint.is_some()
+                && before.manifest.salt_fingerprint == after.manifest.salt_fingerprint
+        }
         _ => false,
     };
     if !comparable_names {

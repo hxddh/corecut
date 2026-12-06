@@ -45,6 +45,7 @@ pub struct HttpReader {
 
 fn build_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60))
         .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION")))
@@ -384,11 +385,16 @@ impl RangeReader for HttpReader {
                         )
                     })?;
                 match inflight.read(n, cx).await? {
-                    Body::Complete(bytes) => Ok(SuffixRead {
+                    Body::Complete(bytes) if (bytes.len() as u64) <= total => Ok(SuffixRead {
                         bytes,
                         total_size: total,
                         etag,
                     }),
+                    Body::Complete(_) => Err(CoreError::corrupt(
+                        "http",
+                        &self.display_key(key),
+                        "206 body exceeds Content-Range total",
+                    )),
                     Body::Overflow => Err(CoreError::corrupt(
                         "http",
                         &self.display_key(key),
@@ -472,7 +478,12 @@ impl RangeReader for HttpReader {
                     return Err(CoreError::RangeIgnored(self.display_key(key)));
                 }
                 match inflight.read(len, cx).await? {
-                    Body::Complete(b) => Ok(b),
+                    Body::Complete(b) if b.len() as u64 == len => Ok(b),
+                    Body::Complete(_) => Err(CoreError::corrupt(
+                        "http",
+                        &self.display_key(key),
+                        "short 200 range body",
+                    )),
                     Body::Overflow => Err(CoreError::RangeIgnored(self.display_key(key))),
                 }
             }
@@ -491,6 +502,7 @@ impl RangeReader for HttpReader {
         }
         let mut out = Vec::new();
         let mut token: Option<String> = None;
+        let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {
             cx.telemetry.add(&cx.telemetry.list, 1);
             let mut q = vec![
@@ -515,7 +527,16 @@ impl RangeReader for HttpReader {
             let page = parse_list_page(&String::from_utf8_lossy(&body));
             out.extend(page.entries);
             match (page.truncated, page.next_token) {
-                (true, Some(t)) => token = Some(t),
+                (true, Some(t)) if !t.is_empty() && seen_tokens.insert(t.clone()) => {
+                    token = Some(t);
+                }
+                (true, Some(_)) => {
+                    return Err(CoreError::corrupt(
+                        "s3",
+                        prefix,
+                        "repeated pagination continuation token",
+                    ));
+                }
                 _ => break,
             }
         }

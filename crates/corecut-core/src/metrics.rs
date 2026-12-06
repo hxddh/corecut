@@ -130,12 +130,11 @@ pub fn byte_gap(a: &[u8], b: &[u8]) -> f64 {
     let (a, b) = (a.get(1..).unwrap_or(&[]), b.get(1..).unwrap_or(&[]));
     let l = common(a, b);
     let d = window(b, l).saturating_sub(window(a, l));
-    let unit = (-8.0 * l as f64).exp2();
-    if d == 0 {
-        unit * (-64f64).exp2()
-    } else {
-        d as f64 * unit * (-64f64).exp2()
-    }
+    // Clamp exponent so long shared prefixes (up to 128 bytes) never underflow
+    // to 0.0 and produce 0.0 / 0.0 = NaN in bytes_axis().
+    let exp = (-8.0 * l as f64 - 64.0).max(-1022.0);
+    let base = exp.exp2();
+    if d == 0 { base } else { d as f64 * base }
 }
 
 /// Largest cap with `Σ min(g, cap) ≤ total`; infinite when the gaps already
@@ -234,7 +233,7 @@ pub fn pieces(iv: &[Interval]) -> Vec<Piece> {
     struct Ev {
         x: f64,
         d_depth: i64,
-        d_bytes: f64,
+        d_bytes: i128,
         d_density: f64,
     }
     let mut ev: Vec<Ev> = Vec::with_capacity(iv.len() * 2);
@@ -243,19 +242,19 @@ pub fn pieces(iv: &[Interval]) -> Vec<Piece> {
         ev.push(Ev {
             x: i.lo,
             d_depth: 1,
-            d_bytes: i.bytes as f64,
+            d_bytes: i128::from(i.bytes),
             d_density: rho,
         });
         ev.push(Ev {
             x: i.hi,
             d_depth: -1,
-            d_bytes: -(i.bytes as f64),
+            d_bytes: -i128::from(i.bytes),
             d_density: -rho,
         });
     }
     ev.sort_by(|a, b| a.x.total_cmp(&b.x));
     let mut out = Vec::new();
-    let (mut depth, mut bytes, mut density) = (0i64, 0f64, 0f64);
+    let (mut depth, mut bytes, mut density) = (0i64, 0i128, 0f64);
     let mut k = 0;
     while k < ev.len() {
         let x = ev[k].x;
@@ -265,13 +264,17 @@ pub fn pieces(iv: &[Interval]) -> Vec<Piece> {
             density += ev[k].d_density;
             k += 1;
         }
-        if depth > 0 && k < ev.len() {
+        if depth <= 0 {
+            depth = 0;
+            bytes = 0;
+            density = 0.0;
+        } else if k < ev.len() {
             let next = ev[k].x;
             out.push(Piece {
                 lo: x,
                 hi: next,
                 mass: (density * (next - x)).max(0.0),
-                bytes: bytes.max(0.0),
+                bytes: bytes.max(0) as f64,
                 depth: depth as u32,
             });
         }

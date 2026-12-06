@@ -73,11 +73,12 @@ impl FromStr for Scope {
             "recent" => {
                 let v = v.trim();
                 let (n, mult) = match v.strip_suffix('d') {
-                    Some(n) => (n, 24),
-                    None => (v.strip_suffix('h').unwrap_or(v), 1),
+                    Some(n) => (n, 24u64),
+                    None => (v.strip_suffix('h').unwrap_or(v), 1u64),
                 };
                 let n: u64 = n.trim().parse().map_err(|_| bad())?;
-                Ok(Self::RecentHours(n * mult))
+                let hours = n.checked_mul(mult).ok_or_else(bad)?;
+                Ok(Self::RecentHours(hours))
             }
             "partition" => {
                 let v = v.trim();
@@ -158,7 +159,7 @@ pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<Dirty
 
     // Small files are worth rewriting where compaction merges them at least
     // 4:1 (inside their partition), not wherever a file is under target.
-    if fired.contains_key(&RuleId::R4) {
+    if let Some(r4) = fired.get(&RuleId::R4) {
         let small = cfg.r4_target_file_bytes / 4;
         for g in rules::compactable_groups(ds, cfg.r4_target_file_bytes).values() {
             if g.worth_it(2) {
@@ -166,6 +167,42 @@ pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<Dirty
                     if active.get(id).is_some_and(|f| f.size_bytes < small) {
                         mark(*id, DirtyReason::SmallFile);
                     }
+                }
+            }
+        }
+        if r4
+            .detail
+            .get("row_groups_triggered")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            let mut per_file_rgs: BTreeMap<u64, BTreeMap<u32, u64>> = BTreeMap::new();
+            for c in &ds.chunks {
+                if active.contains_key(&c.file_id) {
+                    *per_file_rgs
+                        .entry(c.file_id)
+                        .or_default()
+                        .entry(c.unit_ordinal)
+                        .or_default() += c.compressed_bytes;
+                }
+            }
+            for (&id, rgs) in &per_file_rgs {
+                let Some(f) = active.get(&id) else {
+                    continue;
+                };
+                if f.size_bytes < cfg.r4_small_row_group_bytes {
+                    continue;
+                }
+                let small_rgs = rgs
+                    .values()
+                    .filter(|&&b| b < cfg.r4_small_row_group_bytes)
+                    .count();
+                let bytes: u64 = rgs.values().sum();
+                let ideal = bytes
+                    .div_ceil((4 * cfg.r4_small_row_group_bytes).max(1))
+                    .max(1);
+                if small_rgs as u64 >= 4 * ideal {
+                    mark(id, DirtyReason::SmallFile);
                 }
             }
         }
@@ -245,15 +282,18 @@ pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<Dirty
         }
     }
 
-    // R3: chunks that overlap another chunk of their partition — in every
-    // partition when the rule fired on the table, and in a partition whose
-    // own disorder fires it otherwise.
+    // R3: chunks (or whole-file envelopes) that overlap another in their
+    // partition — in every partition when the rule fired on the table, and in
+    // a partition whose own disorder fires it otherwise.
     let table_r3 = field_set(RuleId::R3);
     let groups = partition_groups(ds, a);
     for (fid, by_part) in &groups {
         for (p, g) in by_part {
             if table_r3.contains(fid) || local_r3.contains(&(*p, *fid)) {
                 for id in overlapping(g) {
+                    mark(id, DirtyReason::Overlap);
+                }
+                for id in overlapping_files(g) {
                     mark(id, DirtyReason::Overlap);
                 }
             }
@@ -369,6 +409,9 @@ fn partition_datasets(src: &Dataset) -> BTreeMap<String, Dataset> {
             d.chunks.push(c.clone());
         }
     }
+    for d in out.values_mut() {
+        scale_extra_bytes(&mut d.fields, &src.files, &d.files);
+    }
     out
 }
 
@@ -447,6 +490,46 @@ fn local_in<'a>(groups: &Groups<'a>, a: &Assessment) -> Vec<LocalOverlap<'a>> {
     out
 }
 
+/// Scale `fields[*].extra_bytes` to match the slice's share of
+/// manifest-modelled active data bytes so partition/scope slices never
+/// inherit whole-table `extra_bytes`.
+fn scale_extra_bytes(
+    fields: &mut [crate::model::FieldRow],
+    src_files: &[crate::model::FileRow],
+    slice_files: &[crate::model::FileRow],
+) {
+    let is_modelled = |f: &&crate::model::FileRow| {
+        f.kind == FileKind::Data
+            && f.reachability == Reachability::Active
+            && matches!(
+                &f.probe,
+                crate::model::ProbeStatus::Skipped(r) if r == crate::formats::manifest_stats::MANIFEST
+            )
+    };
+    let src_mod: u64 = src_files
+        .iter()
+        .filter(is_modelled)
+        .map(|f| f.size_bytes)
+        .sum();
+    let slice_mod: u64 = slice_files
+        .iter()
+        .filter(is_modelled)
+        .map(|f| f.size_bytes)
+        .sum();
+    if src_mod == 0 || slice_mod == 0 {
+        for f in fields {
+            f.extra_bytes = 0;
+        }
+    } else if slice_mod < src_mod {
+        let ratio = slice_mod as f64 / src_mod as f64;
+        for f in fields {
+            if f.extra_bytes > 0 {
+                f.extra_bytes = (f.extra_bytes as f64 * ratio).round() as u64;
+            }
+        }
+    }
+}
+
 /// Files holding a chunk whose interval overlaps another chunk's.
 fn overlapping(chunks: &[&ChunkRow]) -> BTreeSet<u64> {
     let axis = metrics::Axis::of(chunks);
@@ -455,21 +538,58 @@ fn overlapping(chunks: &[&ChunkRow]) -> BTreeSet<u64> {
         .filter_map(|c| {
             let (lo, hi) = (c.min_sort_key.as_ref()?, c.max_sort_key.as_ref()?);
             let (a, b) = (axis.pos(lo), axis.pos(hi));
+            if !a.is_finite() || !b.is_finite() {
+                return None;
+            }
             Some((a.min(b), a.max(b), c.file_id))
         })
         .collect();
+    overlap_sweep(&mut iv)
+}
+
+/// Files whose whole-file `[min, max]` envelope overlaps another file's
+/// (catches interleaved files whose individual row groups are disjoint).
+fn overlapping_files(chunks: &[&ChunkRow]) -> BTreeSet<u64> {
+    let axis = metrics::Axis::of(chunks);
+    let mut per_file: BTreeMap<u64, (f64, f64)> = BTreeMap::new();
+    for c in chunks {
+        let (Some(lo), Some(hi)) = (c.min_sort_key.as_ref(), c.max_sort_key.as_ref()) else {
+            continue;
+        };
+        let (a, b) = (axis.pos(lo), axis.pos(hi));
+        if !a.is_finite() || !b.is_finite() {
+            continue;
+        }
+        let (lo, hi) = (a.min(b), a.max(b));
+        per_file
+            .entry(c.file_id)
+            .and_modify(|(mlo, mhi)| {
+                *mlo = mlo.min(lo);
+                *mhi = mhi.max(hi);
+            })
+            .or_insert((lo, hi));
+    }
+    let mut iv: Vec<(f64, f64, u64)> = per_file
+        .into_iter()
+        .map(|(id, (lo, hi))| (lo, hi, id))
+        .collect();
+    overlap_sweep(&mut iv)
+}
+
+fn overlap_sweep(iv: &mut [(f64, f64, u64)]) -> BTreeSet<u64> {
     iv.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let mut out = BTreeSet::new();
-    let mut reach: Option<(f64, u64)> = None;
-    for (lo, hi, id) in iv {
-        if let Some((h, owner)) = reach
-            && lo < h
-        {
-            out.insert(id);
-            out.insert(owner);
+    let mut reach: Option<(f64, f64, u64)> = None;
+    for &(lo, hi, id) in iv.iter() {
+        if let Some((prev_lo, h, owner)) = reach {
+            let touches_point = lo == h && (lo == hi || prev_lo == h);
+            if lo < h || touches_point {
+                out.insert(id);
+                out.insert(owner);
+            }
         }
-        if reach.is_none_or(|(h, _)| hi > h) {
-            reach = Some((hi, id));
+        if reach.is_none_or(|(_, h, _)| hi > h) {
+            reach = Some((lo, hi, id));
         }
     }
     out
@@ -482,8 +602,13 @@ pub fn file_ids(s: &Snapshot, scope: &Scope) -> Result<BTreeSet<u64>> {
         Scope::All => active_data(ds).map(|f| f.file_id).collect(),
         Scope::Partition(p) => {
             let parts = rules::file_partitions(ds);
+            let want_label = partition_label(p);
             active_data(ds)
-                .filter(|f| parts.get(&f.file_id).is_some_and(|x| x == p))
+                .filter(|f| {
+                    parts.get(&f.file_id).is_some_and(|x| {
+                        x == p || (!x.is_empty() && partition_label(x) == want_label)
+                    })
+                })
                 .map(|f| f.file_id)
                 .collect()
         }
@@ -500,7 +625,10 @@ pub fn file_ids(s: &Snapshot, scope: &Scope) -> Result<BTreeSet<u64>> {
                         "this dataset records no file modification times".into(),
                     )
                 })?;
-            let since = newest - (*h as i64) * 3_600_000;
+            let span = i64::try_from(*h)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(3_600_000);
+            let since = newest.saturating_sub(span);
             active_data(ds)
                 .filter(|f| f.mtime_ms.is_some_and(|t| t >= since))
                 .map(|f| f.file_id)
@@ -543,7 +671,7 @@ fn subset_with(s: &Snapshot, keep: &BTreeSet<u64>, cfg: &rules::RuleConfig) -> S
         .filter(|f| keep.contains(&f.file_id))
         .filter_map(|f| f.fragment_id)
         .collect();
-    let files = src
+    let files: Vec<crate::model::FileRow> = src
         .files
         .iter()
         .filter(|f| {
@@ -554,10 +682,12 @@ fn subset_with(s: &Snapshot, keep: &BTreeSet<u64>, cfg: &rules::RuleConfig) -> S
         })
         .cloned()
         .collect();
+    let mut fields = src.fields.clone();
+    scale_extra_bytes(&mut fields, &src.files, &files);
     let mut ds = Dataset {
         meta: src.meta.clone(),
         snapshots: src.snapshots.clone(),
-        fields: src.fields.clone(),
+        fields,
         fragments: src
             .fragments
             .iter()

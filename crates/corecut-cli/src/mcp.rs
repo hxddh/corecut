@@ -6,29 +6,34 @@
 //! - SQL runs in an [`Exposure::Agent`] session: no raw statistic values and
 //!   no partition values; every other view drops display values too.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use corecut_core::archive::{self, Archive, DEFAULT_MEM_BUDGET, Snapshot};
 use corecut_core::error::{CoreError, Result};
-use corecut_core::probe::StoreOptions;
+use corecut_core::probe::local::ConfinedLocalReader;
+use corecut_core::probe::{Budget, RangeReader, StoreOptions, reader_for};
 use corecut_core::report;
 use corecut_core::rules::RuleConfig;
-use corecut_core::scan::{ScanOptions, scan};
+use corecut_core::scan::{ScanOptions, scan, scan_with};
 use corecut_core::scope::{self, Scope};
 use corecut_core::sim::{self, SimPlan};
 use corecut_core::sql::{Exposure, SandboxOptions, SandboxSession};
 use corecut_core::{Location, redact::Redactor};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_ARCHIVES: usize = 64;
+const MAX_SAMPLE_MB: u64 = 512;
+const MAX_LINE_BYTES: usize = 4 << 20;
 
 struct Server {
     roots: Vec<PathBuf>,
     archives: BTreeMap<String, Arc<Archive>>,
+    archive_order: VecDeque<String>,
     next: u64,
     cancel: CancellationToken,
 }
@@ -51,7 +56,7 @@ fn tools() -> Value {
     // S3 connection, shared by every tool that reads the dataset.
     let s3 = json!({
         "profile": {"type": "string", "description": "AWS profile (wins over AWS_ACCESS_KEY_ID and AWS_PROFILE)"},
-        "endpoint": {"type": "string", "description": "S3-compatible endpoint URL"},
+        "endpoint": {"type": "string", "description": "S3-compatible endpoint URL (requires anonymous: true over MCP)"},
         "region": {"type": "string"},
         "path_style": {"type": "boolean"},
         "anonymous": {"type": "boolean", "description": "Unsigned requests (public buckets); excludes profile"}
@@ -116,7 +121,7 @@ fn tools() -> Value {
                 "scope": scope,
                 "rewrite": {"type": "string", "enum": ["full", "dirty"], "description": "dirty: rewrite only the partitions (files) a finding points at, best return first"},
                 "query": {"type": "string", "description": "Query shape for the pruning funnel: point, range:<percent>, optionally +partition"},
-                "sample_mb": {"type": "integer", "minimum": 1},
+                "sample_mb": {"type": "integer", "minimum": 1, "maximum": MAX_SAMPLE_MB},
                 "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "trino", "lance-maintenance"]},
                 "table": {"type": "string", "description": "catalog.namespace.table for iceberg/trino scripts"}
             })), "required": ["archive"]}
@@ -153,6 +158,11 @@ fn store_opts(args: &Value) -> Result<StoreOptions> {
     if o.anonymous && o.profile.is_some() {
         return Err(CoreError::InvalidArgument(
             "`anonymous` and `profile` are mutually exclusive".into(),
+        ));
+    }
+    if o.endpoint.is_some() && !o.anonymous {
+        return Err(CoreError::AccessDenied(
+            "custom `endpoint` over MCP requires `anonymous: true` so AWS credentials cannot be sent to untrusted hosts".into(),
         ));
     }
     Ok(o)
@@ -212,6 +222,16 @@ impl Server {
         }
     }
 
+    fn remember_archive(&mut self, handle: String, archive: Arc<Archive>) {
+        while self.archive_order.len() >= MAX_ARCHIVES {
+            if let Some(old) = self.archive_order.pop_front() {
+                self.archives.remove(&old);
+            }
+        }
+        self.archive_order.push_back(handle.clone());
+        self.archives.insert(handle, archive);
+    }
+
     fn archive(&self, handle: &str) -> Result<Arc<Archive>> {
         if let Some(a) = self.archives.get(handle) {
             return Ok(Arc::clone(a));
@@ -228,22 +248,51 @@ impl Server {
                 if let Location::Local(p) = &loc {
                     self.allowed(p)?;
                 }
+                let metadata = str_arg(args, "metadata").map(str::to_string);
+                if let Some(meta) = &metadata {
+                    if meta.contains("://") {
+                        if let Ok(Location::Local(mp)) = Location::parse(meta) {
+                            self.allowed(&mp)?;
+                        }
+                    } else if Path::new(meta).is_absolute() {
+                        self.allowed(Path::new(meta))?;
+                    } else if let Location::Local(p) = &loc {
+                        self.allowed(&p.join(meta))?;
+                    }
+                }
                 let output = str_arg(args, "output")
                     .map(|o| self.allowed(Path::new(o)))
                     .transpose()?;
+                let max_transfer_bytes = args
+                    .get("max_transfer_mb")
+                    .and_then(Value::as_u64)
+                    .map(|m| {
+                        m.checked_shl(20).ok_or_else(|| {
+                            CoreError::InvalidArgument("`max_transfer_mb` is too large".into())
+                        })
+                    })
+                    .transpose()?;
                 let opts = ScanOptions {
                     max_requests: args.get("max_requests").and_then(Value::as_u64),
-                    max_transfer_bytes: args
-                        .get("max_transfer_mb")
-                        .and_then(Value::as_u64)
-                        .map(|m| m << 20),
-                    metadata: str_arg(args, "metadata").map(str::to_string),
+                    max_transfer_bytes,
+                    metadata,
                     store: store_opts(args)?,
                     skip_orphans: args.get("skip_orphans").and_then(Value::as_bool) == Some(true),
                     keys: str_list(args, "keys"),
                     ..ScanOptions::default()
                 };
-                let out = scan(&loc, &opts, self.cancel.child_token()).await?;
+                let out = match &loc {
+                    Location::Local(_) => {
+                        let reader: Arc<dyn RangeReader> =
+                            Arc::new(ConfinedLocalReader::new(&self.roots));
+                        let cx = corecut_core::probe::ProbeCx::new(
+                            Budget::new(opts.max_requests, opts.max_transfer_bytes),
+                            self.cancel.child_token(),
+                        );
+                        scan_with(&loc, reader, &opts, &cx).await?
+                    }
+                    _ => scan(&loc, &opts, self.cancel.child_token()).await?,
+                };
                 let redactor = if args.get("redact").and_then(Value::as_bool) == Some(true) {
                     Some(Redactor::new(&Redactor::random_salt()?))
                 } else {
@@ -261,7 +310,7 @@ impl Server {
                 let a = Arc::new(archive::read(bytes::Bytes::from(bytes))?);
                 self.next += 1;
                 let handle = format!("mem:{}", self.next);
-                self.archives.insert(handle.clone(), Arc::clone(&a));
+                self.remember_archive(handle.clone(), Arc::clone(&a));
                 Ok(json!({
                     "archive": handle,
                     "written_to": output.map(|p| p.display().to_string()),
@@ -295,7 +344,8 @@ impl Server {
                 let buckets = args
                     .get("skyline_buckets")
                     .and_then(Value::as_u64)
-                    .unwrap_or(256) as usize;
+                    .unwrap_or(256)
+                    .clamp(16, 4096) as usize;
                 let (s, _) = scoped(&a.snapshot, args)?;
                 let p = report::column_physics(&s, need(args, "column")?, buckets, false)?;
                 Ok(serde_json::to_value(p).unwrap_or_default())
@@ -333,15 +383,25 @@ impl Server {
                 let (projection, sample) = match args.get("sample_mb").and_then(Value::as_u64) {
                     None => (sim::project(&snap, &plan, None)?, None),
                     Some(mb) => {
-                        let loc = Location::parse(&a.snapshot.dataset.meta.location)?;
-                        if let Location::Local(p) = &loc {
-                            self.allowed(p)?;
+                        if mb == 0 || mb > MAX_SAMPLE_MB {
+                            return Err(CoreError::InvalidArgument(format!(
+                                "`sample_mb` must be between 1 and {MAX_SAMPLE_MB}"
+                            )));
                         }
-                        let reader = corecut_core::probe::reader_for(&loc, &store_opts(args)?)?;
-                        let cx = corecut_core::probe::ProbeCx::new(
-                            corecut_core::probe::Budget::unlimited(),
-                            self.cancel.child_token(),
+                        let loc = Location::parse(&a.snapshot.dataset.meta.location)?;
+                        let reader: Arc<dyn RangeReader> = match &loc {
+                            Location::Local(p) => {
+                                self.allowed(p)?;
+                                Arc::new(ConfinedLocalReader::new(&self.roots))
+                            }
+                            _ => reader_for(&loc, &store_opts(args)?)?,
+                        };
+                        let budget = Budget::new(
+                            Some(2048),
+                            Some(mb.saturating_add(64).saturating_mul(1 << 20)),
                         );
+                        let cx =
+                            corecut_core::probe::ProbeCx::new(budget, self.cancel.child_token());
                         let (p, r) = sim::sample::run(
                             &snap,
                             &plan,
@@ -482,6 +542,31 @@ impl Server {
     }
 }
 
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<std::result::Result<String, usize>>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes && buf.last() != Some(&b'\n') {
+        // Drain the rest of the oversized line so the stream stays framed.
+        let mut discard = Vec::new();
+        loop {
+            discard.clear();
+            let got = reader.read_until(b'\n', &mut discard).await?;
+            if got == 0 || discard.ends_with(b"\n") {
+                break;
+            }
+        }
+        return Ok(Some(Err(max_bytes)));
+    }
+    Ok(Some(Ok(String::from_utf8_lossy(&buf).into_owned())))
+}
+
 /// Serve until stdin closes or the token is cancelled.
 pub async fn serve(roots: Vec<PathBuf>, cancel: CancellationToken) -> Result<()> {
     for r in &roots {
@@ -495,25 +580,33 @@ pub async fn serve(roots: Vec<PathBuf>, cancel: CancellationToken) -> Result<()>
     let mut server = Server {
         roots,
         archives: BTreeMap::new(),
+        archive_order: VecDeque::new(),
         next: 0,
         cancel: cancel.clone(),
     };
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut reader = BufReader::new(tokio::io::stdin());
     let mut out = tokio::io::stdout();
     loop {
-        let line = tokio::select! {
+        let next = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            l = lines.next_line() => l.map_err(|e| CoreError::Io(e.to_string()))?,
+            l = read_bounded_line(&mut reader, MAX_LINE_BYTES) => l.map_err(|e| CoreError::Io(e.to_string()))?,
         };
-        let Some(line) = line else { return Ok(()) };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => server.handle(msg).await,
-            Err(e) => Some(
-                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}}),
+        let Some(next) = next else { return Ok(()) };
+        let reply = match next {
+            Err(limit) => Some(
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": format!("request exceeds {limit} byte limit")}}),
             ),
+            Ok(line) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(msg) => server.handle(msg).await,
+                    Err(e) => Some(
+                        json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}}),
+                    ),
+                }
+            }
         };
         if let Some(r) = reply {
             let mut s = serde_json::to_string(&r).unwrap_or_default();

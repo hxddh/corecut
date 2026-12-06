@@ -47,14 +47,14 @@ fn patterns() -> &'static Patterns {
             .expect("static regex"),
         userinfo: Regex::new(r#"(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@"'<>]+@"#).expect("static regex"),
         header: Regex::new(
-            r#"(?i)\b(authorization|x-amz-security-token|cookie|set-cookie|proxy-authorization)\s*[:=]\s*[^\r\n,;]+"#,
+            r#"(?i)\b(authorization|x-amz-security-token|cookie|set-cookie|proxy-authorization)\s*[:=]\s*[^\r\n]+"#,
         )
         .expect("static regex"),
-        access_key: Regex::new(r"\b(AKIA|ASIA|AROA|AIDA)[A-Z0-9]{16}\b").expect("static regex"),
+        access_key: Regex::new(r"\b(AKIA|ASIA|AROA|AIDA|ABIA|ACCA|AGPA|ANPA|ANVA|APKA|AIPA|ASCA)[A-Z0-9]{16}\b").expect("static regex"),
         jwt: Regex::new(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}")
             .expect("static regex"),
         secret_kv: Regex::new(
-            r#"(?i)\b(aws_secret_access_key|aws_session_token|secret_access_key|secret[_-]?key|password|passwd)\s*[:=]\s*["']?[^\s"',;]+"#,
+            r#"(?i)\b(aws_secret_access_key|aws_session_token|secret_access_key|secret[_-]?key|api[_-]?key|access[_-]?token|session[_-]?token|client[_-]?secret|password|passwd)\s*[:=]\s*["']?[^\s"',;]+"#,
         )
         .expect("static regex"),
     })
@@ -294,7 +294,7 @@ impl Redactor {
                 use crate::formats::iceberg::{DANGLING, SPREAD};
                 use crate::formats::manifest_stats::MANIFEST;
                 // How a file was modelled carries no name: kept.
-                if r != DANGLING && r != SPREAD && r != MANIFEST {
+                if r != DANGLING && r != SPREAD && r != MANIFEST && r != "pinned by ref" {
                     *r = "(redacted)".into();
                 }
             }
@@ -307,8 +307,14 @@ impl Redactor {
             c.path = names
                 .get(&c.field_id)
                 .cloned()
-                .unwrap_or_else(|| self.h(&c.path));
+                .unwrap_or_else(|| self.column_path(&c.path));
         }
+        for f in &mut assessment.findings {
+            for col in &mut f.columns {
+                *col = self.column_path(col);
+            }
+        }
+        assessment.partitions = None;
         let keys = &mut assessment.keys;
         for k in &mut keys.keys {
             k.path = names

@@ -407,6 +407,13 @@ impl Corecut {
         serde_json::to_string(&list).map_err(|e| e.to_string())
     }
 
+    /// Latest snapshot per dataset in `dir`, ranked by reclaimable waste
+    /// (JSON `RankedDataset[]`).
+    pub fn history_all(dir: String) -> Result<String, String> {
+        let list = bridge::history_all(std::path::Path::new(&dir)).map_err(err)?;
+        serde_json::to_string(&list).map_err(|e| e.to_string())
+    }
+
     /// Saves the current dataset to `path` (`salt_path` as in [`Corecut::export`]).
     pub async fn export_to(
         path: String,

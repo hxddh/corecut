@@ -100,21 +100,21 @@ impl Reader<'_> {
                 TValue::Double(f64::from_le_bytes(b))
             }
             T_BINARY => {
-                let n = self.varint()? as usize;
+                let n = usize::try_from(self.varint()?).map_err(|_| err("binary too large"))?;
                 TValue::Binary(self.bytes(n)?.to_vec())
             }
             T_LIST | T_SET => {
                 let h = self.byte()?;
                 let et = h & 0x0f;
                 let n = if h >> 4 == 0x0f {
-                    self.varint()? as usize
+                    usize::try_from(self.varint()?).map_err(|_| err("collection too large"))?
                 } else {
                     (h >> 4) as usize
                 };
                 if n > self.buf.len() {
                     return Err(err("collection too large"));
                 }
-                let mut items = Vec::with_capacity(n);
+                let mut items = Vec::with_capacity(n.min(1024));
                 for _ in 0..n {
                     items.push(self.elem(et, depth + 1)?);
                 }
@@ -125,7 +125,7 @@ impl Reader<'_> {
                 }
             }
             T_MAP => {
-                let n = self.varint()? as usize;
+                let n = usize::try_from(self.varint()?).map_err(|_| err("map too large"))?;
                 if n > self.buf.len() {
                     return Err(err("map too large"));
                 }
@@ -134,7 +134,7 @@ impl Reader<'_> {
                 }
                 let kv = self.byte()?;
                 let (kt, vt) = (kv >> 4, kv & 0x0f);
-                let mut items = Vec::with_capacity(n);
+                let mut items = Vec::with_capacity(n.min(1024));
                 for _ in 0..n {
                     let k = self.elem(kt, depth + 1)?;
                     let v = self.elem(vt, depth + 1)?;
@@ -147,12 +147,97 @@ impl Reader<'_> {
         })
     }
 
-    /// Collection elements: booleans are a full byte.
+    /// Collection elements: booleans are a full byte (0x01 true, 0x00 false).
     fn elem(&mut self, ty: u8, depth: usize) -> Result<TValue> {
         if ty == T_TRUE || ty == T_FALSE {
             return Ok(TValue::Bool(self.byte()? == T_TRUE));
         }
         self.value(ty, depth)
+    }
+
+    fn skip_elem(&mut self, ty: u8, depth: usize) -> Result<()> {
+        if ty == T_TRUE || ty == T_FALSE {
+            let _ = self.byte()?;
+            return Ok(());
+        }
+        self.skip_value(ty, depth)
+    }
+
+    fn skip_value(&mut self, ty: u8, depth: usize) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(err("thrift nesting too deep"));
+        }
+        match ty {
+            T_TRUE | T_FALSE => Ok(()),
+            T_I8 => {
+                let _ = self.byte()?;
+                Ok(())
+            }
+            T_I16 | T_I32 | T_I64 => {
+                let _ = self.zigzag()?;
+                Ok(())
+            }
+            T_DOUBLE => {
+                let _ = self.bytes(8)?;
+                Ok(())
+            }
+            T_BINARY => {
+                let n = usize::try_from(self.varint()?).map_err(|_| err("binary too large"))?;
+                let _ = self.bytes(n)?;
+                Ok(())
+            }
+            T_LIST | T_SET => {
+                let h = self.byte()?;
+                let et = h & 0x0f;
+                let n = if h >> 4 == 0x0f {
+                    usize::try_from(self.varint()?).map_err(|_| err("collection too large"))?
+                } else {
+                    (h >> 4) as usize
+                };
+                if n > self.buf.len() {
+                    return Err(err("collection too large"));
+                }
+                for _ in 0..n {
+                    self.skip_elem(et, depth + 1)?;
+                }
+                Ok(())
+            }
+            T_MAP => {
+                let n = usize::try_from(self.varint()?).map_err(|_| err("map too large"))?;
+                if n > self.buf.len() {
+                    return Err(err("map too large"));
+                }
+                if n == 0 {
+                    return Ok(());
+                }
+                let kv = self.byte()?;
+                let (kt, vt) = (kv >> 4, kv & 0x0f);
+                for _ in 0..n {
+                    self.skip_elem(kt, depth + 1)?;
+                    self.skip_elem(vt, depth + 1)?;
+                }
+                Ok(())
+            }
+            T_STRUCT => {
+                let mut last: i16 = 0;
+                loop {
+                    let h = self.byte()?;
+                    if h == 0 {
+                        return Ok(());
+                    }
+                    let ty = h & 0x0f;
+                    let delta = h >> 4;
+                    last = if delta == 0 {
+                        self.zigzag()? as i16
+                    } else {
+                        last.checked_add(i16::from(delta))
+                            .ok_or_else(|| err("field id overflow"))?
+                    };
+                    self.skip_value(ty, depth + 1)?;
+                }
+            }
+            other => Err(err(&format!("unknown type {other}"))),
+        }
     }
 
     fn struct_body(&mut self, depth: usize) -> Result<Vec<(i16, TValue)>> {
@@ -174,6 +259,32 @@ impl Reader<'_> {
             last = id;
             fields.push((id, self.value(ty, depth)?));
         }
+    }
+}
+
+/// Zero-allocation check for whether a top-level field `target` exists in a
+/// Thrift Compact struct at `buf[0]`.
+pub fn has_field(buf: &[u8], target: i16) -> Result<bool> {
+    let mut r = Reader { buf, pos: 0 };
+    let mut last: i16 = 0;
+    loop {
+        let h = r.byte()?;
+        if h == 0 {
+            return Ok(false);
+        }
+        let ty = h & 0x0f;
+        let delta = h >> 4;
+        let id = if delta == 0 {
+            r.zigzag()? as i16
+        } else {
+            last.checked_add(i16::from(delta))
+                .ok_or_else(|| err("field id overflow"))?
+        };
+        if id == target {
+            return Ok(true);
+        }
+        last = id;
+        r.skip_value(ty, 0)?;
     }
 }
 
@@ -252,7 +363,7 @@ fn put_value(out: &mut Vec<u8>, v: &TValue) {
 
 fn put_elem(out: &mut Vec<u8>, v: &TValue) {
     match v {
-        TValue::Bool(b) => out.push(if *b { T_TRUE } else { T_FALSE }),
+        TValue::Bool(b) => out.push(if *b { 0x01 } else { 0x00 }),
         other => put_value(out, other),
     }
 }

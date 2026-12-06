@@ -582,6 +582,11 @@ pub fn history(dir: &Path, dataset_id: Option<&str>) -> Result<Vec<HistoryEntry>
     Ok(out)
 }
 
+/// Latest snapshot per dataset in `dir`, ranked by reclaimable waste.
+pub fn history_all(dir: &Path) -> Result<Vec<archive::RankedDataset>> {
+    archive::rank_dir(dir, archive::RankSort::Waste)
+}
+
 fn lock(s: &Mutex<State>) -> MutexGuard<'_, State> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -668,17 +673,21 @@ impl AppBridge {
             } else {
                 s.running.remove(&kind);
                 s.revision += 1;
-                match result {
-                    Ok(v) => {
-                        s.last_error = None;
-                        apply(&mut StateHandle(&mut s), v);
-                        Outcome::Applied
-                    }
-                    Err(CoreError::Cancelled) => Outcome::Cancelled,
-                    Err(e) => {
-                        let error = e.to_info();
-                        s.last_error = Some(error.clone());
-                        Outcome::Failed { error }
+                if cancel.is_cancelled() {
+                    Outcome::Cancelled
+                } else {
+                    match result {
+                        Ok(v) => {
+                            s.last_error = None;
+                            apply(&mut StateHandle(&mut s), v);
+                            Outcome::Applied
+                        }
+                        Err(CoreError::Cancelled) => Outcome::Cancelled,
+                        Err(e) => {
+                            let error = e.to_info();
+                            s.last_error = Some(error.clone());
+                            Outcome::Failed { error }
+                        }
                     }
                 }
             };
@@ -866,7 +875,7 @@ impl AppBridge {
                         } else {
                             let snap = report::snapshot(
                                 current.snapshot.dataset.clone(),
-                                &RuleConfig::default(),
+                                &current.snapshot.assessment.config,
                                 Some(r),
                             );
                             archive::write(&snap, Some(r.fingerprint()))?
@@ -996,14 +1005,20 @@ impl AppBridge {
 
     /// Stage 2 for the current plan.
     pub fn sample(&self, sample_mb: u64) -> Result<oneshot::Receiver<Outcome>> {
-        let (a, plan, source) = {
+        let (a, current_arc, scope_before, plan, source, store) = {
             let s = lock(&self.state);
-            (s.snapshot(), s.plan.clone(), s.source.clone())
+            (
+                s.snapshot(),
+                s.current.clone(),
+                s.scope.clone(),
+                s.plan.clone(),
+                s.source.clone(),
+                s.store.clone(),
+            )
         };
         let a = a.ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
         let telemetry = Arc::new(corecut_core::probe::Telemetry::default());
         let tel2 = Arc::clone(&telemetry);
-        let store = lock(&self.state).store.clone();
         let plan2 = plan.clone();
         Ok(self.submit(
             JobKind::Sample,
@@ -1028,8 +1043,13 @@ impl AppBridge {
                 .await
             },
             move |s, (p, r): (Projection, SampleReport)| {
-                // A plan edited while sampling makes the sample stale.
-                if s.0.plan == plan {
+                // A plan, scope, or dataset change while sampling makes the sample stale.
+                let same_dataset =
+                    s.0.current
+                        .as_ref()
+                        .zip(current_arc.as_ref())
+                        .is_some_and(|(now, prev)| Arc::ptr_eq(now, prev));
+                if same_dataset && s.0.scope == scope_before && s.0.plan == plan {
                     s.0.projection = Some(p);
                     s.0.sample = Some(r);
                 }
@@ -1388,6 +1408,9 @@ impl AppBridge {
 
     pub fn close_drawer(&self) {
         let mut s = lock(&self.state);
+        if let Some(r) = s.running.get(&JobKind::Sql) {
+            r.cancel.cancel();
+        }
         s.drawer = None;
         s.revision += 1;
     }
@@ -1673,6 +1696,11 @@ pub struct StateHandle<'a>(&'a mut State);
 impl StateHandle<'_> {
     fn set_current(&mut self, a: Arc<Archive>, source: Option<String>) {
         let s = &mut *self.0;
+        for kind in [JobKind::Sample, JobKind::Sql] {
+            if let Some(r) = s.running.get(&kind) {
+                r.cancel.cancel();
+            }
+        }
         s.column = sortable(&a).into_iter().next().or_else(|| {
             a.snapshot
                 .assessment
@@ -1916,5 +1944,102 @@ mod tests {
     fn archive_extension() {
         assert!(is_archive(Path::new("/x/a.CORECUT")));
         assert!(!is_archive(Path::new("/x/a.parquet")));
+    }
+
+    #[test]
+    fn cancelled_job_returning_ok_is_not_applied() {
+        let b = AppBridge::new();
+        let (tx, rx_gate) = oneshot::channel::<()>();
+        let rx = b.submit(
+            JobKind::Load,
+            "ignoring-cancel",
+            None,
+            move |_cancel| async move {
+                let _ = rx_gate.await;
+                Ok("should-not-land")
+            },
+            |s, v: &str| s.mark(v),
+        );
+        b.cancel(Some(JobKind::Load));
+        let _ = tx.send(());
+        assert_eq!(wait(rx), Outcome::Cancelled);
+        assert_eq!(b.state().source, None);
+    }
+
+    #[test]
+    fn export_redacted_preserves_custom_keys() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("tbl");
+        corecut_testkit::write_dir(
+            &data,
+            &[corecut_testkit::GenFile::new(
+                "p0.parquet",
+                corecut_testkit::parquet_gen::int_file(&(0..400).collect::<Vec<_>>(), 4, 100),
+            )],
+        );
+        let b = AppBridge::new();
+        let req = ScanRequest {
+            keys: vec!["id".into()],
+            ..ScanRequest::default()
+        };
+        assert_eq!(
+            wait(b.scan(data.display().to_string(), req)),
+            Outcome::Applied
+        );
+        let out = t.path().join("redacted.corecut");
+        assert_eq!(
+            wait(b.export(out.clone(), true, None).unwrap()),
+            Outcome::Applied
+        );
+        let opened = archive::open(&out, DEFAULT_MEM_BUDGET).unwrap();
+        assert_eq!(opened.manifest.redaction, "redacted");
+        assert_eq!(opened.snapshot.assessment.config.keys.len(), 1);
+    }
+
+    #[test]
+    fn history_all_dedups_and_ranks_by_waste() {
+        let t = tempfile::tempdir().unwrap();
+        let hist = t.path().join("hist");
+        let a_dir = t.path().join("alpha");
+        let b_dir = t.path().join("beta");
+        corecut_testkit::write_dir(
+            &a_dir,
+            &[corecut_testkit::GenFile::new(
+                "p0.parquet",
+                corecut_testkit::parquet_gen::int_file(&(0..400).collect::<Vec<_>>(), 4, 100),
+            )],
+        );
+        let shuffled: Vec<corecut_testkit::GenFile> = (0..8i64)
+            .map(|i| {
+                corecut_testkit::GenFile::new(
+                    &format!("p{i}.parquet"),
+                    corecut_testkit::parquet_gen::int_file(
+                        &(0..1000).map(|r| r * 8 + i).collect::<Vec<_>>(),
+                        4,
+                        1000,
+                    ),
+                )
+            })
+            .collect();
+        corecut_testkit::write_dir(&b_dir, &shuffled);
+
+        let b = AppBridge::new();
+        let req = ScanRequest {
+            keys: vec!["id".into()],
+            history_dir: Some(hist.display().to_string()),
+            ..ScanRequest::default()
+        };
+        assert_eq!(
+            wait(b.scan(a_dir.display().to_string(), req.clone())),
+            Outcome::Applied
+        );
+        assert_eq!(
+            wait(b.scan(b_dir.display().to_string(), req)),
+            Outcome::Applied
+        );
+
+        let ranked = history_all(&hist).unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert!(ranked[0].label.contains("beta"), "{ranked:?}");
     }
 }

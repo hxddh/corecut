@@ -210,14 +210,15 @@ pub fn data_file_need(tail: &Tail, key: &str) -> Result<u64> {
             CoreError::corrupt("lance", key, "file shorter than the 16-byte footer")
         })?;
         let meta_pos = le_u64(f, 0).unwrap_or(0);
-        if meta_pos >= tail.total_size {
+        let body_end = tail.total_size.saturating_sub(V1_FOOTER);
+        if meta_pos > body_end {
             return Err(CoreError::corrupt(
                 "lance",
                 key,
                 "metadata position beyond end of file",
             ));
         }
-        let meta_len = tail.total_size - V1_FOOTER - meta_pos;
+        let meta_len = body_end - meta_pos;
         match tail.at(meta_pos, meta_len) {
             Some(bytes) => {
                 let md =
@@ -228,11 +229,11 @@ pub fn data_file_need(tail: &Tail, key: &str) -> Result<u64> {
         }
     } else {
         let footer = parse_v2_footer(tail, key)?;
-        let base = tail.total_size - footer.column_meta_start;
+        let base = tail.total_size.saturating_sub(footer.column_meta_start);
         // Global buffer 0 (the file descriptor: row count and schema) sits
         // just before the column metadata; pull it in when its offset is sane.
         Ok(match gb0(tail, &footer) {
-            Some((pos, _)) => base.max(tail.total_size - pos),
+            Some((pos, _)) => base.max(tail.total_size.saturating_sub(pos)),
             None => base,
         })
     }
@@ -275,13 +276,15 @@ pub fn parse_data_file(tail: &Tail, key: &str, fields: &[i32]) -> Result<DataFil
     }
     let footer = parse_v2_footer(tail, key)?;
     let n = footer.num_columns as u64;
-    let cmo = tail.at(footer.cmo_table_offset, n * 16).ok_or_else(|| {
-        CoreError::corrupt(
-            "lance",
-            key,
-            "column metadata offset table outside the tail",
-        )
-    })?;
+    let cmo = tail
+        .at(footer.cmo_table_offset, n.saturating_mul(16))
+        .ok_or_else(|| {
+            CoreError::corrupt(
+                "lance",
+                key,
+                "column metadata offset table outside the tail",
+            )
+        })?;
     let mut stats = DataFileStats {
         version: version_label(v),
         ..DataFileStats::default()
@@ -297,9 +300,18 @@ pub fn parse_data_file(tail: &Tail, key: &str, fields: &[i32]) -> Result<DataFil
             )
         })?;
         let cm = ColumnMetadata::decode(bytes).map_err(|e| CoreError::corrupt("lance", key, e))?;
-        let page_bytes: u64 = cm.pages.iter().flat_map(|p| p.buffer_sizes.iter()).sum();
-        let col_bytes: u64 = cm.buffer_sizes.iter().sum();
-        stats.column_bytes.push(page_bytes + col_bytes);
+        let page_bytes: u64 = cm
+            .pages
+            .iter()
+            .flat_map(|p| p.buffer_sizes.iter())
+            .fold(0u64, |acc, &x| acc.saturating_add(x));
+        let col_bytes: u64 = cm
+            .buffer_sizes
+            .iter()
+            .fold(0u64, |acc, &x| acc.saturating_add(x));
+        stats
+            .column_bytes
+            .push(page_bytes.saturating_add(col_bytes));
         stats.column_pages.push(cm.pages.len() as u64);
     }
     let mut meta_start = footer.column_meta_start;
@@ -328,7 +340,8 @@ fn parse_v1(tail: &Tail, key: &str, fields: &[i32], v: (u16, u16)) -> Result<Dat
         .last(V1_FOOTER)
         .ok_or_else(|| CoreError::corrupt("lance", key, "file shorter than the 16-byte footer"))?;
     let meta_pos = le_u64(f, 0).unwrap_or(0);
-    let meta_len = tail.total_size.saturating_sub(V1_FOOTER + meta_pos);
+    let body_end = tail.total_size.saturating_sub(V1_FOOTER);
+    let meta_len = body_end.saturating_sub(meta_pos);
     let md = V1Metadata::decode(
         tail.at(meta_pos, meta_len)
             .ok_or_else(|| CoreError::corrupt("lance", key, "metadata outside the tail"))?,
@@ -339,22 +352,28 @@ fn parse_v1(tail: &Tail, key: &str, fields: &[i32], v: (u16, u16)) -> Result<Dat
     let mut stats = DataFileStats {
         version: version_label(v),
         rows,
-        meta_bytes: tail.total_size - md.page_table_position.min(meta_pos),
+        meta_bytes: tail
+            .total_size
+            .saturating_sub(md.page_table_position.min(meta_pos)),
         ..DataFileStats::default()
     };
     let ids: Vec<i32> = fields.iter().copied().filter(|f| *f >= 0).collect();
     let (Some(&min), Some(&max)) = (ids.iter().min(), ids.iter().max()) else {
         return Ok(stats);
     };
-    let n_fields = (max - min + 1) as u64;
+    let n_fields = (i64::from(max) - i64::from(min) + 1) as u64;
+    let table_bytes = n_fields
+        .checked_mul(num_batches)
+        .and_then(|x| x.checked_mul(16))
+        .ok_or_else(|| CoreError::corrupt("lance", key, "page table size overflow"))?;
     let table = tail
-        .at(md.page_table_position, n_fields * num_batches * 16)
+        .at(md.page_table_position, table_bytes)
         .ok_or_else(|| CoreError::corrupt("lance", key, "page table outside the tail"))?;
     for fi in 0..n_fields {
         let mut total = 0u64;
         for bi in 0..num_batches {
             let at = ((fi * num_batches + bi) * 16) as usize;
-            total += le_u64(table, at + 8).unwrap_or(0);
+            total = total.saturating_add(le_u64(table, at + 8).unwrap_or(0));
         }
         let id = min + fi as i32;
         if ids.contains(&id) {
@@ -857,12 +876,19 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     };
 
     // Active data files of the current version, probed.
+    // Ignore system indices (e.g. `__frag_reuse`, empty `fields`) when
+    // checking user index coverage for R5, and merge delta index segments
+    // sharing `(name, fields)` so `optimize_indices()` fragments aren't
+    // reported as uncovered.
     let mut index_frags: Vec<(usize, RoaringBitmap)> = Vec::new();
     for (i, idx) in cur.indices.iter().enumerate() {
+        if idx.fields.is_empty() || idx.name.starts_with("__") {
+            continue;
+        }
         let bm = RoaringBitmap::deserialize_from(&idx.fragment_bitmap[..]).unwrap_or_default();
         index_frags.push((i, bm));
     }
-    let any_index = !cur.indices.is_empty();
+    let any_index = !index_frags.is_empty();
     let mut probes = Vec::new();
     for frag in &m.fragments {
         let in_index = index_frags
@@ -988,33 +1014,67 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         }
     }
 
-    // Indices
-    for (i, idx) in cur.indices.iter().enumerate() {
-        let bm = &index_frags[i].1;
-        let covered_n = m
-            .fragments
-            .iter()
-            .filter(|f| u32::try_from(f.id).is_ok_and(|id| bm.contains(id)))
-            .count() as u64;
+    // Indices: merge delta segments that share `(name, fields)`.
+    struct MergedIndex {
+        uuid: String,
+        kind: String,
+        bm: RoaringBitmap,
+        size: u64,
+    }
+    let mut merged: BTreeMap<(String, Vec<i32>), MergedIndex> = BTreeMap::new();
+    for (i, bm) in &index_frags {
+        let idx = &cur.indices[*i];
         let uuid = idx
             .uuid
             .as_ref()
             .map(|u| uuid_string(&u.uuid))
             .unwrap_or_default();
-        let dir = ctx.key(&format!("_indices/{uuid}"));
-        let size: u64 = ctx
-            .listing
-            .iter()
-            .filter(|e| {
-                crate::location::strip_key_prefix(&e.key, &dir).is_some_and(|r| !r.is_empty())
+        let size: u64 = if uuid.is_empty() {
+            0
+        } else {
+            let dir = ctx.key(&format!("_indices/{uuid}"));
+            ctx.listing
+                .iter()
+                .filter(|e| {
+                    crate::location::strip_key_prefix(&e.key, &dir).is_some_and(|r| !r.is_empty())
+                })
+                .map(|e| e.size)
+                .sum()
+        };
+        let key = (idx.name.clone(), idx.fields.clone());
+        merged
+            .entry(key)
+            .and_modify(|acc| {
+                acc.bm |= bm;
+                acc.size = acc.size.saturating_add(size);
             })
-            .map(|e| e.size)
-            .sum();
+            .or_insert_with(|| MergedIndex {
+                uuid,
+                kind: index_kind(idx.index_details.as_deref()),
+                bm: bm.clone(),
+                size,
+            });
+    }
+    for (
+        (name, fields),
+        MergedIndex {
+            uuid,
+            kind,
+            bm,
+            size,
+        },
+    ) in merged
+    {
+        let covered_n = m
+            .fragments
+            .iter()
+            .filter(|f| u32::try_from(f.id).is_ok_and(|id| bm.contains(id)))
+            .count() as u64;
         b.indices.push(TableIndexRow {
             index_id: uuid,
-            name: idx.name.clone(),
-            kind: index_kind(idx.index_details.as_deref()),
-            fields: idx.fields.clone(),
+            name,
+            kind,
+            fields,
             covered_fragments: covered_n,
             uncovered_fragments: m.fragments.len() as u64 - covered_n,
             size_bytes: Some(size),
@@ -1227,19 +1287,26 @@ fn add_data_file(
             max_rank: None,
         });
     };
-    if df.column_indices.is_empty() {
-        // Legacy files: bytes per field id.
+    if !stats.column_bytes.is_empty() {
+        if df.column_indices.is_empty() {
+            // Lance v2.0 files omit `column_indices`; columns are positional.
+            for (col, field) in df.fields.iter().enumerate() {
+                let bytes = stats.column_bytes.get(col).copied().unwrap_or(0);
+                push(*field, col as u32, bytes, b);
+            }
+        } else {
+            for (field, col) in df.fields.iter().zip(&df.column_indices) {
+                if *col < 0 {
+                    continue;
+                }
+                let bytes = stats.column_bytes.get(*col as usize).copied().unwrap_or(0);
+                push(*field, *col as u32, bytes, b);
+            }
+        }
+    } else {
+        // Legacy v1 files: bytes per field id.
         for (i, (field, bytes)) in stats.field_bytes.iter().enumerate() {
             push(*field, i as u32, *bytes, b);
-        }
-        // Tombstoned fields in v1 keep their id slot as -2 in `fields`.
-    } else {
-        for (field, col) in df.fields.iter().zip(&df.column_indices) {
-            if *col < 0 {
-                continue;
-            }
-            let bytes = stats.column_bytes.get(*col as usize).copied().unwrap_or(0);
-            push(*field, *col as u32, bytes, b);
         }
     }
     b.chunks.extend(chunks);

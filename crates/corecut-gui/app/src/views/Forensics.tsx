@@ -152,6 +152,9 @@ export function Forensics() {
             <Card title={t("fx.pinned")} class="flex-[2]" testID="fx-pins">
               <If when={f()!.pinned.length > 0} else={<EmptyState compact icon={I.CircleCheck} title={t("fx.noPins")} testID="fx-no-pins" />}>
                 <Text class="text-[12px] text-medium">{t("fx.pinnedHint", { bytes: bytes(f()!.historical_bytes) })}</Text>
+                <If when={(f()!.ref_pinned_bytes ?? 0) > 0}>
+                  <Text testID="fx-ref-pinned" class="text-[12px] text-muted-foreground">{t("fx.refPinned", { bytes: bytes(f()!.ref_pinned_bytes!) })}</Text>
+                </If>
                 <View class="gap-0.5">
                   <Each of={f()!.pinned}>
                     {(r) => (

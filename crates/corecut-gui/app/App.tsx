@@ -227,7 +227,7 @@ const errorKey = () => (state().last_error ? `${state().last_error!.code}:${stat
 function Banners() {
   return (
     <View>
-      <If when={state().last_error && !(drawerOpen() && state().drawer) && dismissed() !== errorKey()}>
+      <If when={state().last_error && !(drawerOpen() && state().drawer && !state().drawer?.result) && dismissed() !== errorKey()}>
         <View testID="error" class="flex-row items-center gap-2.5 border-b border-border bg-card px-4 py-2">
           <Icon icon={I.CircleAlert} size={15} class="text-critical" />
           <Text class="flex-1 text-[12px] text-foreground line-clamp-3 select-text">{errorText(state().last_error?.code ?? "", state().last_error?.message ?? "")}</Text>

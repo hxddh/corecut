@@ -120,18 +120,29 @@ impl Budget {
 
     /// Reserve one request and `bytes` of transfer before a request is sent.
     pub fn reserve(self: &Arc<Self>, bytes: u64) -> Result<Reservation> {
-        let r = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.max_requests.is_some_and(|m| r > m) {
-            self.requests.fetch_sub(1, Ordering::SeqCst);
+        let try_add = |atom: &AtomicU64, delta: u64, limit: Option<u64>| -> bool {
+            let mut cur = atom.load(Ordering::SeqCst);
+            loop {
+                let Some(next) = cur.checked_add(delta) else {
+                    return false;
+                };
+                if limit.is_some_and(|m| next > m) {
+                    return false;
+                }
+                match atom.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => return true,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
+        if !try_add(&self.requests, 1, self.max_requests) {
             self.exceeded.store(true, Ordering::SeqCst);
             return Err(CoreError::BudgetExceeded(format!(
                 "max_requests={}",
                 self.max_requests.unwrap_or_default()
             )));
         }
-        let b = self.bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
-        if self.max_bytes.is_some_and(|m| b > m) {
-            self.bytes.fetch_sub(bytes, Ordering::SeqCst);
+        if !try_add(&self.bytes, bytes, self.max_bytes) {
             self.requests.fetch_sub(1, Ordering::SeqCst);
             self.exceeded.store(true, Ordering::SeqCst);
             return Err(CoreError::BudgetExceeded(format!(
@@ -330,9 +341,24 @@ impl Aimd {
                     .compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
             {
-                if self.debt.load(Ordering::SeqCst) > 0 {
-                    self.debt.fetch_sub(1, Ordering::SeqCst);
-                } else {
+                let paid_debt = {
+                    let mut d = self.debt.load(Ordering::SeqCst);
+                    loop {
+                        let Some(next) = d.checked_sub(1) else {
+                            break false;
+                        };
+                        match self.debt.compare_exchange_weak(
+                            d,
+                            next,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => break true,
+                            Err(actual) => d = actual,
+                        }
+                    }
+                };
+                if !paid_debt {
                     self.sem.add_permits(1);
                 }
             }

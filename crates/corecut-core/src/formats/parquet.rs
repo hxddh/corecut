@@ -76,9 +76,7 @@ pub fn parse_footer(tail: &Tail, key: &str) -> Result<ParquetFooter> {
     }
     let footer = &last[..last.len() - 8];
     // FileMetaData field 8 = encryption_algorithm (plaintext-footer mode).
-    let plaintext_encrypted = thrift_lite::decode_struct(footer)
-        .map(|(f, _)| thrift_lite::field(&f, 8).is_some())
-        .unwrap_or(false);
+    let plaintext_encrypted = thrift_lite::has_field(footer, 8).unwrap_or(false);
     let opts = ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false);
     match ParquetMetaDataReader::decode_metadata_with_options(footer, Some(&opts)) {
         Ok(md) => Ok(ParquetFooter {
@@ -141,10 +139,12 @@ pub fn key_kind(d: &ColumnDescriptor) -> KeyKind {
                 | ConvertedType::UINT_32
                 | ConvertedType::UINT_64,
             ) => KeyKind::UInt,
-            (Some(LogicalType::Date | LogicalType::Timestamp(_)), _)
+            (Some(LogicalType::Date | LogicalType::Timestamp(_) | LogicalType::Time(_)), _)
             | (
                 _,
                 ConvertedType::DATE
+                | ConvertedType::TIME_MILLIS
+                | ConvertedType::TIME_MICROS
                 | ConvertedType::TIMESTAMP_MILLIS
                 | ConvertedType::TIMESTAMP_MICROS,
             ) => KeyKind::Temporal,
@@ -184,9 +184,14 @@ fn timestamp_to_micros(v: i64, d: &ColumnDescriptor) -> i64 {
             TimeUnit::MICROS => v,
             TimeUnit::NANOS => v.div_euclid(1000),
         },
+        Some(LogicalType::Time(t)) => match t.unit {
+            TimeUnit::MILLIS => v.saturating_mul(1000),
+            TimeUnit::MICROS => v,
+            TimeUnit::NANOS => v.div_euclid(1000),
+        },
         Some(LogicalType::Date) => v.saturating_mul(86_400_000_000),
         _ => match d.converted_type() {
-            ConvertedType::TIMESTAMP_MILLIS => v.saturating_mul(1000),
+            ConvertedType::TIMESTAMP_MILLIS | ConvertedType::TIME_MILLIS => v.saturating_mul(1000),
             ConvertedType::DATE => v.saturating_mul(86_400_000_000),
             _ => v,
         },
@@ -389,10 +394,12 @@ pub fn chunk_rows(md: &ParquetMetaData, file_id: u64, field_ids: &[i32]) -> Vec<
             let encodings: Vec<Encoding> = c.encodings().collect();
             let stats = c.statistics();
             // Deprecated `min`/`max` were compared as signed values by old
-            // writers: only trustworthy where the type's order is signed
-            // (not strings, binary decimals, unsigned integers).
+            // writers: only trustworthy for signed physical integers (not
+            // strings, binary decimals, Float16, or unsigned integers).
             let usable = stats.filter(|s| {
-                !s.is_min_max_deprecated() || d.sort_order() == parquet::basic::SortOrder::SIGNED
+                !s.is_min_max_deprecated()
+                    || (d.sort_order() == parquet::basic::SortOrder::SIGNED
+                        && matches!(d.physical_type(), PhysicalType::INT32 | PhysicalType::INT64))
             });
             let (min, max) = match (usable, kind) {
                 (Some(s), k) if k != KeyKind::Unsupported => {
@@ -459,9 +466,17 @@ pub async fn read_page_index(
     md: ParquetMetaData,
     cx: &ProbeCx,
 ) -> Result<Vec<PageDetail>> {
+    const MAX_PAGE_INDEX_BYTES: u64 = 256 << 20;
     let Some(range) = page_index_range(&md) else {
         return Ok(Vec::new());
     };
+    if range.end.saturating_sub(range.start) > MAX_PAGE_INDEX_BYTES {
+        return Err(CoreError::corrupt(
+            "parquet",
+            key,
+            "page index span exceeds 256 MiB",
+        ));
+    }
     let paths: Vec<String> = md
         .file_metadata()
         .schema_descr()
