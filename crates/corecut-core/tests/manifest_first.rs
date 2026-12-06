@@ -85,6 +85,79 @@ async fn a_large_table_is_modelled_from_its_manifests() {
     assert!(!rules(&a).contains(&RuleId::R3));
 }
 
+#[tokio::test]
+async fn manifest_first_invariants_across_sim_scope_and_forensics() {
+    let d = tempfile::tempdir().unwrap();
+    let files = iceberg_gen::many_files_table(&common::file_uri(d.path()), FILES);
+    write_dir(d.path(), &files);
+
+    let (fast, _) = scan_local(d.path(), &ScanOptions::default()).await;
+    let cfg = RuleConfig {
+        keys: vec!["id".into()],
+        ..RuleConfig::default()
+    };
+    let snap = report::snapshot(fast.dataset, &cfg, None);
+    assert!(
+        snap.dataset.fields.iter().any(|f| f.extra_bytes > 0),
+        "manifest-first scan populates extra_bytes"
+    );
+
+    // Column compression_ratio must only divide uncompressed_bytes by sampled
+    // compressed_bytes (never inflated by unsampled extra_bytes).
+    for c in &snap.assessment.columns {
+        if let Some(r) = c.compression_ratio {
+            assert!(r > 0.1 && r.is_finite(), "{}: ratio={r}", c.path);
+        }
+    }
+
+    // Simulator must not double-count extra_bytes into after.data_bytes.
+    let plan = corecut_core::sim::SimPlan::default();
+    let proj = corecut_core::sim::project(&snap, &plan, None).unwrap();
+    assert!(
+        proj.after.data_bytes <= proj.before.data_bytes * 2,
+        "after={} before={}",
+        proj.after.data_bytes,
+        proj.before.data_bytes
+    );
+
+    // Forensics cohort share must stay in [0, 1] even with manifest-modelled files.
+    let fx = corecut_core::forensics::forensics(&snap);
+    let share_sum: f64 = fx.cohorts.iter().map(|c| c.share).sum();
+    assert!(share_sum <= 1.01, "cohort share sum={share_sum}");
+
+    // Subset slice must scale extra_bytes down proportionally (never keep full table extra_bytes).
+    let one: std::collections::BTreeSet<u64> = snap
+        .dataset
+        .files
+        .iter()
+        .filter(|f| f.probe == ProbeStatus::Ok)
+        .take(2)
+        .map(|f| f.file_id)
+        .collect();
+    let sliced = corecut_core::scope::subset(&snap, &one);
+    assert!(
+        sliced.dataset.fields.iter().all(|f| f.extra_bytes == 0),
+        "slice of probed-only files has zero extra_bytes"
+    );
+
+    // Archive round-trip preserves extra_bytes and produces matching peek.
+    let bytes = corecut_core::archive::write(&snap, None).unwrap();
+    let arc_path = d.path().join("mf.corecut");
+    corecut_core::archive::write_file(&arc_path, &bytes).unwrap();
+    let opened = corecut_core::archive::open(&arc_path, 1 << 30).unwrap();
+    let before_extra: u64 = snap.dataset.fields.iter().map(|f| f.extra_bytes).sum();
+    let after_extra: u64 = opened
+        .snapshot
+        .dataset
+        .fields
+        .iter()
+        .map(|f| f.extra_bytes)
+        .sum();
+    assert_eq!(before_extra, after_extra);
+    let pk = corecut_core::archive::peek(&arc_path).unwrap();
+    assert_eq!(pk.totals.active_data_files, FILES as u64);
+}
+
 /// A million data files of fifty columns, from their metadata alone: within
 /// five minutes and 4 GB. A gate in CI's scale job (run with --ignored).
 #[tokio::test(flavor = "multi_thread")]

@@ -374,6 +374,7 @@ async fn metadata_listing(
     }
     versions.extend(list("_indices").await?);
     versions.extend(list("_deletions").await?);
+    versions.extend(list("_refs").await?);
     versions.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(Some(versions))
 }
@@ -713,7 +714,8 @@ impl Builder {
     }
 
     /// Keys the files declare (a sorting column most of them share) and
-    /// Lance scalar indices, after what the table metadata declared.
+    /// Lance ordered scalar indices (btree, zonemap), after what the table
+    /// metadata declared.
     fn finish_table_keys(&mut self) {
         use crate::keys::{KeySource, TableKey};
         let probed = self
@@ -729,24 +731,21 @@ impl Builder {
                 });
             }
         };
-        for (id, n) in &self.sort_votes {
-            if probed > 0 && 2 * n >= probed {
-                add(&mut self.table_keys, *id, KeySource::SortOrder);
+        let has_table_sort = self
+            .table_keys
+            .iter()
+            .any(|k| k.source == KeySource::SortOrder);
+        if !has_table_sort {
+            for (id, n) in &self.sort_votes {
+                if probed > 0 && (2 * n > probed || (probed == 1 && *n == 1)) {
+                    add(&mut self.table_keys, *id, KeySource::SortOrder);
+                }
             }
         }
         for idx in &self.indices {
             let k = idx.kind.to_ascii_lowercase();
-            let scalar = [
-                "btree",
-                "bitmap",
-                "labellist",
-                "zonemap",
-                "ngram",
-                "inverted",
-            ]
-            .iter()
-            .any(|s| k.contains(s));
-            if scalar {
+            let ordered_scalar = ["btree", "zonemap"].iter().any(|s| k.contains(s));
+            if ordered_scalar {
                 for id in &idx.fields {
                     add(&mut self.table_keys, *id, KeySource::Index);
                 }

@@ -102,7 +102,7 @@ impl Location {
     pub fn display_safe(&self) -> String {
         match self {
             Self::Local(p) => p.display().to_string(),
-            Self::S3 { bucket, key } => format!("s3://{bucket}/{key}"),
+            Self::S3 { bucket, key } => scrub(&format!("s3://{bucket}/{key}")),
             Self::Https(u) => scrub(u.as_str()),
         }
     }
@@ -141,29 +141,57 @@ impl Location {
 
 /// Convert `file:` URIs (`file:/x`, `file:///x`, `file:///C:/x`, `file://host/share`) to paths.
 pub fn file_uri_to_path(uri: &str) -> Result<PathBuf> {
-    let rest = &uri["file:".len()..];
+    let Some(rest) = uri
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("file:"))
+        .map(|_| &uri[5..])
+    else {
+        return Err(CoreError::InvalidUri(scrub(uri)));
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let decode = |s: &str| -> Result<String> {
+        percent_encoding::percent_decode_str(s)
+            .decode_utf8()
+            .map(|c| c.into_owned())
+            .map_err(|e| CoreError::InvalidUri(e.to_string()))
+    };
     let path = if let Some(stripped) = rest.strip_prefix("///") {
-        if is_windows_drive_path(stripped) {
-            stripped.to_string()
+        let dec = decode(stripped)?;
+        if is_windows_drive_path(&dec) {
+            dec
         } else {
-            format!("/{stripped}")
+            format!("/{dec}")
         }
     } else if let Some(stripped) = rest.strip_prefix("//") {
         // file://host/share/... (UNC) or file://localhost/x
         match stripped.split_once('/') {
-            Some(("localhost", p)) | Some(("", p)) => format!("/{p}"),
-            Some((host, p)) => format!("\\\\{host}\\{}", p.replace('/', "\\")),
+            Some((host, p)) if host.is_empty() || host.eq_ignore_ascii_case("localhost") => {
+                let dec = decode(p)?;
+                if is_windows_drive_path(&dec) {
+                    dec
+                } else {
+                    format!("/{dec}")
+                }
+            }
+            Some((host, p)) => {
+                let dec = decode(p)?;
+                format!("\\\\{host}\\{}", dec.replace('/', "\\"))
+            }
             None => {
                 return Err(CoreError::InvalidUri(scrub(uri)));
             }
         }
     } else {
-        rest.to_string()
+        let dec = decode(rest)?;
+        if let Some(after_slash) = dec.strip_prefix('/')
+            && is_windows_drive_path(after_slash)
+        {
+            after_slash.to_string()
+        } else {
+            dec
+        }
     };
-    let decoded = percent_encoding::percent_decode_str(&path)
-        .decode_utf8()
-        .map_err(|e| CoreError::InvalidUri(e.to_string()))?;
-    Ok(PathBuf::from(decoded.as_ref()))
+    Ok(PathBuf::from(path))
 }
 
 /// Keys for local paths use `/` separators on every platform; Windows accepts them.

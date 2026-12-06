@@ -422,14 +422,14 @@ async fn no_orphans_lists_only_the_metadata_directories() {
     );
     assert!(has_warning(&out.dataset, "W_ORPHAN_ANALYSIS_DISABLED"));
 
-    // Lance: _versions/, _indices/ and _deletions/; never data/.
+    // Lance: _versions/, _indices/, _deletions/ and _refs/; never data/.
     let (files, truth) = lance_gen::reference_dataset(lance_gen::DatasetOpts::default());
     upload(&s3, "bkt", "lance/ds", &files);
     s3.reset_counters();
     let out = run(&s3, "s3://bkt/lance/ds", &quick, &ProbeCx::unlimited())
         .await
         .unwrap();
-    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 4); // metadata/ too
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 5); // metadata/ probe + 4 Lance dirs
     assert_eq!(active(&out.dataset).len(), truth.data_files);
     assert!(
         out.dataset

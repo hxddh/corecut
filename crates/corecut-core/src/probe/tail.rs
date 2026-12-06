@@ -28,7 +28,7 @@ pub struct Tail {
 impl Tail {
     /// Absolute offset of `bytes[0]` within the object.
     pub fn start(&self) -> u64 {
-        self.total_size - self.bytes.len() as u64
+        self.total_size.saturating_sub(self.bytes.len() as u64)
     }
 
     /// Bytes at absolute `[offset, offset + len)`, if inside the tail.
@@ -82,8 +82,8 @@ impl WindowCalibrator {
             let mut v = s.clone();
             v.sort_unstable();
             let idx = ((v.len() as f64) * 0.95).ceil() as usize - 1;
-            let p95 = v[idx.min(v.len() - 1)];
-            let target = (p95 + p95 / 4).max(1).next_power_of_two();
+            let p95 = v[idx.min(v.len() - 1)].min(W_MAX);
+            let target = p95.saturating_add(p95 / 4).max(1).next_power_of_two();
             self.window
                 .store(target.clamp(W_MIN, W_MAX), Ordering::SeqCst);
         }
@@ -140,6 +140,7 @@ pub async fn fetch_tail(
         cx.telemetry.add(&cx.telemetry.zero_byte_skipped, 1);
         return Ok(None);
     }
+    const MAX_TAIL_BYTES: u64 = 256 << 20;
     loop {
         let m = need(&tail)?;
         if m > tail.total_size {
@@ -150,6 +151,13 @@ pub async fn fetch_tail(
                     "metadata length {m} exceeds object size {}",
                     tail.total_size
                 ),
+            ));
+        }
+        if m > MAX_TAIL_BYTES {
+            return Err(CoreError::corrupt(
+                "tail",
+                key,
+                format!("metadata length {m} exceeds maximum allowed ({MAX_TAIL_BYTES} bytes)"),
             ));
         }
         let have = tail.bytes.len() as u64;

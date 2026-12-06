@@ -421,15 +421,19 @@ pub async fn run(
                 .fold((u64::MAX, 0u64), |(lo, hi), (s, l)| {
                     (lo.min(s), hi.max(s + l))
                 });
-            let bytes = reader
-                .get_range(&key, lo..hi, tail.etag.as_deref(), cx)
-                .await?;
-            segs.push((lo, bytes));
+            if lo < hi {
+                let bytes = reader
+                    .get_range(&key, lo..hi, tail.etag.as_deref(), cx)
+                    .await?;
+                segs.push((lo, bytes));
+            }
         }
-        for c in md.row_group(0).columns() {
-            base_codecs
-                .entry(c.column_path().string())
-                .or_insert(c.compression());
+        if let Some(rg0) = md.row_groups().first() {
+            for c in rg0.columns() {
+                base_codecs
+                    .entry(c.column_path().string())
+                    .or_insert(c.compression());
+            }
         }
         let sparse = Sparse {
             len: tail.total_size,
@@ -485,10 +489,16 @@ pub async fn run(
     match &plan.codec {
         Some(c) => opt_props = opt_props.set_compression(compression(c)?),
         None => {
+            let zstd3 = Compression::ZSTD(ZstdLevel::try_new(3).map_err(perr)?);
             for (path, codec) in &base_codecs {
+                let target = if matches!(codec, Compression::UNCOMPRESSED) {
+                    zstd3
+                } else {
+                    *codec
+                };
                 opt_props = opt_props.set_column_compression(
                     ColumnPath::from(path.split('.').map(str::to_string).collect::<Vec<_>>()),
-                    *codec,
+                    target,
                 );
             }
         }

@@ -670,22 +670,40 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
     out
 }
 
+fn md_line(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
+}
+
 fn md_cell(s: &str) -> String {
-    s.replace('|', "\\|").replace('\n', " ")
+    md_line(s).replace('|', "\\|")
+}
+
+fn md_fence(s: &str) -> String {
+    let mut longest = 0usize;
+    let mut cur = 0usize;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            longest = longest.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    "`".repeat(longest.max(2) + 1)
 }
 
 fn markdown(blocks: &[Block], out: &mut String) {
     for b in blocks {
         match b {
             Block::Heading(n, s) => {
-                let _ = writeln!(out, "{} {s}\n", "#".repeat(*n as usize));
+                let _ = writeln!(out, "{} {}\n", "#".repeat(*n as usize), md_line(s));
             }
             Block::Para(s) => {
                 let _ = writeln!(out, "{s}\n");
             }
             Block::Facts(f) => {
                 for (k, v) in f {
-                    let _ = writeln!(out, "- **{k}:** {v}");
+                    let _ = writeln!(out, "- **{}:** {}", md_line(k), md_line(v));
                 }
                 out.push('\n');
             }
@@ -717,10 +735,17 @@ fn markdown(blocks: &[Block], out: &mut String) {
                 out.push('\n');
             }
             Block::Code(s) => {
-                let _ = writeln!(out, "```sql\n{}\n```\n", s.trim_end());
+                let body = s.trim_end();
+                let fence = md_fence(body);
+                let lang = if body.starts_with("# ") || body.contains("import lance") {
+                    "python"
+                } else {
+                    "sql"
+                };
+                let _ = writeln!(out, "{fence}{lang}\n{body}\n{fence}\n");
             }
             Block::Finding(_, title, body) => {
-                let _ = writeln!(out, "### {title}\n");
+                let _ = writeln!(out, "### {}\n", md_line(title));
                 markdown(body, out);
             }
         }

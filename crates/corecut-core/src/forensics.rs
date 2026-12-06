@@ -102,6 +102,10 @@ pub struct Forensics {
     /// Historical bytes that snapshot expiry cannot free while refs pin
     /// old snapshots (all historical bytes when any ref is pinned).
     pub historical_bytes: u64,
+    /// Bytes of active data/delete files kept alive exclusively by non-current
+    /// refs (tags/branches) and not in the current snapshot.
+    #[serde(default)]
+    pub ref_pinned_bytes: u64,
     /// The cohorts are of the files whose footers were read, a sample of a
     /// table modelled from its manifests.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -163,7 +167,6 @@ pub fn forensics(s: &Snapshot) -> Forensics {
     let ds = &s.dataset;
     let key = key_column(s);
     let dirty = scope::dirty_files(ds, &s.assessment);
-    let total: u64 = active_data(ds).map(|f| f.size_bytes).sum();
     let parquet = matches!(ds.meta.format, Format::Parquet | Format::Iceberg);
 
     let mut by_writer: BTreeMap<String, Vec<&crate::model::FileRow>> = BTreeMap::new();
@@ -174,12 +177,16 @@ pub fn forensics(s: &Snapshot) -> Forensics {
             if r == crate::formats::manifest_stats::MANIFEST)
     };
     let writers_sampled = active_data(ds).any(modelled);
-    for f in active_data(ds).filter(|f| !modelled(f)) {
+    let mut cohort_total = 0u64;
+    for f in active_data(ds).filter(|f| !modelled(f) && f.fragment_id.is_some()) {
+        cohort_total += f.size_bytes;
         by_writer
             .entry(f.writer.clone().unwrap_or_else(|| UNKNOWN_WRITER.into()))
             .or_default()
             .push(f);
     }
+    let partition_of = crate::rules::file_partitions(ds);
+    let partitioned = partition_of.values().collect::<BTreeSet<_>>().len() >= 2;
     let mut chunks_of: BTreeMap<u64, Vec<&ChunkRow>> = BTreeMap::new();
     for c in &ds.chunks {
         chunks_of.entry(c.file_id).or_default().push(c);
@@ -216,14 +223,25 @@ pub fn forensics(s: &Snapshot) -> Forensics {
                     .filter(|c| c.field_id == *fid)
                     .copied()
                     .collect();
-                metrics::column_overlap(&cs).ebsf
+                if partitioned {
+                    let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
+                    for c in &cs {
+                        let p = partition_of.get(&c.file_id).map_or("", String::as_str);
+                        groups.entry(p).or_default().push(c);
+                    }
+                    metrics::partition_overlap(&groups.into_values().collect::<Vec<_>>())
+                        .and_then(|p| p.ebsf)
+                        .or_else(|| metrics::column_overlap(&cs).ebsf)
+                } else {
+                    metrics::column_overlap(&cs).ebsf
+                }
             });
             let bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
             WriterCohort {
                 writer,
                 files: files.len() as u64,
                 bytes,
-                share: share(bytes, total).unwrap_or(0.0),
+                share: share(bytes, cohort_total).unwrap_or(0.0),
                 rows: files.iter().map(|f| f.row_count.unwrap_or(0)).sum(),
                 median_unit_bytes: median_u64(units.into_values().collect()),
                 codecs: chunks
@@ -356,6 +374,23 @@ pub fn forensics(s: &Snapshot) -> Forensics {
         })
         .collect();
     pinned.sort_by(|a, b| b.age_ms.cmp(&a.age_ms).then(a.name.cmp(&b.name)));
+    let ref_pinned_bytes: u64 = ds
+        .files
+        .iter()
+        .filter(|f| {
+            f.reachability == Reachability::Active
+                && f.fragment_id.is_none()
+                && matches!(
+                    f.kind,
+                    FileKind::Data
+                        | FileKind::PositionDelete
+                        | FileKind::EqualityDelete
+                        | FileKind::DeletionVector
+                        | FileKind::LanceDeletion
+                )
+        })
+        .map(|f| f.size_bytes)
+        .sum();
 
     Forensics {
         key_column: key.map(|(_, p)| p),
@@ -368,6 +403,7 @@ pub fn forensics(s: &Snapshot) -> Forensics {
         } else {
             s.assessment.totals.historical_bytes
         },
+        ref_pinned_bytes,
         pinned,
         writers_sampled,
     }

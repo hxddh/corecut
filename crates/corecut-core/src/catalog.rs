@@ -47,23 +47,26 @@ pub fn is_table_url(uri: &str) -> bool {
 
 /// Asks the catalog at `url` (a [`is_table_url`]) for the table.
 pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
+    const MAX_RESPONSE_BYTES: usize = 16 << 20;
     let shown = scrub(url);
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(CoreError::network)?;
+    let trimmed_token = token.map(str::trim).filter(|t| !t.is_empty());
     let mut req = client.get(url.trim()).header("Accept", "application/json");
-    if let Some(t) = token.filter(|t| !t.is_empty()) {
+    if let Some(t) = trimmed_token {
         req = req.bearer_auth(t);
     }
-    let resp = req.send().await.map_err(CoreError::network)?;
+    let mut resp = req.send().await.map_err(CoreError::network)?;
     let status = resp.status().as_u16();
     match status {
         200..=299 => {}
         401 | 403 => {
-            let hint = if token.is_some_and(|t| !t.is_empty()) {
+            let hint = if trimmed_token.is_some() {
                 "the catalog refused the token"
             } else {
                 "the catalog needs a token: set CORECUT_CATALOG_TOKEN"
@@ -73,7 +76,17 @@ pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
         404 => return Err(CoreError::NotFound(format!("{shown} (no such table)"))),
         _ => return Err(CoreError::Http { status, key: shown }),
     }
-    let bytes = resp.bytes().await.map_err(CoreError::network)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(CoreError::network)? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(CoreError::corrupt(
+                "iceberg",
+                &shown,
+                "loadTable response exceeds 16 MiB",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     let body: Json = serde_json::from_slice(&bytes).map_err(|e| {
         CoreError::corrupt("iceberg", &shown, format!("not a loadTable response: {e}"))
     })?;
@@ -84,16 +97,27 @@ pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
 
 /// The location and metadata file of a `loadTable` response.
 fn parse(body: &Json) -> Option<Resolved> {
-    let metadata = body.get("metadata-location")?.as_str()?.to_string();
+    let metadata = body
+        .get("metadata-location")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
     let location = body
         .get("metadata")
         .and_then(|m| m.get("location"))
         .and_then(Json::as_str)
-        .map(|s| s.trim_end_matches('/').to_string())
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
         // Without one, the table is the folder above `metadata/`.
         .or_else(|| {
-            let (dir, _) = metadata.rsplit_once('/')?;
-            Some(dir.strip_suffix("/metadata").unwrap_or(dir).to_string())
+            let (dir, _) = metadata.rsplit_once(['/', '\\'])?;
+            Some(
+                dir.strip_suffix("/metadata")
+                    .or_else(|| dir.strip_suffix("\\metadata"))
+                    .unwrap_or(dir)
+                    .to_string(),
+            )
         })?;
     Some(Resolved { location, metadata })
 }
@@ -102,7 +126,8 @@ fn parse(body: &Json) -> Option<Resolved> {
 pub fn token_from_env() -> Option<String> {
     std::env::var(TOKEN_ENV)
         .ok()
-        .filter(|t| !t.trim().is_empty())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
 }
 
 /// The location to scan for `uri`: a catalog URL becomes its table's
@@ -120,7 +145,16 @@ pub async fn locate(
     if opts.metadata.is_none() {
         opts.metadata = Some(r.metadata);
     }
-    crate::location::Location::parse(&r.location)
+    let loc = opts
+        .rewrite_prefixes
+        .iter()
+        .find_map(|(from, to)| {
+            r.location
+                .strip_prefix(from.as_str())
+                .map(|rest| format!("{to}{rest}"))
+        })
+        .unwrap_or(r.location);
+    crate::location::Location::parse(&loc)
 }
 
 #[cfg(test)]

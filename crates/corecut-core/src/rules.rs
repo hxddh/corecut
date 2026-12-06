@@ -288,6 +288,9 @@ pub struct FileOverlap {
     /// The share when files do not overlap.
     #[serde(with = "fixed6::opt")]
     pub ideal: Option<f64>,
+    /// Mean overlap depth of whole files on the column.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fixed6::opt")]
+    pub mean_overlap_depth: Option<f64>,
 }
 
 /// Everything derived from a dataset.
@@ -468,7 +471,17 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
             let kind = f.map(|f| f.key_kind).unwrap_or(KeyKind::Unsupported);
             let compressed: u64 = cs.iter().map(|c| c.compressed_bytes).sum::<u64>()
                 + extra.get(&fid).copied().unwrap_or(0);
-            let uncompressed = cs.iter().map(|c| c.uncompressed_bytes).sum::<Option<u64>>();
+            let mut uncomp_sum = 0u64;
+            let mut uncomp_comp_sum = 0u64;
+            let mut has_uncomp = false;
+            for c in &cs {
+                if let Some(u) = c.uncompressed_bytes {
+                    uncomp_sum += u;
+                    uncomp_comp_sum += c.compressed_bytes;
+                    has_uncomp = true;
+                }
+            }
+            let uncompressed = has_uncomp.then_some(uncomp_sum);
             let (mut pn, mut pd) = (0f64, 0f64);
             for c in &cs {
                 if let Some(r) = c.data_page_plain_ratio {
@@ -489,8 +502,8 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
                 uncompressed_bytes: uncompressed,
                 share: ratio(compressed, total),
                 compression_ratio: uncompressed
-                    .filter(|_| compressed > 0)
-                    .map(|u| u as f64 / compressed as f64),
+                    .filter(|_| uncomp_comp_sum > 0)
+                    .map(|u| u as f64 / uncomp_comp_sum as f64),
                 plain_ratio: (pd > 0.0).then(|| pn / pd),
                 dict_present: cs.iter().any(|c| c.dict_present),
                 codecs: codecs.into_iter().collect(),
@@ -537,7 +550,10 @@ fn file_overlap(
     let mut unknown: BTreeSet<u64> = BTreeSet::new();
     for c in cs {
         let (Some(lo), Some(hi)) = (&c.min_sort_key, &c.max_sort_key) else {
-            unknown.insert(c.file_id);
+            let all_null = c.row_count > 0 && c.null_count == Some(c.row_count);
+            if !all_null {
+                unknown.insert(c.file_id);
+            }
             continue;
         };
         let e = per_file.entry(c.file_id).or_insert_with(|| ChunkRow {
@@ -558,31 +574,41 @@ fn file_overlap(
         }
     }
     for id in &unknown {
-        if let Some(e) = per_file.get_mut(id) {
-            e.min_sort_key = None;
-            e.max_sort_key = None;
-        }
+        per_file.remove(id);
     }
     let rows: Vec<&ChunkRow> = per_file.values().collect();
     if rows.is_empty() {
         return None;
     }
-    let (ebsf, ideal) = if partitioned {
+    let (ebsf, ideal, mean_overlap_depth) = if partitioned {
         let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
         for c in &rows {
             let p = partition_of.get(&c.file_id).map_or("", String::as_str);
             groups.entry(p).or_default().push(c);
         }
-        let p = metrics::partition_overlap(&groups.into_values().collect::<Vec<_>>())?;
-        (p.ebsf, p.ideal_ebsf)
+        if let Some(p) = metrics::partition_overlap(&groups.into_values().collect::<Vec<_>>()) {
+            (p.ebsf, p.ideal_ebsf, p.mean_overlap_depth)
+        } else {
+            let o = metrics::column_overlap(&rows);
+            (
+                o.ebsf,
+                Some(1.0 / o.intervals.max(1) as f64),
+                o.mean_overlap_depth,
+            )
+        }
     } else {
         let o = metrics::column_overlap(&rows);
-        (o.ebsf, Some(1.0 / o.intervals.max(1) as f64))
+        (
+            o.ebsf,
+            Some(1.0 / o.intervals.max(1) as f64),
+            o.mean_overlap_depth,
+        )
     };
     Some(FileOverlap {
         files: rows.len(),
         ebsf,
         ideal,
+        mean_overlap_depth,
     })
 }
 
@@ -750,6 +776,7 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             files.extend(cs.iter().map(|x| x.file_id));
         }
     }
+    let min_measured = ((cfg.r2_min_column_bytes as f64) / scale.max(1.0)).floor() as u64;
     let ev = EvidenceQuery {
         id: RuleId::R2.evidence_id(),
         title: "Large columns stored uncompressed or with a compression ratio below the threshold"
@@ -758,14 +785,14 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             "SELECT f.path AS column_path, sum(c.compressed_bytes) AS compressed_bytes,\n       \
              sum(c.uncompressed_bytes) AS uncompressed_bytes, bool_and(c.codec = 'UNCOMPRESSED') AS all_uncompressed\n\
              FROM chunks c JOIN fields f USING (field_id)\n\
-             WHERE f.key_kind <> 'bool' AND NOT f.is_tombstoned\n\
+             WHERE f.key_kind <> 'bool' AND NOT f.is_tombstoned\n  \
+             AND c.codec IS NOT NULL AND c.uncompressed_bytes IS NOT NULL\n\
              GROUP BY f.path, c.field_id\n\
-             HAVING bool_and(c.codec IS NOT NULL) AND count(c.uncompressed_bytes) = count(*)\n   \
-             AND sum(c.compressed_bytes) >= {}\n   \
+             HAVING sum(c.compressed_bytes) >= {min_measured}\n   \
              AND (bool_and(c.codec = 'UNCOMPRESSED') OR sum(c.uncompressed_bytes)::DOUBLE < {} * sum(c.compressed_bytes))\n   \
              AND NOT bool_and(coalesce(c.data_page_plain_ratio = 0, false))\n\
              ORDER BY compressed_bytes DESC",
-            cfg.r2_min_column_bytes, cfg.r2_min_compression_ratio
+            cfg.r2_min_compression_ratio
         ),
     };
     if hit_fields.is_empty() {
@@ -865,7 +892,8 @@ fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         // and still open every file.
         let files = col.files.as_ref().and_then(|f| {
             let (fe, fi) = (f.ebsf?, f.ideal?);
-            (f.files >= cfg.r3_min_chunks && fe > threshold(fi)).then_some((fe, fi))
+            let depth_ok = f.mean_overlap_depth.is_none_or(|fd| fd >= cfg.r3_min_depth);
+            (f.files >= cfg.r3_min_chunks && fe > threshold(fi) && depth_ok).then_some((fe, fi))
         });
         if units.is_none() && files.is_none() {
             continue;
@@ -994,7 +1022,7 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let rg_hit = units.len() >= cfg.r4_min_row_groups
         && units.len() as u64 >= 4 * ideal_units
         && rg_med.is_some_and(|m| m < cfg.r4_small_row_group_bytes as f64)
-        && c.t.chunk_bytes / target.max(1) >= cfg.r4_min_total_targets;
+        && c.all_column_bytes() / target.max(1) >= cfg.r4_min_total_targets;
     let small_rg: u64 = units
         .values()
         .filter(|b| **b < cfg.r4_small_row_group_bytes)
@@ -1015,8 +1043,8 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
              FROM files WHERE kind = 'data' AND reachability = 'active'\n\
              UNION ALL\n\
              SELECT 'row_groups', count(*), median(b), sum(b), coalesce(sum(b) FILTER (WHERE b < {rg}), 0)\n\
-             FROM (SELECT sum(compressed_bytes) AS b FROM chunks c\n      \
-             WHERE (SELECT format FROM dataset_meta) IN ('parquet', 'iceberg')\n      \
+             FROM (SELECT sum(c.compressed_bytes) AS b FROM chunks c JOIN files fi USING (file_id)\n      \
+             WHERE (SELECT format FROM dataset_meta) IN ('parquet', 'iceberg') AND fi.probe = 'ok'\n      \
              GROUP BY c.file_id, c.unit_ordinal)",
             rg = cfg.r4_small_row_group_bytes
         ),
@@ -1159,7 +1187,10 @@ fn r5(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             .filter(|f| uncovered.contains(&f.fragment_id))
             .map(|f| f.row_count)
             .sum();
-    if uncovered.is_empty() || (rows_unc as f64) < c.cfg.r5_uncovered_row_ratio * c.t.rows as f64 {
+    if c.t.rows == 0
+        || uncovered.is_empty()
+        || (rows_unc as f64) < c.cfg.r5_uncovered_row_ratio * c.t.rows as f64
+    {
         return (None, ev);
     }
     let (bytes, ids) = data_bytes_of_fragments(c.ds, &uncovered);
@@ -1268,7 +1299,11 @@ fn r7(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let ids =
         c.ds.files
             .iter()
-            .filter(|x| x.tombstoned_bytes > 0)
+            .filter(|x| {
+                x.kind == FileKind::Data
+                    && x.reachability == Reachability::Active
+                    && x.tombstoned_bytes > 0
+            })
             .map(|x| x.file_id);
     f.field_ids =
         c.ds.fields

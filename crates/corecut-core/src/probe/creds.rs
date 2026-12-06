@@ -63,6 +63,7 @@ impl CredentialChain {
     pub fn with_env(env: EnvFn) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(1))
             .timeout(Duration::from_secs(2))
             .build()
@@ -247,14 +248,18 @@ impl CredentialChain {
         if let Some(tok) = (self.env)("AWS_CONTAINER_AUTHORIZATION_TOKEN") {
             req = req.header("Authorization", tok);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| CoreError::Credentials(format!("container endpoint: {e}")))?;
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| CoreError::Credentials(format!("container endpoint: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            CoreError::Credentials(crate::redact::scrub(&format!("container endpoint: {e}")))
+        })?;
+        if !resp.status().is_success() {
+            return Err(CoreError::Credentials(format!(
+                "container endpoint returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let body = resp.text().await.map_err(|e| {
+            CoreError::Credentials(crate::redact::scrub(&format!("container endpoint: {e}")))
+        })?;
         parse_json_creds(&body).map(Some)
     }
 
@@ -292,13 +297,23 @@ impl CredentialChain {
         let Some(role) = role.lines().next().filter(|r| !r.is_empty()) else {
             return Ok(None);
         };
-        let resp = get(format!("/latest/meta-data/iam/security-credentials/{role}"))
-            .await
-            .map_err(|e| CoreError::Credentials(format!("instance metadata: {e}")))?;
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| CoreError::Credentials(format!("instance metadata: {e}")))?;
+        let enc_role = crate::probe::sigv4::encode_query(role);
+        let resp = get(format!(
+            "/latest/meta-data/iam/security-credentials/{enc_role}"
+        ))
+        .await
+        .map_err(|e| {
+            CoreError::Credentials(crate::redact::scrub(&format!("instance metadata: {e}")))
+        })?;
+        if !resp.status().is_success() {
+            return Err(CoreError::Credentials(format!(
+                "instance metadata returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let body = resp.text().await.map_err(|e| {
+            CoreError::Credentials(crate::redact::scrub(&format!("instance metadata: {e}")))
+        })?;
         parse_json_creds(&body).map(Some)
     }
 }
@@ -345,9 +360,9 @@ async fn export_credentials(program: String, profile: String) -> Result<Credenti
         .await
         .map_err(|e| CoreError::Credentials(format!("AWS CLI: {e}")))?;
     let fail = |why: String| {
-        CoreError::Credentials(format!(
+        CoreError::Credentials(crate::redact::scrub(&format!(
             "AWS profile `{shown}` needs a login: {why}. Run `aws sso login --profile {shown}` (or fix the profile) and try again"
-        ))
+        )))
     };
     let out = match out {
         Ok(o) => o,
@@ -372,6 +387,7 @@ async fn export_credentials(program: String, profile: String) -> Result<Credenti
 }
 
 fn run_with_timeout(program: &str, profile: &str) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = Command::new(program)
         .args([
@@ -386,10 +402,26 @@ fn run_with_timeout(program: &str, profile: &str) -> std::io::Result<std::proces
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    // Drain stdout and stderr concurrently on helper threads so large output
+    // cannot fill the OS pipe buffer and deadlock try_wait().
+    let stdout_handle = child.stdout.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.by_ref().take(1 << 20).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.by_ref().take(1 << 20).read_to_end(&mut buf);
+            buf
+        })
+    });
     let deadline = std::time::Instant::now() + EXPORT_TIMEOUT;
-    loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
         }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
@@ -400,7 +432,18 @@ fn run_with_timeout(program: &str, profile: &str) -> std::io::Result<std::proces
             ));
         }
         std::thread::sleep(Duration::from_millis(25));
-    }
+    };
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// `credential_process` JSON (`Version`, `AccessKeyId`, `SecretAccessKey`,

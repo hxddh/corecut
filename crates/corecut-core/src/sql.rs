@@ -100,7 +100,10 @@ fn sql_err(e: duckdb::Error) -> CoreError {
         || lower.contains("external access")
         || lower.contains("lock_configuration")
         || lower.contains("configuration has been locked")
-        || lower.contains("extension")
+        || lower.contains("autoinstall")
+        || lower.contains("autoload")
+        || lower.contains("community extension")
+        || lower.contains("load extension")
     {
         CoreError::SqlForbidden(msg)
     } else {
@@ -132,32 +135,53 @@ fn expose(spec: &TableSpec, batch: &RecordBatch, exposure: Exposure) -> Result<R
         .map_err(|e| CoreError::Sql(e.to_string()))
 }
 
-/// First keyword of a statement, skipping comments and parentheses.
-pub fn leading_keyword(sql: &str) -> String {
-    let mut s = sql.trim_start();
+/// Skip leading whitespace, `--` line comments, nested `/* ... */` block
+/// comments, and opening parentheses.
+fn skip_leading(mut s: &str) -> &str {
     loop {
+        s = s.trim_start();
         if let Some(r) = s.strip_prefix("--") {
-            s = r
-                .split_once('\n')
-                .map(|(_, rest)| rest)
-                .unwrap_or("")
-                .trim_start();
-        } else if let Some(r) = s.strip_prefix("/*") {
-            s = r
-                .split_once("*/")
-                .map(|(_, rest)| rest)
-                .unwrap_or("")
-                .trim_start();
+            s = r.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+        } else if let Some(mut r) = s.strip_prefix("/*") {
+            let mut depth = 1usize;
+            while depth > 0 {
+                let open = r.find("/*");
+                let close = r.find("*/");
+                match (open, close) {
+                    (Some(o), Some(c)) if o < c => {
+                        depth += 1;
+                        r = &r[o + 2..];
+                    }
+                    (_, Some(c)) => {
+                        depth -= 1;
+                        r = &r[c + 2..];
+                    }
+                    (_, None) => {
+                        r = "";
+                        break;
+                    }
+                }
+            }
+            s = r;
         } else if let Some(r) = s.strip_prefix('(') {
-            s = r.trim_start();
+            s = r;
         } else {
-            break;
+            return s;
         }
     }
-    s.chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect::<String>()
-        .to_ascii_uppercase()
+}
+
+fn next_word(s: &str) -> (String, &str) {
+    let s = skip_leading(s);
+    let len = s
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(s.len());
+    (s[..len].to_ascii_uppercase(), &s[len..])
+}
+
+/// First keyword of a statement, skipping comments and parentheses.
+pub fn leading_keyword(sql: &str) -> String {
+    next_word(sql).0
 }
 
 const ALLOWED: &[&str] = &[
@@ -176,11 +200,27 @@ const ALLOWED: &[&str] = &[
 
 /// Reject anything but a single read-only statement.
 pub fn check_statement(sql: &str) -> Result<()> {
-    let kw = leading_keyword(sql);
+    let (kw, rest) = next_word(sql);
     if !ALLOWED.contains(&kw.as_str()) {
         return Err(CoreError::SqlForbidden(format!(
             "only read-only statements are allowed (got `{kw}`)"
         )));
+    }
+    // `EXPLAIN ANALYZE <DML/DDL>` actually executes the wrapped statement.
+    if kw == "EXPLAIN" {
+        let (next, after_next) = next_word(rest);
+        if next == "ANALYZE" {
+            let (inner, _) = next_word(after_next);
+            if !ALLOWED.contains(&inner.as_str()) || inner == "EXPLAIN" {
+                return Err(CoreError::SqlForbidden(format!(
+                    "only read-only statements are allowed in EXPLAIN ANALYZE (got `{inner}`)"
+                )));
+            }
+        } else if !ALLOWED.contains(&next.as_str()) && next != "FORMAT" {
+            return Err(CoreError::SqlForbidden(format!(
+                "only read-only statements are allowed in EXPLAIN (got `{next}`)"
+            )));
+        }
     }
     let body = sql.trim().trim_end_matches(';');
     if body.contains(';') && statement_count(body) > 1 {
@@ -189,22 +229,82 @@ pub fn check_statement(sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// Count `;`-separated statements outside quotes and comments.
+/// Count `;`-separated statements outside quotes, dollar quotes, and comments
+/// (including nested `/* ... */`).
 fn statement_count(sql: &str) -> usize {
-    let (mut n, mut q, mut chars) = (1, None::<char>, sql.chars().peekable());
-    while let Some(c) = chars.next() {
-        match (q, c) {
-            (None, '\'' | '"') => q = Some(c),
-            (Some(open), c) if c == open => q = None,
-            (None, '-') if chars.peek() == Some(&'-') => {
-                for d in chars.by_ref() {
-                    if d == '\n' {
-                        break;
-                    }
+    let bytes = sql.as_bytes();
+    let (mut i, mut n) = (0usize, 1usize);
+    let mut quote: Option<u8> = None;
+    let mut block_depth = 0usize;
+    let mut dollar_tag: Option<&[u8]> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(tag) = dollar_tag {
+            if bytes[i..].starts_with(tag) {
+                i += tag.len();
+                dollar_tag = None;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if block_depth > 0 {
+            if bytes[i..].starts_with(b"/*") {
+                block_depth += 1;
+                i += 2;
+            } else if bytes[i..].starts_with(b"*/") {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                if bytes.get(i + 1) == Some(&q) {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
                 }
             }
-            (None, ';') => n += 1,
-            _ => {}
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                block_depth = 1;
+                i += 2;
+            }
+            b'$' => {
+                // Match `$tag$` dollar-quoted string delimiters.
+                if let Some(end) = bytes[i + 1..]
+                    .iter()
+                    .position(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
+                    && bytes[i + 1 + end] == b'$'
+                {
+                    let tag = &bytes[i..=i + 1 + end];
+                    dollar_tag = Some(tag);
+                    i += tag.len();
+                } else {
+                    i += 1;
+                }
+            }
+            b';' => {
+                n += 1;
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
     n
@@ -313,13 +413,14 @@ impl SandboxSession {
     }
 
     fn run(&self, sql: &str) -> Result<QueryResult> {
+        const MAX_RESULT_BYTES: usize = 16 << 20;
         let mut stmt = self.conn.prepare(sql).map_err(sql_err)?;
         let arrow = stmt.query_arrow([]).map_err(sql_err)?;
         let schema = arrow.get_schema();
-        let batches: Vec<RecordBatch> = arrow.collect();
         let mut rows = Vec::new();
         let mut truncated = false;
-        'outer: for b in &batches {
+        let mut approx_bytes = 0usize;
+        'outer: for b in arrow {
             let fmts = b
                 .columns()
                 .iter()
@@ -327,16 +428,23 @@ impl SandboxSession {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|e| CoreError::Sql(e.to_string()))?;
             for i in 0..b.num_rows() {
-                if rows.len() >= self.opts.max_rows {
+                if rows.len() >= self.opts.max_rows || approx_bytes >= MAX_RESULT_BYTES {
                     truncated = true;
                     break 'outer;
                 }
-                let row = b
+                let row: Vec<Value> = b
                     .columns()
                     .iter()
                     .zip(&fmts)
                     .map(|(c, f)| json_cell(c.as_ref(), i, f))
                     .collect();
+                for cell in &row {
+                    approx_bytes += match cell {
+                        Value::String(s) => s.len() + 2,
+                        Value::Array(a) => a.len() * 16 + 2,
+                        _ => 12,
+                    };
+                }
                 rows.push(row);
             }
         }

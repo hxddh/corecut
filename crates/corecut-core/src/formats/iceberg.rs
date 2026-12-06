@@ -42,6 +42,14 @@ pub async fn read_whole(ctx: &ScanCtx<'_>, key: &str) -> Result<Bytes> {
     if have >= s.total_size {
         return Ok(s.bytes);
     }
+    const MAX_META_BYTES: u64 = 256 << 20;
+    if s.total_size > MAX_META_BYTES {
+        return Err(CoreError::corrupt(
+            "iceberg",
+            key,
+            format!("metadata object exceeds {MAX_META_BYTES} bytes"),
+        ));
+    }
     let head = ctx
         .reader
         .get_range(key, 0..s.total_size - have, s.etag.as_deref(), ctx.cx)
@@ -53,11 +61,20 @@ pub async fn read_whole(ctx: &ScanCtx<'_>, key: &str) -> Result<Bytes> {
 }
 
 fn maybe_gunzip(b: Bytes, key: &str) -> Result<Bytes> {
+    const MAX_UNCOMPRESSED: u64 = 256 << 20;
     if b.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
         flate2::read::GzDecoder::new(&b[..])
+            .take(MAX_UNCOMPRESSED + 1)
             .read_to_end(&mut out)
             .map_err(|e| CoreError::corrupt("iceberg", key, e))?;
+        if out.len() as u64 > MAX_UNCOMPRESSED {
+            return Err(CoreError::corrupt(
+                "iceberg",
+                key,
+                "decompressed metadata exceeds 256 MiB",
+            ));
+        }
         Ok(Bytes::from(out))
     } else {
         Ok(b)
@@ -68,16 +85,44 @@ fn maybe_gunzip(b: Bytes, key: &str) -> Result<Bytes> {
 // Metadata resolution
 // ---------------------------------------------------------------------------
 
+/// True when `rest` (after an 8-digit leading segment and `-`) is the tail
+/// of a bare UUID (`4-4-4-12` hex segments) rather than a numbered-UUID
+/// metadata name (`00012-<8>-<4>-<4>-<4>-<12>`).
+fn is_bare_uuid_tail(rest: &str) -> bool {
+    let tail = rest
+        .strip_prefix('-')
+        .unwrap_or(rest)
+        .strip_suffix(".metadata.json.gz")
+        .or_else(|| rest.strip_prefix('-')?.strip_suffix(".gz.metadata.json"))
+        .or_else(|| rest.strip_prefix('-')?.strip_suffix(".metadata.json"))
+        .unwrap_or("");
+    let parts: Vec<&str> = tail.split('-').collect();
+    parts.len() == 4
+        && [4, 4, 4, 12]
+            .into_iter()
+            .zip(&parts)
+            .all(|(len, p)| p.len() == len && p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Leading number of a metadata file name: `v12.metadata.json` → 12,
-/// `00012-<uuid>.metadata.json` → 12.
+/// `v12.gz.metadata.json` → 12, `00012-<uuid>.metadata.json` → 12.
+/// Bare UUID filenames (`<uuid>.metadata.json`) return `None` even when
+/// their first 8 hex characters happen to be decimal digits.
 pub fn metadata_file_number(name: &str) -> Option<u64> {
+    let had_v = name.starts_with('v');
     let n = name.strip_prefix('v').unwrap_or(name);
     let digits: String = n.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return None;
     }
     let rest = &n[digits.len()..];
-    (rest.starts_with('-') || rest.starts_with(".metadata.json")).then(|| digits.parse().ok())?
+    if !had_v && digits.len() == 8 && rest.starts_with('-') && is_bare_uuid_tail(rest) {
+        return None;
+    }
+    (rest.starts_with('-')
+        || rest.starts_with(".metadata.json")
+        || rest.starts_with(".gz.metadata.json"))
+    .then(|| digits.parse().ok())?
 }
 
 /// Whether every listed metadata file is `chosen` itself, in its
@@ -138,6 +183,7 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
         let mut names = Vec::new();
         if text.chars().all(|c| c.is_ascii_digit()) && !text.is_empty() {
             names.push(format!("metadata/v{text}.metadata.json"));
+            names.push(format!("metadata/v{text}.gz.metadata.json"));
             names.push(format!("metadata/v{text}.metadata.json.gz"));
         } else {
             names.push(format!("metadata/{text}"));
@@ -302,12 +348,14 @@ fn walk_type(b: &mut Builder, ty: &Json, id: Option<i32>, name: &str, path: &str
     }
 }
 
-/// The query keys the table declares: its default sort order's source
-/// columns, then its identifier fields.
+/// The query keys the table declares: the primary field of its default sort
+/// order (a lexicographic order guarantees global order on its leading field,
+/// not independently on secondary fields), else its identifier field when
+/// single-column.
 fn table_keys(md: &Json) -> Vec<crate::keys::TableKey> {
     use crate::keys::{KeySource, TableKey};
     let mut out: Vec<TableKey> = Vec::new();
-    let mut push = |id: i64, source| {
+    let push = |out: &mut Vec<TableKey>, id: i64, source| {
         let id = id as i32;
         if !out.iter().any(|k| k.field_id == id) {
             out.push(TableKey {
@@ -324,21 +372,36 @@ fn table_keys(md: &Json) -> Vec<crate::keys::TableKey> {
             v.iter()
                 .find(|o| o.get("order-id").and_then(Json::as_i64) == default)
         });
-    for f in order
+    if let Some(first) = order
         .and_then(|o| o.get("fields"))
         .and_then(Json::as_array)
-        .into_iter()
-        .flatten()
+        .and_then(|fs| fs.first())
     {
-        let ids = f.get("source-id").and_then(Json::as_i64).into_iter().chain(
-            f.get("source-ids")
-                .and_then(Json::as_array)
+        let transform = first
+            .get("transform")
+            .and_then(Json::as_str)
+            .unwrap_or("identity")
+            .to_ascii_lowercase();
+        let monotone = matches!(
+            transform.as_str(),
+            "identity" | "year" | "month" | "day" | "hour"
+        ) || transform.starts_with("truncate[");
+        if monotone {
+            let ids = first
+                .get("source-id")
+                .and_then(Json::as_i64)
                 .into_iter()
-                .flatten()
-                .filter_map(Json::as_i64),
-        );
-        for id in ids {
-            push(id, KeySource::SortOrder);
+                .chain(
+                    first
+                        .get("source-ids")
+                        .and_then(Json::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Json::as_i64),
+                );
+            for id in ids {
+                push(&mut out, id, KeySource::SortOrder);
+            }
         }
     }
     let current = md.get("current-schema-id").and_then(Json::as_i64);
@@ -350,14 +413,15 @@ fn table_keys(md: &Json) -> Vec<crate::keys::TableKey> {
                 .find(|x| x.get("schema-id").and_then(Json::as_i64) == current)
         })
         .or_else(|| md.get("schema"));
-    for id in schema
+    let ident: Vec<i64> = schema
         .and_then(|s| s.get("identifier-field-ids"))
         .and_then(Json::as_array)
         .into_iter()
         .flatten()
         .filter_map(Json::as_i64)
-    {
-        push(id, KeySource::Identifier);
+        .collect();
+    if ident.len() == 1 || (out.is_empty() && !ident.is_empty()) {
+        push(&mut out, ident[0], KeySource::Identifier);
     }
     out
 }
@@ -792,18 +856,24 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         });
         return Ok(());
     }
-    // A large table is modelled from its manifests (only their live data
-    // files' statistics are kept; footers are read for a sample).
-    let head_manifests: BTreeSet<String> = snaps
+    // Only the current snapshot (or all heads if current-snapshot-id is absent)
+    // defines the active table's fragments, chunks, deletes and extra_bytes.
+    // Other branches/tags in `refs` still mark their files Reachability::Active
+    // so R8/R9 never recommend deleting ref-pinned data.
+    let active_table_snaps: BTreeSet<i64> = match current {
+        Some(c) => BTreeSet::from([c]),
+        None => heads.clone(),
+    };
+    let current_manifests: BTreeSet<String> = snaps
         .iter()
-        .filter(|s| heads.contains(&s.id))
+        .filter(|s| active_table_snaps.contains(&s.id))
         .flat_map(|s| manifests_of(s).into_iter())
         .filter(|m| m.content == 0)
         .map(|m| m.path)
         .collect();
     let live_files: Option<u64> = snaps
         .iter()
-        .filter(|s| heads.contains(&s.id))
+        .filter(|s| active_table_snaps.contains(&s.id))
         .flat_map(|s| manifests_of(s).into_iter())
         .filter(|m| m.content == 0)
         .map(|m| (m.path.clone(), m.files))
@@ -815,13 +885,14 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         .map(|n| {
             std::sync::Arc::new(StatsPlan {
                 cols: ordered_columns(b, &ctx.opts.keys),
+                schema_ids: schema_ids.clone(),
                 rate: (ctx.opts.footer_sample as f64 / n as f64).min(1.0),
             })
         });
-    let head_manifests = std::sync::Arc::new(head_manifests);
+    let current_manifests = std::sync::Arc::new(current_manifests);
     let manifests = ctx
         .probe_all(manifest_paths.iter().cloned().collect(), |p| {
-            let plan = plan.clone().filter(|_| head_manifests.contains(&p));
+            let plan = plan.clone().filter(|_| current_manifests.contains(&p));
             async move {
                 let key = resolve(&p).ok_or_else(|| {
                     CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
@@ -833,7 +904,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             }
         })
         .await?;
-    let mut manifest_map: HashMap<String, Vec<ManifestEntry>> = HashMap::new();
+    let mut manifest_map: BTreeMap<String, Vec<ManifestEntry>> = BTreeMap::new();
     let mut extra_bytes: HashMap<i32, u64> = HashMap::new();
     for (p, r) in manifests {
         match r {
@@ -857,18 +928,19 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         b.disable_orphans("not every manifest list and manifest could be read");
     }
 
-    // Live files per snapshot; active = heads, historical = others.
-    // A file appears once in `files`, but a Puffin file holds many deletion
-    // vectors: entries are told apart by referenced file and offset.
+    // Live files per snapshot: `active` = all heads (retention-protected),
+    // `current_paths` / `current_entries` = the current snapshot only (table state).
     let mut entries: BTreeMap<EntryKey, ManifestEntry> = BTreeMap::new();
-    let mut active_entries: BTreeSet<EntryKey> = BTreeSet::new();
+    let mut current_entries: BTreeSet<EntryKey> = BTreeSet::new();
+    let mut current_paths: BTreeSet<String> = BTreeSet::new();
     let mut active: BTreeSet<String> = BTreeSet::new();
     let mut active_meta: BTreeSet<String> = BTreeSet::new();
     let mut all_meta: BTreeSet<String> = BTreeSet::new();
-    // Which manifests a head snapshot lists.
-    let mut head_manifest: HashMap<String, bool> = HashMap::new();
+    // (is_head, is_current) for each manifest path.
+    let mut manifest_flags: HashMap<String, (bool, bool)> = HashMap::new();
     for s in &snaps {
         let is_head = heads.contains(&s.id);
+        let is_cur = active_table_snaps.contains(&s.id);
         if let Some(l) = &s.manifest_list {
             all_meta.insert(l.clone());
             if is_head {
@@ -880,14 +952,16 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             if is_head {
                 active_meta.insert(m.path.clone());
             }
-            *head_manifest.entry(m.path).or_default() |= is_head;
+            let f = manifest_flags.entry(m.path).or_default();
+            f.0 |= is_head;
+            f.1 |= is_cur;
         }
     }
     // Entries are moved out of the manifests, not copied (a large table has
-    // millions). A file listed by several manifests keeps the copy that has
-    // statistics (those of a head manifest).
+    // millions). A file listed by several manifests keeps the copy from a
+    // current manifest (which has statistics and current partition spec).
     for (path, list) in manifest_map {
-        let Some(&is_head) = head_manifest.get(&path) else {
+        let Some(&(is_head, is_cur)) = manifest_flags.get(&path) else {
             continue;
         };
         for e in list {
@@ -901,14 +975,17 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             );
             if is_head {
                 active.insert(e.path.clone());
-                active_entries.insert(k.clone());
+            }
+            if is_cur {
+                current_paths.insert(e.path.clone());
+                current_entries.insert(k.clone());
             }
             match entries.entry(k) {
                 std::collections::btree_map::Entry::Vacant(v) => {
                     v.insert(e);
                 }
                 std::collections::btree_map::Entry::Occupied(mut o) => {
-                    if o.get().stats.is_none() && e.stats.is_some() {
+                    if (o.get().stats.is_none() && e.stats.is_some()) || is_cur {
                         o.insert(e);
                     }
                 }
@@ -926,10 +1003,10 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         v.sort_by(|a, b| (a.1.content, &a.0).cmp(&(b.1.content, &b.0)));
         v
     };
-    // Rows a delete file holds across its (active) entries.
+    // Rows a delete file holds across its (current) entries.
     let mut delete_rows: HashMap<&str, u64> = HashMap::new();
     for (k, e) in &ordered {
-        if e.content != 0 && (active_entries.contains(*k) || !active.contains(&e.path)) {
+        if e.content != 0 && (current_entries.contains(*k) || !active.contains(&e.path)) {
             *delete_rows.entry(e.path.as_str()).or_default() += e.record_count;
         }
     }
@@ -951,6 +1028,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             (1, _) => FileKind::PositionDelete,
             _ => FileKind::EqualityDelete,
         };
+        let in_current = current_paths.contains(&e.path);
         let reach = if active.contains(&e.path) {
             Reachability::Active
         } else if b.retention_fused {
@@ -985,9 +1063,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             probe: ProbeStatus::NotProbed,
         });
         if kind == FileKind::Data {
-            fragment_of.insert(e.path.as_str(), id);
-            b.files[id as usize].fragment_id = Some(id);
-            if reach == Reachability::Active {
+            if in_current {
+                fragment_of.insert(e.path.as_str(), id);
+                b.files[id as usize].fragment_id = Some(id);
                 b.fragments.push(FragmentRow {
                     fragment_id: id,
                     partition: e.partition.clone(),
@@ -1013,12 +1091,14 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                         );
                     }
                 }
+            } else if reach == Reachability::Active {
+                b.files[id as usize].probe = ProbeStatus::Skipped("pinned by ref".into());
             }
         } else {
             file_of.insert(e.path.as_str(), id);
         }
     }
-    attribute_deletes(b, &ordered, &active_entries, &fragment_of, &file_of);
+    attribute_deletes(b, &ordered, &current_entries, &fragment_of, &file_of);
     // Metadata-type files.
     let mut active_meta_keys: BTreeSet<String> =
         active_meta.iter().filter_map(|p| resolve(p)).collect();
@@ -1101,6 +1181,17 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     mark_dropped_columns(b, &schema_ids);
     if let Some(plan) = &plan {
         for (k, bytes) in extra_bytes {
+            if b.fields.get(k).is_none() && !schema_ids.is_empty() && !schema_ids.contains(&k) {
+                let mut row = super::field_row(
+                    &format!("dropped_{k}"),
+                    &format!("dropped_{k}"),
+                    "UNKNOWN",
+                    None,
+                    KeyKind::Unsupported,
+                );
+                row.is_tombstoned = true;
+                b.fields.register(Some(k), row);
+            }
             b.fields.add_extra_bytes(k, bytes);
         }
         let modelled = b
@@ -1166,6 +1257,9 @@ fn ordered_columns(b: &Builder, declared: &[String]) -> HashMap<i32, manifest_st
 fn add_manifest_chunks(b: &mut Builder, id: u64, e: &ManifestEntry) {
     let Some(st) = &e.stats else { return };
     b.files[id as usize].probe = ProbeStatus::Skipped(MANIFEST.into());
+    b.files[id as usize].tombstoned_bytes = b.files[id as usize]
+        .tombstoned_bytes
+        .saturating_add(st.tombstoned_bytes);
     for c in &st.cols {
         if let Some(f) = b.fields.get(c.field_id)
             && f.key_kind == KeyKind::Decimal
@@ -1349,14 +1443,29 @@ mod tests {
             .into_iter()
             .map(|k| (k.field_id, k.source))
             .collect();
+        // Leading monotone sort-order field only (secondary and bucket
+        // fields are not globally range-sorted), plus identifier fields.
         assert_eq!(
             keys,
-            vec![
-                (4, KeySource::SortOrder),
-                (1, KeySource::SortOrder),
-                (2, KeySource::SortOrder)
-            ]
+            vec![(4, KeySource::SortOrder), (1, KeySource::Identifier)]
         );
+        // Leading non-monotone transform (bucket) is skipped for SortOrder.
+        let bucket_lead = serde_json::json!({
+            "current-schema-id": 1,
+            "schemas": [{"schema-id": 1, "identifier-field-ids": [2], "fields": []}],
+            "default-sort-order-id": 1,
+            "sort-orders": [
+                {"order-id": 1, "fields": [
+                    {"source-id": 1, "transform": "bucket[16]", "direction": "asc"},
+                    {"source-id": 4, "transform": "identity", "direction": "asc"}
+                ]}
+            ]
+        });
+        let bkeys: Vec<(i32, KeySource)> = table_keys(&bucket_lead)
+            .into_iter()
+            .map(|k| (k.field_id, k.source))
+            .collect();
+        assert_eq!(bkeys, vec![(2, KeySource::Identifier)]);
         let unsorted = serde_json::json!({"sort-orders": [{"order-id": 0, "fields": []}]});
         assert!(table_keys(&unsorted).is_empty());
     }

@@ -135,6 +135,20 @@ pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel>
                 .find(|c| &c.path == o || c.path.rsplit('.').next() == Some(o))
         })
         .or_else(|| {
+            s.assessment.keys.keys.iter().find_map(|k| {
+                cols.iter().find(|c| {
+                    c.field_id == k.field_id
+                        && !c.is_dead
+                        && !c.is_system_lineage
+                        && (c.overlap.intervals > 0
+                            || ds.indices.iter().any(|i| {
+                                i.fields.contains(&c.field_id)
+                                    && scalar_index_type(&i.kind).is_some()
+                            }))
+                })
+            })
+        })
+        .or_else(|| {
             // A lookup on a column with a scalar index (Lance).
             cols.iter().find(|c| {
                 ds.indices
@@ -239,7 +253,9 @@ pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel>
                 (QueryOp::Point, _) => 0.0,
                 (QueryOp::Range, Curve::None) if pos == 0 => w,
                 (QueryOp::Range, Curve::None) => 1.0,
-                (QueryOp::Range, _) => w.powf(1.0 / plan.order_by.len().max(1) as f64),
+                // A 1D range of width w on one coordinate of a k-D curve covers
+                // volume w; the boundary overhead is already in `p`.
+                (QueryOp::Range, _) => w,
             };
             (p + spread).min(1.0).min(z_before)
         }
@@ -249,9 +265,19 @@ pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel>
     // Bloom filters and scalar indexes: point lookups only.
     let units_before = s.assessment.totals.units.max(1) as f64;
     let units_after = proj.after.units.max(1) as f64;
+    let probed_files: std::collections::BTreeSet<u64> = active
+        .iter()
+        .filter(|f| f.probe == crate::model::ProbeStatus::Ok)
+        .map(|f| f.file_id)
+        .collect();
+    let probed_key_chunks: Vec<&ChunkRow> = key_chunks
+        .iter()
+        .copied()
+        .filter(|c| probed_files.contains(&c.file_id))
+        .collect();
     let bloom_before = {
-        let total: u64 = key_chunks.iter().map(|c| c.compressed_bytes).sum();
-        let with: u64 = key_chunks
+        let total: u64 = probed_key_chunks.iter().map(|c| c.compressed_bytes).sum();
+        let with: u64 = probed_key_chunks
             .iter()
             .filter(|c| c.has_bloom)
             .map(|c| c.compressed_bytes)
@@ -330,8 +356,8 @@ pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel>
         notes.push("Bloom filters are assumed to have a 1% false-positive rate".into());
     }
     let page_cover = {
-        let total: u64 = key_chunks.iter().map(|c| c.compressed_bytes).sum();
-        let with: u64 = key_chunks
+        let total: u64 = probed_key_chunks.iter().map(|c| c.compressed_bytes).sum();
+        let with: u64 = probed_key_chunks
             .iter()
             .filter(|c| c.has_page_index)
             .map(|c| c.compressed_bytes)

@@ -551,7 +551,12 @@ fn compose(
         .iter()
         .map(|w| {
             let Some(x) = rewritten.columns.iter().find(|x| x.field_id == w.field_id) else {
-                return w.clone();
+                let mut unchanged = w.clone();
+                unchanged.bytes_after = w.bytes_before;
+                unchanged.gamma = 1.0;
+                unchanged.ebsf_after = w.ebsf_before;
+                unchanged.intra_ebsf_after = w.intra_ebsf_before;
+                return unchanged;
             };
             let mut c = w.clone();
             c.bytes_after = keep(w.bytes_before, x.bytes_before, x.bytes_after);
@@ -672,6 +677,7 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
         .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
         .collect();
     let meta_before: u64 = data.iter().filter_map(|f| f.meta_bytes).sum();
+    let meta_files: u64 = data.iter().filter(|f| f.meta_bytes.is_some()).count() as u64;
     let before = Layout {
         files: data.len() as u64,
         units: if ds.meta.format == Format::Lance {
@@ -716,8 +722,10 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
     }
     let mut cols = Vec::new();
     let mut after_bytes_total = 0f64;
-    let chunk_total = t.chunk_bytes.max(1) as f64;
-    let non_chunk = t.active_data_bytes.saturating_sub(t.chunk_bytes) as f64;
+    let extra_total: u64 = ds.fields.iter().map(|f| f.extra_bytes).sum();
+    let accounted_chunks = t.chunk_bytes.saturating_add(extra_total);
+    let chunk_total = accounted_chunks.max(1) as f64;
+    let non_chunk = t.active_data_bytes.saturating_sub(accounted_chunks) as f64;
     for c in &s.assessment.columns {
         if c.is_dead || (c.is_system_lineage && ds.meta.format != Format::Lance) {
             continue;
@@ -780,7 +788,7 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
         (f, ((after_data / rg_target).ceil() as u64).max(f))
     };
     let meta_after = meta_before
-        .checked_div(before.files)
+        .checked_div(meta_files)
         .map(|per| per * files_after)
         .unwrap_or(0);
 
@@ -813,12 +821,23 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
         // rewrite.
         if let (Some(ib), Some(n)) = (c.intra_ebsf_before, partitions) {
             let per = (units_after as f64 / n as f64).max(1.0);
+            let per_units = per.round().max(1.0) as u64;
             let ideal = match plan.curve {
                 Curve::None if pos == 0 => 1.0 / per,
                 Curve::None => ib,
                 _ => per.powf(-1.0 / k as f64),
             };
-            c.intra_ebsf_after = Some(ideal.clamp(0.0, ib));
+            let projected = match measured.and_then(|m| m.ebsf_sample.get(&c.path)) {
+                Some(m) => {
+                    let (leading, kk) = match plan.curve {
+                        Curve::None => (pos == 0, 1),
+                        _ => (true, k as u32),
+                    };
+                    project_sampled_ebsf(m, leading, kk, per_units, ib)
+                }
+                None => ideal,
+            };
+            c.intra_ebsf_after = Some(projected.clamp(0.0, ib));
         }
     }
     if plan.curve == Curve::None && k > 1 {
@@ -983,7 +1002,10 @@ pub fn check(p: &Projection, after: &Snapshot) -> PredictionCheck {
             _ => Some(Checked::of(c.ebsf_after?, now.overlap.ebsf?)),
         }
     });
-    let ok = |c: &Checked| c.error.is_none_or(|e| e.abs() <= CHECK_TOLERANCE);
+    let ok = |c: &Checked| match c.error {
+        Some(e) => e.abs() <= CHECK_TOLERANCE,
+        None => c.actual.abs() <= f64::EPSILON,
+    };
     // A read share is judged in points: 0.01 → 0.02 doubles but is fine.
     let key_ok = key_read
         .as_ref()
