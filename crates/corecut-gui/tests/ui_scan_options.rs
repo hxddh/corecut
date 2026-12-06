@@ -78,10 +78,6 @@ fn body() {
     app.wait_for("text:work").unwrap();
     app.wait_for("text:staging").unwrap();
     app.press("text:staging").unwrap();
-    app.wait_until("profile", Duration::from_secs(5), |_| {
-        corecut_gui::bridge().state().scan_options.profile.is_none()
-    })
-    .ok();
     app.press("id:settings-scanning").unwrap();
     app.type_text("id:opt-max-requests", "3").unwrap();
     close_settings(&mut app);
@@ -92,6 +88,7 @@ fn body() {
     let st = corecut_gui::bridge().state();
     assert!(st.partial);
     assert_eq!(st.scan_options.max_requests, Some(3));
+    assert_eq!(st.scan_options.profile.as_deref(), Some("staging"));
 
     // Two redacted exports with one salt file carry the same fingerprint.
     let salt = t.path().join("salt.bin");

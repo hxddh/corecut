@@ -117,13 +117,14 @@ function ZoneMaps() {
     return { lo: has ? String(lo!.min_display) : "0%", hi: has ? String(hi!.max_display) : "100%" };
   });
   // ↑ / ↓ step through the strip.
-  keymap.bind({ arrowdown: () => step(1), arrowup: () => step(-1) }, { scope: "app", when: "notEditing" });
   const step = (d: number) => {
+    if (state().view !== "skyline") return;
     const rs = rows();
     if (rs.length === 0) return;
     const at = rs.findIndex((c) => isPicked(c));
     choose(rs[Math.max(0, Math.min(rs.length - 1, at < 0 ? (d > 0 ? 0 : rs.length - 1) : at + d))]);
   };
+  keymap.bind({ arrowdown: () => step(1), arrowup: () => step(-1) }, { scope: "app", when: "notEditing" });
   const maxDepth = () => Math.max(1, ...(p()?.skyline.buckets ?? [1]));
   return (
     <If when={p()} else={<EmptyState icon={I.ChartNoAxesGantt} title={sortable().length > 0 ? t("sky.chooseColumn") : t("sky.noStats")} hint={t("sky.intro")} />}>

@@ -91,6 +91,19 @@ function General(props: { appearance: () => Appearance; setAppearance: (a: Appea
 
 function Scanning() {
   const o = () => scanOptions();
+  const rewritesDraft = signal(o().rewrite_prefixes.join(", "));
+  const parseRewrites = (v: string) =>
+    v
+      .split(",")
+      .map((x) => x.trim())
+      .filter((x) => x !== "");
+  const rewritesValue = () => {
+    const joined = o().rewrite_prefixes.join(", ");
+    if (parseRewrites(rewritesDraft()).join(", ") !== joined) {
+      rewritesDraft.set(joined);
+    }
+    return rewritesDraft();
+  };
   return (
     <View class="gap-6">
       <Field label={t("opt.budget")} hint={t("opt.budgetHint")}>
@@ -121,7 +134,16 @@ function Scanning() {
         <Text1 testID="opt-metadata" placeholder={t("opt.metadataPlaceholder")} value={o().metadata ?? ""} onChange={(v) => set("metadata", textOrNull(v))} mono />
       </Field>
       <Field label={t("opt.rewrites")} hint={t("opt.rewritesHint")}>
-        <Text1 testID="opt-rewrites" placeholder="s3://old/warehouse=s3://new/warehouse" value={o().rewrite_prefixes.join(", ")} onChange={(v) => set("rewrite_prefixes", v.split(",").map((x) => x.trim()).filter((x) => x !== ""))} mono />
+        <Text1
+          testID="opt-rewrites"
+          placeholder="s3://old/warehouse=s3://new/warehouse"
+          value={rewritesValue()}
+          onChange={(v) => {
+            rewritesDraft.set(v);
+            set("rewrite_prefixes", parseRewrites(v));
+          }}
+          mono
+        />
       </Field>
       <View class="gap-3">
         <SwitchRow label={t("opt.skipOrphans")} hint={t("opt.skipOrphansHint")} testID="opt-skip-orphans" checked={o().skip_orphans} onChange={(on) => set("skip_orphans", on)} />

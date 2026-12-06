@@ -48,7 +48,7 @@ export interface ColumnStats {
   /** Overlap inside partitions, on tables with two or more. */
   intra?: { partitions: number; ebsf: number | null; mean_overlap_depth: number | null; ideal_ebsf: number | null };
   /** Overlap of whole files: the share of data a filter on this column opens. */
-  files?: { files: number; ebsf: number | null; ideal: number | null };
+  files?: { files: number; ebsf: Ratio | null; ideal: Ratio | null; mean_overlap_depth?: Ratio | null };
 }
 
 export interface Finding {
@@ -240,6 +240,8 @@ export interface Forensics {
   timeline_basis: string;
   pinned: { name: string; snapshot_id: number; timestamp_ms: number | null; age_ms: number | null }[];
   historical_bytes: number;
+  /** Bytes pinned exclusively by non-main Iceberg refs (branches/tags). */
+  ref_pinned_bytes?: number;
   /** The cohorts are of a sample (a table modelled from its manifests). */
   writers_sampled?: boolean;
 }
@@ -319,11 +321,36 @@ export interface HistoryEntry {
   path: string;
   created_at_ms: number;
   dataset_ids: string[];
+  location?: string | null;
+  format?: string | null;
   redaction: string;
   health_score: number;
   totals: Totals;
   findings: [string, Finding["severity"]][];
+  reclaimable_bytes?: number;
+  affected_bytes?: number;
+  surplus_files?: number;
+  max_severity?: Finding["severity"] | null;
+  top_title?: string | null;
   size: number;
+}
+
+/** Latest snapshot per dataset ranked by waste (Rust `RankedDataset`). */
+export interface RankedDataset {
+  dataset_id: string;
+  label: string;
+  location: string | null;
+  format: string | null;
+  path: string;
+  created_at_ms: number;
+  snapshots: number;
+  health_score: number;
+  totals: Totals;
+  reclaimable_bytes: number;
+  affected_bytes: number;
+  surplus_files: number;
+  max_severity: Finding["severity"] | null;
+  top_title: string | null;
 }
 
 export interface ChunkView {
