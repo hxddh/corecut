@@ -93,6 +93,16 @@ jobs:
         working-directory: crates/corecut-gui
         shell: bash
         run: nsh package --target ${{ matrix.target }} ${{ matrix.args }} --out ../../build
+      # Native Shell 0.9 builds its macOS release runner from source; the build trees
+      # leave too little room on the runner for the dmg. The .app is already in build/.
+      - name: Free disk for the dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          df -h .
+          du -sh target ~/.cargo "${TMPDIR:-/tmp}" ~/Library/Caches 2>/dev/null || true
+          rm -rf target crates/*/target ~/.cargo/registry/src ~/.cargo/git/checkouts
+          df -h .
       - name: Collect
         shell: bash
         run: ./scripts/collect-app.sh "${{ matrix.target }}" build dist
