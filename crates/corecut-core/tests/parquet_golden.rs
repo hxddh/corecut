@@ -342,7 +342,9 @@ async fn dry_run_estimates_one_get_per_file() {
 #[tokio::test]
 async fn truncated_string_maxima_still_bound_their_values() {
     let d = tempfile::tempdir().unwrap();
-    let values: Vec<String> = (0..100).map(|i| format!("https://example.com/path/{i:04}")).collect();
+    let values: Vec<String> = (0..100)
+        .map(|i| format!("https://example.com/path/{i:04}"))
+        .collect();
     write_dir(
         d.path(),
         &[GenFile::new(

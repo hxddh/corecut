@@ -32,13 +32,18 @@ fn scale_bench() {
     write_dir(&data, &files);
     // Time varies with the machine; the work the app's core does (Native
     // Shell's work counts: layouts, text measures, mounted items) does not.
-    let mut out =
-        String::from("| Step | Time | Layouts | Text measures | Mounted |\n|---|---:|---:|---:|---:|\n");
+    let mut out = String::from(
+        "| Step | Time | Layouts | Text measures | Mounted |\n|---|---:|---:|---:|---:|\n",
+    );
     let mut row = |name: &str, d: Duration, w: Option<(u64, u64, u64)>| {
         let (l, t, m) = w.map_or(("–".into(), "–".into(), "–".into()), |(l, t, m)| {
             (l.to_string(), t.to_string(), m.to_string())
         });
-        let _ = writeln!(out, "| {name} | {:.0} ms | {l} | {t} | {m} |", d.as_secs_f64() * 1000.0);
+        let _ = writeln!(
+            out,
+            "| {name} | {:.0} ms | {l} | {t} | {m} |",
+            d.as_secs_f64() * 1000.0
+        );
         eprintln!("{name}: {d:?} layouts {l} text {t} mounted {m}");
     };
     let work = |app: &nsh_testing::Headless| {
@@ -48,7 +53,11 @@ fn scale_bench() {
     let delta = |a: (u64, u64, u64), b: (u64, u64, u64)| Some((b.0 - a.0, b.1 - a.1, b.2 - a.2));
     let t0 = Instant::now();
     let arc = archive_of(&data, &t.path().join("big.corecut"));
-    row("scan 2,000 files and write the snapshot", t0.elapsed(), None);
+    row(
+        "scan 2,000 files and write the snapshot",
+        t0.elapsed(),
+        None,
+    );
     let t0 = Instant::now();
     assert_eq!(
         wait(corecut_gui::bridge().open(arc)),
@@ -61,7 +70,11 @@ fn scale_bench() {
 
     let (t0, w0) = (Instant::now(), work(&app));
     app.press("id:sidebar-toggle").unwrap();
-    row("driver floor (sidebar toggle)", t0.elapsed(), delta(w0, work(&app)));
+    row(
+        "driver floor (sidebar toggle)",
+        t0.elapsed(),
+        delta(w0, work(&app)),
+    );
     app.press("id:sidebar-toggle").unwrap();
     for (nav, id, name) in [
         ("id:nav-findings", "id:page-findings", "Findings page"),
@@ -89,7 +102,11 @@ fn scale_bench() {
     app.press("id:partition-dt=0007").unwrap();
     app.wait_for_within("id:scope-reset", Duration::from_secs(60))
         .unwrap();
-    row("scope to one partition", t0.elapsed(), delta(w0, work(&app)));
+    row(
+        "scope to one partition",
+        t0.elapsed(),
+        delta(w0, work(&app)),
+    );
     app.press("id:nav-simulator").unwrap();
     app.press("id:order-columns").unwrap();
     let (t0, w0) = (Instant::now(), work(&app));

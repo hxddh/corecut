@@ -249,6 +249,34 @@
 | 清理安全护栏 | 未启用或未完成孤儿分析时脚本自动省略 `remove_orphan_files` 并输出 `SAFETY:` 预警；对宽限期内未引用文件、短保留期与非主引用锁定快照发出预警；修正 Spark/Iceberg/Trino 编解码器名、Parquet 全表重写保留 Hive 分区与单文件 DuckDB 路径 |
 | 兼容 | 归档格式保持 `corecut.archive/v1`；新增字段均可选；零新依赖 |
 
+### 0.19 v3.2：审查修复与依赖升级（2026-12-09）
+
+依据：对 3.1.0 的全面审查（核心正确性、安全与健壮性、上手实测），以及底层依赖的新版本。一次发布完成，不拆分。
+
+| 项 | 结论 |
+|---|---|
+| 脚本转义 | Spark/Iceberg 方言的字符串字面量按 Spark 规则转义（`\` 与 `'` 均以反斜杠转义；`''` 在 Spark 中不是转义引号）；分区值在最后一步按方言加引号（`Lit::Str`/`Lit::Raw`）。DuckDB、Trino 仍为 ANSI 转义 |
+| 凭证与外联 | S3 region 必须是区域名（`[a-z0-9-]{1,32}`），它是接收签名请求的主机名的一部分；catalog token 只经 https（或本机）发送 |
+| MCP | `output` 只能是新的或已有的 `.corecut` 文件；http(s) 位置必须是公网主机（拒绝回环、私网、链路本地与元数据服务）；未给预算时默认 200,000 次请求、4 GiB；`target_file_mb` 上限 1 TiB（`sim::MAX_TARGET_FILE_MB`）；skyline 不返回坐标轴跨度；新增 `rank_datasets` |
+| 输出转义 | 终端输出中的控制字符以 `\u{…}` 显示；Markdown 报告每行转义 HTML |
+| 历史文件 | `<名称>-<YYYYmmdd-HHMMSSmmm>-<数据集 ID 前 8 位>.corecut`，已存在时追加 `-2`、`-3`，从不覆盖 |
+| R3 | 比例 = 多读的数据（行组）与打开文件的代价（footer 与索引字节占比 × 文件层多开比例）中的较大者；只有文件层重叠、行组可裁剪时不再按全部字节计 |
+| 分支与标签 | 只被非当前分支/标签引用的数据文件（`probe = skipped:pinned by ref`）不计入活跃数据、R4、压实分组与任何比例；`ref_pinned_bytes` 只统计这些文件 |
+| 大表 | Iceberg 字符串列的 manifest 边界按表的 metrics mode 判断：截断长度不足 64（默认 `truncate(16)`、`none`、`counts`）时不建逐文件区间，由抽样 footer 判断；行组重叠只用读过 footer 的文件；manifest list 无文件计数时用当前快照 summary 的 `total-data-files` |
+| R4 | 只计能按 4:1 合并（分区内）的小文件 |
+| 查询键 | 无法判断顺序的键（低基数、布尔）列入 `QueryKeys.unjudged`；表自身的键全部如此时改由布局推断 |
+| diff | 两侧查询键不同时，after 按 before 的键重新评估，并给出 `W_DIFF_KEYS_ALIGNED` |
+| 规则版本 | `RULES_VERSION = 4`：3.0/3.1 的归档打开时重新评估，复合 sort order 只保留首列 |
+| 修复计划 | 未给 `--order-by` 时按首个查询键排序（Parquet、Iceberg）并说明；脚本按投射的计划生成；精准重写只在读取确实减少时声称消除多余扫描 |
+| 预测核对 | 读取比例按百分点判定（2 个百分点内或相对 25% 内）并以百分点显示（`Checked.in_points`） |
+| rank | 浪费 = 可回收字节 + 最大的布局或编码发现（R1–R6）的字节，不再重复计算；`--sort` 只保留 `waste`（默认）与 `health`，`reclaimable`、`files` 作为 `waste` 的别名 |
+| R1 | 只在同一列有的列块保持字典、有的列块退回 PLAIN 时触发；全部 PLAIN 的唯一值列不再报告；修法不再建议改用 ZSTD |
+| 脚本 | Trino 孤儿清理阈值至少 168h；Lance 脚本不再输出不存在的孤儿步骤说明 |
+| 措辞 | CLI 与 App 列页统一为“一次查找读取 X%”，只对查询键显示；对比页隐藏两侧都为 0 的增量卡片 |
+| Native Shell 0.9 | `nsh-*` 0.8 → 0.9；拖入网页链接（0.9 起随 drop 提供 `links`）即作为位置扫描；App 规模基准同时报告 nsh 的工作量计数（layouts、text measures、mounted items），与机器无关 |
+| Parquet 60 | 写入端截断的字符串 max（`is_max_value_exact = false`）扩展为前缀 + `0xFF`，区间仍能覆盖全部值 |
+| 兼容 | 归档格式保持 `corecut.archive/v1`；`fields.extra_bytes` 等新列在旧归档中取默认值；零新依赖 |
+
 ---
 
 ## 1. 产品定义
@@ -256,8 +284,8 @@
 - **名称**：应用名 `Corecut`；仓库、CLI 命令、快照扩展名均为小写 `corecut`。
 - **定位**：本地优先的列式数据 / 数据湖物理显微镜与重排推演台。支持 Parquet（v1/v2 页格式）、Apache Iceberg（format-version 1/2/3）、Lance（文件格式 v1、v2.0–2.2+；表格式 manifest）。
 - **核心承诺**：
-  - 对远端存储**严格只读**：代码中不存在任何 PUT / POST(写) / DELETE 请求路径。
-  - **默认不泄露业务明文**：MCP 不返回任何原始统计值（min/max）或行数据；CLI 与 GUI 只显示截断后的统计值。
+  - 对远端存储**严格只读**：代码中不存在任何对存储的 PUT / POST(写) / DELETE 请求路径（唯一的 PUT 是向固定的 IMDSv2 地址取会话令牌）。
+  - **默认不泄露业务明文**：MCP 不返回任何原始统计值（min/max、坐标轴跨度）或行数据（分区值只以数据集自己的路径与标签出现）；CLI 与 GUI 只显示截断后的统计值。
   - 无常驻守护进程、无外部数据库服务、无遥测外联。
 - **非目标（v1.1 明确不做）**：Hive/Glue Catalog 接入（v2.6 起支持 Iceberg REST catalog 的表地址，只解析位置，见 §0.16；其余通过 `--metadata` 显式指定元数据文件）；Delta Lake / Hudi 解析（只做识别与告警）；GCS / Azure 原生协议（S3 兼容端点可用）；任何对远端的写入或自动修复。
 

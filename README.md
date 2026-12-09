@@ -136,10 +136,14 @@ optimizer): predicted and actual files, data and what a lookup on the sort
 key reads. In the app, Rescan and Compare shows the same next to the plan.
 
 `--keep-history <dir>` keeps every scan's snapshot in a folder, named after
-the dataset and the scan time, as the app's History page does: scheduled
-scans in CI build the same timeline, and `corecut rank <dir>` ranks every
-dataset in that folder by reclaimable waste, affected bytes, surplus files,
-or health score without decoding Parquet tables.
+the dataset, the scan time (to the millisecond) and the dataset id, never
+replacing a file, as the app's History page does: scheduled scans in CI
+build the same timeline, and `corecut rank <dir>` ranks every dataset in
+that folder by waste (reclaimable bytes plus the largest layout or encoding
+finding) or by health score, without decoding Parquet tables.
+
+`corecut sim` without `--order-by` sorts by the first query key, so a
+compaction keeps the order queries filter on, and says so.
 
 Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
 0 ok, 1 error, 2 usage, 3 partial (budget reached), 4 cancelled, 5 SQL
@@ -166,7 +170,8 @@ show up as soon as their metadata is read; the orphan listing completes in
 the background without reading any object again. **Rescan and Compare**
 scans the open table again and diffs it against how it was, in memory, so
 a maintenance run can be checked in one step. Drop a folder to scan it,
-one `.corecut` to open it, two to compare them in drop order.
+one `.corecut` to open it, two to compare them in drop order, or a link
+from a browser (an `https://` object or a catalog's table URL) to scan it.
 
 **Export Report** (File menu, or the Summary page) saves the diagnosis —
 findings, where they are, how to fix them, and the fix plan with its
@@ -175,7 +180,7 @@ saves plans to compare side by side and saves its script to a file.
 **History** keeps a snapshot of every scan in a folder you choose, shows
 the dataset's health and size over time (comparing any two points in one
 press), and switches to **All datasets** to rank every dataset in the same
-folder by reclaimable waste.
+folder by waste.
 
 Settings (⌘, / Ctrl+,) open in a window of their own: appearance and
 language, the scan budget, the history folder and table metadata, S3
@@ -204,9 +209,12 @@ Simplified Chinese, following the system by default.
 ## MCP
 
 `corecut mcp` serves the tools `scan_dataset`, `get_overview_and_findings`,
-`inspect_forensics`, `inspect_column_physics`, `simulate_relayout`, `diff_snapshots` and
-`run_evidence_sql` over stdio. Local paths are limited to `--allow-root`
-directories; statistic values never leave the server.
+`inspect_forensics`, `inspect_column_physics`, `simulate_relayout`, `diff_snapshots`,
+`rank_datasets` and `run_evidence_sql` over stdio. Local paths are limited
+to `--allow-root` directories and archives are the only files it writes;
+http(s) locations must be public hosts; a scan is bounded (200,000 requests,
+4 GiB) unless the call names a budget; statistic values never leave the
+server.
 
 ```json
 {
