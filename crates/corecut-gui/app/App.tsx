@@ -13,7 +13,7 @@ import { History } from "./src/views/History";
 import { reopen } from "./src/views/Recent";
 import { openRules } from "./src/views/Rules";
 import { scopeTitle } from "./src/views/ScopeMenu";
-import { applySavedKeys, cancelAll, copyText, drawerOpen, errorText, openSettings, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, settingsRequest, show, sidebarOpen, state, switcherOpen, toast } from "./src/store";
+import { applySavedKeys, cancelAll, scanUri, copyText, drawerOpen, errorText, openSettings, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, settingsRequest, show, sidebarOpen, state, switcherOpen, toast } from "./src/store";
 import { PAPER } from "./src/themes";
 import { Btn, Icon, IS_MAC } from "./src/ui";
 import { ColumnsPage } from "./src/views/ColumnsPage";
@@ -338,9 +338,15 @@ function Workbench() {
       class="flex-1 bg-background"
       onFileDragEnter={() => dragging.set(true)}
       onFileDragLeave={() => dragging.set(false)}
-      onFileDrop={(e: { uris: string[] }) => {
+      onFileDrop={(e: { uris: string[]; links?: string[] }) => {
         dragging.set(false);
-        void run(Corecut.openPaths(e.uris, scanOptionsJson()));
+        if (e.uris.length > 0) {
+          void run(Corecut.openPaths(e.uris, scanOptionsJson()));
+        } else if (e.links && e.links.length > 0) {
+          // A link dragged from a browser (an object store's console, a
+          // catalog's table page): scanned as a location, as if typed.
+          void scanUri(e.links[0]);
+        }
       }}
     >
       <WindowBar />

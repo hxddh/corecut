@@ -52,7 +52,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The nsh CLI at the line the app is built against; it downloads
       # TypeScript's native compiler (checked against its pinned hash).
-      - run: cargo install nsh-cli --version '~0.8' --locked
+      - run: cargo install nsh-cli --version '~0.9' --locked
       - name: nsh check
         working-directory: crates/corecut-gui
         run: nsh check

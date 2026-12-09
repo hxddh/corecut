@@ -88,7 +88,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       # The nsh CLI from crates.io, at the line the app is built against.
       # (The GUI tests run in CI on every push; this job only packages.)
-      - run: cargo install nsh-cli --version '~0.8' --locked
+      - run: cargo install nsh-cli --version '~0.9' --locked
       - name: Package
         working-directory: crates/corecut-gui
         shell: bash

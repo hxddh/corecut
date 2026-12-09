@@ -234,7 +234,7 @@ cargo test --workspace --locked
 ```
 
 The CLI and core build with Rust 1.90; the desktop app (`crates/corecut-gui`,
-Native Shell 0.8) needs Rust 1.97 and is packaged with `nsh package`. The
+Native Shell 0.9) needs Rust 1.97 and is packaged with `nsh package`. The
 specification is [docs/spec/corecut-v1.1.md](docs/spec/corecut-v1.1.md).
 
 ## License

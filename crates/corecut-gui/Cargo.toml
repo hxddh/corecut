@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# Native Shell 0.8 requires Rust 1.97.
+# Native Shell 0.9 requires Rust 1.97.
 rust-version = "1.97"
 publish = false
 keywords = ["nshm"]
@@ -15,7 +15,7 @@ name = "corecut_gui"
 
 [dependencies]
 corecut-core = { path = "../corecut-core", version = "3.1.0", features = ["sample"] }
-nsh-core = { version = "0.8", features = ["svg"] }
+nsh-core = { version = "0.9", features = ["svg"] }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
@@ -25,13 +25,13 @@ futures.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]
-nsh-testing = { version = "0.8", features = ["bundle"] }
-nsh-base = "0.8"
-nsh-engine = "0.8"
+nsh-testing = { version = "0.9", features = ["bundle"] }
+nsh-base = "0.9"
+nsh-engine = "0.9"
 corecut-testkit = { path = "../corecut-testkit" }
 tempfile.workspace = true
 parquet.workspace = true
-nsh-core = "0.8"
+nsh-core = "0.9"
 
 [lints]
 workspace = true

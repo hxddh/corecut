@@ -279,6 +279,25 @@ pub fn strings_file(column: &str, values: &[String], compression: Compression) -
     )
 }
 
+/// [`strings_file`] whose writer truncates statistics to `len` bytes (as
+/// parquet-rs and parquet-mr do, marking a truncated max inexact).
+pub fn strings_file_truncated(column: &str, values: &[String], len: usize) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![Field::new(column, DataType::Utf8, false)]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(StringArray::from(values.to_vec())) as ArrayRef],
+    )
+    .expect("batch");
+    write(
+        &batch,
+        WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_statistics_truncate_length(Some(len))
+            .set_dictionary_enabled(false)
+            .build(),
+    )
+}
+
 /// One column `name` holding `array`, row groups of `rows_per_group` rows,
 /// chunk statistics and no dictionary (so string bounds are exact prefixes).
 pub fn column_file(name: &str, array: ArrayRef, rows_per_group: usize) -> Vec<u8> {
