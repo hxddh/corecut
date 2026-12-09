@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::SimPlan;
 use crate::archive::Snapshot;
 use crate::metrics::{self, fixed6};
-use crate::model::{ChunkRow, FileKind, Reachability};
+use crate::model::ChunkRow;
 use crate::rules::{self, RuleId};
 use crate::scope;
 
@@ -119,11 +119,8 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
     let dirty = scope::dirty_files(ds, &s.assessment);
     let frags: BTreeMap<u64, &crate::model::FragmentRow> =
         ds.fragments.iter().map(|f| (f.fragment_id, f)).collect();
-    let active: Vec<&crate::model::FileRow> = ds
-        .files
-        .iter()
-        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
-        .collect();
+    let active: Vec<&crate::model::FileRow> =
+        ds.files.iter().filter(|f| f.is_live_data()).collect();
     // Groups: partitions, or the dirty files of an unpartitioned table.
     let mut groups: BTreeMap<String, Vec<&crate::model::FileRow>> = BTreeMap::new();
     for f in &active {

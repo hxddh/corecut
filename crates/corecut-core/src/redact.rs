@@ -265,6 +265,21 @@ impl Redactor {
             s.refs = s.refs.iter().map(|r| self.h(r)).collect();
         }
         let mut names = std::collections::BTreeMap::new();
+        // Declared keys are matched as resolution matched them (case aside)
+        // and take the redacted name of the column they matched.
+        let declared: std::collections::BTreeMap<String, i32> = assessment
+            .config
+            .keys
+            .iter()
+            .filter_map(|k| {
+                let f = ds
+                    .fields
+                    .iter()
+                    .find(|f| f.path == *k)
+                    .or_else(|| ds.fields.iter().find(|f| f.path.eq_ignore_ascii_case(k)))?;
+                Some((k.clone(), f.field_id))
+            })
+            .collect();
         for f in &mut ds.fields {
             f.name = self.h(&f.name);
             f.path = self.column_path(&f.path);
@@ -322,11 +337,19 @@ impl Redactor {
                 .cloned()
                 .unwrap_or_else(|| self.column_path(&k.path));
         }
-        for p in keys.candidates.iter_mut().chain(keys.unknown.iter_mut()) {
+        for p in keys
+            .candidates
+            .iter_mut()
+            .chain(keys.unknown.iter_mut())
+            .chain(keys.unjudged.iter_mut())
+        {
             *p = self.column_path(p);
         }
         for p in &mut assessment.config.keys {
-            *p = self.column_path(p);
+            *p = match declared.get(p.as_str()).and_then(|id| names.get(id)) {
+                Some(n) => n.clone(),
+                None => self.column_path(p),
+            };
         }
     }
 }

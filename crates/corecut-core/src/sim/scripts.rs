@@ -176,10 +176,9 @@ fn safety_preflight(c: &str, s: &Snapshot, retention_hours: u64) -> String {
         ));
     }
     if s.dataset.meta.format == Format::Iceberg
-        && s.dataset
-            .files
-            .iter()
-            .any(|f| matches!(&f.probe, ProbeStatus::Skipped(r) if r == "pinned by ref"))
+        && s.dataset.files.iter().any(
+            |f| matches!(&f.probe, ProbeStatus::Skipped(r) if r == crate::model::PINNED_BY_REF),
+        )
     {
         out.push_str(&format!(
             "{c} SAFETY: non-main Iceberg branches/tags pin additional files; expire_snapshots retains ref-pinned snapshots until those refs expire.\n"

@@ -138,9 +138,7 @@ impl DirtyReason {
 }
 
 fn active_data(ds: &Dataset) -> impl Iterator<Item = &crate::model::FileRow> {
-    ds.files
-        .iter()
-        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
+    ds.files.iter().filter(|f| f.is_live_data())
 }
 
 /// Active data files a finding of `a` points at, with the reasons. Each

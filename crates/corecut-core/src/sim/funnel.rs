@@ -13,7 +13,7 @@ use super::{Curve, Projection, SimPlan};
 use crate::archive::Snapshot;
 use crate::keycodec::KeyKind;
 use crate::metrics;
-use crate::model::{ChunkRow, FileKind, Format, Reachability};
+use crate::model::{ChunkRow, Format};
 use crate::rules;
 
 /// The predicate on the key column.
@@ -179,11 +179,8 @@ pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel>
 
     // Partitions: the chance-weighted share of one partition, by rows.
     let parts = rules::file_partitions(ds);
-    let active: Vec<&crate::model::FileRow> = ds
-        .files
-        .iter()
-        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
-        .collect();
+    let active: Vec<&crate::model::FileRow> =
+        ds.files.iter().filter(|f| f.is_live_data()).collect();
     let mut by_part: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
     for f in &active {
         let e = by_part

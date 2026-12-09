@@ -13,7 +13,7 @@ use crate::archive::Snapshot;
 use crate::error::{CoreError, Result};
 use crate::keycodec::KeyKind;
 use crate::metrics::fixed6;
-use crate::model::{FileKind, Format, Reachability};
+use crate::model::Format;
 use crate::rules::ColumnStats;
 pub use funnel::{Funnel, QueryOp, QueryShape};
 pub use surgical::Surgical;
@@ -493,12 +493,7 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
 fn partition_shares(s: &Snapshot) -> Vec<f64> {
     let parts = crate::rules::file_partitions(&s.dataset);
     let mut by: BTreeMap<&str, u64> = BTreeMap::new();
-    for f in s
-        .dataset
-        .files
-        .iter()
-        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
-    {
+    for f in s.dataset.files.iter().filter(|f| f.is_live_data()) {
         *by.entry(parts.get(&f.file_id).map_or("", String::as_str))
             .or_default() += f.size_bytes;
     }
@@ -674,11 +669,7 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
     let target = plan.target_file_mb.max(1) * MIB;
     let mut notes = Vec::new();
 
-    let data: Vec<&crate::model::FileRow> = ds
-        .files
-        .iter()
-        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
-        .collect();
+    let data: Vec<&crate::model::FileRow> = ds.files.iter().filter(|f| f.is_live_data()).collect();
     let meta_before: u64 = data.iter().filter_map(|f| f.meta_bytes).sum();
     let meta_files: u64 = data.iter().filter(|f| f.meta_bytes.is_some()).count() as u64;
     let before = Layout {

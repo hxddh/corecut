@@ -425,7 +425,7 @@ fn read_with_budget(bytes: Bytes, mem_budget: u64) -> Result<Archive> {
             read_parquet(b, &path, mem_budget, &mut decoded_mem)?,
         );
     }
-    let dataset = tables::dataset_from_batches(|n| tables_map.get(n).cloned())?;
+    let mut dataset = tables::dataset_from_batches(|n| tables_map.get(n).cloned())?;
     let mut assessment: Assessment = serde_json::from_slice(
         files
             .get("findings.json")
@@ -435,6 +435,17 @@ fn read_with_budget(bytes: Bytes, mem_budget: u64) -> Result<Archive> {
     // Made with older rules: judged again with the rules of this version,
     // keeping its thresholds.
     if assessment.rules_version < crate::rules::RULES_VERSION {
+        // Before 3.1 every column of a sort order was a table key; only
+        // the first is (the others are sorted within it).
+        let mut seen_sort = false;
+        dataset.meta.table_keys.retain(|k| {
+            if k.source != crate::keys::KeySource::SortOrder {
+                return true;
+            }
+            let first = !seen_sort;
+            seen_sort = true;
+            first
+        });
         assessment = crate::rules::assess(&dataset, &assessment.config);
     }
     crate::scope::ensure_partitions(&dataset, &mut assessment);
