@@ -343,7 +343,7 @@ pub async fn run(cli: Cli) -> u8 {
                 env.probe_telemetry = Some(out.telemetry);
                 env.warnings = ov.warnings.clone();
                 emit(json, &env, || {
-                    let mut s = human::overview(&ov);
+                    let mut s = human::overview(&ov, output.as_deref());
                     if let Some(p) = &output {
                         s.push_str(&format!("\nwrote {}\n", p.display()));
                     }
@@ -427,7 +427,7 @@ pub async fn run(cli: Cli) -> u8 {
                         if sc != Scope::All {
                             t.push_str(&human::scope_line(&summary));
                         }
-                        t.push_str(&human::overview(&ov));
+                        t.push_str(&human::overview(&ov, Some(&path)));
                         t
                     });
                     verdict = gate(&gate_args, &ov.findings)?;

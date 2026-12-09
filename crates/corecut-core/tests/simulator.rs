@@ -98,8 +98,14 @@ async fn stage1_projects_sorting_and_codec() {
     // Merging 8 footers into one still saves metadata reads.
     assert!(pt.scan_bytes_after < pt.scan_bytes_before);
 
+    // No sort column: the plan sorts by the query key and says so.
     let none = project(&s, &plan(&[]), None).unwrap();
-    assert_eq!(none.payback_queries, None);
+    assert_eq!(none.plan.order_by, ["id"]);
+    assert!(
+        none.notes.iter().any(|n| n.contains("query key `id`")),
+        "{:?}",
+        none.notes
+    );
     assert!(project(&s, &plan(&["nope"]), None).is_err());
     let mut bad = plan(&["id"]);
     bad.curve = Curve::ZOrder;
@@ -387,7 +393,7 @@ async fn iceberg_and_trino_scripts() {
         "ALTER TABLE \"prod\".\"db\".\"events\" SET PROPERTIES sorted_by = ARRAY['id', 'tag'];",
         "EXECUTE optimize(file_size_threshold => '1MB')",
         "EXECUTE expire_snapshots(retention_threshold => '168h')",
-        "EXECUTE remove_orphan_files(retention_threshold => '72h')",
+        "EXECUTE remove_orphan_files(retention_threshold => '168h')",
     ] {
         assert!(trino.contains(needle), "missing {needle}:\n{trino}");
     }

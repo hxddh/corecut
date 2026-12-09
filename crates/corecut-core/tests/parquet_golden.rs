@@ -88,11 +88,22 @@ async fn real_degradation_has_mostly_plain_data_pages() {
     );
     let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
     let chunks = tag_chunks(&out);
-    let r = chunks[0]
+    // The first row groups keep their dictionary; the later ones, whose
+    // values turn unique, fall back to PLAIN.
+    let first = chunks[0]
         .data_page_plain_ratio
         .expect("encoding stats present");
-    assert!(r > 0.5, "plain ratio {r}");
-    assert!(chunks[0].dict_present, "dictionary was attempted first");
+    let last = chunks
+        .last()
+        .unwrap()
+        .data_page_plain_ratio
+        .expect("encoding stats present");
+    assert!(first < 0.5, "first plain ratio {first}");
+    assert!(last > 0.5, "last plain ratio {last}");
+    assert!(
+        chunks.last().unwrap().dict_present,
+        "dictionary was attempted first"
+    );
 }
 
 fn ranges(out: &corecut_core::scan::ScanOutput) -> Vec<(Vec<u8>, Vec<u8>)> {

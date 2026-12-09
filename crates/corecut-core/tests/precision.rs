@@ -327,7 +327,8 @@ async fn sampling_follows_the_surgical_plan() {
     assert_eq!(r.sort[0].path, "id");
     assert!(r.sort[0].ebsf_opt.is_some());
     assert_eq!(p.basis, sim::Basis::Measured);
-    assert_eq!(p.surgical.unwrap().auto_order_by, ["id"]);
+    // No sort column given: the plan sorts by the query key.
+    assert_eq!(p.plan.order_by, ["id"]);
 }
 
 /// Twelve partitions of one file, one of 25 small files far below R4's

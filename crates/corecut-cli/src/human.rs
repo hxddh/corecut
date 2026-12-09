@@ -43,7 +43,9 @@ fn opt(v: Option<f64>) -> String {
     v.map(|x| format!("{x:.3}")).unwrap_or_else(|| "–".into())
 }
 
-pub fn overview(o: &Overview) -> String {
+/// The overview; `archive` is the snapshot's file, named in the next
+/// step (a scan without `-o` suggests writing one).
+pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
     let mut s = String::new();
     let d = &o.dataset;
     let t = &o.totals;
@@ -168,7 +170,7 @@ pub fn overview(o: &Overview) -> String {
             },
         );
     }
-    if let Some(next) = next_step(o) {
+    if let Some(next) = next_step(o, archive) {
         let _ = writeln!(s, "\nNext: {next}");
     }
     for w in &o.warnings {
@@ -178,13 +180,26 @@ pub fn overview(o: &Overview) -> String {
 }
 
 /// The command worth running next, from the findings.
-fn next_step(o: &Overview) -> Option<String> {
+/// A shell word: as it is when it is safe, else in single quotes.
+fn sh_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn next_step(o: &Overview, archive: Option<&std::path::Path>) -> Option<String> {
     use corecut_core::rules::RuleId;
-    let fired = |r: RuleId| o.findings.iter().any(|f| f.rule == r);
-    let key = o.keys.keys.first().map(|k| k.path.clone());
+    let arc = archive
+        .map(|p| sh_quote(&p.display().to_string()))
+        .unwrap_or_else(|| "<archive written with -o>".into());
     if o.keys.keys.is_empty() && !o.keys.candidates.is_empty() {
         return Some(format!(
-            "corecut inspect <archive> --key {}   (say which column queries filter on)",
+            "corecut inspect {arc} --key {}   (say which column queries filter on)",
             o.keys.candidates[0]
         ));
     }
@@ -197,15 +212,15 @@ fn next_step(o: &Overview) -> Option<String> {
         RuleId::R7,
     ]
     .iter()
-    .any(|r| fired(*r));
+    .any(|r| o.findings.iter().any(|f| f.rule == *r));
     if !rewrite {
         return None;
     }
-    let mut cmd = "corecut sim <archive> --rewrite dirty".to_string();
-    if fired(RuleId::R3)
-        && let Some(k) = key
-    {
-        cmd.push_str(&format!(" --order-by {k}"));
+    // The plan sorts by the query key (sim does by default): a compaction
+    // that does not sort loses the order queries filter on.
+    let mut cmd = format!("corecut sim {arc} --rewrite dirty");
+    if let Some(k) = o.keys.keys.first() {
+        cmd.push_str(&format!(" --order-by {}", sh_quote(&k.path)));
     }
     cmd.push_str(" --emit-sql spark");
     Some(cmd)
@@ -267,22 +282,21 @@ pub fn column(p: &ColumnPhysics) -> String {
     let c = &p.column;
     let _ = writeln!(
         s,
-        "{} ({:?})  {} in {} chunks  EBSF {}  mean depth {}",
+        "{} ({:?})  {} in {} row groups  a lookup reads {}  ({} row groups overlap on average)",
         c.path,
         c.key_kind,
         bytes(c.compressed_bytes),
         c.chunks,
-        opt(p.overlap.ebsf),
+        p.overlap.ebsf.map(pct).unwrap_or_else(|| "–".into()),
         opt(p.overlap.mean_overlap_depth)
     );
     if let Some(i) = &c.intra {
         let _ = writeln!(
             s,
-            "within {} partitions: EBSF {}  mean depth {}  (sorted: {})",
+            "inside one of {} partitions a lookup reads {}  (sorted it would read {})",
             i.partitions,
-            opt(i.ebsf),
-            opt(i.mean_overlap_depth),
-            opt(i.ideal_ebsf)
+            i.ebsf.map(pct).unwrap_or_else(|| "–".into()),
+            i.ideal_ebsf.map(pct).unwrap_or_else(|| "–".into())
         );
     }
     let max = p.skyline.buckets.iter().copied().fold(1.0f32, f32::max);
@@ -296,7 +310,10 @@ pub fn column(p: &ColumnPhysics) -> String {
             bars[((v / max) * 7.0).round().clamp(0.0, 7.0) as usize]
         })
         .collect();
-    let _ = writeln!(s, "skyline (max depth {max:.0}): {line}");
+    let _ = writeln!(
+        s,
+        "overlap along the values (up to {max:.0} row groups): {line}"
+    );
     let _ = writeln!(s, "\nWidest intervals");
     for v in &p.widest {
         let _ = writeln!(
@@ -378,20 +395,20 @@ pub fn diff(d: &DiffReport) -> String {
     for c in d.columns.iter().take(20) {
         let intra = if c.before_intra_ebsf.is_some() || c.after_intra_ebsf.is_some() {
             format!(
-                "  intra-partition {} → {}",
-                opt(c.before_intra_ebsf),
-                opt(c.after_intra_ebsf)
+                "  inside a partition {} → {}",
+                c.before_intra_ebsf.map(pct).unwrap_or_else(|| "–".into()),
+                c.after_intra_ebsf.map(pct).unwrap_or_else(|| "–".into())
             )
         } else {
             String::new()
         };
         let _ = writeln!(
             s,
-            "  {:<32} {:>12}  ebsf {} → {}{intra}",
+            "  {:<32} {:>12}  a lookup reads {} → {}{intra}",
             truncate(&c.path, 32),
             signed_bytes(c.delta_bytes),
-            opt(c.before_ebsf),
-            opt(c.after_ebsf)
+            c.before_ebsf.map(pct).unwrap_or_else(|| "–".into()),
+            c.after_ebsf.map(pct).unwrap_or_else(|| "–".into())
         );
     }
     for w in &d.warnings {
@@ -641,9 +658,11 @@ pub fn prediction_check(c: &corecut_core::sim::PredictionCheck) -> String {
                 name,
                 f(c.predicted),
                 f(c.actual),
-                c.error
-                    .map(|e| format!("{:+.0}%", e * 100.0))
-                    .unwrap_or_else(|| "–".into())
+                match (c.error, c.in_points) {
+                    (Some(e), true) => format!("{:+.1} pts", e * 100.0),
+                    (Some(e), false) => format!("{:+.0}%", e * 100.0),
+                    (None, _) => "–".into(),
+                }
             );
         };
     row(&mut s, "data files", &c.files, &|v| format!("{v:.0}"));
@@ -740,13 +759,13 @@ pub fn forensics(f: &Forensics) -> String {
         "Writer cohorts{}",
         f.key_column
             .as_ref()
-            .map(|c| format!(" (EBSF on {c})"))
+            .map(|c| format!(" (read: what a lookup on {c} reads)"))
             .unwrap_or_default()
     );
     let _ = writeln!(
         s,
         "  {:<32} {:>6} {:>10} {:>7} {:>9} {:>6} {:>6} {:>6} {:>7}",
-        "writer", "files", "bytes", "share", "unit", "plain", "pgidx", "ebsf", "dirty"
+        "writer", "files", "bytes", "share", "rowgroup", "plain", "pgidx", "read", "dirty"
     );
     for c in &f.cohorts {
         let _ = writeln!(
@@ -759,7 +778,7 @@ pub fn forensics(f: &Forensics) -> String {
             c.median_unit_bytes.map(bytes).unwrap_or_else(|| "–".into()),
             c.plain_ratio.map(pct).unwrap_or_else(|| "–".into()),
             c.page_index_ratio.map(pct).unwrap_or_else(|| "–".into()),
-            opt(c.ebsf),
+            c.ebsf.map(pct).unwrap_or_else(|| "–".into()),
             bytes(c.dirty_bytes)
         );
         let _ = writeln!(

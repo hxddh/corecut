@@ -145,7 +145,7 @@ pub fn rule_text(rule: RuleId) -> (&'static str, &'static str) {
     match rule {
         RuleId::R1 => (
             "Writers fall back from dictionary to PLAIN encoding when a column's dictionary page outgrows its limit. PLAIN pages are larger, compress worse and are slower to scan.",
-            "Rewrite the affected files with a larger dictionary page limit, or with ZSTD, which compresses PLAIN pages well.",
+            "Rewrite the affected files with a larger dictionary page limit (parquet.dictionary.page.size), so these chunks stay dictionary-encoded as the others are.",
         ),
         RuleId::R2 => (
             "Large columns are stored uncompressed, or do not compress: they cost storage and every scan reads them in full.",

@@ -97,8 +97,9 @@ export function ColumnsPage() {
       share: share(c.share),
       ratio: c.compression_ratio === null ? "–" : `${fixed(c.compression_ratio, 2)}×`,
       encoding: tags(c).join(" · ") || "–",
-      ebsf: fixed(c.overlap.ebsf),
-      intra: c.intra ? fixed(c.intra.ebsf) : "–",
+      // What a lookup reads matters on query keys only (as the CLI shows).
+      ebsf: keyLabel(c) ? share(c.overlap.ebsf) : "–",
+      intra: keyLabel(c) && c.intra ? share(c.intra.ebsf) : "–",
     })),
   );
   // High overlap and degraded encodings stand out.

@@ -157,7 +157,10 @@ fn safety_preflight(c: &str, s: &Snapshot, retention_hours: u64) -> String {
     use crate::model::{OrphanAnalysis, ProbeStatus};
     let mut out = String::new();
     let t = &s.assessment.totals;
-    if s.dataset.meta.orphan_analysis != OrphanAnalysis::Enabled {
+    // Lance cleanup has no orphan step to omit.
+    if s.dataset.meta.orphan_analysis != OrphanAnalysis::Enabled
+        && s.dataset.meta.format != crate::model::Format::Lance
+    {
         out.push_str(&format!(
             "{c} SAFETY: orphan analysis was not enabled or complete during this scan; remove_orphan_files is omitted.\n\
              {c}         Re-scan with orphan listing enabled before removing orphan files.\n"
@@ -405,7 +408,16 @@ pub fn emit(
     proj: &Projection,
     opts: &ScriptOptions,
 ) -> Result<String> {
-    let plan = &super::effective_plan(plan, proj.surgical.as_ref());
+    // The projection's plan: what it was projected with, including a sort
+    // by the query key a plan without one gets.
+    let plan = &super::effective_plan(
+        if plan.order_by.is_empty() {
+            &proj.plan
+        } else {
+            plan
+        },
+        proj.surgical.as_ref(),
+    );
     // Files the rewritten part ends up in.
     let files_after = proj
         .surgical
@@ -683,7 +695,9 @@ pub fn emit(
             if orphans_safe {
                 out.push_str(&format!(
                     "ALTER TABLE {tq} EXECUTE remove_orphan_files(retention_threshold => {});\n",
-                    sql_str(&format!("{}h", s.dataset.meta.orphan_grace_hours))
+                    // Trino refuses a threshold below its
+                    // `iceberg.remove-orphan-files.min-retention` (7 days).
+                    sql_str(&format!("{}h", s.dataset.meta.orphan_grace_hours.max(168)))
                 ));
             }
         }

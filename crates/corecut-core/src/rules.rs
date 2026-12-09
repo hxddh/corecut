@@ -744,10 +744,13 @@ const DELETE_KINDS_SQL: &str =
 
 fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let t = c.cfg.r1_plain_ratio;
+    // Degraded means a column a dictionary serves well in some chunks fell
+    // back to PLAIN in others. A column that falls back everywhere (random
+    // ids, hashes) is too unique for a dictionary: PLAIN is right for it.
     let dict_fields: BTreeSet<i32> =
         c.ds.chunks
             .iter()
-            .filter(|x| x.dict_present)
+            .filter(|x| x.dict_present && x.data_page_plain_ratio.is_some_and(|r| r < t))
             .map(|x| x.field_id)
             .collect();
     let hits: Vec<&ChunkRow> =
@@ -755,7 +758,7 @@ fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             .iter()
             .filter(|x| {
                 x.data_page_plain_ratio.is_some_and(|r| r >= t)
-                    && (x.dict_present || dict_fields.contains(&x.field_id))
+                    && dict_fields.contains(&x.field_id)
                     && !c.dead.contains(&x.field_id)
             })
             .collect();

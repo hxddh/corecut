@@ -481,7 +481,7 @@ pub struct ArchivePeek {
     pub format: Option<crate::model::Format>,
     /// Reclaimable bytes (orphans + historical-only + dead columns).
     pub reclaimable_bytes: u64,
-    /// Maximum affected bytes across all findings (query-read or storage waste).
+    /// Largest affected bytes of a layout or encoding finding (R1–R6).
     pub affected_bytes: u64,
     /// Surplus small files compaction would remove (from R4, if present).
     pub surplus_files: u64,
@@ -590,9 +590,17 @@ fn peek_from(
         .orphan_bytes
         .saturating_add(a.totals.historical_bytes)
         .saturating_add(a.totals.dead_column_bytes);
+    // Layout and encoding findings (what queries pay); storage findings
+    // (dead columns, history, orphans) are the reclaimable bytes already.
     let affected_bytes = a
         .findings
         .iter()
+        .filter(|f| {
+            !matches!(
+                f.rule,
+                crate::rules::RuleId::R7 | crate::rules::RuleId::R8 | crate::rules::RuleId::R9
+            )
+        })
         .map(|f| f.affected_bytes)
         .max()
         .unwrap_or(0);
@@ -626,13 +634,10 @@ fn peek_from(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RankSort {
-    /// Highest severity first, then total waste (reclaimable + affected bytes), then surplus files.
+    /// Most waste first: reclaimable bytes plus the largest layout or
+    /// encoding finding's bytes (severity breaks ties).
     #[default]
     Waste,
-    /// Reclaimable bytes (orphans + historical + dead columns), largest first.
-    Reclaimable,
-    /// Surplus small files compaction would remove, most first.
-    Files,
     /// Lowest health score first.
     Health,
 }
@@ -641,12 +646,11 @@ impl std::str::FromStr for RankSort {
     type Err = CoreError;
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "waste" => Ok(Self::Waste),
-            "reclaimable" => Ok(Self::Reclaimable),
-            "files" => Ok(Self::Files),
+            // `reclaimable` and `files` (3.1) rank by waste, which holds both.
+            "waste" | "reclaimable" | "files" => Ok(Self::Waste),
             "health" => Ok(Self::Health),
             _ => Err(CoreError::InvalidArgument(format!(
-                "unknown sort `{s}` (use: waste, reclaimable, files, health)"
+                "unknown sort `{s}` (use: waste, health)"
             ))),
         }
     }
@@ -728,28 +732,10 @@ pub fn rank_dir(dir: &Path, sort: RankSort) -> Result<Vec<RankedDataset>> {
                 .saturating_add(r.peek.affected_bytes)
         };
         let ord = match sort {
-            RankSort::Waste => b
-                .peek
-                .max_severity
-                .cmp(&a.peek.max_severity)
-                .then_with(|| waste(b).cmp(&waste(a)))
-                .then_with(|| b.peek.surplus_files.cmp(&a.peek.surplus_files))
-                .then_with(|| a.peek.health_score.cmp(&b.peek.health_score)),
-            RankSort::Reclaimable => b
-                .peek
-                .reclaimable_bytes
-                .cmp(&a.peek.reclaimable_bytes)
-                .then_with(|| b.peek.max_severity.cmp(&a.peek.max_severity)),
-            RankSort::Files => b
-                .peek
-                .surplus_files
-                .cmp(&a.peek.surplus_files)
-                .then_with(|| {
-                    b.peek
-                        .totals
-                        .active_data_files
-                        .cmp(&a.peek.totals.active_data_files)
-                }),
+            RankSort::Waste => waste(b)
+                .cmp(&waste(a))
+                .then_with(|| b.peek.max_severity.cmp(&a.peek.max_severity))
+                .then_with(|| b.peek.surplus_files.cmp(&a.peek.surplus_files)),
             RankSort::Health => a
                 .peek
                 .health_score

@@ -109,6 +109,15 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {"before": archive, "after": archive}, "required": ["before", "after"]}
         },
         {
+            "name": "rank_datasets",
+            "description": "Rank every dataset of a history folder (snapshots kept with --keep-history) by waste or health, using each dataset's latest snapshot: which tables to maintain first.",
+            "inputSchema": {"type": "object", "properties": {
+                "dir": {"type": "string", "description": "A folder of .corecut snapshots under an allowed root"},
+                "sort": {"type": "string", "enum": ["waste", "health"]},
+                "top": {"type": "integer", "minimum": 1}
+            }, "required": ["dir"]}
+        },
+        {
             "name": "simulate_relayout",
             "description": "Project the effect of a rewrite (sort/curve, codec, Bloom filters, file size, cleanup). Stage 1 reads nothing; pass sample_mb to calibrate on sampled row groups (Parquet/Iceberg). Optionally emit a maintenance script.",
             "inputSchema": {"type": "object", "properties": with_s3(json!({
@@ -394,6 +403,15 @@ impl Server {
                 let (s, _) = scoped(&a.snapshot, args)?;
                 let p = report::column_physics(&s, need(args, "column")?, buckets, false)?;
                 Ok(serde_json::to_value(p).unwrap_or_default())
+            }
+            "rank_datasets" => {
+                let dir = self.allowed(Path::new(need(args, "dir")?))?;
+                let sort: archive::RankSort = str_arg(args, "sort").unwrap_or("waste").parse()?;
+                let mut rows = archive::rank_dir(&dir, sort)?;
+                if let Some(n) = args.get("top").and_then(Value::as_u64) {
+                    rows.truncate(n as usize);
+                }
+                Ok(json!({ "datasets": rows }))
             }
             "diff_snapshots" => {
                 let b = self.archive(need(args, "before")?)?;

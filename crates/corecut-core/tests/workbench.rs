@@ -355,11 +355,14 @@ async fn a_hot_partition_stays_dirty_under_clean_history() {
     };
     let p = sim::project(&s, &plan, None).unwrap();
     let sg = p.surgical.as_ref().unwrap();
-    assert_eq!(sg.auto_order_by, ["id"]);
     assert_eq!(sg.selected.len(), 1);
     assert_eq!(sg.selected[0].label, "tenant=t_hot");
     assert_eq!(p.plan.order_by, ["id"]);
-    assert!(p.notes.iter().any(|n| n.contains("sorted by `id`")));
+    assert!(
+        p.notes.iter().any(|n| n.contains("query key `id`")),
+        "{:?}",
+        p.notes
+    );
     // Whole-table projection: 10 untouched files plus the rewritten ones;
     // the rewrite reads and writes the hot partition only.
     assert_eq!(p.before.files, 12);

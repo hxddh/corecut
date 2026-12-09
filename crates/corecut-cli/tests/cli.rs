@@ -127,7 +127,10 @@ fn scan_inspect_sql_contract() {
     assert_eq!(env["data"]["dirty"]["scope"]["kind"], "dirty");
     let o = run(&["inspect", &p(&arc), "--forensics"]);
     assert_eq!(o.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("Writer cohorts (EBSF on id)"));
+    assert!(
+        String::from_utf8_lossy(&o.stdout)
+            .contains("Writer cohorts (read: what a lookup on id reads)")
+    );
     let o = run(&["inspect", &p(&arc), "--matrix", "--json"]);
     assert_eq!(json_of(&o)["data"]["fragment_count"], 8);
     let o = run(&["inspect", &p(&arc), "--scope", "dirty"]);
@@ -825,7 +828,7 @@ fn sql_scopes_and_diff_inside_partitions() {
     assert!(delta < 0.0, "{id}");
     let o = run(&["diff", &p(&a), &p(&b)]);
     assert!(
-        String::from_utf8_lossy(&o.stdout).contains("intra-partition"),
+        String::from_utf8_lossy(&o.stdout).contains("inside a partition"),
         "{}",
         String::from_utf8_lossy(&o.stdout)
     );
@@ -1158,6 +1161,19 @@ fn mcp_refuses_what_an_agent_should_not_do() {
     // The server is still there.
     let r = m.tool("get_overview_and_findings", json!({"archive": p(&out)}));
     assert_eq!(r["isError"], false, "{r}");
+    // Rank a history folder the agent may read.
+    let hist = t.path().join("hist");
+    std::fs::create_dir_all(&hist).unwrap();
+    std::fs::copy(&out, hist.join("s.corecut")).unwrap();
+    let r = m.tool("rank_datasets", json!({"dir": p(&hist)}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(
+        r["structuredContent"]["datasets"].as_array().unwrap().len(),
+        1,
+        "{r}"
+    );
+    let r = m.tool("rank_datasets", json!({"dir": "/etc"}));
+    assert_eq!(r["isError"], true, "{r}");
     // The axis carries no statistic span.
     let r = m.tool(
         "inspect_column_physics",
