@@ -74,6 +74,9 @@ fn copy_export_plans_history_and_rules() {
         p.target_file_mb == 512 && p.order_by == ["id"]
     })
     .unwrap();
+    // A toast can sit over the plan's buttons on a small window.
+    app.wait_for_gone("id:toast", Duration::from_secs(10))
+        .unwrap();
     // The script: copied, and saved to a file.
     app.press("id:copy-script").unwrap();
     app.wait_until("script copied", Duration::from_secs(5), |s| {
@@ -82,6 +85,8 @@ fn copy_export_plans_history_and_rules() {
     .unwrap();
     let script = t.path().join("fix.sql");
     app.on_pick_save_path(Some(script.clone())).unwrap();
+    app.wait_for_gone("id:toast", Duration::from_secs(10))
+        .unwrap();
     app.press("id:save-script").unwrap();
     app.wait_until("script written", Duration::from_secs(10), |_| {
         script.exists()
