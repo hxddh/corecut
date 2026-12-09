@@ -43,8 +43,8 @@ fn partitions_findings_picks_options_and_lance() {
     app.wait_for("id:finding-R3").unwrap();
     // Columns: overlap across the table and inside partitions.
     app.press("id:nav-columns").unwrap();
-    app.wait_for("text:Overlap (table)").unwrap();
-    app.wait_for("text:Overlap (partition)").unwrap();
+    app.wait_for("text:A lookup reads (table)").unwrap();
+    app.wait_for("text:A lookup reads (partition)").unwrap();
     // The finding names its column.
     app.press("id:nav-findings").unwrap();
     app.wait_for("id:finding-columns-R3").unwrap();

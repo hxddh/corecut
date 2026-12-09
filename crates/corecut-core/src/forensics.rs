@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::archive::Snapshot;
 use crate::keycodec::KeyKind;
 use crate::metrics::{self, fixed6};
-use crate::model::{ChunkRow, Dataset, FileKind, Format, Reachability};
+use crate::model::{ChunkRow, Dataset, Format};
 use crate::scope::{self, UNKNOWN_WRITER};
 
 /// Active data files written by one writer.
@@ -122,9 +122,7 @@ pub fn format_time(ms: Option<i64>) -> String {
 }
 
 fn active_data(ds: &Dataset) -> impl Iterator<Item = &crate::model::FileRow> {
-    ds.files
-        .iter()
-        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
+    ds.files.iter().filter(|f| f.is_live_data())
 }
 
 /// The largest sortable column (not Boolean, not a lineage column).
@@ -374,21 +372,12 @@ pub fn forensics(s: &Snapshot) -> Forensics {
         })
         .collect();
     pinned.sort_by(|a, b| b.age_ms.cmp(&a.age_ms).then(a.name.cmp(&b.name)));
+    // Data files only another branch or tag holds (not the current
+    // snapshot's, and not deletes the current table applies).
     let ref_pinned_bytes: u64 = ds
         .files
         .iter()
-        .filter(|f| {
-            f.reachability == Reachability::Active
-                && f.fragment_id.is_none()
-                && matches!(
-                    f.kind,
-                    FileKind::Data
-                        | FileKind::PositionDelete
-                        | FileKind::EqualityDelete
-                        | FileKind::DeletionVector
-                        | FileKind::LanceDeletion
-                )
-        })
+        .filter(|f| f.is_ref_pinned())
         .map(|f| f.size_bytes)
         .sum();
 

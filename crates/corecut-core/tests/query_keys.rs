@@ -140,6 +140,12 @@ async fn files_that_overlap_are_out_of_order_even_when_row_groups_are_not() {
     assert!(files.ebsf.unwrap() > 0.9, "{files:?}");
     let f = r3(&s).expect("R3 from file overlap");
     assert!(f.detail[0]["file_ebsf"].is_string());
+    // Every file is opened, but a lookup reads one row group of each: the
+    // finding is what is read in excess (row groups) plus what opening the
+    // files costs (their footers), not every byte of every file.
+    let rg = col.overlap.ebsf.unwrap();
+    assert!(rg < 0.2, "{rg}");
+    assert!(f.ratio < 0.5, "ratio {} for row-group EBSF {rg}", f.ratio);
 }
 
 #[tokio::test]
@@ -172,4 +178,100 @@ async fn old_assessments_are_made_again() {
     assert_eq!(a.snapshot.assessment.keys.keys[0].path, "id");
     let p = corecut_core::archive::peek(&path).unwrap();
     assert_eq!(p.health_score, a.snapshot.assessment.health_score);
+}
+
+/// A compaction that packs by another column (Spark's bin packing, say)
+/// makes the layout follow that column. `diff` judges the after snapshot
+/// on the before snapshot's keys, so the lost time order shows.
+#[tokio::test]
+async fn diff_judges_both_sides_on_the_same_keys() {
+    let (bd, ad) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    sorted_table(bd.path());
+    // After: the same rows, sorted by `uid` instead.
+    let mut rows: Vec<(i64, i64)> = (0..16_000).map(|i| (uid(i), i)).collect();
+    rows.sort();
+    let files: Vec<GenFile> = rows
+        .chunks(4000)
+        .enumerate()
+        .map(|(f, ch)| {
+            let ids: Vec<i64> = ch.iter().map(|r| r.1).collect();
+            let uids: Vec<i64> = ch.iter().map(|r| r.0).collect();
+            GenFile::new(
+                &format!("part-{f}.parquet"),
+                parquet_gen::two_int_file(&ids, &uids, 500),
+            )
+        })
+        .collect();
+    write_dir(ad.path(), &files);
+    let b = snap(bd.path(), &[]).await;
+    let a = snap(ad.path(), &[]).await;
+    assert_eq!(b.assessment.keys.keys[0].path, "id");
+    assert_eq!(a.assessment.keys.keys[0].path, "uid", "inferred on its own");
+    let arc = |s: &Snapshot| {
+        corecut_core::archive::read(bytes::Bytes::from(
+            corecut_core::archive::write(s, None).unwrap(),
+        ))
+        .unwrap()
+    };
+    let d = report::diff(&arc(&b), &arc(&a));
+    assert!(d.introduced.contains(&RuleId::R3), "{d:?}");
+    assert!(d.delta.health_score < 0, "{:?}", d.delta);
+    assert!(d.warnings.iter().any(|w| w.code == "W_DIFF_KEYS_ALIGNED"));
+}
+
+/// A declared key of a handful of values cannot be judged for order: the
+/// assessment names it instead of staying silent.
+#[tokio::test]
+async fn a_key_of_a_handful_of_values_is_named_as_unjudged() {
+    let d = tempfile::tempdir().unwrap();
+    let files: Vec<GenFile> = (0..6i64)
+        .map(|f| {
+            let v: Vec<i64> = (0..2000).map(|r| r * 6 + f).collect();
+            GenFile::new(&format!("p{f}.parquet"), parquet_gen::int_file(&v, 4, 250))
+        })
+        .collect();
+    write_dir(d.path(), &files);
+    let s = snap(d.path(), &["tag"]).await;
+    assert_eq!(s.assessment.keys.unjudged, vec!["tag".to_string()]);
+    assert!(r3(&s).is_none());
+}
+
+/// Small files count where compaction can merge them: partitions of one
+/// file each have nothing to merge and stay out of R4's bytes.
+#[tokio::test]
+async fn small_files_count_only_where_they_can_merge() {
+    let d = tempfile::tempdir().unwrap();
+    let mut files: Vec<GenFile> = (0..20i64)
+        .map(|p| {
+            let v: Vec<i64> = (p * 2000..(p + 1) * 2000).collect();
+            GenFile::new(
+                &format!("dt={p:02}/part-0.parquet"),
+                parquet_gen::int_file(&v, 4, 2000),
+            )
+        })
+        .collect();
+    for k in 0..200i64 {
+        let v: Vec<i64> = (k * 10..k * 10 + 10).collect();
+        files.push(GenFile::new(
+            &format!("dt=hot/part-{k:03}.parquet"),
+            parquet_gen::int_file(&v, 4, 10),
+        ));
+    }
+    write_dir(d.path(), &files);
+    let s = snap(d.path(), &["id"]).await;
+    let r4 = s
+        .assessment
+        .findings
+        .iter()
+        .find(|f| f.rule == RuleId::R4)
+        .expect("R4 on the hot partition");
+    let hot: u64 = s
+        .dataset
+        .files
+        .iter()
+        .filter(|f| f.path.starts_with("dt=hot/"))
+        .map(|f| f.size_bytes)
+        .sum();
+    assert_eq!(r4.affected_bytes, hot);
+    assert_eq!(r4.file_count, 200);
 }

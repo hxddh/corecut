@@ -151,8 +151,16 @@ pub fn degraded_dictionary_file(rows: usize) -> Vec<u8> {
         DataType::Utf8,
         false,
     )]));
+    // A column a dictionary serves well (8 values) in the first row
+    // groups whose values turn unique later: those chunks fall back.
     let payload: Vec<String> = (0..rows)
-        .map(|i| format!("unique-value-{i:08}-{}", i * 7919))
+        .map(|i| {
+            if i < rows / 2 {
+                format!("category-{}", i % 8)
+            } else {
+                format!("unique-value-{i:08}-{}", i * 7919)
+            }
+        })
         .collect();
     let batch = RecordBatch::try_new(
         schema,
@@ -162,6 +170,7 @@ pub fn degraded_dictionary_file(rows: usize) -> Vec<u8> {
     write(
         &batch,
         base_props()
+            .set_max_row_group_row_count(Some((rows / 4).max(1)))
             .set_dictionary_page_size_limit(1024)
             .set_data_page_size_limit(1024)
             .set_data_page_row_count_limit(64)
@@ -265,6 +274,25 @@ pub fn strings_file(column: &str, values: &[String], compression: Compression) -
         WriterProperties::builder()
             .set_statistics_enabled(EnabledStatistics::Page)
             .set_compression(compression)
+            .set_dictionary_enabled(false)
+            .build(),
+    )
+}
+
+/// [`strings_file`] whose writer truncates statistics to `len` bytes (as
+/// parquet-rs and parquet-mr do, marking a truncated max inexact).
+pub fn strings_file_truncated(column: &str, values: &[String], len: usize) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![Field::new(column, DataType::Utf8, false)]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(StringArray::from(values.to_vec())) as ArrayRef],
+    )
+    .expect("batch");
+    write(
+        &batch,
+        WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_statistics_truncate_length(Some(len))
             .set_dictionary_enabled(false)
             .build(),
     )

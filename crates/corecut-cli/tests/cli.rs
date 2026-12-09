@@ -127,7 +127,10 @@ fn scan_inspect_sql_contract() {
     assert_eq!(env["data"]["dirty"]["scope"]["kind"], "dirty");
     let o = run(&["inspect", &p(&arc), "--forensics"]);
     assert_eq!(o.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("Writer cohorts (EBSF on id)"));
+    assert!(
+        String::from_utf8_lossy(&o.stdout)
+            .contains("Writer cohorts (read: what a lookup on id reads)")
+    );
     let o = run(&["inspect", &p(&arc), "--matrix", "--json"]);
     assert_eq!(json_of(&o)["data"]["fragment_count"], 8);
     let o = run(&["inspect", &p(&arc), "--scope", "dirty"]);
@@ -825,7 +828,7 @@ fn sql_scopes_and_diff_inside_partitions() {
     assert!(delta < 0.0, "{id}");
     let o = run(&["diff", &p(&a), &p(&b)]);
     assert!(
-        String::from_utf8_lossy(&o.stdout).contains("intra-partition"),
+        String::from_utf8_lossy(&o.stdout).contains("inside a partition"),
         "{}",
         String::from_utf8_lossy(&o.stdout)
     );
@@ -904,11 +907,11 @@ fn keep_history_names_each_scan() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(kept.len(), 1, "{kept:?}");
-    // orders-YYYYmmdd-HHMMSS.corecut, an archive inspect opens.
+    // orders-YYYYmmdd-HHMMSSmmm-<dataset id>.corecut, an archive inspect opens.
     assert!(
         kept[0].starts_with("orders-")
             && kept[0].ends_with(".corecut")
-            && kept[0].len() == 7 + 15 + 8,
+            && kept[0].len() == 7 + 18 + 9 + 8,
         "{kept:?}"
     );
     let o = run(&["inspect", &p(&hist.join(&kept[0]))]);
@@ -1113,4 +1116,73 @@ fn mcp_blocks_signed_custom_endpoint_and_symlink_escape() {
 
     drop(m.child.stdin.take());
     assert!(m.child.wait().unwrap().success());
+}
+
+/// What a prompt-injected agent must not be able to do over MCP.
+#[test]
+fn mcp_refuses_what_an_agent_should_not_do() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    shuffled(&data);
+    let mut m = Mcp::start(t.path());
+    let victim = data.join("p0.parquet");
+    let before = std::fs::read(&victim).unwrap();
+    // Overwrite a data file with an archive.
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": p(&data), "output": p(&victim)}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(std::fs::read(&victim).unwrap(), before);
+    // Read a cloud metadata service.
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": "http://169.254.169.254/latest/meta-data/x.parquet"}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    // Send signed requests to another host through the region.
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": "s3://bucket/t", "region": "evil.example/"}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    // Crash the server with an absurd plan.
+    let out = t.path().join("s.corecut");
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": p(&data), "output": p(&out), "keys": ["id"]}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    let r = m.tool(
+        "simulate_relayout",
+        json!({"archive": p(&out), "order_by": ["id"], "target_file_mb": 17592186044416u64, "rewrite": "dirty"}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    // The server is still there.
+    let r = m.tool("get_overview_and_findings", json!({"archive": p(&out)}));
+    assert_eq!(r["isError"], false, "{r}");
+    // Rank a history folder the agent may read.
+    let hist = t.path().join("hist");
+    std::fs::create_dir_all(&hist).unwrap();
+    std::fs::copy(&out, hist.join("s.corecut")).unwrap();
+    let r = m.tool("rank_datasets", json!({"dir": p(&hist)}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(
+        r["structuredContent"]["datasets"].as_array().unwrap().len(),
+        1,
+        "{r}"
+    );
+    let r = m.tool("rank_datasets", json!({"dir": "/etc"}));
+    assert_eq!(r["isError"], true, "{r}");
+    // The axis carries no statistic span.
+    let r = m.tool(
+        "inspect_column_physics",
+        json!({"archive": p(&out), "column": "id"}),
+    );
+    let sky = &r["structuredContent"]["skyline"];
+    assert_eq!(
+        (sky["x_min"].as_f64(), sky["x_max"].as_f64()),
+        (Some(0.0), Some(1.0)),
+        "{sky}"
+    );
 }

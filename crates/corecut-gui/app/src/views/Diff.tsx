@@ -12,12 +12,12 @@ import { Badge, Btn, Card, Icon, PageHeader, TABLE_CLASSES, Keyed, tip } from ".
 /** The plan in view, held against the rescan: predicted and actual. */
 function PredictionCard() {
   const c = () => state().prediction!;
-  const row = (label: string, k: { predicted: number; actual: number; error: string | null }, f: (v: number) => string, testID: string) => (
+  const row = (label: string, k: { predicted: number; actual: number; error: string | null; in_points?: boolean }, f: (v: number) => string, testID: string) => (
     <View testID={testID} class="flex-row items-center gap-3">
       <Text class="w-[200px] text-[13px] text-muted-foreground line-clamp-1">{label}</Text>
       <Text class="w-[110px] text-right text-[13px] tabular-nums text-foreground">{f(k.predicted)}</Text>
       <Text class="w-[110px] text-right text-[13px] tabular-nums text-foreground">{f(k.actual)}</Text>
-      <Text class="w-[70px] text-right text-[12px] tabular-nums text-muted-foreground">{k.error === null ? "–" : signed(Math.round(Number(k.error) * 100)) + "%"}</Text>
+      <Text class="w-[70px] text-right text-[12px] tabular-nums text-muted-foreground">{k.error === null ? "–" : k.in_points ? `${Number(k.error) >= 0 ? "+" : ""}${(Number(k.error) * 100).toFixed(1)} pts` : signed(Math.round(Number(k.error) * 100)) + "%"}</Text>
     </View>
   );
   return (
@@ -155,10 +155,18 @@ export function Diff() {
                 <Delta testID="d-health" label={t("diff.health")} value={`${r().before.health_score} → ${r().after.health_score}`} sub={r().delta.health_score !== 0 ? signed(r().delta.health_score) : undefined} good={better(r().delta.health_score, false)} />
                 <Delta testID="d-bytes" label={t("diff.data")} value={signedBytes(r().delta.active_data_bytes)} good={better(r().delta.active_data_bytes)} />
                 <Delta testID="d-files" label={t("diff.files")} value={signed(r().delta.active_data_files)} good={better(r().delta.active_data_files)} />
-                <Delta testID="d-orphans" label={t("diff.orphans")} value={signedBytes(r().delta.orphan_bytes)} good={better(r().delta.orphan_bytes)} />
-                <Delta testID="d-historical" label={t("diff.historical")} value={signedBytes(r().delta.historical_bytes)} good={better(r().delta.historical_bytes)} />
-                <Delta testID="d-dead" label={t("diff.dead")} value={signedBytes(r().delta.dead_column_bytes)} good={better(r().delta.dead_column_bytes)} />
-                <Delta testID="d-deletes" label={t("diff.deletes")} value={signedBytes(r().delta.delete_bytes)} good={better(r().delta.delete_bytes)} />
+                <If when={r().before.totals.orphan_bytes + r().after.totals.orphan_bytes > 0}>
+                  <Delta testID="d-orphans" label={t("diff.orphans")} value={signedBytes(r().delta.orphan_bytes)} good={better(r().delta.orphan_bytes)} />
+                </If>
+                <If when={r().before.totals.historical_bytes + r().after.totals.historical_bytes > 0}>
+                  <Delta testID="d-historical" label={t("diff.historical")} value={signedBytes(r().delta.historical_bytes)} good={better(r().delta.historical_bytes)} />
+                </If>
+                <If when={r().before.totals.dead_column_bytes + r().after.totals.dead_column_bytes > 0}>
+                  <Delta testID="d-dead" label={t("diff.dead")} value={signedBytes(r().delta.dead_column_bytes)} good={better(r().delta.dead_column_bytes)} />
+                </If>
+                <If when={r().before.totals.delete_bytes + r().after.totals.delete_bytes > 0}>
+                  <Delta testID="d-deletes" label={t("diff.deletes")} value={signedBytes(r().delta.delete_bytes)} good={better(r().delta.delete_bytes)} />
+                </If>
               </View>
               <If when={state().prediction}>
                 <PredictionCard />

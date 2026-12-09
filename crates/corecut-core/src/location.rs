@@ -334,3 +334,62 @@ mod tests {
         assert_eq!(strip_key_prefix("a/bc", "a/b"), None);
     }
 }
+
+/// Whether `uri` is an http(s) URL of this machine, a private or link-local
+/// network, or a cloud metadata service: what an untrusted caller (an
+/// agent over MCP) must not make Corecut read.
+pub fn is_internal_http(uri: &str) -> bool {
+    let Ok(u) = url::Url::parse(uri.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost") || d.ends_with(".internal")
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            let o = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let s0 = ip.segments()[0];
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (s0 & 0xfe00) == 0xfc00
+                || (s0 & 0xffc0) == 0xfe80
+                || ip.to_ipv4_mapped().is_some()
+        }
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod internal_hosts {
+    use super::is_internal_http;
+
+    #[test]
+    fn metadata_services_and_private_networks_are_internal() {
+        for u in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:9000/b/t",
+            "http://localhost/t",
+            "https://10.1.2.3/t",
+            "http://[::1]/t",
+            "http://metadata.google.internal/",
+            "http://100.100.100.200/",
+        ] {
+            assert!(is_internal_http(u), "{u}");
+        }
+        for u in ["https://data.example.com/t", "s3://b/t", "/local/t"] {
+            assert!(!is_internal_http(u), "{u}");
+        }
+    }
+}

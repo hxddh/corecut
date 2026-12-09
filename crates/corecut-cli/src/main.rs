@@ -261,7 +261,7 @@ pub enum Command {
         /// Show only the top N datasets.
         #[arg(long)]
         top: Option<usize>,
-        /// Sort order: waste, reclaimable, files, or health.
+        /// Sort order: waste (default: reclaimable bytes plus the largest layout finding) or health.
         #[arg(long, default_value = "waste")]
         sort: String,
         /// Exit with status 6 when any dataset has a finding at or above this severity.

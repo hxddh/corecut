@@ -289,7 +289,13 @@ pub fn column_physics(
         .iter()
         .filter(|c| c.field_id == col.field_id)
         .collect();
-    let sky = metrics::skyline(&chunks, buckets);
+    let mut sky = metrics::skyline(&chunks, buckets);
+    // The axis's span is a difference of statistic values (max − min):
+    // without values, positions are kept in [0, 1] only.
+    if !with_values {
+        sky.x_min = 0.0;
+        sky.x_max = 1.0;
+    }
     let overlap = metrics::column_overlap(&chunks);
     let files: BTreeMap<u64, &FileRow> = ds.files.iter().map(|f| (f.file_id, f)).collect();
     let span = (sky.x_max - sky.x_min).max(f64::MIN_POSITIVE);
@@ -471,7 +477,6 @@ fn d(a: u64, b: u64) -> i64 {
 /// Compare two archives strictly in the given `[before, after]` order.
 pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
     let (b, a) = (&before.snapshot, &after.snapshot);
-    let (bt, at) = (&b.assessment.totals, &a.assessment.totals);
     let mut warnings = Vec::new();
     let redacted = |x: &Archive| x.manifest.redaction == "redacted";
     let comparable_names = match (redacted(before), redacted(after)) {
@@ -488,6 +493,41 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
             "column names are not comparable (redaction salts differ); only dataset totals are compared",
         ));
     }
+    // Both sides are judged on the same query keys: a rewrite that changed
+    // which column the layout follows must not read as an improvement.
+    let key_paths = |s: &Snapshot| -> Vec<String> {
+        s.assessment
+            .keys
+            .keys
+            .iter()
+            .map(|k| k.path.clone())
+            .collect()
+    };
+    let aligned;
+    let a: &Snapshot = if comparable_names
+        && !key_paths(b).is_empty()
+        && key_paths(a) != key_paths(b)
+    {
+        let mut x = a.clone();
+        x.with_keys(&key_paths(b));
+        warnings.push(Warning::new(
+            warn::DIFF_KEYS_ALIGNED,
+            format!(
+                "the after snapshot is judged on the before snapshot's query keys ({}); on its own it was judged on {}",
+                key_paths(b).join(", "),
+                if key_paths(a).is_empty() {
+                    "none".to_string()
+                } else {
+                    key_paths(a).join(", ")
+                }
+            ),
+        ));
+        aligned = x;
+        &aligned
+    } else {
+        a
+    };
+    let (bt, at) = (&b.assessment.totals, &a.assessment.totals);
     if b.dataset.meta.format != a.dataset.meta.format {
         warnings.push(Warning::new(
             warn::DIFF_FORMAT_CHANGED,

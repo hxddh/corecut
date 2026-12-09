@@ -265,7 +265,14 @@ fn bound_key(
                     } else {
                         format!("<{} bytes>", b.len())
                     };
-                    Some((keycodec::bytes_key(b, is_max), shown))
+                    // A writer that truncated its max statistic marks it
+                    // inexact: it is not an upper bound until extended.
+                    let key = if is_max && !stats.max_is_exact() {
+                        keycodec::bytes_key_open_max(b)
+                    } else {
+                        keycodec::bytes_key(b, is_max)
+                    };
+                    Some((key, shown))
                 }
                 _ => None,
             }

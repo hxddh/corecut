@@ -53,6 +53,10 @@ pub struct QueryKeys {
     /// Declared names that match no column.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown: Vec<String>,
+    /// Keys whose order cannot be judged (a handful of values, Boolean):
+    /// named so a silent R3 is explained.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unjudged: Vec<String>,
     /// With no key known: columns worth declaring (time and identifier
     /// columns first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -134,6 +138,16 @@ pub fn resolve(ds: &Dataset, cfg: &RuleConfig, cols: &[ColumnStats]) -> QueryKey
             }
         }
         if !out.keys.is_empty() {
+            out.unjudged = out
+                .keys
+                .iter()
+                .filter(|k| {
+                    !cols
+                        .iter()
+                        .any(|c| c.field_id == k.field_id && orderable(c, cfg))
+                })
+                .map(|k| k.path.clone())
+                .collect();
             return out;
         }
     }
@@ -149,6 +163,12 @@ pub fn resolve(ds: &Dataset, cfg: &RuleConfig, cols: &[ColumnStats]) -> QueryKey
                 source: k.source,
             });
         }
+    }
+    // A table's own keys of a handful of values (`ORDER BY region, ts`
+    // judges `region`) say nothing about order: the layout decides then.
+    let judgeable = |id: i32| cols.iter().any(|c| c.field_id == id && orderable(c, cfg));
+    if !out.keys.is_empty() && !out.keys.iter().any(|k| judgeable(k.field_id)) {
+        out.unjudged = out.keys.drain(..).map(|k| k.path).collect();
     }
     if !out.keys.is_empty() {
         return out;

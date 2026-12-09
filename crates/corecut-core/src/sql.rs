@@ -27,7 +27,8 @@ use crate::scope::Scope;
 pub enum Exposure {
     /// CLI / GUI: every column.
     Full,
-    /// MCP: no raw statistic values and no partition values.
+    /// MCP: no raw statistic values (min/max, axis spans). Partition values
+    /// appear only as the dataset names them in paths and labels.
     Agent,
 }
 

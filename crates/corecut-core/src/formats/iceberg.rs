@@ -879,12 +879,26 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         .map(|m| (m.path.clone(), m.files))
         .collect::<BTreeMap<String, Option<u64>>>()
         .into_values()
-        .sum();
+        .sum::<Option<u64>>()
+        // Manifest lists of v1 tables may not count files: the current
+        // snapshot's summary does.
+        .or_else(|| {
+            let current = md.get("current-snapshot-id").and_then(Json::as_i64)?;
+            md.get("snapshots")?
+                .as_array()?
+                .iter()
+                .find(|s| s.get("snapshot-id").and_then(Json::as_i64) == Some(current))?
+                .get("summary")?
+                .get("total-data-files")?
+                .as_str()?
+                .parse()
+                .ok()
+        });
     let plan: Option<std::sync::Arc<StatsPlan>> = live_files
         .filter(|n| !ctx.opts.full_footers && *n > manifest_stats::MANIFEST_FIRST_FILES)
         .map(|n| {
             std::sync::Arc::new(StatsPlan {
-                cols: ordered_columns(b, &ctx.opts.keys),
+                cols: ordered_columns(b, &ctx.opts.keys, props),
                 schema_ids: schema_ids.clone(),
                 rate: (ctx.opts.footer_sample as f64 / n as f64).min(1.0),
             })
@@ -1092,7 +1106,8 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     }
                 }
             } else if reach == Reachability::Active {
-                b.files[id as usize].probe = ProbeStatus::Skipped("pinned by ref".into());
+                b.files[id as usize].probe =
+                    ProbeStatus::Skipped(crate::model::PINNED_BY_REF.into());
             }
         } else {
             file_of.insert(e.path.as_str(), id);
@@ -1214,7 +1229,41 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
 /// manifests: query keys (declared and the table's own), then time and
 /// integer columns, at most [`manifest_stats::MAX_ORDERED_COLUMNS`] besides
 /// the keys.
-fn ordered_columns(b: &Builder, declared: &[String]) -> HashMap<i32, manifest_stats::ColType> {
+/// The longest string bound manifests keep for a column, from the table's
+/// metrics modes (`write.metadata.metrics.column.<c>`, else `…default`,
+/// else Iceberg's `truncate(16)`); `None` when bounds are kept whole.
+fn bound_truncation(props: Option<&serde_json::Map<String, Json>>, path: &str) -> Option<usize> {
+    let mode = props
+        .and_then(|o| {
+            o.get(&format!("write.metadata.metrics.column.{path}"))
+                .or_else(|| o.get("write.metadata.metrics.default"))
+        })
+        .and_then(Json::as_str)
+        .unwrap_or("truncate(16)")
+        .trim()
+        .to_ascii_lowercase();
+    if mode == "full" {
+        return None;
+    }
+    // `none` and `counts` keep no bounds: as good as a length of zero.
+    Some(
+        mode.strip_prefix("truncate(")
+            .and_then(|r| r.strip_suffix(')'))
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or(0),
+    )
+}
+
+/// String bounds shorter than this cannot place sorted keys that share a
+/// prefix (paths, URLs, tenant ids) apart: such a column is judged from
+/// the footers read instead.
+const MIN_USEFUL_TRUNCATION: usize = 64;
+
+fn ordered_columns(
+    b: &Builder,
+    declared: &[String],
+    props: Option<&serde_json::Map<String, Json>>,
+) -> HashMap<i32, manifest_stats::ColType> {
     let fields: Vec<&crate::model::FieldRow> = b
         .fields
         .ids()
@@ -1222,6 +1271,11 @@ fn ordered_columns(b: &Builder, declared: &[String]) -> HashMap<i32, manifest_st
         .filter_map(|id| b.fields.get(id))
         .collect();
     let col = |f: &crate::model::FieldRow| {
+        if f.key_kind == KeyKind::Bytes
+            && bound_truncation(props, &f.path).is_some_and(|n| n < MIN_USEFUL_TRUNCATION)
+        {
+            return None;
+        }
         let ty = f.logical_type.clone().unwrap_or_default();
         manifest_stats::col_type(&ty, f.key_kind).map(|t| (f.field_id, t))
     };
@@ -1422,6 +1476,20 @@ mod tests {
             Some(12)
         );
         assert_eq!(metadata_file_number("abc.metadata.json"), None);
+    }
+
+    #[test]
+    fn string_bounds_follow_the_tables_metrics_modes() {
+        let props = serde_json::json!({
+            "write.metadata.metrics.column.url": "full",
+            "write.metadata.metrics.column.tenant": "truncate(128)"
+        });
+        let o = props.as_object();
+        assert_eq!(bound_truncation(o, "name"), Some(16));
+        assert_eq!(bound_truncation(o, "url"), None);
+        assert_eq!(bound_truncation(o, "tenant"), Some(128));
+        let none = serde_json::json!({"write.metadata.metrics.default": "counts"});
+        assert_eq!(bound_truncation(none.as_object(), "x"), Some(0));
     }
 
     #[test]

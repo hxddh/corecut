@@ -61,6 +61,8 @@ fn sidebar_evidence_and_suggested_fixes() {
     app.wait_for("id:attention").unwrap();
     app.press("id:nav-findings").unwrap();
     app.wait_for("id:finding-detail").unwrap();
+    // Small files come first here (R3 counts the data a lookup reads).
+    app.press("id:finding-R3").unwrap();
     app.wait_for("text:Rewrite sorted by the column (or Z-ordered with others you filter on), only in the partitions that need it.")
         .unwrap();
     app.press("id:scope-finding-R3").unwrap();

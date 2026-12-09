@@ -50,9 +50,16 @@ pub struct ScriptOptions {
     pub partitions: Vec<String>,
 }
 
-/// `'…'` with quotes doubled.
+/// `'…'` with quotes doubled (ANSI: DuckDB, Trino).
 pub fn sql_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+/// A Spark SQL string literal (Spark and Iceberg procedures): backslash is
+/// the escape character there and `''` is two adjacent literals, not an
+/// escaped quote, so both are escaped with a backslash.
+pub fn spark_str(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 /// `"…"` with quotes doubled (DuckDB, Trino).
@@ -150,7 +157,10 @@ fn safety_preflight(c: &str, s: &Snapshot, retention_hours: u64) -> String {
     use crate::model::{OrphanAnalysis, ProbeStatus};
     let mut out = String::new();
     let t = &s.assessment.totals;
-    if s.dataset.meta.orphan_analysis != OrphanAnalysis::Enabled {
+    // Lance cleanup has no orphan step to omit.
+    if s.dataset.meta.orphan_analysis != OrphanAnalysis::Enabled
+        && s.dataset.meta.format != crate::model::Format::Lance
+    {
         out.push_str(&format!(
             "{c} SAFETY: orphan analysis was not enabled or complete during this scan; remove_orphan_files is omitted.\n\
              {c}         Re-scan with orphan listing enabled before removing orphan files.\n"
@@ -169,10 +179,9 @@ fn safety_preflight(c: &str, s: &Snapshot, retention_hours: u64) -> String {
         ));
     }
     if s.dataset.meta.format == Format::Iceberg
-        && s.dataset
-            .files
-            .iter()
-            .any(|f| matches!(&f.probe, ProbeStatus::Skipped(r) if r == "pinned by ref"))
+        && s.dataset.files.iter().any(
+            |f| matches!(&f.probe, ProbeStatus::Skipped(r) if r == crate::model::PINNED_BY_REF),
+        )
     {
         out.push_str(&format!(
             "{c} SAFETY: non-main Iceberg branches/tags pin additional files; expire_snapshots retains ref-pinned snapshots until those refs expire.\n"
@@ -228,12 +237,20 @@ enum Selection {
     /// Each selected partition as `(column, value)` pairs.
     Partitions {
         keys: Vec<String>,
-        /// `(column, SQL literal)`; a `None` literal is `IS NULL`.
-        rows: Vec<Vec<(String, Option<String>)>>,
+        /// `(column, literal)`; a `None` literal is `IS NULL`.
+        rows: Vec<Vec<(String, Option<Lit>)>>,
     },
     /// The selection exists but no predicate can name it: dirty files of an
     /// unpartitioned table, or partitions on transformed values.
     Unnamed(String),
+}
+
+/// A partition value in a predicate: a string, quoted by the dialect, or a
+/// literal written the same way in every dialect (numbers, `DATE '…'`).
+#[derive(Debug, Clone)]
+enum Lit {
+    Str(String),
+    Raw(String),
 }
 
 fn selection(s: &Snapshot, proj: &Projection, opts: &ScriptOptions) -> Selection {
@@ -285,7 +302,7 @@ fn selection(s: &Snapshot, proj: &Projection, opts: &ScriptOptions) -> Selection
                         e.checked_add_signed(chrono::Duration::days(n.as_i64().unwrap_or(0)))
                     });
                     match d {
-                        Some(d) => Some(format!("DATE '{}'", d.format("%Y-%m-%d"))),
+                        Some(d) => Some(Lit::Raw(format!("DATE '{}'", d.format("%Y-%m-%d")))),
                         None => return unnamed(),
                     }
                 }
@@ -304,23 +321,29 @@ fn selection(s: &Snapshot, proj: &Projection, opts: &ScriptOptions) -> Selection
     Selection::Partitions { keys, rows }
 }
 
-fn literal(v: &serde_json::Value) -> String {
+fn literal(v: &serde_json::Value) -> Lit {
     match v {
-        serde_json::Value::String(s) => sql_str(s),
-        serde_json::Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
-        other => other.to_string(),
+        serde_json::Value::String(s) => Lit::Str(s.clone()),
+        serde_json::Value::Bool(b) => Lit::Raw(if *b { "TRUE" } else { "FALSE" }.into()),
+        other => Lit::Raw(other.to_string()),
     }
 }
 
-/// `(k = v AND …) OR (…)` with identifiers quoted by `quote`.
-fn predicate(rows: &[Vec<(String, Option<String>)>], quote: fn(&str) -> String) -> String {
+/// `(k = v AND …) OR (…)` with identifiers quoted by `quote` and strings
+/// by `string`.
+fn predicate(
+    rows: &[Vec<(String, Option<Lit>)>],
+    quote: fn(&str) -> String,
+    string: fn(&str) -> String,
+) -> String {
     rows.iter()
         .map(|row| {
             let terms = row
                 .iter()
                 .map(|(k, v)| match v {
                     None => format!("{} IS NULL", quote(k)),
-                    Some(l) => format!("{} = {l}", quote(k)),
+                    Some(Lit::Str(l)) => format!("{} = {}", quote(k), string(l)),
+                    Some(Lit::Raw(l)) => format!("{} = {l}", quote(k)),
                 })
                 .collect::<Vec<_>>()
                 .join(" AND ");
@@ -385,7 +408,16 @@ pub fn emit(
     proj: &Projection,
     opts: &ScriptOptions,
 ) -> Result<String> {
-    let plan = &super::effective_plan(plan, proj.surgical.as_ref());
+    // The projection's plan: what it was projected with, including a sort
+    // by the query key a plan without one gets.
+    let plan = &super::effective_plan(
+        if plan.order_by.is_empty() {
+            &proj.plan
+        } else {
+            plan
+        },
+        proj.surgical.as_ref(),
+    );
     // Files the rewritten part ends up in.
     let files_after = proj
         .surgical
@@ -434,7 +466,7 @@ pub fn emit(
             let filter = if part_rows.is_empty() {
                 String::new()
             } else {
-                format!("\n  WHERE {}", predicate(&part_rows, ident_dq))
+                format!("\n  WHERE {}", predicate(&part_rows, ident_dq, sql_str))
             };
             let partition_by = if part_keys.is_empty() {
                 String::new()
@@ -476,7 +508,7 @@ pub fn emit(
             if !part_rows.is_empty() {
                 out.push_str(&format!(
                     "df = df.where({})\n",
-                    py_str(&predicate(&part_rows, ident_bt))
+                    py_str(&predicate(&part_rows, ident_bt, spark_str))
                 ));
             }
             if !plan.order_by.is_empty() {
@@ -556,12 +588,12 @@ pub fn emit(
                 "ALTER TABLE {tq} SET TBLPROPERTIES (\n{}\n);\n\n",
                 props
                     .iter()
-                    .map(|(k, v)| format!("  {} = {}", sql_str(k), sql_str(v)))
+                    .map(|(k, v)| format!("  {} = {}", spark_str(k), spark_str(v)))
                     .collect::<Vec<_>>()
                     .join(",\n")
             ));
             let cat = ident_bt(catalog);
-            let mut args = vec![format!("table => {}", sql_str(&ident))];
+            let mut args = vec![format!("table => {}", spark_str(&ident))];
             if plan.order_by.is_empty() {
                 args.push("strategy => 'binpack'".into());
             } else {
@@ -585,17 +617,17 @@ pub fn emit(
                 if plan.curve == Curve::Hilbert {
                     out.push_str("-- Iceberg supports Z-order, not Hilbert: using zorder().\n");
                 }
-                args.push(format!("sort_order => {}", sql_str(&order)));
+                args.push(format!("sort_order => {}", spark_str(&order)));
             }
             if !part_rows.is_empty() {
                 args.push(format!(
                     "where => {}",
-                    sql_str(&predicate(&part_rows, ident_bt))
+                    spark_str(&predicate(&part_rows, ident_bt, spark_str))
                 ));
             }
             args.push(format!(
                 "options => map('target-file-size-bytes', {}, 'rewrite-all', 'true')",
-                sql_str(&target.to_string())
+                spark_str(&target.to_string())
             ));
             out.push_str(&format!(
                 "CALL {cat}.system.rewrite_data_files(\n  {}\n);\n",
@@ -604,19 +636,19 @@ pub fn emit(
             if t.delete_files > 0 {
                 out.push_str(&format!(
                     "\nCALL {cat}.system.rewrite_position_delete_files(table => {});\n",
-                    sql_str(&ident)
+                    spark_str(&ident)
                 ));
             }
             out.push_str(&format!(
                 "\nCALL {cat}.system.expire_snapshots(\n  table => {},\n  older_than => TIMESTAMP {},\n  retain_last => 1\n);\n",
-                sql_str(&ident),
-                sql_str(&iso(scanned.saturating_sub((retention as i64).saturating_mul(3_600_000))))
+                spark_str(&ident),
+                spark_str(&iso(scanned.saturating_sub((retention as i64).saturating_mul(3_600_000))))
             ));
             if orphans_safe {
                 out.push_str(&format!(
                     "\nCALL {cat}.system.remove_orphan_files(\n  table => {},\n  older_than => TIMESTAMP {}\n);\n",
-                    sql_str(&ident),
-                    sql_str(&iso(scanned.saturating_sub(grace_ms)))
+                    spark_str(&ident),
+                    spark_str(&iso(scanned.saturating_sub(grace_ms)))
                 ));
             }
         }
@@ -653,7 +685,7 @@ pub fn emit(
                 if part_rows.is_empty() {
                     String::new()
                 } else {
-                    format!("\n  WHERE {}", predicate(&part_rows, ident_dq))
+                    format!("\n  WHERE {}", predicate(&part_rows, ident_dq, sql_str))
                 }
             ));
             out.push_str(&format!(
@@ -663,7 +695,9 @@ pub fn emit(
             if orphans_safe {
                 out.push_str(&format!(
                     "ALTER TABLE {tq} EXECUTE remove_orphan_files(retention_threshold => {});\n",
-                    sql_str(&format!("{}h", s.dataset.meta.orphan_grace_hours))
+                    // Trino refuses a threshold below its
+                    // `iceberg.remove-orphan-files.min-retention` (7 days).
+                    sql_str(&format!("{}h", s.dataset.meta.orphan_grace_hours.max(168)))
                 ));
             }
         }
@@ -749,12 +783,60 @@ fn lance_reindex(s: &Snapshot) -> String {
 }
 
 #[cfg(test)]
+mod spark_quoting {
+    use super::*;
+
+    /// What Spark's lexer reads as the content of the literal starting at
+    /// `s[0]`, and where it ends: backslash escapes the next character.
+    fn spark_literal(s: &str) -> (String, usize) {
+        let b: Vec<char> = s.chars().collect();
+        assert_eq!(b[0], '\'');
+        let (mut out, mut i) = (String::new(), 1);
+        while i < b.len() {
+            match b[i] {
+                '\\' => {
+                    out.push(b[i + 1]);
+                    i += 2;
+                }
+                '\'' => return (out, i + 1),
+                c => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        panic!("unterminated literal in {s}")
+    }
+
+    #[test]
+    fn hostile_partition_values_stay_inside_their_literal() {
+        let evil = r"1) --\'); DROP TABLE prod.db.t; --";
+        let rows = vec![vec![("customer".to_string(), Some(Lit::Str(evil.into())))]];
+        let inner = predicate(&rows, ident_bt, spark_str);
+        let outer = spark_str(&inner);
+        // The outer literal ends where the line does: nothing after it.
+        let (content, end) = spark_literal(&outer);
+        assert_eq!(end, outer.chars().count(), "{outer}");
+        assert_eq!(content, inner);
+        // And the inner literal holds exactly the value.
+        let at = inner.find('\'').unwrap();
+        let (value, _) = spark_literal(&inner[at..]);
+        assert_eq!(value, evil);
+        let ob = spark_str("O'Brien");
+        assert_eq!(spark_literal(&ob).0, "O'Brien");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn escaping() {
         assert_eq!(sql_str("a'b"), "'a''b'");
+        // Spark: backslash escapes; `''` is not an escaped quote there.
+        assert_eq!(spark_str("a'b"), r"'a\'b'");
+        assert_eq!(spark_str(r"x\'); DROP"), r"'x\\\'); DROP'");
         assert_eq!(ident_dq("a\"b"), "\"a\"\"b\"");
         assert_eq!(ident_bt("a`b"), "`a``b`");
         assert_eq!(py_str("a\"b\n"), "\"a\\\"b\\n\"");

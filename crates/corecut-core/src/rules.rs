@@ -317,8 +317,10 @@ pub struct Assessment {
 }
 
 /// Version of the rules: 3 judges order on query keys only and caps
-/// severity by size (Corecut 3.0).
-pub const RULES_VERSION: u32 = 3;
+/// severity by size (Corecut 3.0); 4 judges a composite sort order by its
+/// first column, reads overlapping files as opened (not read), counts
+/// only mergeable small files and leaves ref-pinned files out (3.2).
+pub const RULES_VERSION: u32 = 4;
 
 /// Dataset-level byte and row totals.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -385,6 +387,7 @@ pub fn totals(ds: &Dataset) -> Totals {
     let mut t = Totals::default();
     for f in &ds.files {
         match (f.kind, f.reachability) {
+            (FileKind::Data, Reachability::Active) if !f.is_live_data() => {}
             (FileKind::Data, Reachability::Active) => {
                 t.active_data_files += 1;
                 t.active_data_bytes += f.size_bytes;
@@ -438,7 +441,7 @@ pub fn file_partitions(ds: &Dataset) -> BTreeMap<u64, String> {
 }
 
 /// Per-column statistics, ordered by compressed bytes (largest first).
-pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
+pub fn column_stats<'a>(ds: &'a Dataset) -> Vec<ColumnStats> {
     let extra: BTreeMap<i32, u64> = ds
         .fields
         .iter()
@@ -458,6 +461,19 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
         ds.fields.iter().map(|f| (f.field_id, f)).collect();
     let partition_of = file_partitions(ds);
     let partitioned = partition_of.values().collect::<BTreeSet<_>>().len() >= 2;
+    // Files modelled from their manifest entries have one chunk for the
+    // whole file: row-group overlap is measured on the files whose footers
+    // were read (when there are any), whole-file overlap on all of them.
+    let modelled: BTreeSet<u64> = ds
+        .files
+        .iter()
+        .filter(|f| {
+            matches!(&f.probe, crate::model::ProbeStatus::Skipped(r)
+                if r == crate::formats::manifest_stats::MANIFEST)
+        })
+        .map(|f| f.file_id)
+        .collect();
+    let units_of = |cs: &[&'a ChunkRow]| units_of(cs, &modelled);
     let file_bytes: BTreeMap<u64, u64> = ds
         .files
         .iter()
@@ -510,7 +526,7 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
                 is_dead: f.is_some_and(|f| f.is_tombstoned),
                 is_system_lineage: f.is_some_and(|f| f.is_system_lineage),
                 overlap: if sortable {
-                    metrics::column_overlap(&cs)
+                    metrics::column_overlap(&units_of(&cs))
                 } else {
                     metrics::column_overlap(&[])
                 },
@@ -520,7 +536,7 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
                 intra: (sortable && partitioned)
                     .then(|| {
                         let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
-                        for c in &cs {
+                        for c in units_of(&cs) {
                             let p = partition_of.get(&c.file_id).map_or("", String::as_str);
                             groups.entry(p).or_default().push(c);
                         }
@@ -536,6 +552,21 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
             .then(a.field_id.cmp(&b.field_id))
     });
     out
+}
+
+/// The chunks row-group overlap is measured on: those of files whose
+/// footers were read, unless none were.
+fn units_of<'a>(cs: &[&'a ChunkRow], modelled: &BTreeSet<u64>) -> Vec<&'a ChunkRow> {
+    let detailed: Vec<&'a ChunkRow> = cs
+        .iter()
+        .copied()
+        .filter(|c| !modelled.contains(&c.file_id))
+        .collect();
+    if detailed.is_empty() {
+        cs.to_vec()
+    } else {
+        detailed
+    }
 }
 
 /// [`FileOverlap`] of one column's chunks: each file becomes one interval
@@ -632,6 +663,28 @@ impl Ctx<'_> {
         !self.modelled.contains(&c.file_id)
     }
 
+    /// Footer and index bytes over data bytes: what opening a file costs,
+    /// as a share of reading it (files without a footer read take the
+    /// average of those with one).
+    fn meta_share(&self) -> f64 {
+        let (mut meta, mut with) = (0u64, 0u64);
+        let mut files = 0u64;
+        for f in &self.ds.files {
+            if f.is_live_data() {
+                files += 1;
+                if let Some(m) = f.meta_bytes {
+                    meta += m;
+                    with += 1;
+                }
+            }
+        }
+        if with == 0 || self.t.active_data_bytes == 0 {
+            return 0.0;
+        }
+        let est = meta as f64 / with as f64 * files as f64;
+        (est / self.t.active_data_bytes as f64).min(1.0)
+    }
+
     /// Bytes of every column of every live data file.
     fn all_column_bytes(&self) -> u64 {
         self.t.chunk_bytes + self.ds.fields.iter().map(|f| f.extra_bytes).sum::<u64>()
@@ -691,10 +744,13 @@ const DELETE_KINDS_SQL: &str =
 
 fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let t = c.cfg.r1_plain_ratio;
+    // Degraded means a column a dictionary serves well in some chunks fell
+    // back to PLAIN in others. A column that falls back everywhere (random
+    // ids, hashes) is too unique for a dictionary: PLAIN is right for it.
     let dict_fields: BTreeSet<i32> =
         c.ds.chunks
             .iter()
-            .filter(|x| x.dict_present)
+            .filter(|x| x.dict_present && x.data_page_plain_ratio.is_some_and(|r| r < t))
             .map(|x| x.field_id)
             .collect();
     let hits: Vec<&ChunkRow> =
@@ -702,7 +758,7 @@ fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             .iter()
             .filter(|x| {
                 x.data_page_plain_ratio.is_some_and(|r| r >= t)
-                    && (x.dict_present || dict_fields.contains(&x.field_id))
+                    && dict_fields.contains(&x.field_id)
                     && !c.dead.contains(&x.field_id)
             })
             .collect();
@@ -898,17 +954,23 @@ fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         if units.is_none() && files.is_none() {
             continue;
         }
-        let col_excess = units
-            .iter()
-            .chain(files.iter())
-            .map(|(e, i)| (e - i).max(0.0))
-            .fold(0.0, f64::max);
+        // What a query reads beyond the ideal. Row groups say how much data
+        // is read; files that merely overlap are opened (footer and
+        // indexes read) but their data is skipped by row group, so they
+        // cost their metadata, not their bytes.
+        let read_excess = match (e, ideal) {
+            (Some(e), Some(i)) => (e - i).max(0.0),
+            _ => files.map_or(0.0, |(fe, fi)| (fe - fi).max(0.0)),
+        };
+        let open_excess = files.map_or(0.0, |(fe, fi)| (fe - fi).max(0.0) * c.meta_share());
+        let col_excess = read_excess.max(open_excess);
         excess = excess.max(col_excess);
         hits.push(col);
         let mut item = serde_json::json!({
             "field_id": col.field_id,
             "intervals": n,
             "excess": metrics::ratio_str(col_excess),
+            "read_excess": metrics::ratio_str(read_excess),
         });
         if let (Some(e), Some(i)) = (e, ideal) {
             item["ebsf"] = metrics::ratio_str(e).into();
@@ -975,10 +1037,7 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let target = cfg.r4_target_file_bytes;
     let small_limit = target / 4;
     let data: Vec<&crate::model::FileRow> =
-        c.ds.files
-            .iter()
-            .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
-            .collect();
+        c.ds.files.iter().filter(|f| f.is_live_data()).collect();
     let total: u64 = data.iter().map(|f| f.size_bytes).sum();
     let med = median(data.iter().map(|f| f.size_bytes).collect());
     // Files compaction would leave (it never merges across partitions):
@@ -988,8 +1047,17 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         && med.is_some_and(|m| m < small_limit as f64)
         && data.len() as u64 >= 4 * ideal_files
         && total / target.max(1) >= cfg.r4_min_total_targets;
-    let small: Vec<&&crate::model::FileRow> =
-        data.iter().filter(|f| f.size_bytes < small_limit).collect();
+    // Small files where compaction can merge them (4:1 inside their
+    // partition): a partition of one small file has nothing to merge.
+    let mergeable: BTreeSet<u64> = compactable_groups(c.ds, target)
+        .values()
+        .filter(|g| g.worth_it(2))
+        .flat_map(|g| g.files.iter().copied())
+        .collect();
+    let small: Vec<&&crate::model::FileRow> = data
+        .iter()
+        .filter(|f| f.size_bytes < small_limit && mergeable.contains(&f.file_id))
+        .collect();
     let x_files = if files_hit {
         ratio(
             small.iter().map(|f| f.size_bytes).sum(),
@@ -1130,7 +1198,7 @@ pub fn compactable_groups(ds: &Dataset, target: u64) -> BTreeMap<String, Compact
     let parts = file_partitions(ds);
     let mut out: BTreeMap<String, CompactionGroup> = BTreeMap::new();
     for f in &ds.files {
-        if f.kind != FileKind::Data || f.reachability != Reachability::Active {
+        if !f.is_live_data() {
             continue;
         }
         let g = out

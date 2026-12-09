@@ -214,6 +214,27 @@ pub struct FileRow {
 
 /// `chunks`: one row per (file, storage unit, field). The unit is a Parquet
 /// row group or a whole Lance column.
+/// `files.probe` of a data file held only by a branch or tag other than
+/// the current snapshot: kept, but not part of the table queries read.
+pub const PINNED_BY_REF: &str = "pinned by ref";
+
+impl FileRow {
+    /// A data file of the table as queries read it: active, and not held
+    /// only by another branch or tag.
+    pub fn is_live_data(&self) -> bool {
+        self.kind == FileKind::Data
+            && self.reachability == Reachability::Active
+            && !matches!(&self.probe, ProbeStatus::Skipped(r) if r == PINNED_BY_REF)
+    }
+
+    /// A data file held only by a branch or tag other than the current
+    /// snapshot.
+    pub fn is_ref_pinned(&self) -> bool {
+        self.kind == FileKind::Data
+            && matches!(&self.probe, ProbeStatus::Skipped(r) if r == PINNED_BY_REF)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChunkRow {
     pub file_id: u64,

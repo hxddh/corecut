@@ -382,6 +382,8 @@ export interface Checked {
   predicted: number;
   actual: number;
   error: string | null;
+  /** `error` is in points of a share (actual − predicted), not relative. */
+  in_points?: boolean;
 }
 
 export interface PredictionCheck {

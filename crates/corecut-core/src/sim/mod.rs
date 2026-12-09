@@ -13,7 +13,7 @@ use crate::archive::Snapshot;
 use crate::error::{CoreError, Result};
 use crate::keycodec::KeyKind;
 use crate::metrics::fixed6;
-use crate::model::{FileKind, Format, Reachability};
+use crate::model::Format;
 use crate::rules::ColumnStats;
 pub use funnel::{Funnel, QueryOp, QueryShape};
 pub use surgical::Surgical;
@@ -373,11 +373,14 @@ fn find<'a>(cols: &'a [ColumnStats], name: &str) -> Option<&'a ColumnStats> {
 }
 
 /// Validate the plan against the snapshot.
+/// The largest target file size a plan takes (1 TiB).
+pub const MAX_TARGET_FILE_MB: u64 = 1 << 20;
+
 pub fn validate(s: &Snapshot, plan: &SimPlan) -> Result<()> {
-    if plan.target_file_mb == 0 {
-        return Err(CoreError::InvalidArgument(
-            "--target-file-mb must be positive".into(),
-        ));
+    if plan.target_file_mb == 0 || plan.target_file_mb > MAX_TARGET_FILE_MB {
+        return Err(CoreError::InvalidArgument(format!(
+            "--target-file-mb must be between 1 and {MAX_TARGET_FILE_MB}"
+        )));
     }
     for c in plan.order_by.iter().chain(&plan.bloom) {
         let col = find(&s.assessment.columns, c)
@@ -443,6 +446,45 @@ pub fn project_sampled_ebsf(m: &SampleEbsf, leading: bool, k: u32, units: u64, b
 /// projected on the partitions (or files) it selects.
 pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Result<Projection> {
     validate(s, plan)?;
+    let original = plan;
+    // A rewrite without a sort column writes rows in whatever order the
+    // engine packs them, which loses the order queries rely on: it sorts
+    // by the first query key instead (Parquet and Iceberg).
+    let keyed;
+    let plan = match default_order(s, plan) {
+        Some(k) => {
+            keyed = SimPlan {
+                order_by: vec![k],
+                ..plan.clone()
+            };
+            &keyed
+        }
+        None => plan,
+    };
+    let mut p = project_plan(s, plan, measured)?;
+    if let Some(k) = default_order(s, original) {
+        p.notes.push(format!(
+            "no --order-by: sorted by the query key `{k}`, so the rewrite keeps the order queries filter on"
+        ));
+    }
+    Ok(p)
+}
+
+/// The query key a plan without a sort column sorts by (none for Lance,
+/// whose compaction does not sort, or when no key is known).
+pub fn default_order(s: &Snapshot, plan: &SimPlan) -> Option<String> {
+    if !plan.order_by.is_empty() || s.dataset.meta.format == Format::Lance {
+        return None;
+    }
+    let k = s.assessment.keys.keys.first()?;
+    s.assessment
+        .columns
+        .iter()
+        .any(|c| c.field_id == k.field_id && !matches!(c.key_kind, KeyKind::Unsupported))
+        .then(|| k.path.clone())
+}
+
+fn project_plan(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Result<Projection> {
     match plan.rewrite {
         Rewrite::Full => {
             let mut p = project_layout(s, plan, measured)?;
@@ -468,14 +510,36 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
                     "no --order-by: the selected partitions are sorted by `{c}`, the column most out of order in them"
                 ));
             }
+            // What the selection removes, said only where the projection
+            // shows it: no "excess scan removed" next to reads that stay.
+            let mut gains = Vec::new();
+            if p.payback_queries.is_some() && sg.overlap_removed > 0.0 {
+                gains.push(format!(
+                    "{:.0}% of the excess scan",
+                    sg.overlap_removed * 100.0
+                ));
+            }
+            if sg.deleted_rows_removed > 0.0 {
+                gains.push(format!(
+                    "{:.0}% of the deleted rows",
+                    sg.deleted_rows_removed * 100.0
+                ));
+            }
             p.notes.push(format!(
-                "surgical rewrite: {} {} ({} files, {:.1}% of the bytes) remove {:.0}% of the excess scan and {:.0}% of the deleted rows",
+                "surgical rewrite: {} {} ({} files, {:.1}% of the bytes){}",
                 sg.selected.len(),
-                if sg.partitioned { "partitions" } else { "groups of dirty files" },
+                if sg.partitioned {
+                    "partitions"
+                } else {
+                    "groups of dirty files"
+                },
                 sg.selected_files,
                 sg.share * 100.0,
-                sg.overlap_removed * 100.0,
-                sg.deleted_rows_removed * 100.0
+                if gains.is_empty() {
+                    String::new()
+                } else {
+                    format!(" remove {}", gains.join(" and "))
+                }
             ));
             p.funnel = funnel::funnel(s, &p, plan);
             p.surgical = Some(sg);
@@ -490,12 +554,7 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
 fn partition_shares(s: &Snapshot) -> Vec<f64> {
     let parts = crate::rules::file_partitions(&s.dataset);
     let mut by: BTreeMap<&str, u64> = BTreeMap::new();
-    for f in s
-        .dataset
-        .files
-        .iter()
-        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
-    {
+    for f in s.dataset.files.iter().filter(|f| f.is_live_data()) {
         *by.entry(parts.get(&f.file_id).map_or("", String::as_str))
             .or_default() += f.size_bytes;
     }
@@ -671,11 +730,7 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
     let target = plan.target_file_mb.max(1) * MIB;
     let mut notes = Vec::new();
 
-    let data: Vec<&crate::model::FileRow> = ds
-        .files
-        .iter()
-        .filter(|f| f.kind == FileKind::Data && f.reachability == Reachability::Active)
-        .collect();
+    let data: Vec<&crate::model::FileRow> = ds.files.iter().filter(|f| f.is_live_data()).collect();
     let meta_before: u64 = data.iter().filter_map(|f| f.meta_bytes).sum();
     let meta_files: u64 = data.iter().filter(|f| f.meta_bytes.is_some()).count() as u64;
     let before = Layout {
@@ -957,6 +1012,9 @@ pub struct Checked {
     /// `(actual − predicted) / predicted` (`None` when nothing was predicted).
     #[serde(with = "crate::metrics::fixed6::opt")]
     pub error: Option<f64>,
+    /// `error` is `actual − predicted` in points of a share, not relative.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_points: bool,
 }
 
 impl Checked {
@@ -964,6 +1022,7 @@ impl Checked {
         Checked {
             predicted,
             actual,
+            in_points: false,
             error: (predicted.abs() > f64::EPSILON).then(|| (actual - predicted) / predicted),
         }
     }
@@ -1006,10 +1065,18 @@ pub fn check(p: &Projection, after: &Snapshot) -> PredictionCheck {
         Some(e) => e.abs() <= CHECK_TOLERANCE,
         None => c.actual.abs() <= f64::EPSILON,
     };
-    // A read share is judged in points: 0.01 → 0.02 doubles but is fine.
-    let key_ok = key_read
-        .as_ref()
-        .is_none_or(|c| (c.actual - c.predicted).abs() <= 0.05 || ok(c));
+    // A read share is judged and shown in points: within 2 points, or
+    // within 25% of the prediction (0.01 → 0.02 doubles but is fine;
+    // 0.008 → 0.042 is not).
+    let key_read = key_read.map(|c| Checked {
+        error: Some(c.actual - c.predicted),
+        in_points: true,
+        ..c
+    });
+    let key_ok = key_read.as_ref().is_none_or(|c| {
+        let d = (c.actual - c.predicted).abs();
+        d <= 0.02 || (c.predicted > 0.0 && d / c.predicted <= CHECK_TOLERANCE)
+    });
     PredictionCheck {
         within: ok(&files) && ok(&data_bytes) && key_ok,
         files,

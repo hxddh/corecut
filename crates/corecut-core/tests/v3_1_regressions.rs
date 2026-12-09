@@ -77,6 +77,10 @@ async fn iceberg_non_main_refs_report_ref_pinned_bytes_and_stay_out_of_active_da
         "{:?}",
         fx.pinned
     );
+    // The current table's totals hold the current snapshot's files only.
+    assert_eq!(snap.assessment.totals.active_data_files, 2);
+    let current_bytes: u64 = current_data.iter().map(|f| f.size_bytes).sum();
+    assert_eq!(snap.assessment.totals.active_data_bytes, current_bytes);
 
     // Cleanup script emits a SAFETY warning about non-main refs.
     let plan = SimPlan::default();
@@ -517,4 +521,16 @@ async fn archive_peek_and_rank_dir_deduplicate_and_sort() {
     // Health sort also puts the lower-score dataset first.
     let by_health = archive::rank_dir(&hist, RankSort::Health).unwrap();
     assert!(by_health[0].peek.health_score <= by_health[1].peek.health_score);
+}
+
+/// A merge-on-read table without branches or tags pins nothing: its own
+/// delete files are not "ref-pinned".
+#[tokio::test]
+async fn deletes_of_the_current_table_are_not_ref_pinned() {
+    let d = tempfile::tempdir().unwrap();
+    let (files, _) = corecut_testkit::iceberg_gen::mor_table_v3(&common::file_uri(d.path()));
+    corecut_testkit::write_dir(d.path(), &files);
+    let (out, _) = common::scan_local(d.path(), &corecut_core::scan::ScanOptions::default()).await;
+    let snap = report::snapshot(out.dataset, &RuleConfig::default(), None);
+    assert_eq!(forensics::forensics(&snap).ref_pinned_bytes, 0);
 }

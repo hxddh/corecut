@@ -47,4 +47,5 @@ test in `corecut-core` (`error::tests::codes_are_documented`).
 | `W_PARTIAL_RESULT` | the budget stopped probing early |
 | `W_DIFF_UNMATCHED_IDENTIFIERS` | redaction salts differ; columns not compared |
 | `W_DIFF_FORMAT_CHANGED` | the two snapshots have different table formats |
+| `W_DIFF_KEYS_ALIGNED` | `diff` judged the after snapshot on the before snapshot's query keys (they differed) |
 | `W_FOOTER_SAMPLE` | a large Iceberg table was modelled from its manifests, with footers read for a sample of data files; pass `--full-footers` to read all |

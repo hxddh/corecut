@@ -125,6 +125,18 @@ pub fn bytes_key(v: &[u8], is_max: bool) -> Vec<u8> {
     out
 }
 
+/// An upper bound for a string max a writer truncated (marked inexact):
+/// the prefix followed by `0xFF`, which sorts after every value it
+/// starts.
+pub fn bytes_key_open_max(v: &[u8]) -> Vec<u8> {
+    let n = v.len().min(BYTES_PREFIX);
+    let mut out = Vec::with_capacity(n + 2);
+    out.push(KeyKind::Bytes.tag());
+    out.extend_from_slice(&v[..n]);
+    out.push(0xff);
+    out
+}
+
 /// Sign-extend a big-endian two's complement integer (Parquet/Iceberg decimals).
 pub fn be_twos_complement_to_i128(b: &[u8]) -> Option<i128> {
     if b.is_empty() || b.len() > 16 {

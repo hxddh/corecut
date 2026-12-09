@@ -88,11 +88,22 @@ async fn real_degradation_has_mostly_plain_data_pages() {
     );
     let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
     let chunks = tag_chunks(&out);
-    let r = chunks[0]
+    // The first row groups keep their dictionary; the later ones, whose
+    // values turn unique, fall back to PLAIN.
+    let first = chunks[0]
         .data_page_plain_ratio
         .expect("encoding stats present");
-    assert!(r > 0.5, "plain ratio {r}");
-    assert!(chunks[0].dict_present, "dictionary was attempted first");
+    let last = chunks
+        .last()
+        .unwrap()
+        .data_page_plain_ratio
+        .expect("encoding stats present");
+    assert!(first < 0.5, "first plain ratio {first}");
+    assert!(last > 0.5, "last plain ratio {last}");
+    assert!(
+        chunks.last().unwrap().dict_present,
+        "dictionary was attempted first"
+    );
 }
 
 fn ranges(out: &corecut_core::scan::ScanOutput) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -324,4 +335,27 @@ async fn dry_run_estimates_one_get_per_file() {
     assert_eq!((est.files_to_probe, est.estimated_requests), (2, 2));
     assert_eq!(est.estimated_wire_bytes, 2 * size.min(32 * 1024));
     assert_eq!(cx.telemetry.snapshot().get, 0, "dry run reads nothing");
+}
+
+/// A writer that truncates statistics marks the max inexact: the bound is
+/// extended so the interval still holds every value.
+#[tokio::test]
+async fn truncated_string_maxima_still_bound_their_values() {
+    let d = tempfile::tempdir().unwrap();
+    let values: Vec<String> = (0..100)
+        .map(|i| format!("https://example.com/path/{i:04}"))
+        .collect();
+    write_dir(
+        d.path(),
+        &[GenFile::new(
+            "u.parquet",
+            parquet_gen::strings_file_truncated("url", &values, 12),
+        )],
+    );
+    let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
+    let c = &out.dataset.chunks[0];
+    let max = c.max_sort_key.clone().expect("a max");
+    let real = corecut_core::keycodec::bytes_key(values.last().unwrap().as_bytes(), true);
+    assert!(max >= real, "{max:?} < {real:?}");
+    assert_eq!(*max.last().unwrap(), 0xff);
 }

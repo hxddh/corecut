@@ -544,7 +544,13 @@ fn keep_history(state: &Mutex<State>, req: &ScanRequest, uri: &str, a: &Archive)
     };
     let written =
         archive::write(&a.snapshot, a.manifest.salt_fingerprint.clone()).and_then(|bytes| {
-            archive::keep_in_history(Path::new(&dir), uri, a.manifest.created_at_ms, &bytes)
+            archive::keep_in_history(
+                Path::new(&dir),
+                uri,
+                &a.snapshot.dataset.meta.dataset_id,
+                a.manifest.created_at_ms,
+                &bytes,
+            )
         });
     if let Err(e) = written {
         let mut s = lock(state);

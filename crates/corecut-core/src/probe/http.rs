@@ -62,6 +62,19 @@ impl HttpReader {
             .clone()
             .or_else(|| chain.region())
             .unwrap_or_else(|| "us-east-1".to_string());
+        // The region becomes part of a host name: anything but a region
+        // name could send signed requests elsewhere (`evil.example/`).
+        if region.is_empty()
+            || region.len() > 32
+            || !region
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(CoreError::InvalidArgument(format!(
+                "`{}` is not an AWS region name",
+                scrub(&region)
+            )));
+        }
         let endpoint_str = opts
             .endpoint
             .clone()

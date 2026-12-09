@@ -145,7 +145,7 @@ pub fn rule_text(rule: RuleId) -> (&'static str, &'static str) {
     match rule {
         RuleId::R1 => (
             "Writers fall back from dictionary to PLAIN encoding when a column's dictionary page outgrows its limit. PLAIN pages are larger, compress worse and are slower to scan.",
-            "Rewrite the affected files with a larger dictionary page limit, or with ZSTD, which compresses PLAIN pages well.",
+            "Rewrite the affected files with a larger dictionary page limit (parquet.dictionary.page.size), so these chunks stay dictionary-encoded as the others are.",
         ),
         RuleId::R2 => (
             "Large columns are stored uncompressed, or do not compress: they cost storage and every scan reads them in full.",
@@ -670,8 +670,13 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
     out
 }
 
+/// One line of Markdown text: no line breaks, and no raw HTML (names from
+/// the dataset could otherwise carry tags into a rendered report).
 fn md_line(s: &str) -> String {
     s.replace(['\r', '\n'], " ")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn md_cell(s: &str) -> String {
@@ -699,7 +704,9 @@ fn markdown(blocks: &[Block], out: &mut String) {
                 let _ = writeln!(out, "{} {}\n", "#".repeat(*n as usize), md_line(s));
             }
             Block::Para(s) => {
-                let _ = writeln!(out, "{s}\n");
+                // Paragraphs carry file and column names: escaped like
+                // every other line, so no HTML or link renders from them.
+                let _ = writeln!(out, "{}\n", md_line(s));
             }
             Block::Facts(f) => {
                 for (k, v) in f {

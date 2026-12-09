@@ -109,6 +109,15 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {"before": archive, "after": archive}, "required": ["before", "after"]}
         },
         {
+            "name": "rank_datasets",
+            "description": "Rank every dataset of a history folder (snapshots kept with --keep-history) by waste or health, using each dataset's latest snapshot: which tables to maintain first.",
+            "inputSchema": {"type": "object", "properties": {
+                "dir": {"type": "string", "description": "A folder of .corecut snapshots under an allowed root"},
+                "sort": {"type": "string", "enum": ["waste", "health"]},
+                "top": {"type": "integer", "minimum": 1}
+            }, "required": ["dir"]}
+        },
+        {
             "name": "simulate_relayout",
             "description": "Project the effect of a rewrite (sort/curve, codec, Bloom filters, file size, cleanup). Stage 1 reads nothing; pass sample_mb to calibrate on sampled row groups (Parquet/Iceberg). Optionally emit a maintenance script.",
             "inputSchema": {"type": "object", "properties": with_s3(json!({
@@ -140,6 +149,40 @@ fn tools() -> Value {
 }
 
 /// S3 connection options from a tool call.
+/// Requests an agent's scan may make when it names no budget.
+const AGENT_MAX_REQUESTS: u64 = 200_000;
+/// Bytes an agent's scan may transfer when it names no budget (4 GiB).
+const AGENT_MAX_TRANSFER_BYTES: u64 = 4 << 30;
+
+/// An agent may write archives only: a `.corecut` path that is new or
+/// already an archive (never a data file under an allowed root).
+fn archive_output(p: &Path) -> Result<()> {
+    let shown = p.display().to_string();
+    if p.extension().and_then(|e| e.to_str()) != Some("corecut") {
+        return Err(CoreError::InvalidArgument(format!(
+            "{shown}: `output` must be a .corecut file"
+        )));
+    }
+    if p.exists() && archive::peek(p).is_err() {
+        return Err(CoreError::AccessDenied(format!(
+            "{shown} exists and is not a Corecut archive; refusing to replace it"
+        )));
+    }
+    Ok(())
+}
+
+/// http(s) locations an agent names must be public: not this machine, a
+/// private network or a cloud metadata service.
+fn refuse_internal_host(uri: &str) -> Result<()> {
+    if corecut_core::location::is_internal_http(uri) {
+        return Err(CoreError::AccessDenied(format!(
+            "{}: an agent may only read public http(s) locations",
+            corecut_core::redact::scrub(uri)
+        )));
+    }
+    Ok(())
+}
+
 fn store_opts(args: &Value) -> Result<StoreOptions> {
     let text = |k: &str| {
         str_arg(args, k)
@@ -248,6 +291,7 @@ impl Server {
                 if let Location::Local(p) = &loc {
                     self.allowed(p)?;
                 }
+                refuse_internal_host(uri)?;
                 let metadata = str_arg(args, "metadata").map(str::to_string);
                 if let Some(meta) = &metadata {
                     if meta.contains("://") {
@@ -263,6 +307,9 @@ impl Server {
                 let output = str_arg(args, "output")
                     .map(|o| self.allowed(Path::new(o)))
                     .transpose()?;
+                if let Some(o) = &output {
+                    archive_output(o)?;
+                }
                 let max_transfer_bytes = args
                     .get("max_transfer_mb")
                     .and_then(Value::as_u64)
@@ -272,9 +319,16 @@ impl Server {
                         })
                     })
                     .transpose()?;
+                // An agent's scan is bounded unless it asks for more.
                 let opts = ScanOptions {
-                    max_requests: args.get("max_requests").and_then(Value::as_u64),
-                    max_transfer_bytes,
+                    max_requests: Some(
+                        args.get("max_requests")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(AGENT_MAX_REQUESTS),
+                    ),
+                    max_transfer_bytes: Some(
+                        max_transfer_bytes.unwrap_or(AGENT_MAX_TRANSFER_BYTES),
+                    ),
                     metadata,
                     store: store_opts(args)?,
                     skip_orphans: args.get("skip_orphans").and_then(Value::as_bool) == Some(true),
@@ -349,6 +403,15 @@ impl Server {
                 let (s, _) = scoped(&a.snapshot, args)?;
                 let p = report::column_physics(&s, need(args, "column")?, buckets, false)?;
                 Ok(serde_json::to_value(p).unwrap_or_default())
+            }
+            "rank_datasets" => {
+                let dir = self.allowed(Path::new(need(args, "dir")?))?;
+                let sort: archive::RankSort = str_arg(args, "sort").unwrap_or("waste").parse()?;
+                let mut rows = archive::rank_dir(&dir, sort)?;
+                if let Some(n) = args.get("top").and_then(Value::as_u64) {
+                    rows.truncate(n as usize);
+                }
+                Ok(json!({ "datasets": rows }))
             }
             "diff_snapshots" => {
                 let b = self.archive(need(args, "before")?)?;
