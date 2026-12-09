@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use support::*;
 
+/// A web link dragged from a browser (Native Shell 0.9 delivers links on
+/// drop) is scanned as a location.
 #[test]
 fn a_dropped_link_is_scanned() {
     use corecut_testkit::mock_s3::MockS3;

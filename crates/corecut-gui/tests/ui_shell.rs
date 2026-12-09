@@ -64,6 +64,3 @@ fn drops_menus_and_dialogs() {
     app.wait_for("id:telemetry").unwrap();
     assert_finite_layout(&app);
 }
-
-/// A web link dragged from a browser (Native Shell 0.9 delivers links on
-/// drop) is scanned as a location.
