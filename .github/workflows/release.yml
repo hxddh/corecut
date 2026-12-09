@@ -81,6 +81,17 @@ jobs:
           - { os: windows-latest, target: windows, args: '' }
     steps:
       - uses: actions/checkout@v4
+      # The macOS image ships SDKs this job never uses; Native Shell 0.9 builds its release
+      # runner from source and needs the room (3.2.0 lost the runner twice without it).
+      - name: Make room on the macOS runner
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf ~/Library/Android /usr/local/share/dotnet ~/.dotnet \
+            /Library/Developer/CoreSimulator/Profiles/Runtimes ~/Library/Developer/CoreSimulator \
+            /usr/local/lib/node_modules /opt/homebrew/Caskroom || true
+          df -h /
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Linux build dependencies
