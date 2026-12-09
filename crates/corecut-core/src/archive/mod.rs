@@ -212,12 +212,13 @@ pub fn write(snapshot: &Snapshot, salt_fingerprint: Option<String>) -> Result<Ve
 /// Write archive bytes atomically (temp file + rename), so concurrent readers
 /// never observe a partial archive.
 /// Keeps a snapshot's `bytes` in the history folder `dir` as
-/// `<name>-<YYYYmmdd-HHMMSS>.corecut`, the name from the last part of
+/// `<name>-<YYYYmmdd-HHMMSSmmm>-<dataset id>.corecut`, the name from the last part of
 /// `source` (scrubbed) and the time from `created_at_ms` (UTC). Returns
 /// the file written. The app's History page and `--keep-history` share it.
 pub fn keep_in_history(
     dir: &Path,
     source: &str,
+    dataset_id: &str,
     created_at_ms: i64,
     bytes: &[u8],
 ) -> Result<std::path::PathBuf> {
@@ -241,11 +242,29 @@ pub fn keep_in_history(
             }
         })
         .collect();
+    // Milliseconds and the dataset id keep two tables of the same name, or
+    // two scans in the same second, apart; an existing file is never
+    // replaced.
     let stamp = chrono::DateTime::from_timestamp_millis(created_at_ms)
-        .map(|d| d.format("%Y%m%d-%H%M%S").to_string())
+        .map(|d| d.format("%Y%m%d-%H%M%S%3f").to_string())
         .unwrap_or_default();
+    let id: String = dataset_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
     std::fs::create_dir_all(dir).map_err(|e| CoreError::io(&dir.display().to_string(), e))?;
-    let path = dir.join(format!("{name}-{stamp}.corecut"));
+    let base = if id.is_empty() {
+        format!("{name}-{stamp}")
+    } else {
+        format!("{name}-{stamp}-{id}")
+    };
+    let mut path = dir.join(format!("{base}.corecut"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{base}-{n}.corecut"));
+        n += 1;
+    }
     write_file(&path, bytes)?;
     Ok(path)
 }
@@ -750,4 +769,27 @@ pub fn open(path: &Path, mem_budget: u64) -> Result<Archive> {
     }
     let bytes = std::fs::read(path).map_err(|e| CoreError::io(&key, e))?;
     read_with_budget(Bytes::from(bytes), mem_budget)
+}
+
+#[cfg(test)]
+mod history_names {
+    #[test]
+    fn scans_in_the_same_second_and_namesakes_are_all_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let at = 1_765_000_000_123;
+        let a =
+            super::keep_in_history(d.path(), "s3://b/prod/events", "aaaa1111", at, b"1").unwrap();
+        let b =
+            super::keep_in_history(d.path(), "s3://b/prod/events", "aaaa1111", at, b"2").unwrap();
+        let c = super::keep_in_history(d.path(), "s3://b/staging/events", "bbbb2222", at, b"3")
+            .unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 3);
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("events-") && name.ends_with("-aaaa1111.corecut"),
+            "{name}"
+        );
+    }
 }

@@ -373,11 +373,14 @@ fn find<'a>(cols: &'a [ColumnStats], name: &str) -> Option<&'a ColumnStats> {
 }
 
 /// Validate the plan against the snapshot.
+/// The largest target file size a plan takes (1 TiB).
+pub const MAX_TARGET_FILE_MB: u64 = 1 << 20;
+
 pub fn validate(s: &Snapshot, plan: &SimPlan) -> Result<()> {
-    if plan.target_file_mb == 0 {
-        return Err(CoreError::InvalidArgument(
-            "--target-file-mb must be positive".into(),
-        ));
+    if plan.target_file_mb == 0 || plan.target_file_mb > MAX_TARGET_FILE_MB {
+        return Err(CoreError::InvalidArgument(format!(
+            "--target-file-mb must be between 1 and {MAX_TARGET_FILE_MB}"
+        )));
     }
     for c in plan.order_by.iter().chain(&plan.bloom) {
         let col = find(&s.assessment.columns, c)

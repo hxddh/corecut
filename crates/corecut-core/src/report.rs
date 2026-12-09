@@ -289,7 +289,13 @@ pub fn column_physics(
         .iter()
         .filter(|c| c.field_id == col.field_id)
         .collect();
-    let sky = metrics::skyline(&chunks, buckets);
+    let mut sky = metrics::skyline(&chunks, buckets);
+    // The axis's span is a difference of statistic values (max − min):
+    // without values, positions are kept in [0, 1] only.
+    if !with_values {
+        sky.x_min = 0.0;
+        sky.x_max = 1.0;
+    }
     let overlap = metrics::column_overlap(&chunks);
     let files: BTreeMap<u64, &FileRow> = ds.files.iter().map(|f| (f.file_id, f)).collect();
     let span = (sky.x_max - sky.x_min).max(f64::MIN_POSITIVE);

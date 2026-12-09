@@ -670,8 +670,13 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
     out
 }
 
+/// One line of Markdown text: no line breaks, and no raw HTML (names from
+/// the dataset could otherwise carry tags into a rendered report).
 fn md_line(s: &str) -> String {
     s.replace(['\r', '\n'], " ")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn md_cell(s: &str) -> String {
@@ -699,7 +704,9 @@ fn markdown(blocks: &[Block], out: &mut String) {
                 let _ = writeln!(out, "{} {}\n", "#".repeat(*n as usize), md_line(s));
             }
             Block::Para(s) => {
-                let _ = writeln!(out, "{s}\n");
+                // Paragraphs carry file and column names: escaped like
+                // every other line, so no HTML or link renders from them.
+                let _ = writeln!(out, "{}\n", md_line(s));
             }
             Block::Facts(f) => {
                 for (k, v) in f {

@@ -198,14 +198,32 @@ fn emit(json: bool, env: &Envelope, text: impl FnOnce() -> String) {
     if json {
         println!("{}", serde_json::to_string_pretty(env).unwrap_or_default());
     } else if env.ok {
-        print!("{}", text());
+        print!("{}", terminal_safe(&text()));
     }
     if !env.ok
         && !json
         && let Some(e) = &env.error
     {
-        eprintln!("error [{}]: {}", e.code, e.message);
+        eprintln!("error [{}]: {}", e.code, terminal_safe(&e.message));
     }
+}
+
+/// Text for a terminal: control characters (escape sequences in object
+/// names, a `::` workflow command after a carriage return) are shown as
+/// `\u{…}` instead of being interpreted. Newlines and tabs stay.
+pub fn terminal_safe(s: &str) -> String {
+    if !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return s.to_string();
+    }
+    s.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 fn fail(command: &str, json: bool, e: &CoreError) -> u8 {
@@ -310,7 +328,13 @@ pub async fn run(cli: Cli) -> u8 {
                         } else {
                             uri.as_str()
                         };
-                        kept = Some(archive::keep_in_history(dir, name_src, at, &bytes)?);
+                        kept = Some(archive::keep_in_history(
+                            dir,
+                            name_src,
+                            &snap.dataset.meta.dataset_id,
+                            at,
+                            &bytes,
+                        )?);
                     }
                 }
                 let ov = report::overview(&snap, prices.as_ref());
@@ -455,7 +479,7 @@ pub async fn run(cli: Cli) -> u8 {
                             .map_err(|e| CoreError::io(&p.display().to_string(), e))?;
                         eprintln!("wrote {}", p.display());
                     }
-                    None => print!("{doc}"),
+                    None => print!("{}", terminal_safe(&doc)),
                 }
                 Ok(gate(&gate_args, &ov.findings)?.unwrap_or(exit::OK))
             }

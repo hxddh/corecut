@@ -904,11 +904,11 @@ fn keep_history_names_each_scan() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(kept.len(), 1, "{kept:?}");
-    // orders-YYYYmmdd-HHMMSS.corecut, an archive inspect opens.
+    // orders-YYYYmmdd-HHMMSSmmm-<dataset id>.corecut, an archive inspect opens.
     assert!(
         kept[0].starts_with("orders-")
             && kept[0].ends_with(".corecut")
-            && kept[0].len() == 7 + 15 + 8,
+            && kept[0].len() == 7 + 18 + 9 + 8,
         "{kept:?}"
     );
     let o = run(&["inspect", &p(&hist.join(&kept[0]))]);
@@ -1113,4 +1113,60 @@ fn mcp_blocks_signed_custom_endpoint_and_symlink_escape() {
 
     drop(m.child.stdin.take());
     assert!(m.child.wait().unwrap().success());
+}
+
+/// What a prompt-injected agent must not be able to do over MCP.
+#[test]
+fn mcp_refuses_what_an_agent_should_not_do() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    shuffled(&data);
+    let mut m = Mcp::start(t.path());
+    let victim = data.join("p0.parquet");
+    let before = std::fs::read(&victim).unwrap();
+    // Overwrite a data file with an archive.
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": p(&data), "output": p(&victim)}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(std::fs::read(&victim).unwrap(), before);
+    // Read a cloud metadata service.
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": "http://169.254.169.254/latest/meta-data/x.parquet"}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    // Send signed requests to another host through the region.
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": "s3://bucket/t", "region": "evil.example/"}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    // Crash the server with an absurd plan.
+    let out = t.path().join("s.corecut");
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": p(&data), "output": p(&out), "keys": ["id"]}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    let r = m.tool(
+        "simulate_relayout",
+        json!({"archive": p(&out), "order_by": ["id"], "target_file_mb": 17592186044416u64, "rewrite": "dirty"}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    // The server is still there.
+    let r = m.tool("get_overview_and_findings", json!({"archive": p(&out)}));
+    assert_eq!(r["isError"], false, "{r}");
+    // The axis carries no statistic span.
+    let r = m.tool(
+        "inspect_column_physics",
+        json!({"archive": p(&out), "column": "id"}),
+    );
+    let sky = &r["structuredContent"]["skyline"];
+    assert_eq!(
+        (sky["x_min"].as_f64(), sky["x_max"].as_f64()),
+        (Some(0.0), Some(1.0)),
+        "{sky}"
+    );
 }

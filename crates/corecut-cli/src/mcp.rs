@@ -140,6 +140,40 @@ fn tools() -> Value {
 }
 
 /// S3 connection options from a tool call.
+/// Requests an agent's scan may make when it names no budget.
+const AGENT_MAX_REQUESTS: u64 = 200_000;
+/// Bytes an agent's scan may transfer when it names no budget (4 GiB).
+const AGENT_MAX_TRANSFER_BYTES: u64 = 4 << 30;
+
+/// An agent may write archives only: a `.corecut` path that is new or
+/// already an archive (never a data file under an allowed root).
+fn archive_output(p: &Path) -> Result<()> {
+    let shown = p.display().to_string();
+    if p.extension().and_then(|e| e.to_str()) != Some("corecut") {
+        return Err(CoreError::InvalidArgument(format!(
+            "{shown}: `output` must be a .corecut file"
+        )));
+    }
+    if p.exists() && archive::peek(p).is_err() {
+        return Err(CoreError::AccessDenied(format!(
+            "{shown} exists and is not a Corecut archive; refusing to replace it"
+        )));
+    }
+    Ok(())
+}
+
+/// http(s) locations an agent names must be public: not this machine, a
+/// private network or a cloud metadata service.
+fn refuse_internal_host(uri: &str) -> Result<()> {
+    if corecut_core::location::is_internal_http(uri) {
+        return Err(CoreError::AccessDenied(format!(
+            "{}: an agent may only read public http(s) locations",
+            corecut_core::redact::scrub(uri)
+        )));
+    }
+    Ok(())
+}
+
 fn store_opts(args: &Value) -> Result<StoreOptions> {
     let text = |k: &str| {
         str_arg(args, k)
@@ -248,6 +282,7 @@ impl Server {
                 if let Location::Local(p) = &loc {
                     self.allowed(p)?;
                 }
+                refuse_internal_host(uri)?;
                 let metadata = str_arg(args, "metadata").map(str::to_string);
                 if let Some(meta) = &metadata {
                     if meta.contains("://") {
@@ -263,6 +298,9 @@ impl Server {
                 let output = str_arg(args, "output")
                     .map(|o| self.allowed(Path::new(o)))
                     .transpose()?;
+                if let Some(o) = &output {
+                    archive_output(o)?;
+                }
                 let max_transfer_bytes = args
                     .get("max_transfer_mb")
                     .and_then(Value::as_u64)
@@ -272,9 +310,16 @@ impl Server {
                         })
                     })
                     .transpose()?;
+                // An agent's scan is bounded unless it asks for more.
                 let opts = ScanOptions {
-                    max_requests: args.get("max_requests").and_then(Value::as_u64),
-                    max_transfer_bytes,
+                    max_requests: Some(
+                        args.get("max_requests")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(AGENT_MAX_REQUESTS),
+                    ),
+                    max_transfer_bytes: Some(
+                        max_transfer_bytes.unwrap_or(AGENT_MAX_TRANSFER_BYTES),
+                    ),
                     metadata,
                     store: store_opts(args)?,
                     skip_orphans: args.get("skip_orphans").and_then(Value::as_bool) == Some(true),

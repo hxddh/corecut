@@ -57,6 +57,16 @@ pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
         .build()
         .map_err(CoreError::network)?;
     let trimmed_token = token.map(str::trim).filter(|t| !t.is_empty());
+    // A bearer token never goes out in clear text, except to this machine.
+    if trimmed_token.is_some()
+        && let Ok(u) = url::Url::parse(url.trim())
+        && u.scheme() == "http"
+        && !matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    {
+        return Err(CoreError::InvalidArgument(format!(
+            "{shown}: the catalog token is only sent over https"
+        )));
+    }
     let mut req = client.get(url.trim()).header("Accept", "application/json");
     if let Some(t) = trimmed_token {
         req = req.bearer_auth(t);
