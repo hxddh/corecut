@@ -108,12 +108,19 @@ export function Drawer() {
           <If when={result()} else={<Text class="p-2 text-[12px] text-muted-foreground">{state().last_error ? "" : t("drawer.empty")}</Text>}>
             <View testID="drawer-result" class="flex-1 gap-1">
               <Each of={stable() ? [stable()!] : []}>
-                {(r) => (
+                {(r) => {
+                  // Widths and cells once per result, not once per column.
+                  const cols = computed(() => {
+                    const w = widths(r());
+                    return r().columns.map((c, i) => ({ key: `${i}:${c}`, title: c, width: w[i], align: (r().types[i] ?? "").match(/INT|DOUBLE|FLOAT|DECIMAL/i) ? ("end" as const) : ("start" as const) }));
+                  });
+                  const rows = computed(() => r().rows.map((row) => row.map(cell)));
+                  return (
               <DataTable
                 testID="result-table"
                 accessibilityLabel={t("drawer.title")}
-                columns={r().columns.map((c, i) => ({ key: `${i}:${c}`, title: c, width: widths(r())[i], align: (r().types[i] ?? "").match(/INT|DOUBLE|FLOAT|DECIMAL/i) ? ("end" as const) : ("start" as const) }))}
-                data={r().rows.map((row) => row.map(cell))}
+                columns={cols()}
+                data={rows()}
                 rowHeight={26}
                 fontSize={12}
                 fontFamily="monospace"
@@ -123,7 +130,8 @@ export function Drawer() {
                 classes={TABLE_CLASSES}
                 empty={<Text class="p-4 text-[12px] text-muted-foreground">{t("drawer.noRows")}</Text>}
               />
-                )}
+                  );
+                }}
               </Each>
               <If when={result()!.truncated}>
                 <Text class="text-[11px] text-muted-foreground">{t("drawer.truncated")}</Text>

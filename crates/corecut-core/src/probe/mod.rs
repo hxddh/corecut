@@ -75,6 +75,9 @@ pub struct StoreOptions {
     pub anonymous: bool,
     /// AWS profile to sign with, instead of the environment and `AWS_PROFILE`.
     pub profile: Option<String>,
+    /// Short-lived keys a REST catalog vended for the table (it signs with
+    /// them before any other source).
+    pub vended: Option<creds::Credentials>,
 }
 
 /// Build the reader for a location.

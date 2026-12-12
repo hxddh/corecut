@@ -64,9 +64,18 @@ fn scale_bench() {
         corecut_gui::bridge::Outcome::Applied
     );
     row("open the snapshot", t0.elapsed(), None);
+    let t0 = Instant::now();
     let mut app = linux_app();
     app.wait_for_within("id:telemetry", Duration::from_secs(60))
         .unwrap();
+    let first_paint = t0.elapsed();
+    row("launch to the Summary page", first_paint, None);
+
+    // Idle: nothing runs, so the app does no work at all (no polling).
+    let w0 = work(&app);
+    std::thread::sleep(Duration::from_millis(1500));
+    let idle = delta(w0, work(&app)).unwrap();
+    row("idle for 1.5 s", Duration::ZERO, Some(idle));
 
     let (t0, w0) = (Instant::now(), work(&app));
     app.press("id:sidebar-toggle").unwrap();
@@ -97,7 +106,8 @@ fn scale_bench() {
     let (t0, w0) = (Instant::now(), work(&app));
     app.press("id:scope").unwrap();
     app.wait_for("id:scope-filter").unwrap();
-    row("open the scope menu", t0.elapsed(), delta(w0, work(&app)));
+    let scope_menu = delta(w0, work(&app)).unwrap();
+    row("open the scope menu", t0.elapsed(), Some(scope_menu));
     let (t0, w0) = (Instant::now(), work(&app));
     app.press("id:partition-dt=0007").unwrap();
     app.wait_for_within("id:scope-reset", Duration::from_secs(60))
@@ -115,7 +125,18 @@ fn scale_bench() {
     app.wait_for_within("id:cmp-files", Duration::from_secs(60))
         .unwrap();
     row("change the plan", t0.elapsed(), delta(w0, work(&app)));
+    let (t0, w0) = (Instant::now(), work(&app));
+    app.press("id:nav-history").unwrap();
+    app.wait_for_within("id:page-history", Duration::from_secs(60))
+        .unwrap();
+    row("History page", t0.elapsed(), delta(w0, work(&app)));
 
+    // Budgets: what the app's core does, not wall time (machines differ).
+    let budgets = [
+        ("idle layouts", idle.0, 0),
+        ("idle mounted items", idle.2, 0),
+        ("scope menu mounted items", scope_menu.2, 600),
+    ];
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         let text = format!(
             "### Scale benchmark: 2,000 files × 120 columns × 400 partitions\n\n{out}\nThe headless driver adds about 100 ms to every press (its floor is the sidebar toggle).\n"
@@ -124,5 +145,8 @@ fn scale_bench() {
             .append(true)
             .open(path)
             .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+    }
+    for (what, got, max) in budgets {
+        assert!(got <= max, "{what}: {got} > budget {max}");
     }
 }

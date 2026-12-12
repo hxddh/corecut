@@ -44,19 +44,23 @@ pub struct HttpReader {
 }
 
 fn build_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(60))
-        .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(CoreError::network)
+    crate::location::guard_client(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(60))
+            .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION"))),
+    )
+    .build()
+    .map_err(CoreError::network)
 }
 
 impl HttpReader {
     /// Reader for `s3://bucket/...`.
     pub fn s3(bucket: &str, opts: &StoreOptions) -> Result<Self> {
-        let chain = CredentialChain::default().with_profile(opts.profile.clone());
+        let chain = CredentialChain::default()
+            .with_profile(opts.profile.clone())
+            .with_vended(opts.vended.clone());
         let region = opts
             .region
             .clone()

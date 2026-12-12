@@ -162,6 +162,7 @@ impl ScanRequest {
             region: non_blank(&self.region),
             anonymous: self.anonymous,
             profile,
+            vended: None,
         })
     }
 
@@ -503,16 +504,21 @@ pub struct AppBridge {
     generation: AtomicU64,
     /// The heavy parts of the last light state, as JSON by name.
     parts: Mutex<BTreeMap<&'static str, String>>,
+    /// The light state of the last revision, without `busy`: while a job
+    /// runs the revision stays and only `busy` is read again.
+    light: Mutex<Option<(u64, serde_json::Map<String, serde_json::Value>)>>,
 }
 
 /// The parts of the state the views read but that rarely change: sent
 /// apart, so a view only parses one again when it did (`state_light_json`).
-pub const STATE_PARTS: [&str; 5] = [
+pub const STATE_PARTS: [&str; 7] = [
     "dataset",
     "projection",
     "scope_choices",
     "diff",
     "sortable_columns",
+    "drawer",
+    "scope_summary",
 ];
 
 impl std::fmt::Debug for AppBridge {
@@ -555,7 +561,7 @@ fn keep_history(state: &Mutex<State>, req: &ScanRequest, uri: &str, a: &Archive)
     if let Err(e) = written {
         let mut s = lock(state);
         s.last_error = Some(e.to_info());
-        s.revision += 1;
+        bump(&mut s);
     }
 }
 
@@ -593,6 +599,35 @@ pub fn history_all(dir: &Path) -> Result<Vec<archive::RankedDataset>> {
     archive::rank_dir(dir, archive::RankSort::Waste)
 }
 
+/// What runs now, with its progress.
+fn busy_of(s: &State) -> Vec<Busy> {
+    s.running
+        .iter()
+        .map(|(k, r)| {
+            let t: Option<ProbeTelemetry> = r.telemetry.as_ref().map(|t| t.snapshot());
+            Busy {
+                kind: *k,
+                phase: r.phase.clone(),
+                generation: r.generation,
+                label: r.label.clone(),
+                elapsed_ms: r.started.elapsed().as_millis() as u64,
+                requests: t.as_ref().map(|t| t.get + t.list).unwrap_or(0),
+                wire_bytes: t.map(|t| t.wire_bytes).unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+/// Wakes [`AppBridge::wait_revision`] callers: every state change goes
+/// through [`bump`].
+static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A state change: a new revision, and whoever waits for one hears it.
+fn bump(s: &mut State) {
+    s.revision += 1;
+    CHANGED.notify_waiters();
+}
+
 fn lock(s: &Mutex<State>) -> MutexGuard<'_, State> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -625,6 +660,7 @@ impl AppBridge {
             state: Arc::new(Mutex::new(State::default())),
             generation: AtomicU64::new(0),
             parts: Mutex::new(BTreeMap::new()),
+            light: Mutex::new(None),
         }
     }
 
@@ -662,7 +698,7 @@ impl AppBridge {
             ) {
                 prev.cancel.cancel();
             }
-            s.revision += 1;
+            bump(&mut s);
         }
         let fut = work(cancel.clone());
         let state = Arc::clone(&self.state);
@@ -678,7 +714,7 @@ impl AppBridge {
                 Outcome::Superseded
             } else {
                 s.running.remove(&kind);
-                s.revision += 1;
+                bump(&mut s);
                 if cancel.is_cancelled() {
                     Outcome::Cancelled
                 } else {
@@ -796,7 +832,7 @@ impl AppBridge {
                         if let Some(r) = s.running.get_mut(&JobKind::Load) {
                             r.phase = Some("reconcile".into());
                         }
-                        s.revision += 1;
+                        bump(&mut s);
                     }
                     // Only the listing: every object the first phase read
                     // is reused, none is read again.
@@ -959,7 +995,7 @@ impl AppBridge {
     pub fn set_view(&self, v: View) {
         let mut s = lock(&self.state);
         s.view = v;
-        s.revision += 1;
+        bump(&mut s);
     }
 
     pub fn select_column(&self, column: &str) -> Result<()> {
@@ -973,7 +1009,7 @@ impl AppBridge {
             )));
         }
         s.column = Some(column.to_string());
-        s.revision += 1;
+        bump(&mut s);
         Ok(())
     }
 
@@ -1005,7 +1041,7 @@ impl AppBridge {
         s.plan = plan;
         s.projection = Some(p);
         s.sample = None;
-        s.revision += 1;
+        bump(&mut s);
         Ok(())
     }
 
@@ -1312,7 +1348,7 @@ impl AppBridge {
                             if let Some(r) = s.running.get_mut(&JobKind::Load) {
                                 r.phase = Some("reconcile".into());
                             }
-                            s.revision += 1;
+                            bump(&mut s);
                         }
                         return match reconcile(&loc, reader, &first, &cx).await {
                             Ok(full) => Ok((full.partial, archive_of(full.dataset, &keys)?)),
@@ -1339,7 +1375,7 @@ impl AppBridge {
             s.diff = Some(report::diff(&b.archive, &a.archive));
         }
         s.prediction = None;
-        s.revision += 1;
+        bump(&mut s);
     }
 
     // -- evidence --------------------------------------------------------------
@@ -1380,7 +1416,7 @@ impl AppBridge {
                 result: None,
                 error: None,
             });
-            s.revision += 1;
+            bump(&mut s);
         }
         let q2 = text.clone();
         Ok(self.submit(
@@ -1418,7 +1454,7 @@ impl AppBridge {
             r.cancel.cancel();
         }
         s.drawer = None;
-        s.revision += 1;
+        bump(&mut s);
     }
 
     // -- projection -----------------------------------------------------------
@@ -1445,22 +1481,7 @@ impl AppBridge {
                 s.before.as_ref().map(|x| x.path.display().to_string()),
                 s.after.as_ref().map(|x| x.path.display().to_string()),
             ),
-            busy: s
-                .running
-                .iter()
-                .map(|(k, r)| {
-                    let t: Option<ProbeTelemetry> = r.telemetry.as_ref().map(|t| t.snapshot());
-                    Busy {
-                        kind: *k,
-                        phase: r.phase.clone(),
-                        generation: r.generation,
-                        label: r.label.clone(),
-                        elapsed_ms: r.started.elapsed().as_millis() as u64,
-                        requests: t.as_ref().map(|t| t.get + t.list).unwrap_or(0),
-                        wire_bytes: t.map(|t| t.wire_bytes).unwrap_or(0),
-                    }
-                })
-                .collect(),
+            busy: busy_of(&s),
             last_error: s.last_error.clone(),
             drawer: s.drawer.clone(),
             partial: s.partial,
@@ -1561,7 +1582,7 @@ impl AppBridge {
     pub fn set_scope(&self, sc: Scope) -> Result<()> {
         let mut s = lock(&self.state);
         s.apply_scope(sc)?;
-        s.revision += 1;
+        bump(&mut s);
         Ok(())
     }
 
@@ -1587,6 +1608,21 @@ impl AppBridge {
     /// A part whose fingerprint is unchanged need not be read again.
     pub fn state_light_json(&self) -> String {
         use std::hash::{Hash, Hasher};
+        // Same revision: only what runs moved on (a job's progress).
+        {
+            let st = lock(&self.state);
+            let cache = self.light.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((rev, obj)) = cache.as_ref()
+                && *rev == st.revision
+            {
+                let mut obj = obj.clone();
+                obj.insert(
+                    "busy".into(),
+                    serde_json::to_value(busy_of(&st)).unwrap_or_default(),
+                );
+                return serde_json::Value::Object(obj).to_string();
+            }
+        }
         // Through text: `to_value` refuses maps whose keys are not strings,
         // which the JSON text writes as strings.
         let text = self.state_json();
@@ -1606,7 +1642,59 @@ impl AppBridge {
             kept.insert(name, text);
         }
         obj.insert("parts".into(), serde_json::Value::Object(fingerprints));
+        if let Some(serde_json::Value::Number(rev)) = obj.get("revision")
+            && let Some(rev) = rev.as_u64()
+        {
+            *self.light.lock().unwrap_or_else(|e| e.into_inner()) = Some((rev, obj.clone()));
+        }
         serde_json::Value::Object(obj).to_string()
+    }
+
+    /// Runs `f` off the UI thread (on the bridge's blocking pool).
+    pub async fn off_ui<T, F>(&self, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        match self.rt.spawn_blocking(f).await {
+            Ok(v) => v,
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        }
+    }
+
+    /// Resolves with the revision once it differs from `seen`; while a job
+    /// runs, after at most 100 ms anyway (its progress moved), and after
+    /// `idle_ms` at the latest. Nothing is read while nothing changes.
+    pub async fn wait_revision(&self, seen: u64, idle_ms: u64) -> u64 {
+        let state = Arc::clone(&self.state);
+        let task = self.rt.spawn(async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(idle_ms);
+            loop {
+                let changed = CHANGED.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let (rev, busy) = {
+                    let s = lock(&state);
+                    (s.revision, !s.running.is_empty())
+                };
+                if rev != seen {
+                    return rev;
+                }
+                let wake = if busy {
+                    (tokio::time::Instant::now() + std::time::Duration::from_millis(100))
+                        .min(deadline)
+                } else {
+                    deadline
+                };
+                tokio::select! {
+                    _ = &mut changed => {}
+                    _ = tokio::time::sleep_until(wake) => {
+                        return lock(&state).revision;
+                    }
+                }
+            }
+        });
+        task.await.unwrap_or(seen)
     }
 
     /// One heavy part of the last light state, as JSON (`null` when unknown).
@@ -1667,6 +1755,7 @@ impl AppBridge {
             revision: keep.2 + 1,
             ..State::default()
         };
+        CHANGED.notify_waiters();
     }
 }
 

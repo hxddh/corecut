@@ -32,6 +32,7 @@ impl StoreArgs {
             region: self.region.clone(),
             anonymous: self.no_sign,
             profile: self.profile.clone(),
+            vended: None,
         }
     }
 }
@@ -685,7 +686,10 @@ pub async fn run(cli: Cli) -> u8 {
             })();
             r.unwrap_or_else(|e| fail("rank", json, &e))
         }
-        Command::Mcp { allow_root } => match crate::mcp::serve(allow_root, cancel).await {
+        Command::Mcp {
+            allow_root,
+            allow_internal_hosts,
+        } => match crate::mcp::serve(allow_root, allow_internal_hosts, cancel).await {
             Ok(()) => exit::OK,
             Err(e) => {
                 eprintln!("error [{}]: {}", e.code(), e);

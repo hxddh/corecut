@@ -339,7 +339,8 @@ fn is_dict_encoding(e: Encoding) -> bool {
     matches!(e, Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY)
 }
 
-/// Share of data pages that are PLAIN, from `encoding_stats` only.
+/// Share of data pages not dictionary-encoded (PLAIN, or the DELTA_*
+/// encodings v2 writers fall back to), from `encoding_stats` only.
 pub fn data_page_plain_ratio(c: &ColumnChunkMetaData) -> Option<f64> {
     let stats = c.page_encoding_stats()?;
     let (mut plain, mut total) = (0u64, 0u64);
@@ -347,7 +348,7 @@ pub fn data_page_plain_ratio(c: &ColumnChunkMetaData) -> Option<f64> {
         if matches!(s.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2) {
             let n = s.count.max(0) as u64;
             total += n;
-            if s.encoding == Encoding::PLAIN {
+            if !is_dict_encoding(s.encoding) {
                 plain += n;
             }
         }
@@ -413,6 +414,16 @@ pub fn chunk_rows(md: &ParquetMetaData, file_id: u64, field_ids: &[i32]) -> Vec<
                     (bound_key(s, d, k, false), bound_key(s, d, k, true))
                 }
                 _ => (None, None),
+            };
+            // A NaN bound (IEEE 754 total order, Parquet 2.13) orders
+            // nothing a lookup compares with: no interval for this chunk.
+            let nan = |b: &Option<(Vec<u8>, String)>| {
+                b.as_ref().is_some_and(|(_, shown)| shown.contains("NaN"))
+            };
+            let (min, max) = if nan(&min) || nan(&max) {
+                (None, None)
+            } else {
+                (min, max)
             };
             out.push(ChunkRow {
                 file_id,
@@ -733,6 +744,19 @@ pub fn add_footer(b: &mut Builder, file_id: u64, size: u64, footer: ParquetFoote
         && let Some(id) = ids.get(first.column_idx as usize)
     {
         *b.sort_votes.entry(*id).or_default() += 1;
+    }
+    // ALP (Parquet 2.14, a preview) is not decodable by readers that
+    // predate it: worth knowing before an engine is asked to read the table.
+    if md
+        .row_groups()
+        .iter()
+        .flat_map(|rg| rg.columns())
+        .any(|c| c.encodings().any(|e| e == Encoding::ALP))
+    {
+        b.warn(
+            warn::NEWER_ENCODING,
+            "columns use the ALP encoding (Parquet 2.14, preview): readers older than it cannot decode them",
+        );
     }
     b.chunks.extend(chunk_rows(&md, file_id, &ids));
     facts.format_version

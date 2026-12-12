@@ -277,6 +277,32 @@
 | Parquet 60 | 写入端截断的字符串 max（`is_max_value_exact = false`）扩展为前缀 + `0xFF`，区间仍能覆盖全部值 |
 | 兼容 | 归档格式保持 `corecut.archive/v1`；`fields.extra_bytes` 等新列在旧归档中取默认值；零新依赖 |
 
+### 0.20 v4.0：原生图表、即时响应、读懂当前格式（2026-12-12）
+
+依据：`docs/evaluations/v4.0-evaluation.md`（对 3.2.0 的核心、App 与外部格式的全面审查）。判断不变，呈现、速度与格式覆盖面质变；一次发布。
+
+| 项 | 结论 |
+|---|---|
+| MCP 网络 | `serve` 进程内所有连接自行解析域名并拒绝内网地址（回环、私网、链路本地、共享地址、0.0.0.0/8；IPv4 映射的 IPv6 同样判断）；结尾带点的主机名按去点后判断；`endpoint`、归档中记录的位置、catalog 返回的 endpoint 与 `uri` 同规则。`corecut mcp --allow-internal-hosts` 由启动者显式放开（本机 MinIO 等） |
+| 采样 | 阶段 2 解码字节上限 = `sample_mb × 4`，夹在 64–768 MiB；超出即停止并在 `SampleReport.truncated` 标明 |
+| 元数据大小 | 列表中已知大小的元数据对象同样受 256 MiB 上限约束 |
+| 一致性 | 漏斗、`inspect --column` 与精准重写排名都在 R3 的单元上计算（`rules::units_of`）；多键时精准重写收益取最差键，不再累加 |
+| 脚本 | Trino：排序或换编码时 `file_size_threshold` 取最大文件之上，并设置 `target_max_file_size`；分区值为 decimal/binary 时不写字面量（整条改为全表重写并说明），uuid 为文本；嵌套排序键逐段加引号 |
+| 证据 SQL | R1 与规则同一条件（列有字典且某列块 PLAIN 比例低于阈值）；R4、R7 与概览排除 `skipped:pinned by ref` |
+| 删除文件 | 只被分支/标签引用的删除文件不计入 R6 与总量；Iceberg 用数据序列号判断位置删除是否作用于数据文件（删除序列号 ≥ 数据序列号） |
+| R9 | 含以 `.` 或 `_` 开头、且不含 `=` 的路径段的文件视为隐藏文件，不算孤儿（与 Iceberg `remove_orphan_files` 一致） |
+| R1 | 有字典页的列块中，任何非字典编码（PLAIN、DELTA_*）的数据页都算回退 |
+| 规模 | 按分区评估逐个构建、逐个丢弃，表级 manifest 字节只算一次；历史 manifest 条目不保留统计 |
+| 规则版本 | `RULES_VERSION = 5` |
+| 状态推送 | App 以 `Corecut.waitRevision(rev, idle_ms)` 跟随 bridge：有变化即返回，任务运行时至多 100 ms 返回一次，空闲时不做任何工作；同一 revision 只重读 `busy`；`drawer`、`scope_summary` 为独立部分 |
+| 异步 | 列视图、写入方、片段矩阵、历史、脚本与方案投影在 bridge 的阻塞线程池上执行，TSX 经 `resource()` 读取 |
+| 虚拟化 | 范围菜单、列选择器为 `List`；查询结果列宽与单元格每个结果只算一次 |
+| 性能预算 | `scale_bench` 在 CI 中断言：空闲 1.5 s 内 layouts 与 mounted 为 0；打开范围菜单挂载 ≤ 600 |
+| 图表 | 全部使用 Native Shell `Plot`（键盘逐点、读屏描述、跟随减少动态效果）；新增数据只有 `Overview.file_sizes`（存活数据文件按 2 的幂分桶） |
+| 平台 | `singleInstance`；`secondInstance` 只接受路径参数；扫描中退出需确认；后台长任务结束时 `requestAttention`；Windows/Linux 菜单在标题栏左侧；关闭数据集为 ⇧⌘W（仅主窗口），⌘W 关闭窗口；侧栏宽度、开合与证据区高度写入偏好；首帧前应用外观与语言；数字分组与时间按系统区域 |
+| 格式 | v3 表同时存在 v2 位置删除与删除向量时 `W_MIXED_DELETES`；REST catalog 请求 `X-Iceberg-Access-Delegation: vended-credentials`，取 `storage-credentials`（最长前缀）或 `config` 中的 S3 密钥、endpoint、region，用户显式设置者优先；min/max 为 NaN 的列块不建区间；ALP 编码与 Lance 2.3+ 文件 `W_NEWER_ENCODING`；Lance 片段报告文件格式版本，混用时 `W_MIXED_FILE_VERSIONS` |
+| 兼容 | 归档格式不变；新字段在旧归档中取默认值；零新依赖 |
+
 ---
 
 ## 1. 产品定义

@@ -207,11 +207,13 @@ pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel>
     };
 
     // Zone maps on the key column, inside the partition when filtered.
-    let key_chunks: Vec<&ChunkRow> = ds
-        .chunks
-        .iter()
-        .filter(|c| c.field_id == key.field_id)
-        .collect();
+    let key_chunks: Vec<&ChunkRow> = crate::rules::units_of(
+        &ds.chunks
+            .iter()
+            .filter(|c| c.field_id == key.field_id)
+            .collect::<Vec<_>>(),
+        &crate::rules::modelled_files(ds),
+    );
     let z_before = if use_parts {
         let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
         for c in &key_chunks {

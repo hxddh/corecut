@@ -122,8 +122,11 @@ opens the table it names, in the CLI and in the app: Corecut asks the
 catalog for the table's location and current metadata file, then reads the
 table as usual. The only authentication is a bearer token in
 `CORECUT_CATALOG_TOKEN`; it is sent to the catalog only and never stored.
-Storage access uses the credentials below; catalogs that vend credentials,
-OAuth2 flows and SigV4-signed catalogs (Glue, S3 Tables) are not supported.
+Corecut asks the catalog for vended credentials: when it returns short-lived
+S3 keys (and the store's endpoint and region) for the table, those read it,
+unless the scan names a profile, anonymous access or its own endpoint.
+Otherwise storage access uses the credentials below. OAuth2 flows and
+SigV4-signed catalogs (Glue, S3 Tables) are not supported.
 
 `--key <column>` (repeatable, on `scan`, `inspect`, `report` and `sim`)
 names the columns queries filter on; order is judged on them only. Without
@@ -173,6 +176,16 @@ a maintenance run can be checked in one step. Drop a folder to scan it,
 one `.corecut` to open it, two to compare them in drop order, or a link
 from a browser (an `https://` object or a catalog's table URL) to scan it.
 
+Every chart is a native one: health as a gauge, where the bytes are (every
+column as a tile), file sizes against the target, each row group's span on
+the key as a Gantt with how many cover each value, commits over time by
+operation, writers as bubbles, partitions as a treemap shaded by what needs
+a rewrite, the fix plan's funnel and the return of each partition it
+rewrites, and per-column changes in Compare. Each one steps with the arrow
+keys, reads to a screen reader, and scopes or selects what it shows when
+pressed. The app wakes only when something changes; long lists draw only
+what is on screen.
+
 **Export Report** (File menu, or the Summary page) saves the diagnosis —
 findings, where they are, how to fix them, and the fix plan with its
 script — as a web page or Markdown, in the app's language. The Fix Plan
@@ -185,9 +198,11 @@ folder by waste.
 Settings (⌘, / Ctrl+,) open in a window of their own: appearance and
 language, the scan budget, the history folder and table metadata, S3
 connections, redacted exports. Help › Rule Reference explains every rule.
-The window, recent datasets (File › Open Recent), saved plans and settings
-are kept between launches. A long scan shows on the Dock or taskbar and,
-when the app is in the background, ends with a notification. English and
+The window and its layout, recent datasets (File › Open Recent), saved
+plans and settings are kept between launches. One app runs at a time: a
+`.corecut` opened from a file manager goes to the open window. A long scan
+shows on the Dock or taskbar and, when the app is in the background, ends
+with a notification; quitting during a scan asks first. English and
 Simplified Chinese, following the system by default.
 
 | Action | macOS | Windows / Linux |
@@ -198,7 +213,8 @@ Simplified Chinese, following the system by default.
 | Compare snapshots | ⌘D | Ctrl+D |
 | Rescan | ⌘R | Ctrl+R |
 | Rescan and compare | ⇧⌘R | Ctrl+Shift+R |
-| Close | ⌘W | Ctrl+W |
+| Close dataset | ⇧⌘W | Ctrl+Shift+W |
+| Close window | ⌘W | Ctrl+W |
 | Settings | ⌘, | Ctrl+, |
 | Pages, in sidebar order | ⌘1 – ⌘9 | Ctrl+1 – Ctrl+9 |
 | Show or hide the sidebar | ⌥⌘S | Ctrl+Alt+S |
@@ -212,9 +228,11 @@ Simplified Chinese, following the system by default.
 `inspect_forensics`, `inspect_column_physics`, `simulate_relayout`, `diff_snapshots`,
 `rank_datasets` and `run_evidence_sql` over stdio. Local paths are limited
 to `--allow-root` directories and archives are the only files it writes;
-http(s) locations must be public hosts; a scan is bounded (200,000 requests,
-4 GiB) unless the call names a budget; statistic values never leave the
-server.
+http(s) locations and endpoints must be public hosts, checked again after
+DNS resolution (`--allow-internal-hosts` lets the person who starts the
+server allow a local store such as MinIO); a scan is bounded (200,000
+requests, 4 GiB) unless the call names a budget; statistic values never
+leave the server.
 
 ```json
 {

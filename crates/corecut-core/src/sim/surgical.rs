@@ -134,6 +134,7 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
         }
     }
     let keys = key_columns(s, plan);
+    let modelled = crate::rules::modelled_files(&s.dataset);
     let mut chunks_of: BTreeMap<u64, Vec<&ChunkRow>> = BTreeMap::new();
     for c in ds.chunks.iter().filter(|c| keys.contains(&c.field_id)) {
         chunks_of.entry(c.file_id).or_default().push(c);
@@ -217,6 +218,7 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
                 .filter(|f| reasons(f).is_some_and(|r| r.contains(&scope::DirtyReason::IndexGap)))
                 .map(|f| f.size_bytes)
                 .sum();
+            // A query filters on one key at a time: the worst key, as in R3.
             let mut excess = 0f64;
             for k in &keys {
                 let cs: Vec<&ChunkRow> = files
@@ -224,10 +226,10 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
                     .flat_map(|f| chunks_of.get(&f.file_id).into_iter().flatten().copied())
                     .filter(|c| c.field_id == *k)
                     .collect();
-                let o = metrics::column_overlap(&cs);
+                let o = metrics::column_overlap(&crate::rules::units_of(&cs, &modelled));
                 if let Some(e) = o.ebsf {
                     let ideal = 1.0 / o.intervals.max(1) as f64;
-                    excess += (e - ideal).max(0.0) * o.total_bytes as f64;
+                    excess = excess.max((e - ideal).max(0.0) * o.total_bytes as f64);
                 }
             }
             let reclaim: u64 = files

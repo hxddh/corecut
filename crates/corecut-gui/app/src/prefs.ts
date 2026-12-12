@@ -25,6 +25,15 @@ export interface Prefs {
   plans: Record<string, SavedPlan[]>;
   /** Query keys declared for each dataset (by its id). */
   keys: Record<string, string[]>;
+  /** The window's layout as the user left it. */
+  layout?: Layout;
+}
+
+/** The parts of the window the user sizes, shows and hides. */
+export interface Layout {
+  sidebarWidth: number;
+  sidebarOpen: boolean;
+  evidenceHeight: number;
 }
 
 /** A fix plan kept to compare with others. */
@@ -57,6 +66,7 @@ export async function loadPrefs(): Promise<Prefs> {
         recent: Array.isArray(p.recent) ? p.recent.slice(0, MAX_RECENT) : [],
         plans: p.plans && typeof p.plans === "object" ? p.plans : {},
         keys: p.keys && typeof p.keys === "object" ? p.keys : {},
+        layout: p.layout && typeof p.layout === "object" ? p.layout : undefined,
       });
     }
   } catch {

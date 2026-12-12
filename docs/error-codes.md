@@ -42,6 +42,9 @@ test in `corecut-core` (`error::tests::codes_are_documented`).
 | `W_UNSUPPORTED_DATA_FILE_FORMAT` | ORC/Avro data files are listed but not probed |
 | `W_EXTERNAL_DATA_LOCATION` | Iceberg data path points outside the table location |
 | `W_ENCRYPTED_FILE` | encrypted Parquet footers recorded without column detail |
+| `W_NEWER_ENCODING` | data written in a format older readers cannot decode (Parquet's ALP encoding, Lance 2.3+ files) |
+| `W_MIXED_FILE_VERSIONS` | a Lance dataset's data files are of several file format versions |
+| `W_MIXED_DELETES` | an Iceberg v3 table still holds v2 position delete files beside deletion vectors |
 | `W_ANONYMOUS_S3` | S3 requests were sent unsigned |
 | `W_RANGE_IGNORED` | a server ignored `Range` at least once |
 | `W_PARTIAL_RESULT` | the budget stopped probing early |

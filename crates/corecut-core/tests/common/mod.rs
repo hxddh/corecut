@@ -31,6 +31,7 @@ pub fn s3_opts(endpoint: &str) -> ScanOptions {
             anonymous: true,
             region: Some("us-east-1".into()),
             profile: None,
+            vended: None,
         },
         ..ScanOptions::default()
     }

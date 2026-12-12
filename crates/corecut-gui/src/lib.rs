@@ -108,6 +108,15 @@ impl Corecut {
         bridge().revision() as f64
     }
 
+    /// Resolves once the revision differs from `seen`, after at most
+    /// 100 ms while a job runs (to show its progress), and after `idle_ms`
+    /// at the latest: the app follows the state without polling it.
+    pub async fn wait_revision(seen: f64, idle_ms: f64) -> f64 {
+        bridge()
+            .wait_revision(seen as u64, idle_ms.clamp(100.0, 60_000.0) as u64)
+            .await as f64
+    }
+
     /// Paths given on the command line or in `CORECUT_OPEN` (separated by the OS path separator).
     pub fn initial_paths() -> Vec<String> {
         let mut out: Vec<String> = std::env::args()
@@ -302,11 +311,15 @@ impl Corecut {
 
     /// The projection of a plan (JSON `SimPlan`) on the snapshot in view,
     /// without making it the plan.
-    pub fn project_plan(plan: String) -> Result<String, String> {
+    pub async fn project_plan(plan: String) -> Result<String, String> {
         let plan: SimPlan =
             serde_json::from_str(&plan).map_err(|e| format!("invalid plan: {e}"))?;
-        let p = bridge().project(&plan).map_err(err)?;
-        serde_json::to_string(&p).map_err(|e| e.to_string())
+        bridge()
+            .off_ui(move || {
+                let p = bridge().project(&plan).map_err(err)?;
+                serde_json::to_string(&p).map_err(|e| e.to_string())
+            })
+            .await
     }
 
     /// The keys of a report's labels (the app passes them translated).
@@ -399,19 +412,28 @@ impl Corecut {
 
     /// The snapshots of the open dataset in the folder `dir`, oldest first
     /// (JSON `HistoryEntry[]`); every dataset's when none is open.
-    pub fn history(dir: String) -> Result<String, String> {
+    pub async fn history(dir: String) -> Result<String, String> {
         let id = bridge()
             .current()
             .map(|a| a.snapshot.dataset.meta.dataset_id.clone());
-        let list = bridge::history(std::path::Path::new(&dir), id.as_deref()).map_err(err)?;
-        serde_json::to_string(&list).map_err(|e| e.to_string())
+        bridge()
+            .off_ui(move || {
+                let list =
+                    bridge::history(std::path::Path::new(&dir), id.as_deref()).map_err(err)?;
+                serde_json::to_string(&list).map_err(|e| e.to_string())
+            })
+            .await
     }
 
     /// Latest snapshot per dataset in `dir`, ranked by reclaimable waste
     /// (JSON `RankedDataset[]`).
-    pub fn history_all(dir: String) -> Result<String, String> {
-        let list = bridge::history_all(std::path::Path::new(&dir)).map_err(err)?;
-        serde_json::to_string(&list).map_err(|e| e.to_string())
+    pub async fn history_all(dir: String) -> Result<String, String> {
+        bridge()
+            .off_ui(move || {
+                let list = bridge::history_all(std::path::Path::new(&dir)).map_err(err)?;
+                serde_json::to_string(&list).map_err(|e| e.to_string())
+            })
+            .await
     }
 
     /// Saves the current dataset to `path` (`salt_path` as in [`Corecut::export`]).
@@ -432,11 +454,15 @@ impl Corecut {
     }
 
     /// The selected column's zone-map strip and skyline as JSON (`null` without a column).
-    pub fn column_view(buckets: f64) -> Result<String, String> {
-        let v = bridge()
-            .column_view(buckets.max(16.0) as usize)
-            .map_err(err)?;
-        serde_json::to_string(&v).map_err(|e| e.to_string())
+    pub async fn column_view(buckets: f64) -> Result<String, String> {
+        bridge()
+            .off_ui(move || {
+                let v = bridge()
+                    .column_view(buckets.max(16.0) as usize)
+                    .map_err(err)?;
+                serde_json::to_string(&v).map_err(|e| e.to_string())
+            })
+            .await
     }
 
     /// Sets the relayout plan (JSON `SimPlan`) and computes stage 1 at once.
@@ -459,10 +485,14 @@ impl Corecut {
     }
 
     /// The maintenance script of the current plan in `dialect`.
-    pub fn script(dialect: String, table: String) -> Result<String, String> {
+    pub async fn script(dialect: String, table: String) -> Result<String, String> {
         bridge()
-            .script(&dialect, Some(table).filter(|t| !t.is_empty()))
-            .map_err(err)
+            .off_ui(move || {
+                bridge()
+                    .script(&dialect, Some(table).filter(|t| !t.is_empty()))
+                    .map_err(err)
+            })
+            .await
     }
 
     /// The `corecut sim` command reproducing the current plan.
@@ -516,13 +546,19 @@ impl Corecut {
     }
 
     /// Writer cohorts, commits and pinned refs of the snapshot in view (JSON, `null` without one).
-    pub fn forensics() -> String {
-        serde_json::to_string(&bridge().forensics()).unwrap_or_else(|_| "null".into())
+    pub async fn forensics() -> String {
+        bridge()
+            .off_ui(|| {
+                serde_json::to_string(&bridge().forensics()).unwrap_or_else(|_| "null".into())
+            })
+            .await
     }
 
     /// Fragments, deletes, dead bytes and index coverage of the snapshot in view (JSON, `null` without one).
-    pub fn matrix() -> String {
-        serde_json::to_string(&bridge().matrix()).unwrap_or_else(|_| "null".into())
+    pub async fn matrix() -> String {
+        bridge()
+            .off_ui(|| serde_json::to_string(&bridge().matrix()).unwrap_or_else(|_| "null".into()))
+            .await
     }
 }
 

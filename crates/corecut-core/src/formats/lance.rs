@@ -1149,6 +1149,33 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             }
         })),
     );
+    // Files of several format versions: compaction rewrites them to one.
+    // 2.3 and later are not stable yet: engines may not read them.
+    let versions: BTreeSet<String> = b
+        .files
+        .iter()
+        .filter(|f| f.is_live_data())
+        .filter_map(|f| f.format_version.clone())
+        .collect();
+    if versions.len() > 1 {
+        b.warn(
+            warn::MIXED_FILE_VERSIONS,
+            format!(
+                "data files of {} Lance file format versions ({}): compaction rewrites them to one",
+                versions.len(),
+                versions.iter().cloned().collect::<Vec<_>>().join(", ")
+            ),
+        );
+    }
+    if let Some(v) = versions.iter().find(|v| {
+        let mut it = v.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+        (it.next().unwrap_or(0), it.next().unwrap_or(0)) >= (2, 3)
+    }) {
+        b.warn(
+            warn::NEWER_ENCODING,
+            format!("data files use the Lance {v} file format, not stable yet: readers may not decode them"),
+        );
+    }
     Ok(())
 }
 
