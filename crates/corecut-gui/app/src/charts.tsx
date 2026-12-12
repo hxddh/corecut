@@ -3,7 +3,7 @@
 // follows the system's reduce-motion setting. They draw only what the core
 // computed; pressing a mark scopes the pages to it or opens its evidence.
 import { computed, signal, Text, View } from "nsh";
-import { Arc, Area, Bar, Dot, Grid, Line, Plot, PlotAxis, Treemap } from "nsh/base";
+import { Arc, Area, Bar, Dot, Grid, Line, Plot, PlotAxis, Treemap } from "nsh/base/plot";
 import { t } from "nsh/i18n";
 import { bytes, count, num, share } from "./format";
 import type { ColumnDiff, ColumnStats, HistoryEntry, Overview, PartitionRoi, ScopeChoice, TimeBucket, WriterCohort } from "./types";

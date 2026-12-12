@@ -2,7 +2,7 @@
 // file order, and the overlap depth across the value range below. Wide,
 // stacked spans are what keep a filter from skipping row groups.
 import { computed, Scroll, signal, Text, View } from "nsh";
-import { Area, Bar, Plot } from "nsh/base";
+import { Area, Bar, Plot } from "nsh/base/plot";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { tail, bytes, count, fixed, num, share } from "../format";
