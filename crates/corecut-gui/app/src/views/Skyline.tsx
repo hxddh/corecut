@@ -1,7 +1,7 @@
 // Zone maps (or fragments): each row group's [min, max] span of one column in
 // file order, and the overlap depth across the value range below. Wide,
 // stacked spans are what keep a filter from skipping row groups.
-import { computed, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Area, Bar, Plot } from "nsh/base/plot";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
@@ -124,6 +124,15 @@ function ZoneMaps() {
   const hoverRow = signal<number | null>(null);
   const hoverBucket = signal<number | null>(null);
   const hovered = () => (hoverRow() === null ? null : rows()[hoverRow()!] ?? null);
+  // Another column: the hover belongs to the old one.
+  const column = computed(() => state().column);
+  effect(() => {
+    void column();
+    hoverRow.set(null);
+    hoverBucket.set(null);
+  });
+  /** What the Selected card shows: the pinned span, else the one pointed at. */
+  const shown = () => picked() ?? hovered();
   const bucketPos = () => {
     const n = p()?.skyline.buckets.length ?? 0;
     return hoverBucket() === null || n === 0 ? null : (hoverBucket()! + 0.5) / n;
@@ -168,7 +177,7 @@ function ZoneMaps() {
               accessibilityLabel={t("chart.strip", { n: stripRows().length, column: p()!.column.path })}
               accessibilityValue={hovered() ? { text: t("sky.spanLabel", { file: hovered()!.file_id, unit: hovered()!.unit_ordinal }) } : null}
               onHoverChange={(e) => hoverRow.set(e.index)}
-              onPress={() => hovered() && choose(hovered()!)}
+              onMouseUp={() => hovered() && choose(hovered()!)}
               crossLineClass="h-full bg-accent/60"
               tooltipPlacement="pointer"
               tooltipContent={hovered() ? <ChartTip title={`${tail(hovered()!.path)} · #${hovered()!.unit_ordinal}`} lines={[t("sky.spanTip", { rows: count(hovered()!.row_count), bytes: bytes(hovered()!.compressed_bytes), share: share((hovered()!.x1 ?? 0) - (hovered()!.x0 ?? 0)) })]} /> : undefined}
@@ -203,12 +212,12 @@ function ZoneMaps() {
               class="rounded-md focus-visible:ring-2 focus-visible:ring-ring"
               style={{ height: SKY_HEIGHT }}
             >
-              <Area y1="v" y0={0} curve="stepAfter" class="fill-chart-2/70 stroke-chart-2" strokeWidth={1} />
+              <Area y1="v" y0={0} curve="stepAfter" class="fill-chart-2/70 stroke-chart-2" />
             </Plot>
           </Card>
           <View class="flex-[2] gap-4">
             <Card title={t("sky.selected")} testID="picked-card">
-              <If when={picked()} else={<Text class="text-[12px] text-muted-foreground">{t("sky.pressSpan")}</Text>}>
+              <If when={shown()} else={<Text class="text-[12px] text-muted-foreground">{t("sky.pressSpan")}</Text>}>
                 {(c) => (
                   <View testID="picked" class="gap-1.5">
                     <Text class="font-mono text-[12px] text-foreground line-clamp-2 select-text">{c().path}</Text>

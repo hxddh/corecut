@@ -111,7 +111,7 @@ export function ColumnTreemap(props: { columns: ColumnStats[]; onPick: (c: Colum
       accessibilityLabel={t("chart.columns", { n: rows().length })}
       accessibilityValue={at() ? { text: `${at()!.id} ${bytes(at()!.value)}` } : null}
       onHoverChange={(e) => hover.set(e.index)}
-      onPress={() => at() && props.onPick(at()!.c)}
+      onMouseUp={() => at() && props.onPick(at()!.c)}
       tooltipPlacement="pointer"
       tooltipContent={at() ? <ChartTip title={at()!.id} lines={[`${bytes(at()!.value)} · ${share(at()!.c.share)}`, at()!.tone === "dead" ? t("chart.deadColumn") : at()!.tone === "plain" ? t("chart.plainColumn") : ""].filter((x) => x)} /> : undefined}
       class="h-[220px] w-full focus-visible:ring-2 focus-visible:ring-ring rounded-md"
@@ -224,7 +224,7 @@ export function OpsTimeline(props: { buckets: TimeBucket[]; when: (ms: number | 
       >
         <Each of={series()}>{(name, i) => <Bar value={`op:${name()}`} stack="ops" class={OP_FILLS[i() % OP_FILLS.length]} inactiveOpacity={0.6} />}</Each>
         <If when={ops().length > 0}>
-          <Line y="files" scale="y2" class="stroke-foreground/60" strokeWidth={1.5} />
+          <Line y="files" scale="y2" class="stroke-foreground/60" />
           <PlotAxis placement="right" scale="y2" ticks={3} labelClass={AXIS} format={(v) => count(v)} />
         </If>
         <PlotAxis placement="left" ticks={3} labelClass={AXIS} format={(v) => count(v)} />
@@ -274,7 +274,7 @@ export function WriterBubbles(props: { cohorts: WriterCohort[]; onPick: (writer:
       accessibilityLabel={t("chart.writers", { n: rows().length })}
       accessibilityValue={at() ? { text: at()!.c.writer } : null}
       onHoverChange={(e) => hover.set(e.index)}
-      onPress={() => at() && props.onPick(at()!.c.writer)}
+      onMouseUp={() => at() && props.onPick(at()!.c.writer)}
       tooltipPlacement="pointer"
       tooltipContent={at() ? <ChartTip title={at()!.c.writer} lines={[t("chart.writerTip", { unit: bytes(at()!.c.median_unit_bytes ?? 0), overlap: share(at()!.c.ebsf), bytes: bytes(at()!.c.bytes) }), at()!.codec]} /> : undefined}
       class="h-[150px] w-full rounded-md pb-5 pl-8 focus-visible:ring-2 focus-visible:ring-ring"
@@ -314,15 +314,15 @@ export function HistoryChart(props: { entries: HistoryEntry[]; picked: string[];
       accessibilityLabel={t("chart.history", { n: rows().length })}
       accessibilityValue={at() ? { text: t("hist.point", { when: props.when(at()!.x), health: at()!.health, size: bytes(at()!.bytes) }) } : null}
       onHoverChange={(e) => hover.set(e.index)}
-      onPress={() => at() && props.onPick(at()!.e.path)}
+      onMouseUp={() => at() && props.onPick(at()!.e.path)}
       crossLineClass="w-px bg-foreground/40"
       dotClass="size-2 rounded-full bg-chart-1 border border-background"
       tooltipContent={at() ? <ChartTip title={props.when(at()!.x)} lines={[t("chart.healthLine", { n: at()!.health }), bytes(at()!.bytes), t("chart.pickHint")]} /> : undefined}
       class="h-[160px] w-full rounded-md pb-5 pl-10 pr-8 focus-visible:ring-2 focus-visible:ring-ring"
     >
       <Grid ticks={3} class="stroke-border" />
-      <Area y1="bytes" y0={0} curve="linear" class="fill-chart-1/25 stroke-chart-1" strokeWidth={1.5} />
-      <Line y="health" scale="y2" curve="linear" class="stroke-good" strokeWidth={1.5} />
+      <Area y1="bytes" y0={0} curve="linear" class="fill-chart-1/25 stroke-chart-1" />
+      <Line y="health" scale="y2" curve="linear" class="stroke-good" />
       <Dot value="bytes" color="tone" r={3.5} hitRadius={8} />
       <PlotAxis placement="left" ticks={3} labelClass={AXIS} format={(v) => bytes(v)} />
       <PlotAxis placement="right" scale="y2" ticks={3} labelClass={AXIS} format={(v) => String(Math.round(v))} />
@@ -362,7 +362,7 @@ export function PartitionTreemap(props: { parts: ScopeChoice[]; picked: string |
       accessibilityLabel={t("chart.partitions", { n: props.parts.length })}
       accessibilityValue={at() && at()!.p ? { text: `${at()!.p!.label} ${bytes(at()!.p!.bytes)}` } : null}
       onHoverChange={(e) => hover.set(e.index)}
-      onPress={() => at()?.p && props.onPick(at()!.p!)}
+      onMouseUp={() => at()?.p && props.onPick(at()!.p!)}
       tooltipPlacement="pointer"
       tooltipContent={
         at()?.p ? (
@@ -385,7 +385,7 @@ export function PartitionTreemap(props: { parts: ScopeChoice[]; picked: string |
         inactiveOpacity={0.55}
         label="name"
         labelClass="text-[11px] text-white"
-        leafClass={(d) => (props.picked && d.p && d.p.label === props.picked ? "border-2 border-foreground" : "")}
+        leafClass={(d: { p?: ScopeChoice | null }) => (props.picked && d.p && d.p.label === props.picked ? "border-2 border-foreground" : "")}
         groupClass="fill-muted"
       />
     </Plot>
@@ -457,7 +457,7 @@ export function RoiChart(props: { ranking: PartitionRoi[]; selected: number }) {
     >
       <Bar value="scan" stack="roi" class="fill-chart-1" inactiveOpacity={0.5} />
       <Bar value="reclaim" stack="roi" class="fill-chart-3" inactiveOpacity={0.5} />
-      <Line y="cum" scale="y2" curve="linear" class="stroke-good" strokeWidth={1.5} />
+      <Line y="cum" scale="y2" curve="linear" class="stroke-good" />
       <PlotAxis placement="left" ticks={3} labelClass={AXIS} format={(v) => bytes(v)} />
       <PlotAxis placement="right" scale="y2" ticks={3} labelClass={AXIS} format={(v) => share(v)} />
     </Plot>

@@ -56,10 +56,8 @@ fn pages_evidence_and_shortcuts() {
     assert_eq!(app.screen().count("id:nav-partitions"), Ok(0));
     app.press_key("mod+4").unwrap();
     app.wait_for("id:page-skyline").unwrap();
+    // The strip is one chart (picking a span: ui_partitions, on a desktop).
     app.wait_for("id:zone-strip").unwrap();
-    app.hover("id:zone-strip").unwrap();
-    app.press("id:zone-strip").unwrap();
-    app.wait_for("id:picked").unwrap();
     assert_finite_layout(&app);
 
     // The fix plan: sort by id, measure on a sample, the script.
