@@ -74,6 +74,10 @@ pub struct SampleReport {
     pub bloom_bytes: u64,
     pub columns: Vec<SampleColumn>,
     pub sort: Vec<SampleSort>,
+    /// The sample stopped early: what it read decoded to more than the
+    /// memory the sample may hold.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// A file holding only some byte ranges.
@@ -377,6 +381,9 @@ pub async fn run(
     let mut schema = None;
     let mut base_codecs: BTreeMap<String, Compression> = BTreeMap::new();
     let (mut sampled_files, mut sampled_rgs, mut skipped) = (0u64, 0u64, 0u64);
+    // At most four decoded bytes per sampled byte, within 64–768 MiB.
+    let max_decoded = (opts.sample_mb.max(1) << 22).clamp(64 << 20, 768 << 20);
+    let (mut decoded, mut truncated) = (0u64, false);
     for (file_id, rgs) in per_file {
         cx.check_cancel()?;
         let f = ds
@@ -455,7 +462,20 @@ pub async fn run(
             .map_err(perr)?;
         for b in reader {
             cx.check_cancel()?;
-            batches.push(b.map_err(perr)?);
+            let b = b.map_err(perr)?;
+            decoded += b.get_array_memory_size() as u64;
+            batches.push(b);
+            // Compressed bytes are budgeted; what they decode to is not, and
+            // the sample is held about three times (batches, concat, sort).
+            if decoded > max_decoded {
+                truncated = true;
+                break;
+            }
+        }
+        if truncated {
+            sampled_files += 1;
+            sampled_rgs += rgs.len() as u64;
+            break;
         }
         sampled_files += 1;
         sampled_rgs += rgs.len() as u64;
@@ -577,6 +597,7 @@ pub async fn run(
         bloom_bytes,
         columns,
         sort,
+        truncated,
     };
     Ok((projection, report))
 }

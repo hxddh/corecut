@@ -22,14 +22,25 @@ export function partitionLabel(json: string): string {
 }
 
 function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
-  const f = props.f;
-  const del = num(f.delete_ratio) ?? 0;
+  // A recycled row gets a new item through the same props: read it each
+  // time, never capture it.
+  const f = {
+    get fragment_id() { return props.f.fragment_id; },
+    get partition() { return props.f.partition; },
+    get data_bytes() { return props.f.data_bytes; },
+    get data_files() { return props.f.data_files; },
+    get rows() { return props.f.rows; },
+    get delete_ratio() { return props.f.delete_ratio; },
+    get tombstoned_bytes() { return props.f.tombstoned_bytes; },
+    get index_covered() { return props.f.index_covered; },
+  };
+  const del = () => num(f.delete_ratio) ?? 0;
   return (
     <View testID={`fragment-${f.fragment_id}`} class="flex-row items-center gap-2 px-1.5 py-0.5">
       <Text class="w-[64px] text-[12px] tabular-nums text-muted-foreground">{`#${f.fragment_id}`}</Text>
       <View class="flex-1 flex-row overflow-hidden rounded-sm bg-muted" style={{ height: 10 }}>
-        <View class="bg-chart-1" style={{ flex: Math.max(0, 1 - del) * (f.data_bytes / props.maxBytes) }} />
-        <View class="bg-high" style={{ flex: del * (f.data_bytes / props.maxBytes) }} />
+        <View class="bg-chart-1" style={{ flex: Math.max(0, 1 - del()) * (f.data_bytes / props.maxBytes) }} />
+        <View class="bg-high" style={{ flex: del() * (f.data_bytes / props.maxBytes) }} />
         <View style={{ flex: Math.max(0, 1 - f.data_bytes / props.maxBytes) }} />
       </View>
       <If when={f.partition}>
@@ -54,7 +65,7 @@ function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
       </If>
       <Text class="w-[40px] text-right text-[12px] tabular-nums text-muted-foreground">{count(f.data_files)}</Text>
       <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{count(f.rows)}</Text>
-      <Text class={`w-[56px] text-right text-[12px] tabular-nums ${del >= 0.1 ? "text-high" : "text-muted-foreground"}`}>{pct(f.delete_ratio, 0)}</Text>
+      <Text class={`w-[56px] text-right text-[12px] tabular-nums ${del() >= 0.1 ? "text-high" : "text-muted-foreground"}`}>{pct(f.delete_ratio, 0)}</Text>
       <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(f.data_bytes)}</Text>
       <Text class={`w-[72px] text-right text-[12px] tabular-nums ${f.tombstoned_bytes > 0 ? "text-dead" : "text-muted-foreground"}`}>{f.tombstoned_bytes > 0 ? bytes(f.tombstoned_bytes) : "–"}</Text>
       <View class={`size-2 rounded-full ${f.index_covered === null ? "bg-muted" : f.index_covered ? "bg-good" : "bg-critical"}`} />

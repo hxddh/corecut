@@ -104,14 +104,43 @@ fn comment_line(s: &str) -> String {
         .collect()
 }
 
-/// Quote an Iceberg `sort_order` identifier only when it contains characters
-/// outside `[A-Za-z0-9_]`.
-fn iceberg_sort_ident(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        s.to_string()
+/// The segments of column path `c`: a top-level column whose name has a
+/// dot stays whole; anything else is a nested path.
+fn segments(s: &Snapshot, c: &str) -> Vec<String> {
+    if s.dataset
+        .fields
+        .iter()
+        .any(|f| f.path == c && f.name == c)
+    {
+        vec![c.to_string()]
     } else {
-        ident_bt(s)
+        c.split('.').map(str::to_string).collect()
     }
+}
+
+/// Column path `c`, each segment quoted.
+fn quote_path(s: &Snapshot, c: &str, quote: fn(&str) -> String) -> String {
+    segments(s, c)
+        .iter()
+        .map(|x| quote(x))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// An Iceberg `sort_order` term: each segment quoted only when it has
+/// characters outside `[A-Za-z0-9_]`.
+fn iceberg_sort_ident(s: &Snapshot, c: &str) -> String {
+    segments(s, c)
+        .iter()
+        .map(|x| {
+            if !x.is_empty() && x.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+                x.clone()
+            } else {
+                ident_bt(x)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// Dialect-valid codec name.
@@ -458,7 +487,7 @@ pub fn emit(
                     "\n  ORDER BY {}",
                     plan.order_by
                         .iter()
-                        .map(|c| ident_dq(c))
+                        .map(|c| quote_path(s, c, ident_dq))
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
@@ -515,7 +544,7 @@ pub fn emit(
                 let cols = plan
                     .order_by
                     .iter()
-                    .map(|c| format!("F.col({})", py_str(c)))
+                    .map(|c| format!("F.col({})", py_str(&quote_path(s, c, ident_bt))))
                     .collect::<Vec<_>>()
                     .join(", ");
                 if plan.curve != Curve::None {
@@ -602,14 +631,14 @@ pub fn emit(
                     Curve::None => plan
                         .order_by
                         .iter()
-                        .map(|c| format!("{} ASC NULLS LAST", iceberg_sort_ident(c)))
+                        .map(|c| format!("{} ASC NULLS LAST", iceberg_sort_ident(s, c)))
                         .collect::<Vec<_>>()
                         .join(", "),
                     _ => format!(
                         "zorder({})",
                         plan.order_by
                             .iter()
-                            .map(|c| iceberg_sort_ident(c))
+                            .map(|c| iceberg_sort_ident(s, c))
                             .collect::<Vec<_>>()
                             .join(", ")
                     ),
@@ -680,8 +709,29 @@ pub fn emit(
                 ));
             }
             out.push_str(&format!(
+                "SET SESSION {}.target_max_file_size = {};\n",
+                ident_dq(catalog),
+                sql_str(&format!("{}MB", plan.target_file_mb))
+            ));
+            // optimize rewrites only files *smaller* than the threshold: a
+            // sort or codec change must reach every file, however large.
+            let rewrite_all = !plan.order_by.is_empty() || plan.codec.is_some();
+            let threshold_mb = if rewrite_all {
+                let largest = s
+                    .dataset
+                    .files
+                    .iter()
+                    .filter(|f| f.is_live_data())
+                    .map(|f| f.size_bytes)
+                    .max()
+                    .unwrap_or(0);
+                (largest >> 20).saturating_add(1).max(plan.target_file_mb.saturating_mul(2))
+            } else {
+                plan.target_file_mb
+            };
+            out.push_str(&format!(
                 "ALTER TABLE {tq} EXECUTE optimize(file_size_threshold => {}){};\n",
-                sql_str(&format!("{}MB", plan.target_file_mb)),
+                sql_str(&format!("{threshold_mb}MB")),
                 if part_rows.is_empty() {
                     String::new()
                 } else {

@@ -279,6 +279,11 @@ pub enum Command {
         /// Local directories the agent may scan and read archives from (repeatable).
         #[arg(long = "allow-root")]
         allow_root: Vec<PathBuf>,
+        /// Let the agent read this machine and private networks over
+        /// http(s), e.g. a local MinIO. Off by default: an agent may only
+        /// read public hosts, checked again after DNS resolution.
+        #[arg(long)]
+        allow_internal_hosts: bool,
     },
 }
 

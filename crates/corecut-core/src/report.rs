@@ -284,11 +284,13 @@ pub fn column_physics(
 ) -> Result<ColumnPhysics> {
     let col = find_column(s, column)?.clone();
     let ds = &s.dataset;
-    let chunks: Vec<&ChunkRow> = ds
-        .chunks
-        .iter()
-        .filter(|c| c.field_id == col.field_id)
-        .collect();
+    let chunks: Vec<&ChunkRow> = crate::rules::units_of(
+        &ds.chunks
+            .iter()
+            .filter(|c| c.field_id == col.field_id)
+            .collect::<Vec<_>>(),
+        &crate::rules::modelled_files(ds),
+    );
     let mut sky = metrics::skyline(&chunks, buckets);
     // The axis's span is a difference of statistic values (max − min):
     // without values, positions are kept in [0, 1] only.

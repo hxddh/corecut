@@ -339,7 +339,8 @@ fn is_dict_encoding(e: Encoding) -> bool {
     matches!(e, Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY)
 }
 
-/// Share of data pages that are PLAIN, from `encoding_stats` only.
+/// Share of data pages not dictionary-encoded (PLAIN, or the DELTA_*
+/// encodings v2 writers fall back to), from `encoding_stats` only.
 pub fn data_page_plain_ratio(c: &ColumnChunkMetaData) -> Option<f64> {
     let stats = c.page_encoding_stats()?;
     let (mut plain, mut total) = (0u64, 0u64);
@@ -347,7 +348,7 @@ pub fn data_page_plain_ratio(c: &ColumnChunkMetaData) -> Option<f64> {
         if matches!(s.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2) {
             let n = s.count.max(0) as u64;
             total += n;
-            if s.encoding == Encoding::PLAIN {
+            if !is_dict_encoding(s.encoding) {
                 plain += n;
             }
         }

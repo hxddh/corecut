@@ -414,8 +414,13 @@ struct Mcp {
 
 impl Mcp {
     fn start(root: &Path) -> Self {
+        Self::start_with(root, &[])
+    }
+
+    fn start_with(root: &Path, extra: &[&str]) -> Self {
         let mut child = Command::new(BIN)
             .args(["mcp", "--allow-root", &p(root)])
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -709,7 +714,15 @@ fn mcp_reads_s3_with_the_connection_it_is_given() {
         .collect();
     corecut_testkit::upload(&s3, "bkt", "tbl", &files);
 
+    // The mock store is on this machine: refused unless the operator allows it.
     let mut m = Mcp::start(t.path());
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": "s3://bkt/tbl", "endpoint": s3.endpoint(), "path_style": true, "anonymous": true}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    drop(m);
+    let mut m = Mcp::start_with(t.path(), &["--allow-internal-hosts"]);
     m.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
     let tools = m.request("tools/list", json!({}));
     for name in ["scan_dataset", "simulate_relayout"] {
@@ -1138,6 +1151,18 @@ fn mcp_refuses_what_an_agent_should_not_do() {
     let r = m.tool(
         "scan_dataset",
         json!({"uri": "http://169.254.169.254/latest/meta-data/x.parquet"}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    // ... through an endpoint, or a name spelled with a trailing dot.
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": "s3://latest/meta-data", "endpoint": "http://169.254.169.254", "anonymous": true}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("public"), "{r}");
+    let r = m.tool(
+        "scan_dataset",
+        json!({"uri": "http://localhost./t/x.parquet"}),
     );
     assert_eq!(r["isError"], true, "{r}");
     // Send signed requests to another host through the region.

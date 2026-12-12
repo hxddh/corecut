@@ -393,7 +393,7 @@ pub fn totals(ds: &Dataset) -> Totals {
                 t.active_data_bytes += f.size_bytes;
                 t.dead_column_bytes += f.tombstoned_bytes;
             }
-            (k, Reachability::Active) if is_delete(k) => {
+            (k, Reachability::Active) if is_delete(k) && !f.is_pinned() => {
                 t.delete_files += 1;
                 t.delete_bytes += f.size_bytes;
             }
@@ -464,15 +464,7 @@ pub fn column_stats<'a>(ds: &'a Dataset) -> Vec<ColumnStats> {
     // Files modelled from their manifest entries have one chunk for the
     // whole file: row-group overlap is measured on the files whose footers
     // were read (when there are any), whole-file overlap on all of them.
-    let modelled: BTreeSet<u64> = ds
-        .files
-        .iter()
-        .filter(|f| {
-            matches!(&f.probe, crate::model::ProbeStatus::Skipped(r)
-                if r == crate::formats::manifest_stats::MANIFEST)
-        })
-        .map(|f| f.file_id)
-        .collect();
+    let modelled = modelled_files(ds);
     let units_of = |cs: &[&'a ChunkRow]| units_of(cs, &modelled);
     let file_bytes: BTreeMap<u64, u64> = ds
         .files
@@ -554,9 +546,23 @@ pub fn column_stats<'a>(ds: &'a Dataset) -> Vec<ColumnStats> {
     out
 }
 
+/// Files modelled from manifest statistics (one whole-file interval per
+/// column), not from a footer read.
+pub fn modelled_files(ds: &Dataset) -> BTreeSet<u64> {
+    ds.files
+        .iter()
+        .filter(|f| {
+            matches!(&f.probe, crate::model::ProbeStatus::Skipped(r)
+                if r == crate::formats::manifest_stats::MANIFEST)
+        })
+        .map(|f| f.file_id)
+        .collect()
+}
+
 /// The chunks row-group overlap is measured on: those of files whose
-/// footers were read, unless none were.
-fn units_of<'a>(cs: &[&'a ChunkRow], modelled: &BTreeSet<u64>) -> Vec<&'a ChunkRow> {
+/// footers were read, unless none were. Every view of "what a lookup
+/// reads" goes through this, so they all agree with R3.
+pub fn units_of<'a>(cs: &[&'a ChunkRow], modelled: &BTreeSet<u64>) -> Vec<&'a ChunkRow> {
     let detailed: Vec<&'a ChunkRow> = cs
         .iter()
         .copied()
@@ -769,7 +775,7 @@ fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             "SELECT f.path AS column_path, c.file_id, c.unit_ordinal, c.compressed_bytes, c.data_page_plain_ratio\n\
              FROM chunks c JOIN fields f USING (field_id)\n\
              WHERE c.data_page_plain_ratio >= {t} AND NOT f.is_tombstoned\n  \
-             AND (c.dict_present OR c.field_id IN (SELECT field_id FROM chunks WHERE dict_present))\n\
+             AND c.field_id IN (SELECT field_id FROM chunks WHERE dict_present AND data_page_plain_ratio < {t})\n\
              ORDER BY c.compressed_bytes DESC"
         ),
     };
@@ -1108,7 +1114,7 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         sql: format!(
             "SELECT 'files' AS unit, count(*) AS n, median(size_bytes) AS median_bytes, sum(size_bytes) AS total_bytes,\n       \
              coalesce(sum(size_bytes) FILTER (WHERE size_bytes < {small_limit}), 0) AS small_bytes\n\
-             FROM files WHERE kind = 'data' AND reachability = 'active'\n\
+             FROM files WHERE kind = 'data' AND reachability = 'active' AND probe <> 'skipped:pinned by ref'\n\
              UNION ALL\n\
              SELECT 'row_groups', count(*), median(b), sum(b), coalesce(sum(b) FILTER (WHERE b < {rg}), 0)\n\
              FROM (SELECT sum(c.compressed_bytes) AS b FROM chunks c JOIN files fi USING (file_id)\n      \
@@ -1234,7 +1240,7 @@ fn r5(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         title: "Fragments not covered by any index".into(),
         sql: "SELECT fr.fragment_id, fr.row_count, sum(fi.size_bytes) AS data_bytes\n\
               FROM fragments fr JOIN files fi ON fi.fragment_id = fr.fragment_id\n  \
-              AND fi.kind = 'data' AND fi.reachability = 'active'\n\
+              AND fi.kind = 'data' AND fi.reachability = 'active' AND fi.probe <> 'skipped:pinned by ref'\n\
               WHERE fr.has_index_coverage = false\n\
               GROUP BY fr.fragment_id, fr.row_count\n\
               ORDER BY fr.fragment_id"
@@ -1283,6 +1289,7 @@ fn r6(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
                     && f.reachability == Reachability::Active
                     && f.fragment_id.is_none()
                     && !uncharged(f)
+                    && !f.is_pinned()
             })
             .filter_map(|f| f.row_count)
             .sum();
@@ -1311,9 +1318,9 @@ fn r6(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             "SELECT coalesce((SELECT sum(deleted_rows) FROM fragments), 0) AS attributed_deleted_rows,\n       \
              coalesce((SELECT sum(row_count) FROM files WHERE reachability = 'active'\n                 \
              AND kind IN {DELETE_KINDS_SQL} AND kind <> 'equality_delete' AND fragment_id IS NULL\n                 \
-             AND probe NOT IN ('skipped:dangling', 'skipped:spread')), 0) AS unattributed_delete_rows,\n       \
+             AND probe NOT IN ('skipped:dangling', 'skipped:spread', 'skipped:pinned by ref')), 0) AS unattributed_delete_rows,\n       \
              (SELECT sum(row_count) FROM fragments) AS rows,\n       \
-             (SELECT count(*) FROM files WHERE reachability = 'active' AND kind IN {DELETE_KINDS_SQL}) AS delete_files"
+             (SELECT count(*) FROM files WHERE reachability = 'active' AND kind IN {DELETE_KINDS_SQL}\n                 AND probe <> 'skipped:pinned by ref') AS delete_files"
         ),
     };
     if c.t.rows == 0 || (deleted as f64) < c.cfg.r6_delete_ratio * c.t.rows as f64 {
@@ -1353,7 +1360,7 @@ fn r7(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         id: RuleId::R7.evidence_id(),
         title: "Bytes of tombstoned or dropped columns still stored in data files".into(),
         sql: "SELECT file_id, path, tombstoned_bytes, size_bytes\n\
-              FROM files WHERE kind = 'data' AND reachability = 'active' AND tombstoned_bytes > 0\n\
+              FROM files WHERE kind = 'data' AND reachability = 'active' AND probe <> 'skipped:pinned by ref' AND tombstoned_bytes > 0\n\
               ORDER BY tombstoned_bytes DESC"
             .into(),
     };
@@ -1367,11 +1374,7 @@ fn r7(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let ids =
         c.ds.files
             .iter()
-            .filter(|x| {
-                x.kind == FileKind::Data
-                    && x.reachability == Reachability::Active
-                    && x.tombstoned_bytes > 0
-            })
+            .filter(|x| x.is_live_data() && x.tombstoned_bytes > 0)
             .map(|x| x.file_id);
     f.field_ids =
         c.ds.fields

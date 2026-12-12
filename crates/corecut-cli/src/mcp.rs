@@ -174,7 +174,7 @@ fn archive_output(p: &Path) -> Result<()> {
 /// http(s) locations an agent names must be public: not this machine, a
 /// private network or a cloud metadata service.
 fn refuse_internal_host(uri: &str) -> Result<()> {
-    if corecut_core::location::is_internal_http(uri) {
+    if corecut_core::location::public_only() && corecut_core::location::is_internal_http(uri) {
         return Err(CoreError::AccessDenied(format!(
             "{}: an agent may only read public http(s) locations",
             corecut_core::redact::scrub(uri)
@@ -202,6 +202,15 @@ fn store_opts(args: &Value) -> Result<StoreOptions> {
         return Err(CoreError::InvalidArgument(
             "`anonymous` and `profile` are mutually exclusive".into(),
         ));
+    }
+    if let Some(e) = &o.endpoint {
+        // An endpoint is where requests go: the same rule as for a uri.
+        let e = if e.contains("://") {
+            e.clone()
+        } else {
+            format!("https://{e}")
+        };
+        refuse_internal_host(&e)?;
     }
     if o.endpoint.is_some() && !o.anonymous {
         return Err(CoreError::AccessDenied(
@@ -457,7 +466,10 @@ impl Server {
                                 self.allowed(p)?;
                                 Arc::new(ConfinedLocalReader::new(&self.roots))
                             }
-                            _ => reader_for(&loc, &store_opts(args)?)?,
+                            _ => {
+                                refuse_internal_host(&a.snapshot.dataset.meta.location)?;
+                                reader_for(&loc, &store_opts(args)?)?
+                            }
                         };
                         let budget = Budget::new(
                             Some(2048),
@@ -631,7 +643,17 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 /// Serve until stdin closes or the token is cancelled.
-pub async fn serve(roots: Vec<PathBuf>, cancel: CancellationToken) -> Result<()> {
+pub async fn serve(
+    roots: Vec<PathBuf>,
+    allow_internal_hosts: bool,
+    cancel: CancellationToken,
+) -> Result<()> {
+    // An agent is not trusted with this machine's network: every connection
+    // resolves names itself and refuses addresses inside, unless whoever
+    // started the server allowed them (a local MinIO, say).
+    if !allow_internal_hosts {
+        corecut_core::location::set_public_only();
+    }
     for r in &roots {
         if !r.is_dir() {
             return Err(CoreError::InvalidArgument(format!(

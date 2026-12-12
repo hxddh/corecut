@@ -119,7 +119,7 @@ fn pages_evidence_and_shortcuts() {
     app.wait_for_gone("id:table", Duration::from_secs(5))
         .unwrap();
 
-    app.press_key("mod+w").unwrap();
+    app.press_key("mod+shift+w").unwrap();
     app.wait_for("id:empty").unwrap();
 }
 

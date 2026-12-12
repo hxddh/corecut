@@ -44,13 +44,15 @@ pub struct HttpReader {
 }
 
 fn build_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(60))
-        .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(CoreError::network)
+    crate::location::guard_client(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(60))
+            .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION"))),
+    )
+    .build()
+    .map_err(CoreError::network)
 }
 
 impl HttpReader {

@@ -49,13 +49,15 @@ pub fn is_table_url(uri: &str) -> bool {
 pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
     const MAX_RESPONSE_BYTES: usize = 16 << 20;
     let shown = scrub(url);
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(CoreError::network)?;
+    let client = crate::location::guard_client(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION"))),
+    )
+    .build()
+    .map_err(CoreError::network)?;
     let trimmed_token = token.map(str::trim).filter(|t| !t.is_empty());
     // A bearer token never goes out in clear text, except to this machine.
     if trimmed_token.is_some()

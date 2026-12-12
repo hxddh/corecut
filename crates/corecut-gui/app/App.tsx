@@ -111,6 +111,13 @@ function about() {
   });
 }
 
+/** Close the dataset only when the main window has the focus (or none does):
+ * from Settings, the shortcut closes Settings, not the dataset behind it. */
+function closeInMain() {
+  const w = focusedWindow();
+  if (w === null || w.main) close();
+}
+
 function menus() {
   effect(() => {
     const has = state().dataset !== null;
@@ -151,9 +158,12 @@ function menus() {
             ],
           },
           { type: "separator" },
-          { label: t("menu.close"), shortcut: "mod+w", disabled: !open_, onSelect: close },
+          { label: t("menu.close"), shortcut: "mod+shift+w", disabled: !open_, onSelect: closeInMain },
+          { role: "close" },
           !IS_MAC && { type: "separator" },
           !IS_MAC && settings,
+          !IS_MAC && { type: "separator" },
+          !IS_MAC && { role: "quit" },
         ],
       },
       {
@@ -205,7 +215,7 @@ function shortcuts() {
       "mod+shift+r": () => state().can_rescan && rescanAndCompare(),
       "mod+k": () => switcherOpen.set(true),
       "mod+enter": () => drawerOpen() && runDrawerQuery()?.(),
-      "mod+w": () => (state().dataset !== null || state().diff !== null) && close(),
+      "mod+shift+w": () => (state().dataset !== null || state().diff !== null) && closeInMain(),
     },
     { scope: "app" },
   );
