@@ -1,7 +1,7 @@
 // Corecut workbench: one window — a title bar with the dataset, its scope and
 // the toolbar; a sidebar of pages in the order of an investigation; the page;
 // and the evidence pane below it. Settings live in a window of their own.
-import { effect, keymap, mount, Notifications, setColorScheme, setTheme, signal, Text, untracked, View } from "nsh";
+import { computed, effect, keymap, mount, Notifications, setColorScheme, setTheme, signal, Text, untracked, View } from "nsh";
 import { AlertDialog, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Application, currentWindow, focusedWindow, Menu } from "nsh/desktop";
 import { setLocale, t } from "nsh/i18n";
@@ -247,6 +247,14 @@ function shortcuts() {
     },
     { scope: "app", when: "notEditing" },
   );
+  // While a job runs, Esc cancels it wherever the focus is: a focused chart
+  // takes Esc to clear its hover, and would otherwise keep the job running.
+  const running = computed(() => state().busy.length > 0);
+  effect(() => {
+    if (!running()) return;
+    const unbind = keymap.bind("escape", () => cancelAll(), { scope: "app", when: "notEditing", overFocused: true });
+    return unbind;
+  });
 }
 
 /** The error banner hidden by its ×, until another error comes. */

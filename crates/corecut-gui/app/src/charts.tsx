@@ -385,7 +385,7 @@ export function PartitionTreemap(props: { parts: ScopeChoice[]; picked: string |
         inactiveOpacity={0.55}
         label="name"
         labelClass="text-[11px] text-white"
-        leafClass={(d: { p?: ScopeChoice | null }) => (props.picked && d.p && d.p.label === props.picked ? "border-2 border-foreground" : "")}
+        leafClass={(d: { id: string; parent: string; name: string; value: number; dirty: number; p: ScopeChoice | null }) => (props.picked && d.p && d.p.label === props.picked ? "border-2 border-foreground" : "")}
         groupClass="fill-muted"
       />
     </Plot>

@@ -44,7 +44,11 @@ fn sampling_result_of_an_old_plan_is_dropped() {
         !s.texts().iter().any(|t| t.starts_with("Sampling"))
     })
     .unwrap();
-    assert!(corecut_gui::bridge().state().busy.is_empty());
+    // Cancelling is asynchronous: the job ends shortly after Esc.
+    app.wait_until("nothing busy", Duration::from_secs(10), |_| {
+        corecut_gui::bridge().state().busy.is_empty()
+    })
+    .unwrap();
 
     // A fresh sample for the current plan lands.
     app.press("id:sample").unwrap();
