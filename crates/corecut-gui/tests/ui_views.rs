@@ -57,7 +57,8 @@ fn pages_evidence_and_shortcuts() {
     app.press_key("mod+4").unwrap();
     app.wait_for("id:page-skyline").unwrap();
     app.wait_for("id:zone-strip").unwrap();
-    app.press("id:span-0-0").unwrap();
+    app.hover("id:zone-strip").unwrap();
+    app.press("id:zone-strip").unwrap();
     app.wait_for("id:picked").unwrap();
     assert_finite_layout(&app);
 

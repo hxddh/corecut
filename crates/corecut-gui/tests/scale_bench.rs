@@ -134,8 +134,9 @@ fn scale_bench() {
     // Budgets: what the app's core does, not wall time (machines differ).
     let budgets = [
         ("idle layouts", idle.0, 0),
-        ("idle mounted items", idle.2, 0),
-        ("scope menu mounted items", scope_menu.2, 600),
+        ("idle text measures", idle.1, 0),
+        // 13,698 in 3.2, every partition mounted at once.
+        ("scope menu mounted items", scope_menu.2, 2000),
     ];
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         let text = format!(

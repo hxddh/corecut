@@ -85,24 +85,27 @@ export function notify(message: string) {
 export function refresh() {
   const next: State = readState();
   if (next.revision !== state().revision || next.busy.length > 0 || state().busy.length > 0) state.set(next);
+  if (next.busy.length > 0) void follow();
 }
 
-/** Follows the bridge: wakes when the state changes (or, while a job runs,
- *  every 100 ms for its progress), never while nothing happens. Changes
- *  that do not come from a TSX call (paths opened on the command line, a
- *  second window, tests driving the bridge) show the same way. */
+/** While a job runs, follows the bridge: wakes as soon as the state
+ *  changes, or every 100 ms for the job's progress. A pending native call
+ *  keeps the app busy, so none is held while nothing runs. */
+let following = false;
 async function follow() {
-  for (;;) {
-    try {
-      await Corecut.waitRevision(state().revision, 30_000);
-    } catch {
-      // The bridge is gone (the app quits): stop following.
-      return;
+  if (following) return;
+  following = true;
+  try {
+    while (state().busy.length > 0) {
+      await Corecut.waitRevision(state().revision, 1000);
+      refresh();
     }
-    refresh();
+  } catch {
+    // The bridge is gone (the app quits).
+  } finally {
+    following = false;
   }
 }
-void follow();
 
 /** An error as a sentence: its known headline, then what the core said. */
 export function errorText(code: string, message: string): string {
@@ -358,4 +361,9 @@ export function openEvidence(id: string) {
   void run(Corecut.evidence(id));
 }
 
-
+// Idle: changes that do not come from a TSX call (paths opened on the
+// command line, a second window, tests driving the bridge) show within
+// 400 ms. The check compares one number: no state is read, nothing drawn.
+setInterval(() => {
+  if (Corecut.revision() !== state().revision) refresh();
+}, 400);

@@ -183,7 +183,7 @@ operation, writers as bubbles, partitions as a treemap shaded by what needs
 a rewrite, the fix plan's funnel and the return of each partition it
 rewrites, and per-column changes in Compare. Each one steps with the arrow
 keys, reads to a screen reader, and scopes or selects what it shows when
-pressed. The app wakes only when something changes; long lists draw only
+pressed. The app does no work while nothing changes; long lists draw only
 what is on screen.
 
 **Export Report** (File menu, or the Summary page) saves the diagnosis —

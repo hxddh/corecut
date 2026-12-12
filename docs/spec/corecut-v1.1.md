@@ -294,10 +294,10 @@
 | R1 | 有字典页的列块中，任何非字典编码（PLAIN、DELTA_*）的数据页都算回退 |
 | 规模 | 按分区评估逐个构建、逐个丢弃，表级 manifest 字节只算一次；历史 manifest 条目不保留统计 |
 | 规则版本 | `RULES_VERSION = 5` |
-| 状态推送 | App 以 `Corecut.waitRevision(rev, idle_ms)` 跟随 bridge：有变化即返回，任务运行时至多 100 ms 返回一次，空闲时不做任何工作；同一 revision 只重读 `busy`；`drawer`、`scope_summary` 为独立部分 |
+| 状态推送 | 任务运行时 App 以 `Corecut.waitRevision(rev, idle_ms)` 跟随 bridge：有变化即返回，至多 100 ms 返回一次；空闲时不挂起任何原生调用（挂起的调用会让 App 一直处于忙碌），只每 400 ms 比较一次 revision 数字；同一 revision 只重读 `busy`；`drawer`、`scope_summary` 为独立部分 |
 | 异步 | 列视图、写入方、片段矩阵、历史、脚本与方案投影在 bridge 的阻塞线程池上执行，TSX 经 `resource()` 读取 |
 | 虚拟化 | 范围菜单、列选择器为 `List`；查询结果列宽与单元格每个结果只算一次 |
-| 性能预算 | `scale_bench` 在 CI 中断言：空闲 1.5 s 内 layouts 与 mounted 为 0；打开范围菜单挂载 ≤ 600 |
+| 性能预算 | `scale_bench` 在 CI 中断言：空闲 1.5 s 内 layouts 与 text measures 为 0；打开范围菜单挂载 ≤ 2000（3.2 为 13,698）；树图至多 120 块 |
 | 图表 | 全部使用 Native Shell `Plot`（键盘逐点、读屏描述、跟随减少动态效果）；新增数据只有 `Overview.file_sizes`（存活数据文件按 2 的幂分桶） |
 | 平台 | `singleInstance`；`secondInstance` 只接受路径参数；扫描中退出需确认；后台长任务结束时 `requestAttention`；Windows/Linux 菜单在标题栏左侧；关闭数据集为 ⇧⌘W（仅主窗口），⌘W 关闭窗口；侧栏宽度、开合与证据区高度写入偏好；首帧前应用外观与语言；数字分组与时间按系统区域 |
 | 格式 | v3 表同时存在 v2 位置删除与删除向量时 `W_MIXED_DELETES`；REST catalog 请求 `X-Iceberg-Access-Delegation: vended-credentials`，取 `storage-credentials`（最长前缀）或 `config` 中的 S3 密钥、endpoint、region，用户显式设置者优先；min/max 为 NaN 的列块不建区间；ALP 编码与 Lance 2.3+ 文件 `W_NEWER_ENCODING`；Lance 片段报告文件格式版本，混用时 `W_MIXED_FILE_VERSIONS` |

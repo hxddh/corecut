@@ -54,7 +54,15 @@ export const prefs = signal<Prefs>({ appearance: "system", language: "system", s
 /** Set once the stored preferences are read. */
 export const prefsLoaded = signal(false);
 
-export async function loadPrefs(): Promise<Prefs> {
+let loading: Promise<Prefs> | null = null;
+
+/** The stored preferences, read once: later calls share the first read. */
+export function loadPrefs(): Promise<Prefs> {
+  loading ??= readPrefs();
+  return loading;
+}
+
+async function readPrefs(): Promise<Prefs> {
   try {
     const raw = await Storage.getItem(KEY);
     if (raw) {

@@ -8,6 +8,9 @@ import { t } from "nsh/i18n";
 import { bytes, count, num, share } from "./format";
 import type { ColumnDiff, ColumnStats, HistoryEntry, Overview, PartitionRoi, ScopeChoice, TimeBucket, WriterCohort } from "./types";
 
+/** At most this many tiles in a treemap: the rest are too small to read. */
+const TILES = 120;
+
 /** The motion every chart shares: short, and none with reduced motion. */
 export const MOTION = { appear: { duration: 260 }, update: { duration: 200 } };
 /** Axis labels. */
@@ -94,7 +97,7 @@ export function ColumnTreemap(props: { columns: ColumnStats[]; onPick: (c: Colum
     [...props.columns]
       .filter((c) => c.compressed_bytes > 0)
       .sort((a, b) => b.compressed_bytes - a.compressed_bytes)
-      .slice(0, 300)
+      .slice(0, TILES)
       .map((c) => ({ id: c.path, value: c.compressed_bytes, tone: columnTone(c), c }));
   const hover = signal<number | null>(null);
   const at = () => (hover() === null ? null : rows()[hover()!] ?? null);
@@ -332,7 +335,9 @@ export function HistoryChart(props: { entries: HistoryEntry[]; picked: string[];
  *  rewrite. Grouped by the first partition field (`dt=…/region=…`). */
 export function PartitionTreemap(props: { parts: ScopeChoice[]; picked: string | null; onPick: (p: ScopeChoice) => void }) {
   const rows = computed(() => {
-    const top = props.parts.slice(0, 400);
+    // The largest TILES partitions: past that, tiles are too small to read
+    // and only cost the chart (the table below lists them all).
+    const top = [...props.parts].sort((a, b) => b.bytes - a.bytes).slice(0, TILES);
     const groups = new Set<string>();
     const leaves = top.map((p) => {
       const segs = p.label.split("/");
