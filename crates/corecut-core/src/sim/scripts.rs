@@ -107,11 +107,7 @@ fn comment_line(s: &str) -> String {
 /// The segments of column path `c`: a top-level column whose name has a
 /// dot stays whole; anything else is a nested path.
 fn segments(s: &Snapshot, c: &str) -> Vec<String> {
-    if s.dataset
-        .fields
-        .iter()
-        .any(|f| f.path == c && f.name == c)
-    {
+    if s.dataset.fields.iter().any(|f| f.path == c && f.name == c) {
         vec![c.to_string()]
     } else {
         c.split('.').map(str::to_string).collect()
@@ -725,7 +721,9 @@ pub fn emit(
                     .map(|f| f.size_bytes)
                     .max()
                     .unwrap_or(0);
-                (largest >> 20).saturating_add(1).max(plan.target_file_mb.saturating_mul(2))
+                (largest >> 20)
+                    .saturating_add(1)
+                    .max(plan.target_file_mb.saturating_mul(2))
             } else {
                 plan.target_file_mb
             };

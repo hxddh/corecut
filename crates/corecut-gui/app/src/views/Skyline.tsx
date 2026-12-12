@@ -1,15 +1,17 @@
 // Zone maps (or fragments): each row group's [min, max] span of one column in
 // file order, and the overlap depth across the value range below. Wide,
 // stacked spans are what keep a filter from skipping row groups.
-import { computed, keymap, Scroll, signal, Text, View } from "nsh";
+import { computed, Scroll, signal, Text, View } from "nsh";
+import { Area, Bar, Plot } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { tail, bytes, count, fixed, num, share } from "../format";
 import * as I from "../icons";
 import { act, dataset, physics, sortable, state } from "../store";
 import type { ChunkView } from "../types";
-import { Card, EmptyState, Icon, PageHeader, Picker, Segmented, Stat } from "../ui";
+import { Card, EmptyState, Icon, PageHeader, Picker, Segmented, Stat, FOCUS_RING } from "../ui";
 import { Matrix } from "./Matrix";
+import { ChartTip, MOTION } from "../charts";
 import { datasetLine } from "./Overview";
 
 const STRIP_ROWS = 120;
@@ -116,15 +118,25 @@ function ZoneMaps() {
     const has = lo?.min_display !== undefined && hi?.max_display !== undefined;
     return { lo: has ? String(lo!.min_display) : "0%", hi: has ? String(hi!.max_display) : "100%" };
   });
-  // ↑ / ↓ step through the strip.
-  const step = (d: number) => {
-    if (state().view !== "skyline") return;
-    const rs = rows();
-    if (rs.length === 0) return;
-    const at = rs.findIndex((c) => isPicked(c));
-    choose(rs[Math.max(0, Math.min(rs.length - 1, at < 0 ? (d > 0 ? 0 : rs.length - 1) : at + d))]);
+  // The strip's and the skyline's hover: the chunk under the pointer (or
+  // the keyboard's ← →), and the skyline's bucket, which lights the spans
+  // that cross it.
+  const hoverRow = signal<number | null>(null);
+  const hoverBucket = signal<number | null>(null);
+  const hovered = () => (hoverRow() === null ? null : rows()[hoverRow()!] ?? null);
+  const bucketPos = () => {
+    const n = p()?.skyline.buckets.length ?? 0;
+    return hoverBucket() === null || n === 0 ? null : (hoverBucket()! + 0.5) / n;
   };
-  keymap.bind({ arrowdown: () => step(1), arrowup: () => step(-1) }, { scope: "app", when: "notEditing" });
+  const stripRows = computed(() =>
+    rows().map((c, i) => {
+      const lo = c.x0 ?? 0;
+      const hi = Math.max(c.x1 ?? 0, lo + 0.004);
+      const at = bucketPos();
+      const tone = isPicked(c) ? "picked" : at !== null && lo <= at && at <= hi ? "hit" : hi - lo > 0.5 ? "wide" : "ok";
+      return { i: String(i), lo, hi, tone };
+    }),
+  );
   const maxDepth = () => Math.max(1, ...(p()?.skyline.buckets ?? [1]));
   return (
     <If when={p()} else={<EmptyState icon={I.ChartNoAxesGantt} title={sortable().length > 0 ? t("sky.chooseColumn") : t("sky.noStats")} hint={t("sky.intro")} />}>
@@ -145,30 +157,25 @@ function ZoneMaps() {
         <View class="flex-1 flex-row gap-4">
           <Card title={t("sky.spans")} class="flex-[3]" testID="spans">
             <Text testID="skyline-column" class="-mt-2 font-mono text-[12px] text-muted-foreground">{p()!.column.path}</Text>
-            <Scroll class="flex-1">
-              <View testID="zone-strip" class="gap-0.5">
-                <Each of={rows()}>
-                  {(c) => {
-                    const lo = () => c().x0 ?? 0;
-                    const hi = () => c().x1 ?? 0;
-                    const wide = () => hi() - lo() > 0.5;
-                    return (
-                      <View
-                        role="button"
-                        testID={`span-${c().file_id}-${c().unit_ordinal}`}
-                        accessibilityLabel={t("sky.spanLabel", { file: c().file_id, unit: c().unit_ordinal })}
-                        onPress={() => choose(c())}
-                        class={`h-[10px] flex-row items-center rounded-sm px-0.5 hover:bg-accent ${isPicked(c()) ? "bg-accent" : ""}`}
-                      >
-                        <View style={{ flex: lo() }} />
-                        <View class={`h-[6px] rounded-full ${isPicked(c()) ? "bg-foreground" : wide() ? "bg-high" : "bg-chart-1"}`} style={{ flex: Math.max(hi() - lo(), 0.004) }} />
-                        <View style={{ flex: Math.max(1 - hi(), 0) }} />
-                      </View>
-                    );
-                  }}
-                </Each>
-              </View>
-            </Scroll>
+            <Plot
+              testID="zone-strip"
+              data={stripRows()}
+              yScale={{ type: "band", paddingInner: 0.25 }}
+              xScale={{ type: "linear", domain: [0, 1] }}
+              motion={MOTION}
+              appearGeneration={p()!.column.path}
+              colorScale={{ type: "ordinal", domain: ["ok", "wide", "hit", "picked"], range: ["var(--chart-1)", "var(--high)", "var(--chart-4)", "var(--foreground)"] }}
+              accessibilityLabel={t("chart.strip", { n: stripRows().length, column: p()!.column.path })}
+              accessibilityValue={hovered() ? { text: t("sky.spanLabel", { file: hovered()!.file_id, unit: hovered()!.unit_ordinal }) } : null}
+              onHoverChange={(e) => hoverRow.set(e.index)}
+              onPress={() => hovered() && choose(hovered()!)}
+              crossLineClass="h-full bg-accent/60"
+              tooltipPlacement="pointer"
+              tooltipContent={hovered() ? <ChartTip title={`${tail(hovered()!.path)} · #${hovered()!.unit_ordinal}`} lines={[t("sky.spanTip", { rows: count(hovered()!.row_count), bytes: bytes(hovered()!.compressed_bytes), share: share((hovered()!.x1 ?? 0) - (hovered()!.x0 ?? 0)) })]} /> : undefined}
+              class="flex-1 rounded-md focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <Bar base="lo" value="hi" color="tone" cornerRadii={3} inactiveOpacity={0.5} />
+            </Plot>
             <View testID="axis" class="gap-0.5 border-t border-border pt-1">
               <View class="flex-row items-center">
                 <Text testID="axis-min" class="flex-1 font-mono text-[11px] text-muted-foreground line-clamp-1">{ends().lo}</Text>
@@ -179,11 +186,25 @@ function ZoneMaps() {
               </View>
             </View>
             <Text class="text-[12px] text-muted-foreground">{t("sky.caption")}</Text>
-            <View testID="skyline" class="flex-row items-end gap-px" style={{ height: SKY_HEIGHT }}>
-              <Each of={p()!.skyline.buckets}>
-                {(v) => <View class="rounded-t-sm bg-chart-2" style={{ flex: 1, height: Math.max(1, (v() / maxDepth()) * SKY_HEIGHT) }} />}
-              </Each>
-            </View>
+            <Plot
+              testID="skyline"
+              data={p()!.skyline.buckets.map((v, i) => ({ i, v }))}
+              x="i"
+              xScale={{ type: "linear", domain: [0, Math.max(1, p()!.skyline.buckets.length - 1)] }}
+              yScale={{ type: "linear", domain: [0, maxDepth()] }}
+              motion={MOTION}
+              appearGeneration={p()!.column.path}
+              accessibilityLabel={t("chart.skyline", { depth: maxDepth() })}
+              accessibilityValue={hoverBucket() !== null ? { now: p()!.skyline.buckets[hoverBucket()!] ?? 0, text: t("chart.depthAt", { n: p()!.skyline.buckets[hoverBucket()!] ?? 0 }) } : null}
+              onHoverChange={(e) => hoverBucket.set(e.index)}
+              crossLineClass="w-px bg-foreground/40"
+              dotClass="size-2 rounded-full bg-chart-2 border border-background"
+              tooltipContent={hoverBucket() !== null ? <ChartTip title={t("chart.depthAt", { n: p()!.skyline.buckets[hoverBucket()!] ?? 0 })} lines={[t("chart.depthHint")]} /> : undefined}
+              class="rounded-md focus-visible:ring-2 focus-visible:ring-ring"
+              style={{ height: SKY_HEIGHT }}
+            >
+              <Area y1="v" y0={0} curve="stepAfter" class="fill-chart-2/70 stroke-chart-2" strokeWidth={1} />
+            </Plot>
           </Card>
           <View class="flex-[2] gap-4">
             <Card title={t("sky.selected")} testID="picked-card">
@@ -204,7 +225,7 @@ function ZoneMaps() {
                 <View class="gap-0.5">
                   <Each of={p()!.widest}>
                     {(c) => (
-                      <View role="button" accessibilityLabel={c().path} onPress={() => choose(c())} class={`h-7 flex-row items-center gap-2 rounded-md px-2 hover:bg-accent ${isPicked(c()) ? "bg-accent" : ""}`}>
+                      <View role="button" focusable focusVisibleStyle={FOCUS_RING} testID={`widest-${c().file_id}-${c().unit_ordinal}`} accessibilityLabel={c().path} onPress={() => choose(c())} class={`h-7 flex-row items-center gap-2 rounded-md px-2 hover:bg-accent ${isPicked(c()) ? "bg-accent" : ""}`}>
                         <Text class="w-[48px] text-[12px] tabular-nums text-high">{share((c().x1 ?? 0) - (c().x0 ?? 0))}</Text>
                         <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{`${tail(c().path)} · #${c().unit_ordinal}`}</Text>
                         <Text class="text-[12px] tabular-nums text-muted-foreground">{bytes(c().compressed_bytes)}</Text>

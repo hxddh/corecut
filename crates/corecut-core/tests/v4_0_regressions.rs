@@ -33,7 +33,9 @@ async fn an_oversized_listed_metadata_file_is_refused_not_read() {
         &cx,
     )
     .await;
-    let e = r.err().expect("refused");
+    let Err(e) = r else {
+        panic!("an oversized metadata file was read");
+    };
     assert!(e.to_string().contains("exceeds"), "{e}");
     assert!(cx.telemetry.snapshot().wire_bytes < 64 << 20);
 }
@@ -63,6 +65,14 @@ async fn hidden_files_are_not_orphans_iceberg_would_remove() {
     };
     let (out, _) = common::scan_local(d.path(), &opts).await;
     let paths: Vec<&str> = out.dataset.files.iter().map(|f| f.path.as_str()).collect();
-    assert!(!paths.iter().any(|p| p.contains("_temporary") || p.contains(".crc")), "{paths:?}");
-    assert!(paths.iter().any(|p| p.ends_with("data/orphan.parquet")), "{paths:?}");
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.contains("_temporary") || p.contains(".crc")),
+        "{paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.ends_with("data/orphan.parquet")),
+        "{paths:?}"
+    );
 }

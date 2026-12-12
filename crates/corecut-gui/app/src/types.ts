@@ -85,6 +85,8 @@ export interface Overview {
   hotspots?: Hotspot[];
   /** The query keys order was judged on. */
   keys: QueryKeys;
+  /** Live data files by size, in powers of two. */
+  file_sizes?: { lo: number; hi: number; files: number; bytes: number }[];
 }
 
 export type KeySource = "declared" | "sort_order" | "identifier" | "index" | "inferred";

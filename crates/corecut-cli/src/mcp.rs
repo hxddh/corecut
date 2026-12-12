@@ -197,6 +197,7 @@ fn store_opts(args: &Value) -> Result<StoreOptions> {
         path_style: flag("path_style"),
         anonymous: flag("anonymous"),
         profile: text("profile"),
+        vended: None,
     };
     if o.anonymous && o.profile.is_some() {
         return Err(CoreError::InvalidArgument(

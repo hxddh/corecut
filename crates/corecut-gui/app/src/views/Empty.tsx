@@ -7,14 +7,14 @@ import { Corecut } from "corecut-native";
 import { bytes, count } from "../format";
 import * as I from "../icons";
 import { address, openSettings, run, scanOptionsJson, scanUri, state } from "../store";
-import { Btn, Icon, INPUT, keys } from "../ui";
+import { Btn, Icon, INPUT, keys, FOCUS_RING } from "../ui";
 import { RecentList } from "./Recent";
 
 /** One way in: an icon, a title, what it opens and its shortcut. */
 function Way(props: { icon: string; title: string; hint: string; shortcut: string; testID: string; onPress: () => void }) {
   return (
     <View
-      role="button"
+      role="button" focusable focusVisibleStyle={FOCUS_RING}
       testID={props.testID}
       accessibilityLabel={props.title}
       onPress={props.onPress}

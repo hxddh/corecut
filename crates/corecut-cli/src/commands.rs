@@ -32,6 +32,7 @@ impl StoreArgs {
             region: self.region.clone(),
             anonymous: self.no_sign,
             profile: self.profile.clone(),
+            vended: None,
         }
     }
 }

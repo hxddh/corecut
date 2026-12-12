@@ -1,7 +1,8 @@
 // The fix plan: a rewrite planned on the left, what it would change on the
 // right (files, row groups, bytes, the bytes a query reads and the pruning
 // funnel), and the maintenance script that carries it out below.
-import { Clipboard, computed, effect, Scroll, signal, Text, View } from "nsh";
+import { Clipboard, computed, effect, resource, Scroll, signal, Text, View } from "nsh";
+import { FunnelChart, RoiChart } from "../charts";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
@@ -11,7 +12,7 @@ import * as I from "../icons";
 import { act, busy, dataset, notify, projection, rescanAndCompare, run, sampleMb, simulateFix, state } from "../store";
 import type { Finding, SimPlan } from "../types";
 import { deletePlan, savedPlans, savePlan } from "../prefs";
-import { Badge, Btn, Card, Field, Icon, INPUT, PageHeader, Picker, Segmented, SwitchRow, tip } from "../ui";
+import { Badge, Btn, Card, Field, Icon, INPUT, PageHeader, Picker, Segmented, SwitchRow, tip, spin } from "../ui";
 import { ColumnChooser } from "./Columns";
 import { FIXABLE } from "./Findings";
 import { datasetLine } from "./Overview";
@@ -263,16 +264,23 @@ function SavedPlans() {
   const id = () => dataset()?.dataset.dataset_id ?? "";
   const list = () => savedPlans(id());
   // Each saved plan projected on the snapshot in view (the scope too).
-  const rows = computed(() => {
-    void projection();
-    return list().map((x) => {
-      try {
-        return { saved: x, p: JSON.parse(Corecut.projectPlan(JSON.stringify(x.plan))) as NonNullable<ReturnType<typeof projection>> };
-      } catch {
-        return { saved: x, p: null };
-      }
-    });
-  });
+  type Row = { saved: ReturnType<typeof list>[number]; p: NonNullable<ReturnType<typeof projection>> | null };
+  // Projected off the UI thread, again when the projection in view changes
+  // (a new scope or snapshot) or the list does.
+  const rows = resource(
+    () => ({ key: projection(), plans: list() }),
+    async ({ plans }) =>
+      Promise.all(
+        plans.map(async (x): Promise<Row> => {
+          try {
+            return { saved: x, p: JSON.parse(await Corecut.projectPlan(JSON.stringify(x.plan))) };
+          } catch {
+            return { saved: x, p: null };
+          }
+        }),
+      ),
+    { initialValue: [] as Row[] },
+  );
   const cur = () => projection();
   return (
     <If when={list().length > 0}>
@@ -349,6 +357,10 @@ function Result() {
                     <Text class="text-[13px] font-medium text-foreground">
                       {t(sg().partitioned ? "sim.surgicalParts" : "sim.surgicalFiles", { n: count(sg().selected.length), of: count(sg().partitions), files: count(sg().selected_files), share: share(sg().share), overlap: share(sg().overlap_removed), deleted: share(sg().deleted_rows_removed) })}
                     </Text>
+                    <If when={sg().ranking.length >= 2}>
+                      <RoiChart ranking={sg().ranking} selected={sg().selected.length} />
+                      <Text class="text-[11px] text-muted-foreground">{t("chart.roiHint")}</Text>
+                    </If>
                     <Each of={sg().selected.slice(0, 5)}>
                       {(r) => (
                         <View class="flex-row items-center gap-2">
@@ -369,20 +381,14 @@ function Result() {
                       <View class="flex-row items-center gap-1"><View class="size-2 rounded-full bg-chart-5" /><Text class="text-[11px] text-muted-foreground">{t("sim.now")}</Text></View>
                       <View class="flex-row items-center gap-1"><View class="size-2 rounded-full bg-chart-2" /><Text class="text-[11px] text-muted-foreground">{t("sim.after")}</Text></View>
                     </View>
+                    <FunnelChart stages={f().stages} label={(st) => t(`sim.stage.${st}` as "sim.stage.table")} />
                     <Each of={f().stages}>
-                      {(st) => {
-                        const max = () => Math.max(1, f().stages[0].before, f().stages[0].after);
-                        return (
-                          <View testID={`funnel-${st().stage}`} class="gap-1">
-                            <View class="flex-row">
-                              <Text class="flex-1 text-[12px] text-foreground">{t(`sim.stage.${st().stage}` as "sim.stage.table")}</Text>
-                              <Text class="text-[12px] tabular-nums text-muted-foreground">{`${bytes(st().before)} → ${bytes(st().after)}`}</Text>
-                            </View>
-                            <View class="h-1.5 flex-row rounded-full bg-muted"><View class="rounded-full bg-chart-5" style={{ flex: st().before / max() }} /><View style={{ flex: 1 - st().before / max() }} /></View>
-                            <View class="h-1.5 flex-row rounded-full bg-muted"><View class="rounded-full bg-chart-2" style={{ flex: st().after / max() }} /><View style={{ flex: 1 - st().after / max() }} /></View>
-                          </View>
-                        );
-                      }}
+                      {(st) => (
+                        <View testID={`funnel-${st().stage}`} class="flex-row">
+                          <Text class="flex-1 text-[12px] text-foreground">{t(`sim.stage.${st().stage}` as "sim.stage.table")}</Text>
+                          <Text class="text-[12px] tabular-nums text-muted-foreground">{`${bytes(st().before)} → ${bytes(st().after)}`}</Text>
+                        </View>
+                      )}
                     </Each>
                     <Each of={f().notes}>{(n) => <Text class="text-[12px] text-muted-foreground">{note(n())}</Text>}</Each>
                   </View>
@@ -447,14 +453,20 @@ function ScriptPanel() {
     if (!dialects().includes(dialect())) dialect.set(dialects()[0]);
   });
   const table = signal("");
-  const script = computed(() => {
-    state();
-    try {
-      return Corecut.script(dialect(), table());
-    } catch (e) {
-      return `-- ${String((e as Error)?.message ?? e)}`;
-    }
-  });
+  // Written off the UI thread, again only when what it depends on changes:
+  // the dialect, the table, the projection (plan and scope) in view.
+  const scriptResource = resource(
+    () => JSON.stringify([dialect(), table(), state().plan, state().scope, state().snapshot_at_ms]),
+    async () => {
+      try {
+        return await Corecut.script(dialect(), table());
+      } catch (e) {
+        return `-- ${String((e as Error)?.message ?? e)}`;
+      }
+    },
+    { initialValue: "" },
+  );
+  const script = () => scriptResource();
   const copy = async (text: string) => {
     const r = await Clipboard.writeText(text);
     notify(r === "failed" ? t("toast.copyFailed") : t("toast.copied"));
@@ -510,7 +522,7 @@ export function Simulator() {
             >
               {(b) => (
                 <View class="flex-row items-center gap-2">
-                  <Icon icon={I.RefreshCw} size={13} class="animate-spin text-muted-foreground" />
+                  <Icon icon={I.RefreshCw} size={13} class={`${spin()} text-muted-foreground`} />
                   <Text testID="sample-progress" class="text-[12px] tabular-nums text-muted-foreground">{t("sim.sampling", { requests: count(b().requests), bytes: bytes(b().wire_bytes), secs: (b().elapsed_ms / 1000).toFixed(1) })}</Text>
                   <Btn label={t("common.cancel")} size="sm" testID="sample-cancel" shortcut="escape" onPress={() => act(() => Corecut.cancel("sample"))} />
                 </View>

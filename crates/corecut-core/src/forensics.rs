@@ -439,6 +439,9 @@ pub struct FragmentCell {
     pub columns: u64,
     /// `None` without indices.
     pub index_covered: Option<bool>,
+    /// The file format versions of its data files (Lance: 2.0, 2.1, …).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_versions: Vec<String>,
 }
 
 /// How much of the dataset an index covers.
@@ -514,6 +517,12 @@ pub fn fragment_matrix(s: &Snapshot) -> FragmentMatrix {
                 tombstoned_bytes: files.iter().map(|x| x.tombstoned_bytes).sum(),
                 columns: cols_of.get(&f.fragment_id).map_or(0, |c| c.len() as u64),
                 index_covered: f.has_index_coverage,
+                file_versions: files
+                    .iter()
+                    .filter_map(|x| x.format_version.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
             }
         })
         .collect();

@@ -10,7 +10,7 @@
   "icon": { "macos": "assets/icon-mac.png", "windows": "assets/icon.png", "linux": "assets/icon.png" },
   "appearance": "system",
   "locales": ["en", "zh-CN"],
-  "singleInstance": false,
+  "singleInstance": true,
   "fileTypes": [{ "name": "Corecut snapshot", "extensions": ["corecut"], "mimeTypes": ["application/vnd.corecut+zip"] }],
   "window": {
     "title": "Corecut",

@@ -320,7 +320,7 @@ pub struct Assessment {
 /// severity by size (Corecut 3.0); 4 judges a composite sort order by its
 /// first column, reads overlapping files as opened (not read), counts
 /// only mergeable small files and leaves ref-pinned files out (3.2).
-pub const RULES_VERSION: u32 = 4;
+pub const RULES_VERSION: u32 = 5;
 
 /// Dataset-level byte and row totals.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

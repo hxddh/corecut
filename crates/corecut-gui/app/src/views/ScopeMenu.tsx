@@ -1,14 +1,14 @@
 // The scope: which part of the dataset every page shows. One button in the
 // title bar; its popover lists the whole table, the files that need a
 // rewrite, recent files, every partition and every writer, filterable.
-import { Scroll, signal, Text, View } from "nsh";
+import { computed, List, signal, Text, View } from "nsh";
 import { Input, Popover } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, count } from "../format";
 import * as I from "../icons";
 import { choices, contextMenu, copyText, dataset, sameScope, setScope, simulateScope, state } from "../store";
 import type { Scope, ScopeChoice } from "../types";
-import { Badge, Btn, Icon, INPUT, tip } from "../ui";
+import { Badge, Btn, Icon, INPUT, tip, spin, FOCUS_RING } from "../ui";
 
 /** Scope to it, plan its rewrite, copy its name. */
 export function scopeMenu(c: ScopeChoice) {
@@ -43,7 +43,7 @@ function Row(props: { c: ScopeChoice; label: string; testID: string; mono?: bool
   const on = () => sameScope(state().scope, props.c.scope);
   return (
     <View
-      role="button"
+      role="button" focusable focusVisibleStyle={FOCUS_RING}
       testID={props.testID}
       accessibilityLabel={props.label}
       accessibilityState={{ selected: on() }}
@@ -62,10 +62,6 @@ function Row(props: { c: ScopeChoice; label: string; testID: string; mono?: bool
   );
 }
 
-function Heading(props: { label: string }) {
-  return <Text class="px-2 pb-0.5 pt-2 text-[11px] font-semibold text-muted-foreground">{props.label}</Text>;
-}
-
 export function ScopeMenu() {
   const open = signal(false);
   const filter = signal("");
@@ -80,6 +76,37 @@ export function ScopeMenu() {
     setScope(c.scope);
   };
   const scoped = () => state().scope.kind !== "all";
+  // One virtualized list: a table with thousands of partitions mounts only
+  // the rows on screen.
+  type Item =
+    | { kind: "heading"; key: string; label: string }
+    | { kind: "note"; key: string; label: string }
+    | { kind: "row"; key: string; c: ScopeChoice; label: string; testID: string; mono?: boolean; detail?: boolean };
+  const items = computed<Item[]>(() => {
+    const out: Item[] = [];
+    const ch = choices();
+    if (!q()) {
+      out.push({ kind: "row", key: "all", c: { scope: all, label: t("scope.all"), files: dataset()?.totals.active_data_files ?? 0, bytes: dataset()?.totals.active_data_bytes ?? 0, dirty_bytes: 0 }, label: t("scope.all"), testID: "scope-all" });
+      if (ch?.dirty) out.push({ kind: "row", key: "dirty", c: ch.dirty, label: t("scope.dirty", { bytes: bytes(ch.dirty.bytes) }), testID: "scope-dirty" });
+    }
+    if (recent().length > 0) {
+      out.push({ kind: "heading", key: "h-recent", label: t("scope.recentTitle") });
+      for (const r of recent()) out.push({ kind: "row", key: `r-${r.label}`, c: r, label: scopeTitle(r.scope), testID: `scope-recent-${r.label}` });
+    }
+    if (parts().length > 0) {
+      out.push({ kind: "heading", key: "h-parts", label: t("scope.partitions", { n: count(ch?.partition_count ?? 0) }) });
+      for (const p of parts()) out.push({ kind: "row", key: `p-${p.label}`, c: p, label: p.label, testID: `partition-${p.label}`, mono: true, detail: true });
+      if (!q() && (ch?.partitions.length ?? 0) < (ch?.partition_count ?? 0)) {
+        out.push({ kind: "note", key: "n-parts", label: t("scope.partitionsShown", { shown: count(ch?.partitions.length ?? 0), total: count(ch?.partition_count ?? 0) }) });
+      }
+    }
+    if (writers().length > 0) {
+      out.push({ kind: "heading", key: "h-writers", label: t("scope.writers", { n: count(ch?.writers.length ?? 0) }) });
+      for (const w of writers()) out.push({ kind: "row", key: `w-${w.label}`, c: w, label: w.label, testID: `writer-${w.label}`, mono: true, detail: true });
+    }
+    return out;
+  });
+  const listHeight = () => items().reduce((h, x) => h + (x.kind === "row" ? 30 : 26), 4) || 44;
   return (
     <View class="flex-row items-center">
       <Popover
@@ -93,7 +120,7 @@ export function ScopeMenu() {
         popupClass="w-[460px] gap-0.5 rounded-xl border border-border bg-popover p-1.5 shadow-xl"
         trigger={
           <View
-            role="button"
+            role="button" focusable focusVisibleStyle={FOCUS_RING}
             testID="scope"
             accessibilityLabel={t("scope.title")}
             tooltip={tip(t("scope.hint"))}
@@ -108,39 +135,34 @@ export function ScopeMenu() {
         <If when={(choices()?.partitions.length ?? 0) + (choices()?.writers.length ?? 0) > 8}>
           <Input testID="scope-filter" placeholder={t("scope.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} onSubmit={() => parts().length === 1 && pick(parts()[0])} class={`mx-0.5 mb-1 ${INPUT} h-7 text-[12px]`} />
         </If>
-        <Scroll class="max-h-[420px]">
-          <View class="gap-0.5">
-            <If when={!q()}>
-              <Row c={{ scope: all, label: t("scope.all"), files: dataset()?.totals.active_data_files ?? 0, bytes: dataset()?.totals.active_data_bytes ?? 0, dirty_bytes: 0 }} label={t("scope.all")} testID="scope-all" pick={pick} />
-              <If when={choices()?.dirty}>{(d) => <Row c={d()} label={t("scope.dirty", { bytes: bytes(d().bytes) })} testID="scope-dirty" pick={pick} />}</If>
-            </If>
-            <If when={recent().length > 0}>
-              <Heading label={t("scope.recentTitle")} />
-              <Each of={recent()}>{(r) => <Row c={r()} label={scopeTitle(r().scope)} testID={`scope-recent-${r().label}`} pick={pick} />}</Each>
-            </If>
-            <If when={parts().length > 0}>
-              <Heading label={t("scope.partitions", { n: count(choices()?.partition_count ?? 0) })} />
-              <Each of={parts()}>{(p) => <Row c={p()} label={p().label} testID={`partition-${p().label}`} mono detail pick={pick} />}</Each>
-              <If when={!q() && (choices()?.partitions.length ?? 0) < (choices()?.partition_count ?? 0)}>
-                <Text class="px-2 py-1 text-[11px] tabular-nums text-muted-foreground">{t("scope.partitionsShown", { shown: count(choices()?.partitions.length ?? 0), total: count(choices()?.partition_count ?? 0) })}</Text>
+        <List
+          testID="scope-list"
+          each={items()}
+          keyExtractor={(it) => it.key}
+          estimatedItemSize={28}
+          style={{ height: Math.min(420, listHeight()) }}
+          empty={<Text class="px-2 py-3 text-center text-[12px] text-muted-foreground">{t("scope.noMatch")}</Text>}
+        >
+          {(it) => {
+            // A recycled row gets another item: read it, never capture it.
+            const row = () => it() as Extract<Item, { kind: "row" }>;
+            return (
+              <If
+                when={it().kind === "row"}
+                else={<Text class={it().kind === "heading" ? "px-2 pb-0.5 pt-2 text-[11px] font-semibold text-muted-foreground" : "px-2 py-1 text-[11px] tabular-nums text-muted-foreground"}>{it().label}</Text>}
+              >
+                <Row c={row().c} label={row().label} testID={row().testID} mono={row().mono} detail={row().detail} pick={pick} />
               </If>
-            </If>
-            <If when={writers().length > 0}>
-              <Heading label={t("scope.writers", { n: count(choices()?.writers.length ?? 0) })} />
-              <Each of={writers()}>{(w) => <Row c={w()} label={w().label} testID={`writer-${w().label}`} mono detail pick={pick} />}</Each>
-            </If>
-            <If when={q() && parts().length === 0 && writers().length === 0}>
-              <Text class="px-2 py-3 text-center text-[12px] text-muted-foreground">{t("scope.noMatch")}</Text>
-            </If>
-          </View>
-        </Scroll>
+            );
+          }}
+        </List>
       </Popover>
       <If when={scoped()}>
         <Btn label={t("scope.reset")} icon={I.X} iconOnly variant="ghost" size="sm" testID="scope-reset" onPress={() => setScope(all)} />
       </If>
       <If when={state().reconciling}>
         <View testID="reconciling" class="ml-1 flex-row items-center gap-1" tooltip={tip(t("scope.reconcilingHint"))}>
-          <Icon icon={I.RefreshCw} size={12} class="animate-spin text-muted-foreground" />
+          <Icon icon={I.RefreshCw} size={12} class={`${spin()} text-muted-foreground`} />
           <Text class="text-[11px] text-muted-foreground">{t("scope.reconciling")}</Text>
         </View>
       </If>

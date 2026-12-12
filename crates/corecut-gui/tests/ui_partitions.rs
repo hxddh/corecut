@@ -61,7 +61,9 @@ fn partitions_findings_picks_options_and_lance() {
     app.wait_for("id:skyline-intra").unwrap();
     app.wait_for("id:skyline-page-index").unwrap();
     app.wait_for("id:skyline-bloom").unwrap();
-    app.press("id:span-0-0").unwrap();
+    // The strip is one chart: the span under the pointer is the one pressed.
+    app.hover("id:zone-strip").unwrap();
+    app.press("id:zone-strip").unwrap();
     app.wait_for("id:picked").unwrap();
     app.press("id:zone-column").unwrap();
     app.press("role:option[tag]").unwrap();

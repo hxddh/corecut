@@ -6,7 +6,7 @@ import { t } from "nsh/i18n";
 import { bytes, count, num, pct } from "../format";
 import { contextMenu, copyText, matrix, setScope, simulateScope } from "../store";
 import type { FragmentCell } from "../types";
-import { Bar, Card, EmptyState, Stat } from "../ui";
+import { Bar, Card, EmptyState, Stat, FOCUS_RING } from "../ui";
 import * as I from "../icons";
 
 
@@ -46,7 +46,7 @@ function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
       <If when={f.partition}>
         {(p) => (
           <View
-            role="button"
+            role="button" focusable focusVisibleStyle={FOCUS_RING}
             testID={`fragment-partition-${f.fragment_id}`}
             accessibilityLabel={t("mx.scopeTo", { partition: partitionLabel(p()) })}
             onPress={() => setScope({ kind: "partition", value: p() })}

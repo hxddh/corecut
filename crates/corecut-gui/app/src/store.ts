@@ -1,8 +1,9 @@
 // The app's single source of truth is the Rust bridge. TSX keeps a parsed
-// copy, re-read after every request and polled while requests run, so a
-// stale request can never overwrite a newer view (the bridge drops it).
+// copy, re-read after every request and whenever the bridge says it changed
+// (`follow`), so a stale request can never overwrite a newer view (the
+// bridge drops it).
 
-import { Clipboard, computed, signal, untracked } from "nsh";
+import { announce, Clipboard, computed, resource, signal } from "nsh";
 import { Corecut } from "corecut-native";
 import { Menu } from "nsh/desktop";
 import { t } from "nsh/i18n";
@@ -68,6 +69,12 @@ let toastTimer: number | undefined;
 /** Shows `message` as a toast that dismisses itself after `TOAST_MS`. */
 export function notify(message: string) {
   toast.set(message);
+  // Screen readers hear it too: the toast is not focused.
+  try {
+    announce(message);
+  } catch {
+    // No assistive technology bridge (tests).
+  }
   if (toastTimer !== undefined) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastTimer = undefined;
@@ -80,18 +87,22 @@ export function refresh() {
   if (next.revision !== state().revision || next.busy.length > 0 || state().busy.length > 0) state.set(next);
 }
 
-let timer: number | undefined;
-
-function ensurePolling() {
-  if (timer !== undefined) return;
-  timer = setInterval(() => {
-    refresh();
-    if (state().busy.length === 0 && timer !== undefined) {
-      clearInterval(timer);
-      timer = undefined;
+/** Follows the bridge: wakes when the state changes (or, while a job runs,
+ *  every 100 ms for its progress), never while nothing happens. Changes
+ *  that do not come from a TSX call (paths opened on the command line, a
+ *  second window, tests driving the bridge) show the same way. */
+async function follow() {
+  for (;;) {
+    try {
+      await Corecut.waitRevision(state().revision, 30_000);
+    } catch {
+      // The bridge is gone (the app quits): stop following.
+      return;
     }
-  }, 100);
+    refresh();
+  }
 }
+void follow();
 
 /** An error as a sentence: its known headline, then what the core said. */
 export function errorText(code: string, message: string): string {
@@ -99,10 +110,9 @@ export function errorText(code: string, message: string): string {
   return known.endsWith(`err.${code}`) ? message : `${known} ${message}`;
 }
 
-/** Runs a bridge request, polling progress until it settles. */
+/** Runs a bridge request; its progress shows as the bridge reports it. */
 export async function run(request: Promise<string>): Promise<void> {
   refresh();
-  ensurePolling();
   try {
     const outcome = JSON.parse(await request);
     // A query's error shows in the evidence pane, not again as a toast.
@@ -149,36 +159,45 @@ const scopeKey = computed(() => `${state().snapshot_at_ms ?? ""}|${JSON.stringif
 /** The column picked for zone maps. */
 const columnKey = computed(() => state().column);
 
-/** The selected column's physics: read again only when the column, the
- *  dataset or the scope changes (not on every state change). */
-export const physics = computed<ColumnPhysics | null>(() => {
-  const d = dataset();
-  const column = columnKey();
-  void scopeKey();
-  const buckets = skylineBuckets();
-  if (!d || !column) return null;
-  return untracked(() => {
+/** The selected column's physics: loaded off the UI thread again only when
+ *  the column, the dataset, the scope or the bucket count changes. */
+const physicsResource = resource(
+  () => {
+    const d = dataset();
+    const column = columnKey();
+    if (!d || !column) return "none";
+    return `${d.dataset.dataset_id}|${scopeKey()}|${column}|${skylineBuckets()}`;
+  },
+  async (key) => {
+    if (key === "none") return null;
     try {
-      return JSON.parse(Corecut.columnView(buckets)) as ColumnPhysics;
+      return JSON.parse(await Corecut.columnView(skylineBuckets())) as ColumnPhysics;
     } catch {
       return null;
     }
-  });
-});
+  },
+  { initialValue: null as ColumnPhysics | null },
+);
+export const physics = computed<ColumnPhysics | null>(() => (dataset() && columnKey() ? physicsResource() : null));
+
+/** The dataset and scope in view, as a key (`"none"` without a dataset). */
+const viewKey = () => (dataset() ? `${dataset()!.dataset.dataset_id}|${scopeKey()}` : "none");
 
 /** Writer cohorts and snapshot anatomy of the scope in view. */
-export const forensics = computed<Forensics | null>(() => {
-  if (!dataset()) return null;
-  void scopeKey();
-  return untracked(() => JSON.parse(Corecut.forensics()) as Forensics);
-});
+const forensicsResource = resource(
+  viewKey,
+  async (key) => (key === "none" ? null : (JSON.parse(await Corecut.forensics()) as Forensics)),
+  { initialValue: null as Forensics | null },
+);
+export const forensics = computed<Forensics | null>(() => (dataset() ? forensicsResource() : null));
 
 /** The fragment matrix of the scope in view. */
-export const matrix = computed<FragmentMatrix | null>(() => {
-  if (!dataset()) return null;
-  void scopeKey();
-  return untracked(() => JSON.parse(Corecut.matrix()) as FragmentMatrix);
-});
+const matrixResource = resource(
+  viewKey,
+  async (key) => (key === "none" ? null : (JSON.parse(await Corecut.matrix()) as FragmentMatrix)),
+  { initialValue: null as FragmentMatrix | null },
+);
+export const matrix = computed<FragmentMatrix | null>(() => (dataset() ? matrixResource() : null));
 
 /** The query keys order is judged on. */
 export function queryKeys(): string[] {
@@ -339,8 +358,4 @@ export function openEvidence(id: string) {
   void run(Corecut.evidence(id));
 }
 
-// Changes that do not come from a TSX call (paths opened on the command line,
-// a second window, tests driving the bridge) show within 400 ms.
-setInterval(() => {
-  if (Corecut.revision() !== state().revision) refresh();
-}, 400);
+

@@ -415,7 +415,11 @@ fn partition_dataset(src: &Dataset, rows: &PartRows, src_mod: u64) -> Dataset {
         meta,
         snapshots: Vec::new(),
         fields: src.fields.clone(),
-        fragments: rows.fragments.iter().map(|&i| src.fragments[i].clone()).collect(),
+        fragments: rows
+            .fragments
+            .iter()
+            .map(|&i| src.fragments[i].clone())
+            .collect(),
         files: rows.files.iter().map(|&i| src.files[i].clone()).collect(),
         chunks: rows.chunks.iter().map(|&i| src.chunks[i].clone()).collect(),
         indices: src.indices.clone(),

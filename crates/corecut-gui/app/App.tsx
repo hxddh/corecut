@@ -48,6 +48,8 @@ function setLanguage(l: Language, keep = true) {
   if (keep) updatePrefs((p) => ({ ...p, language: l }));
 }
 
+let layoutTimer: number | undefined;
+
 /** Set once the stored preferences are applied. */
 const restored = signal(false);
 let prefsReady: Promise<void> = Promise.resolve();
@@ -62,7 +64,24 @@ function restorePrefs() {
     if (p.appearance !== "system") setAppearance(p.appearance, false);
     if (p.language !== "system") setLanguage(p.language, false);
     if (Object.keys(p.scan).length > 0) scanOptions.set({ ...scanOptions(), ...p.scan });
+    if (p.layout) {
+      sidebarWidth.set(Math.min(320, Math.max(176, p.layout.sidebarWidth)));
+      sidebarOpen.set(p.layout.sidebarOpen);
+      evidenceHeight.set(Math.max(140, p.layout.evidenceHeight));
+    }
     restored.set(true);
+  });
+  // Keep the layout as the user leaves it (a drag ends in one change).
+  effect(() => {
+    if (!restored()) return;
+    const layout = { sidebarWidth: Math.round(sidebarWidth()), sidebarOpen: sidebarOpen(), evidenceHeight: Math.round(evidenceHeight()) };
+    if (JSON.stringify(layout) === JSON.stringify(prefs().layout)) return;
+    // Written once the drag settles, not at every step of it.
+    if (layoutTimer !== undefined) clearTimeout(layoutTimer);
+    layoutTimer = setTimeout(() => {
+      layoutTimer = undefined;
+      updatePrefs((p) => ({ ...p, layout }));
+    }, 400);
   });
   // Keep the connection settings of every scan.
   effect(() => {
@@ -305,7 +324,55 @@ function progress() {
       if (now - job.at < LONG_JOB_MS || focusedWindow() !== null) continue;
       const failed = state().last_error !== null;
       void notifyDone(failed ? t("notify.failed") : t("notify.done"), job.label);
+      try {
+        win.requestAttention({ critical: failed });
+      } catch {
+        // No Dock or taskbar.
+      }
     }
+  });
+}
+
+/** One app on Windows and Linux too: a second launch (a .corecut opened
+ *  from a file manager) hands its files to this window and brings it
+ *  forward; the Dock's reopen shows the window; quitting while a scan runs
+ *  asks first. */
+function lifecycle() {
+  const win = currentWindow();
+  Application.on("secondInstance", (e: { args: string[]; cwd: string }) => {
+    // Untrusted arguments: only paths, never options.
+    const paths = e.args.filter((a) => a && !a.startsWith("-")).map((a) => (/^([a-z]:[\\/]|[\\/])/i.test(a) || !e.cwd ? a : `${e.cwd.replace(/[\\/]$/, "")}/${a}`));
+    if (paths.length > 0) openWithPrefs(paths);
+    try {
+      win.focus();
+    } catch {
+      // No window to bring forward (tests).
+    }
+  });
+  Application.on("reopen", () => {
+    try {
+      win.focus();
+    } catch {
+      // Headless.
+    }
+  });
+  Application.on("quitRequest", () => {
+    const scanning = state().busy.some((b) => b.kind !== "scope" && b.kind !== "sql");
+    if (!scanning) {
+      Application.quit();
+      return;
+    }
+    void AlertDialog.show({
+      title: t("quit.title"),
+      description: t("quit.busy"),
+      actions: [
+        { label: t("quit.keep"), id: "keep", role: "cancel" },
+        { label: t("quit.quit"), id: "quit", role: "destructive" },
+      ],
+    }).then((r) => {
+      if (r.action === "quit") Application.quit();
+      else Application.cancelQuitRequest();
+    });
   });
 }
 
@@ -339,6 +406,7 @@ function Workbench() {
   restorePrefs();
   // .corecut files opened from the Finder, Explorer or a file manager.
   Application.on("openFiles", (files: { paths: string[] }) => openWithPrefs(files.paths));
+  lifecycle();
   const initial = Corecut.initialPaths();
   if (initial.length > 0) openWithPrefs(initial);
   refresh();
@@ -388,7 +456,7 @@ function Workbench() {
       </If>
       <If when={toast()}>
         {(message) => (
-          <View testID="toast" role="button" accessibilityLabel={message()} onPress={() => toast.set(null)} class="absolute bottom-6 self-center max-w-[520px] flex-row items-center gap-2 rounded-full bg-foreground px-4 py-2 shadow-xl">
+          <View testID="toast" role="button" accessibilityLabel={message()} accessibilityLiveRegion="polite" focusable onPress={() => toast.set(null)} class="absolute bottom-6 self-center max-w-[520px] flex-row items-center gap-2 rounded-full bg-foreground px-4 py-2 shadow-xl">
             <Text class="text-[12px] text-background">{message()}</Text>
           </View>
         )}
@@ -401,4 +469,11 @@ function Workbench() {
 // A plain root: the implicit main window nsh.json's `window` describes (a
 // root declaring `<Window>`s would not get it). Settings open with
 // `Window.open` (`capabilities.windows`).
-mount(() => <Workbench />);
+// The stored appearance and language apply before the first paint (no flash
+// of the wrong theme); a slow or broken store never holds the window back.
+void Promise.race([loadPrefs(), new Promise((r) => setTimeout(r, 150))]).then(() => {
+  const p = prefs();
+  if (p.appearance !== "system") setAppearance(p.appearance, false);
+  if (p.language !== "system") setLanguage(p.language, false);
+  mount(() => <Workbench />);
+});

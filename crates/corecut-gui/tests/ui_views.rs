@@ -23,7 +23,7 @@ fn pages_evidence_and_shortcuts() {
     app.wait_for("id:telemetry").unwrap();
     app.wait_for("id:health").unwrap();
     app.wait_for("id:verdict").unwrap();
-    app.wait_for("id:largest-id").unwrap();
+    app.wait_for("id:column-treemap").unwrap();
     app.wait_for("id:finding-R3").unwrap();
     assert_finite_layout(&app);
 

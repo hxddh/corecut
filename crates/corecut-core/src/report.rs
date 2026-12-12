@@ -103,6 +103,50 @@ pub struct Overview {
     /// The query keys order was judged on.
     #[serde(default)]
     pub keys: crate::keys::QueryKeys,
+    /// Live data files by size, in powers of two (empty buckets between
+    /// the smallest and the largest included).
+    #[serde(default)]
+    pub file_sizes: Vec<SizeBucket>,
+}
+
+/// Live data files whose size is in `[lo, hi)` bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SizeBucket {
+    pub lo: u64,
+    pub hi: u64,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// The live data files of `ds` by size, one bucket per power of two from
+/// the smallest file's to the largest's.
+pub fn file_sizes(ds: &Dataset) -> Vec<SizeBucket> {
+    let sizes: Vec<u64> = ds
+        .files
+        .iter()
+        .filter(|f| f.is_live_data())
+        .map(|f| f.size_bytes.max(1))
+        .collect();
+    let (Some(&min), Some(&max)) = (sizes.iter().min(), sizes.iter().max()) else {
+        return Vec::new();
+    };
+    let lo_exp = 63 - min.leading_zeros();
+    let hi_exp = 63 - max.leading_zeros();
+    let mut out: Vec<SizeBucket> = (lo_exp..=hi_exp)
+        .map(|e| SizeBucket {
+            lo: 1u64 << e,
+            hi: (1u64 << e).saturating_mul(2),
+            files: 0,
+            bytes: 0,
+        })
+        .collect();
+    for s in sizes {
+        let e = 63 - s.leading_zeros();
+        let b = &mut out[(e - lo_exp) as usize];
+        b.files += 1;
+        b.bytes += s;
+    }
+    out
 }
 
 /// One partition where rules fire on its own.
@@ -195,6 +239,7 @@ pub fn overview(s: &Snapshot, prices: Option<&PriceProfile>) -> Overview {
         warnings: s.dataset.meta.warnings.clone(),
         hotspots: hotspots(s),
         keys: a.keys.clone(),
+        file_sizes: file_sizes(&s.dataset),
     }
 }
 
