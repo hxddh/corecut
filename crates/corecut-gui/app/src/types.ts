@@ -248,7 +248,7 @@ export interface Forensics {
   writers_sampled?: boolean;
 }
 
-export interface FragmentCell { fragment_id: number; partition: string | null; rows: number; deleted_rows: number; delete_ratio: Ratio; data_files: number; data_bytes: number; tombstoned_bytes: number; columns: number; index_covered: boolean | null }
+export interface FragmentCell { fragment_id: number; partition: string | null; rows: number; deleted_rows: number; delete_ratio: Ratio; data_files: number; data_bytes: number; tombstoned_bytes: number; columns: number; index_covered: boolean | null; file_versions?: string[] }
 
 export interface FragmentMatrix {
   fragments: FragmentCell[];
