@@ -42,7 +42,7 @@ fn drop_rescan_close_and_chinese() {
         Some(5000)
     );
 
-    for label in ["Health score", "What needs attention", "Largest columns"] {
+    for label in ["Health score", "What needs attention", "Where the bytes are"] {
         app.wait_for(&format!("text:{label}")).unwrap();
     }
     // Settings › Language › 简体中文: menus, views and findings switch language.
