@@ -5,7 +5,7 @@ import { Corecut } from "corecut-native";
 import * as I from "../icons";
 import { clearRecent, prefs, type Recent } from "../prefs";
 import { run, scanOptionsJson, scanUri } from "../store";
-import { Btn, Icon } from "../ui";
+import { Btn, Icon, FOCUS_RING } from "../ui";
 
 /** Opens or scans `location`, as its text says: a URI, a snapshot or a folder. */
 export function openLocation(location: string) {
@@ -33,7 +33,7 @@ export function RecentList(props: { onPick?: () => void; limit?: number }) {
         <Each of={items()}>
           {(r, i) => (
             <View
-              role="button"
+              role="button" focusable focusVisibleStyle={FOCUS_RING}
               testID={`recent-${i()}`}
               accessibilityLabel={r().location}
               onPress={() => {

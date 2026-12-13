@@ -320,12 +320,16 @@ pub fn partition_findings(
     keys: &crate::keys::QueryKeys,
 ) -> Vec<(String, rules::Finding)> {
     let cfg = cfg.for_partition();
-    let parts = partition_datasets(ds);
-    if !parts.is_empty() {
-        PARTITION_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    let Some(parts) = partition_rows(ds) else {
+        return Vec::new();
+    };
+    PARTITION_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Built and assessed one at a time: memory stays one partition's worth,
+    // and the table-wide totals are summed once, not once per partition.
+    let src_mod = modelled_bytes(&ds.files);
     let mut out = Vec::new();
-    for (p, d) in parts {
+    for (p, rows) in parts {
+        let d = partition_dataset(ds, &rows, src_mod);
         for f in rules::assess_with(&d, &cfg, Some(keys)).findings {
             if matches!(
                 f.rule,
@@ -338,10 +342,18 @@ pub fn partition_findings(
     out
 }
 
-/// The datasets of each partition, as [`subset`] would cut them (without
-/// snapshots, which the partition rules do not read); empty for fewer than
-/// two partitions.
-fn partition_datasets(src: &Dataset) -> BTreeMap<String, Dataset> {
+/// Row indices of one partition in the source dataset.
+#[derive(Default)]
+struct PartRows {
+    fragments: Vec<usize>,
+    files: Vec<usize>,
+    chunks: Vec<usize>,
+}
+
+/// The rows of each partition, as [`subset`] would cut them (without
+/// snapshots, which the partition rules do not read); `None` for fewer
+/// than two partitions. One pass over each table.
+fn partition_rows(src: &Dataset) -> Option<BTreeMap<String, PartRows>> {
     let frag_part: BTreeMap<u64, &str> = src
         .fragments
         .iter()
@@ -355,7 +367,7 @@ fn partition_datasets(src: &Dataset) -> BTreeMap<String, Dataset> {
         .collect();
     let parts: BTreeSet<&str> = file_part.values().copied().collect();
     if parts.len() < 2 {
-        return BTreeMap::new();
+        return None;
     }
     // Fragments holding an active data file, by partition.
     let mut frag_of: BTreeMap<u64, &str> = BTreeMap::new();
@@ -364,33 +376,18 @@ fn partition_datasets(src: &Dataset) -> BTreeMap<String, Dataset> {
             frag_of.insert(id, file_part[&f.file_id]);
         }
     }
-    let mut out: BTreeMap<String, Dataset> = parts
+    let mut out: BTreeMap<String, PartRows> = parts
         .iter()
-        .map(|p| {
-            let mut meta = src.meta.clone();
-            meta.telemetry = Default::default();
-            (
-                (*p).to_string(),
-                Dataset {
-                    meta,
-                    snapshots: Vec::new(),
-                    fields: src.fields.clone(),
-                    fragments: Vec::new(),
-                    files: Vec::new(),
-                    chunks: Vec::new(),
-                    indices: src.indices.clone(),
-                },
-            )
-        })
+        .map(|p| ((*p).to_string(), PartRows::default()))
         .collect();
-    for f in &src.fragments {
+    for (i, f) in src.fragments.iter().enumerate() {
         if let Some(p) = frag_of.get(&f.fragment_id)
             && let Some(d) = out.get_mut(*p)
         {
-            d.fragments.push(f.clone());
+            d.fragments.push(i);
         }
     }
-    for f in &src.files {
+    for (i, f) in src.files.iter().enumerate() {
         let p = match file_part.get(&f.file_id) {
             Some(p) => Some(*p),
             None if f.kind != FileKind::Data && f.reachability == Reachability::Active => {
@@ -399,18 +396,36 @@ fn partition_datasets(src: &Dataset) -> BTreeMap<String, Dataset> {
             None => None,
         };
         if let Some(d) = p.and_then(|p| out.get_mut(p)) {
-            d.files.push(f.clone());
+            d.files.push(i);
         }
     }
-    for c in &src.chunks {
+    for (i, c) in src.chunks.iter().enumerate() {
         if let Some(d) = file_part.get(&c.file_id).and_then(|p| out.get_mut(*p)) {
-            d.chunks.push(c.clone());
+            d.chunks.push(i);
         }
     }
-    for d in out.values_mut() {
-        scale_extra_bytes(&mut d.fields, &src.files, &d.files);
-    }
-    out
+    Some(out)
+}
+
+/// The dataset of one partition's rows.
+fn partition_dataset(src: &Dataset, rows: &PartRows, src_mod: u64) -> Dataset {
+    let mut meta = src.meta.clone();
+    meta.telemetry = Default::default();
+    let mut d = Dataset {
+        meta,
+        snapshots: Vec::new(),
+        fields: src.fields.clone(),
+        fragments: rows
+            .fragments
+            .iter()
+            .map(|&i| src.fragments[i].clone())
+            .collect(),
+        files: rows.files.iter().map(|&i| src.files[i].clone()).collect(),
+        chunks: rows.chunks.iter().map(|&i| src.chunks[i].clone()).collect(),
+        indices: src.indices.clone(),
+    };
+    scale_extra_bytes(&mut d.fields, src_mod, &d.files);
+    d
 }
 
 /// A column out of order inside one partition by R3's thresholds.
@@ -491,29 +506,28 @@ fn local_in<'a>(groups: &Groups<'a>, a: &Assessment) -> Vec<LocalOverlap<'a>> {
 /// Scale `fields[*].extra_bytes` to match the slice's share of
 /// manifest-modelled active data bytes so partition/scope slices never
 /// inherit whole-table `extra_bytes`.
+/// Bytes of data files modelled from manifest statistics.
+fn modelled_bytes(files: &[crate::model::FileRow]) -> u64 {
+    files
+        .iter()
+        .filter(|f| {
+            f.kind == FileKind::Data
+                && f.reachability == Reachability::Active
+                && matches!(
+                    &f.probe,
+                    crate::model::ProbeStatus::Skipped(r) if r == crate::formats::manifest_stats::MANIFEST
+                )
+        })
+        .map(|f| f.size_bytes)
+        .sum()
+}
+
 fn scale_extra_bytes(
     fields: &mut [crate::model::FieldRow],
-    src_files: &[crate::model::FileRow],
+    src_mod: u64,
     slice_files: &[crate::model::FileRow],
 ) {
-    let is_modelled = |f: &&crate::model::FileRow| {
-        f.kind == FileKind::Data
-            && f.reachability == Reachability::Active
-            && matches!(
-                &f.probe,
-                crate::model::ProbeStatus::Skipped(r) if r == crate::formats::manifest_stats::MANIFEST
-            )
-    };
-    let src_mod: u64 = src_files
-        .iter()
-        .filter(is_modelled)
-        .map(|f| f.size_bytes)
-        .sum();
-    let slice_mod: u64 = slice_files
-        .iter()
-        .filter(is_modelled)
-        .map(|f| f.size_bytes)
-        .sum();
+    let slice_mod = modelled_bytes(slice_files);
     if src_mod == 0 || slice_mod == 0 {
         for f in fields {
             f.extra_bytes = 0;
@@ -681,7 +695,7 @@ fn subset_with(s: &Snapshot, keep: &BTreeSet<u64>, cfg: &rules::RuleConfig) -> S
         .cloned()
         .collect();
     let mut fields = src.fields.clone();
-    scale_extra_bytes(&mut fields, &src.files, &files);
+    scale_extra_bytes(&mut fields, modelled_bytes(&src.files), &files);
     let mut ds = Dataset {
         meta: src.meta.clone(),
         snapshots: src.snapshots.clone(),

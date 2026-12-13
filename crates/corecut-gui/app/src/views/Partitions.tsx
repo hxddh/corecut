@@ -10,6 +10,7 @@ import type { ScopeChoice } from "../types";
 import { Btn, INPUT, PageHeader, TABLE_CLASSES, Keyed } from "../ui";
 import { datasetLine } from "./Overview";
 import { scopeMenu } from "./ScopeMenu";
+import { PartitionTreemap } from "../charts";
 
 type Key = "label" | "files" | "bytes" | "dirty" | "rules";
 
@@ -79,6 +80,11 @@ export function Partitions() {
         <Btn label={t("parts.scope")} icon={I.ListFilter} size="sm" testID="part-scope" disabled={!current()} onPress={() => current() && setScope(current()!.scope)} />
         <Btn label={t("parts.plan")} icon={I.Wrench} size="sm" testID="part-plan" disabled={!current()} onPress={() => current() && simulateScope(current()!.scope)} />
       </View>
+      <If when={all().length >= 2}>
+        <View class="px-6 pb-3">
+          <PartitionTreemap parts={all()} picked={picked()} onPick={(p) => picked.set(p.label)} />
+        </View>
+      </If>
       <View class="flex-1 px-6 pb-4">
         <Keyed id={t("parts.h.partition")}>
           {() => (

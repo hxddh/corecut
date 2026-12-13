@@ -10,8 +10,8 @@ import { forensics, sameScope, setScope, simulateScope, state, contextMenu, copy
 import type { WriterCohort } from "../types";
 import { Btn, Card, EmptyState, PageHeader, Stat, TABLE_CLASSES, Keyed, tip } from "../ui";
 import { datasetLine } from "./Overview";
+import { OpsTimeline, WriterBubbles } from "../charts";
 
-const TIMELINE = 150;
 
 function span(ms: number | null): string {
   if (ms === null) return "–";
@@ -58,7 +58,6 @@ export function Forensics() {
   });
   const current = () => cohorts().find((c) => c.writer === picked()) ?? null;
   const tableHeight = () => Math.min(340, Math.max(2, cohorts().length + 1) * 32 + 4);
-  const maxBucket = () => Math.max(1, ...(f()?.timeline ?? []).map((b) => Math.max(b.commits, b.files)));
   return (
     <View testID="forensics" class="flex-1">
       <PageHeader title={t("nav.forensics")} subtitle={datasetLine()} />
@@ -75,6 +74,10 @@ export function Forensics() {
               <Btn label={t("fx.scope")} icon={I.ListFilter} size="sm" testID="writer-scope" disabled={!current()} onPress={() => current() && setScope({ kind: "writer", value: current()!.writer })} />
               <Btn label={t("parts.plan")} icon={I.Wrench} size="sm" testID="writer-plan" disabled={!current()} onPress={() => current() && simulateScope({ kind: "writer", value: current()!.writer })} />
             </View>
+            <If when={cohorts().length >= 2}>
+              <WriterBubbles cohorts={cohorts()} onPick={(w) => picked.set(w)} />
+              <Text class="text-[11px] text-muted-foreground">{t("chart.writersHint")}</Text>
+            </If>
             <View style={{ height: tableHeight() }}>
               <Keyed id={t("fx.writer")}>
                 {() => (
@@ -133,21 +136,7 @@ export function Forensics() {
                 <Text testID="fx-storm" class="text-[12px] text-high">{t("fx.storm")}</Text>
               </If>
               <View class="flex-1" />
-              <View testID="fx-timeline" class="flex-row items-end gap-[2px]" style={{ height: TIMELINE }}>
-                <Each of={f()!.timeline}>
-                  {(b) => (
-                    <View
-                      class="flex-1 rounded-t-sm bg-chart-4"
-                      tooltip={tip(t("fx.bucket", { from: when(b().start_ms), files: count(b().files), bytes: bytes(b().bytes) }))}
-                      style={{ height: Math.max(2, (Math.max(b().commits, b().files) / maxBucket()) * TIMELINE) }}
-                    />
-                  )}
-                </Each>
-              </View>
-              <View class="flex-row">
-                <Text class="flex-1 text-[11px] tabular-nums text-muted-foreground">{when(f()!.timeline[0]?.start_ms ?? null)}</Text>
-                <Text class="text-[11px] tabular-nums text-muted-foreground">{when(f()!.timeline[f()!.timeline.length - 1]?.end_ms ?? null)}</Text>
-              </View>
+              <OpsTimeline buckets={f()!.timeline} when={when} />
             </Card>
             <Card title={t("fx.pinned")} class="flex-[2]" testID="fx-pins">
               <If when={f()!.pinned.length > 0} else={<EmptyState compact icon={I.CircleCheck} title={t("fx.noPins")} testID="fx-no-pins" />}>

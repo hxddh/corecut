@@ -341,7 +341,7 @@ async fn scripts_escape_hostile_names() {
     assert!(!duck.contains("DROP TABLE t;\n"));
     let spark = emit(Dialect::Spark, &s, &pl, &p, &ScriptOptions::default()).unwrap();
     assert!(
-        spark.contains(r#"F.col("x'); DROP TABLE t; --\"`")"#),
+        spark.contains(r#"F.col("`x'); DROP TABLE t; --\"```")"#),
         "{spark}"
     );
     let repro = ScriptOptions {
@@ -391,7 +391,9 @@ async fn iceberg_and_trino_scripts() {
     for needle in [
         "SET SESSION \"prod\".compression_codec = 'ZSTD';",
         "ALTER TABLE \"prod\".\"db\".\"events\" SET PROPERTIES sorted_by = ARRAY['id', 'tag'];",
-        "EXECUTE optimize(file_size_threshold => '1MB')",
+        "SET SESSION \"prod\".target_max_file_size = '1MB';",
+        // A sort reaches every file: the threshold is above the largest.
+        "EXECUTE optimize(file_size_threshold => '2MB')",
         "EXECUTE expire_snapshots(retention_threshold => '168h')",
         "EXECUTE remove_orphan_files(retention_threshold => '168h')",
     ] {

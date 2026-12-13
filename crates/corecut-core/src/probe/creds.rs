@@ -45,6 +45,8 @@ pub struct CredentialChain {
     profile: Option<String>,
     cache: Mutex<Option<Credentials>>,
     client: reqwest::Client,
+    /// Keys a catalog vended for one table: used first.
+    vended: Option<Credentials>,
 }
 
 impl fmt::Debug for CredentialChain {
@@ -73,12 +75,20 @@ impl CredentialChain {
             profile: None,
             cache: Mutex::new(None),
             client,
+            vended: None,
         }
     }
 
     /// Uses `profile` (when given) instead of the environment's keys and `AWS_PROFILE`.
     pub fn with_profile(mut self, profile: Option<String>) -> Self {
         self.profile = profile.filter(|p| !p.trim().is_empty());
+        self
+    }
+
+    /// Signs with `vended` (a catalog's keys for the table) before any
+    /// other source.
+    pub fn with_vended(mut self, vended: Option<Credentials>) -> Self {
+        self.vended = vended;
         self
     }
 
@@ -97,6 +107,9 @@ impl CredentialChain {
     }
 
     async fn resolve(&self) -> Result<Option<Credentials>> {
+        if let Some(v) = &self.vended {
+            return Ok(Some(v.clone()));
+        }
         let env = self.env;
         if let Some(name) = &self.profile {
             return match self.load_profile().await? {

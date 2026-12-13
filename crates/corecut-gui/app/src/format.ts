@@ -36,7 +36,8 @@ export function fixed(v: string | number | null | undefined, digits = 3): string
 
 export function count(n: number | null | undefined): string {
   if (n === null || n === undefined) return "–";
-  return n.toLocaleString("en-US");
+  // The system's digit grouping (1,234 · 1.234 · 1 234).
+  return n.toLocaleString();
 }
 
 export function signed(n: number): string {
@@ -65,12 +66,12 @@ export function middle(text: string, max = 48): string {
   return `${text.slice(0, keep)}…${text.slice(text.length - keep)}`;
 }
 
-/** A UTC timestamp as `YYYY-MM-DD HH:MM`. */
+/** A timestamp in this computer's time zone as `YYYY-MM-DD HH:MM`. */
 export function when(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return "–";
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 /** A path's last `n` parts: a data file with its partition folder. */

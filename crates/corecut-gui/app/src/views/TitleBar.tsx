@@ -7,7 +7,7 @@ import { Corecut } from "corecut-native";
 import { baseName } from "../format";
 import * as I from "../icons";
 import { busy, cancelAll, copyText, dataset, diffReport, drawerOpen, rescanAndCompare, run, scanOptionsJson, sidebarOpen, state, switcherOpen } from "../store";
-import { Btn, IS_MAC, Icon, INPUT, keys, tip } from "../ui";
+import { Btn, IS_MAC, Icon, INPUT, keys, tip, spin, FOCUS_RING } from "../ui";
 import { openLocation, RecentList } from "./Recent";
 import { ScopeMenu } from "./ScopeMenu";
 
@@ -42,7 +42,7 @@ function DatasetSwitch() {
       popupClass="w-[560px] gap-2 rounded-xl border border-border bg-popover p-3 shadow-xl"
       trigger={
         <View
-          role="button"
+          role="button" focusable focusVisibleStyle={FOCUS_RING}
           testID="source"
           accessibilityLabel={t("switch.title")}
           tooltip={tip(state().source ?? t("switch.title"), "mod+k")}
@@ -83,8 +83,8 @@ function Activity() {
   const label = () => busy().map((b) => t("busy.requests", { label: t(`busy.${b.phase ?? b.kind}` as "busy.load"), n: b.requests })).join(" · ");
   return (
     <If when={busy().length > 0}>
-      <View testID="busy" class="flex-row items-center gap-2 rounded-md bg-muted py-0.5 pl-2 pr-0.5">
-        <Icon icon={I.RefreshCw} size={13} class="animate-spin text-muted-foreground" />
+      <View testID="busy" accessibilityLiveRegion="polite" class="flex-row items-center gap-2 rounded-md bg-muted py-0.5 pl-2 pr-0.5">
+        <Icon icon={I.RefreshCw} size={13} class={`${spin()} text-muted-foreground`} />
         <Text class="max-w-[260px] text-[12px] text-muted-foreground line-clamp-1">{label()}</Text>
         <Btn label={t("common.cancel")} size="sm" variant="ghost" testID="cancel" shortcut="escape" onPress={cancelAll} />
       </View>
@@ -98,6 +98,18 @@ export function WindowBar() {
   return (
     <Bar testID="titlebar" class="border-b border-border bg-titlebar">
       <View class="flex-1 flex-row items-center gap-1.5 px-2">
+      {/* Windows and Linux: the menus at the left, where their apps keep them. */}
+      <If when={!IS_MAC}>
+        <MenuBar
+          titleClass="h-7 justify-center rounded-md px-2.5 text-[13px] text-foreground hover:bg-accent aria-expanded:bg-accent"
+          popupClass="min-w-[240px] rounded-lg border border-border bg-popover p-1 shadow-lg"
+          itemClass="h-[26px] gap-2 rounded-md px-2 text-[13px] text-foreground hover:bg-accent focus:bg-accent disabled:opacity-40"
+          checkClass="w-3.5 text-foreground"
+          shortcutClass="text-[12px] text-muted-foreground"
+          separatorClass="mx-1 my-1 h-px bg-border"
+        />
+        <View class="mx-1 h-5 w-px bg-border" />
+      </If>
       <If when={content()}>
         <Btn label={t("bar.sidebar")} icon={I.PanelLeft} iconOnly variant="ghost" size="sm" testID="sidebar-toggle" shortcut="mod+alt+s" selected={false} onPress={() => sidebarOpen.update((o) => !o)} />
       </If>
@@ -113,17 +125,6 @@ export function WindowBar() {
           <Btn label={t("menu.rescanCompare")} icon={I.GitCompareArrows} iconOnly variant="ghost" size="sm" testID="rescan-compare" shortcut="mod+shift+r" disabled={!state().can_rescan || busy().length > 0} onPress={rescanAndCompare} />
           <Btn label={t("menu.drawer")} icon={I.SquareTerminal} iconOnly variant="ghost" size="sm" testID="evidence-toggle" shortcut="mod+e" selected={drawerOpen()} onPress={() => drawerOpen.update((o) => !o)} />
         </View>
-      </If>
-      <If when={!IS_MAC}>
-        <View class="ml-1 h-5 w-px bg-border" />
-        <MenuBar
-          titleClass="h-7 justify-center rounded-md px-2.5 text-[13px] text-foreground hover:bg-accent aria-expanded:bg-accent"
-          popupClass="min-w-[240px] rounded-lg border border-border bg-popover p-1 shadow-lg"
-          itemClass="h-[26px] gap-2 rounded-md px-2 text-[13px] text-foreground hover:bg-accent focus:bg-accent disabled:opacity-40"
-          checkClass="w-3.5 text-foreground"
-          shortcutClass="text-[12px] text-muted-foreground"
-          separatorClass="mx-1 my-1 h-px bg-border"
-        />
       </If>
       </View>
     </Bar>

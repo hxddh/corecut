@@ -1,6 +1,6 @@
 //! Apache Iceberg table probing, format versions 1–3 (spec §3.3.2).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 
 use apache_avro::types::Value as Avro;
@@ -25,12 +25,30 @@ use std::sync::Arc;
 
 const WHOLE_READ_SUFFIX: u64 = 8 << 20;
 
+/// A path Iceberg's orphan cleanup skips: a segment starting with `.` or
+/// `_` that is not a partition directory (`_k=v`).
+fn hidden_path(rel: &str) -> bool {
+    rel.split('/')
+        .any(|seg| (seg.starts_with('.') || seg.starts_with('_')) && !seg.contains('='))
+}
+
 /// Read a whole (metadata-sized) object: one suffix read, plus one range
 /// read if it is larger than the suffix window.
 pub async fn read_whole(ctx: &ScanCtx<'_>, key: &str) -> Result<Bytes> {
+    const MAX_META_BYTES: u64 = 256 << 20;
+    let too_big = || {
+        CoreError::corrupt(
+            "iceberg",
+            key,
+            format!("metadata object exceeds {MAX_META_BYTES} bytes"),
+        )
+    };
     if let Some(e) = ctx.listed(key) {
         if e.size == 0 {
             return Ok(Bytes::new());
+        }
+        if e.size > MAX_META_BYTES {
+            return Err(too_big());
         }
         return ctx.reader.get_range(key, 0..e.size, None, ctx.cx).await;
     }
@@ -42,13 +60,8 @@ pub async fn read_whole(ctx: &ScanCtx<'_>, key: &str) -> Result<Bytes> {
     if have >= s.total_size {
         return Ok(s.bytes);
     }
-    const MAX_META_BYTES: u64 = 256 << 20;
     if s.total_size > MAX_META_BYTES {
-        return Err(CoreError::corrupt(
-            "iceberg",
-            key,
-            format!("metadata object exceeds {MAX_META_BYTES} bytes"),
-        ));
+        return Err(too_big());
     }
     let head = ctx
         .reader
@@ -486,11 +499,32 @@ fn avro_to_json(v: &Avro) -> Json {
         Avro::Long(x)
         | Avro::TimeMicros(x)
         | Avro::TimestampMillis(x)
-        | Avro::TimestampMicros(x) => Json::from(*x),
+        | Avro::TimestampMicros(x)
+        | Avro::TimestampNanos(x)
+        | Avro::LocalTimestampMillis(x)
+        | Avro::LocalTimestampMicros(x)
+        | Avro::LocalTimestampNanos(x) => Json::from(*x),
+        Avro::Uuid(u) => Json::String(u.as_hyphenated().to_string()),
+        // Values no SQL literal can be written for without the field's type
+        // (a decimal's scale): an object, so scripts never name them and
+        // labels stay readable.
+        Avro::Decimal(d) => {
+            let unscaled = Vec::<u8>::try_from(d)
+                .ok()
+                .filter(|b| !b.is_empty() && b.len() <= 16)
+                .map(|b| {
+                    let fill = if b[0] & 0x80 != 0 { 0xff } else { 0 };
+                    let mut w = [fill; 16];
+                    w[16 - b.len()..].copy_from_slice(&b);
+                    i128::from_be_bytes(w).to_string()
+                })
+                .unwrap_or_default();
+            serde_json::json!({ "decimal_unscaled": unscaled })
+        }
+        Avro::Bytes(b) | Avro::Fixed(_, b) => serde_json::json!({ "binary": hex::encode(b) }),
         Avro::Float(x) => Json::from(f64::from(*x)),
         Avro::Double(x) => Json::from(*x),
         Avro::String(s) | Avro::Enum(_, s) => Json::String(s.clone()),
-        Avro::Bytes(b) | Avro::Fixed(_, b) => Json::String(hex::encode(b)),
         Avro::Record(f) => Json::Object(
             f.iter()
                 .map(|(k, v)| (k.clone(), avro_to_json(v)))
@@ -536,6 +570,8 @@ pub struct ManifestRef {
     pub content: i64,
     /// Live files it lists (added + existing), when the list records it.
     pub files: Option<u64>,
+    /// Its sequence number (v2+): what its entries without one inherit.
+    pub sequence_number: Option<i64>,
 }
 
 /// One live or deleted entry of a manifest.
@@ -555,6 +591,9 @@ pub struct ManifestEntry {
     /// A position delete file's bounds on `file_path` (field 2147483546):
     /// the data files it can apply to.
     pub path_bounds: Option<(Vec<u8>, Vec<u8>)>,
+    /// Its data sequence number (v2+), inherited from its manifest when the
+    /// entry has none: a delete applies only to data files no newer.
+    pub sequence_number: Option<i64>,
     /// A live data file of a table modelled from its manifests whose footer
     /// is not read: its column statistics from the manifest.
     pub stats: Option<Box<EntryStats>>,
@@ -597,6 +636,7 @@ pub fn parse_manifest_list(rows: &[Avro]) -> Vec<ManifestRef> {
                         .zip(n("existing_files_count", "existing_data_files_count"))
                         .map(|(a, e)| (a.max(0) + e.max(0)) as u64)
                 },
+                sequence_number: as_i64(rec(r, "sequence_number")),
             })
         })
         .collect()
@@ -639,6 +679,7 @@ pub fn parse_manifest_with(
                 partition,
                 referenced_data_file: as_str(rec(df, "referenced_data_file")).map(str::to_string),
                 content_offset: as_i64(rec(df, "content_offset")).map(|v| v.max(0) as u64),
+                sequence_number: as_i64(rec(r, "sequence_number")),
                 path_bounds: {
                     let find = |m: &str| {
                         int_bytes_map(rec(df, m))
@@ -838,6 +879,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     length: None,
                     content: 0,
                     files: None,
+                    sequence_number: None,
                 })
                 .collect(),
         }
@@ -944,14 +986,13 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
 
     // Live files per snapshot: `active` = all heads (retention-protected),
     // `current_paths` / `current_entries` = the current snapshot only (table state).
-    let mut entries: BTreeMap<EntryKey, ManifestEntry> = BTreeMap::new();
-    let mut current_entries: BTreeSet<EntryKey> = BTreeSet::new();
-    let mut current_paths: BTreeSet<String> = BTreeSet::new();
-    let mut active: BTreeSet<String> = BTreeSet::new();
+    // Each entry with whether a head / the current snapshot lists it.
+    let mut entries: BTreeMap<EntryKey, (ManifestEntry, bool, bool)> = BTreeMap::new();
     let mut active_meta: BTreeSet<String> = BTreeSet::new();
     let mut all_meta: BTreeSet<String> = BTreeSet::new();
     // (is_head, is_current) for each manifest path.
     let mut manifest_flags: HashMap<String, (bool, bool)> = HashMap::new();
+    let mut manifest_seq: HashMap<String, i64> = HashMap::new();
     for s in &snaps {
         let is_head = heads.contains(&s.id);
         let is_cur = active_table_snaps.contains(&s.id);
@@ -966,6 +1007,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             if is_head {
                 active_meta.insert(m.path.clone());
             }
+            if let Some(seq) = m.sequence_number {
+                manifest_seq.insert(m.path.clone(), seq);
+            }
             let f = manifest_flags.entry(m.path).or_default();
             f.0 |= is_head;
             f.1 |= is_cur;
@@ -978,32 +1022,52 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         let Some(&(is_head, is_cur)) = manifest_flags.get(&path) else {
             continue;
         };
-        for e in list {
+        let inherited = manifest_seq.get(&path).copied();
+        for mut e in list {
             if e.status == 2 {
                 continue;
+            }
+            if e.sequence_number.is_none() {
+                e.sequence_number = inherited;
+            }
+            // Only the current table's files become chunks: statistics of
+            // historical entries would only take memory.
+            if !is_cur {
+                e.stats = None;
             }
             let k = (
                 e.path.clone(),
                 e.referenced_data_file.clone(),
                 e.content_offset,
             );
-            if is_head {
-                active.insert(e.path.clone());
-            }
-            if is_cur {
-                current_paths.insert(e.path.clone());
-                current_entries.insert(k.clone());
-            }
             match entries.entry(k) {
                 std::collections::btree_map::Entry::Vacant(v) => {
-                    v.insert(e);
+                    v.insert((e, is_head, is_cur));
                 }
                 std::collections::btree_map::Entry::Occupied(mut o) => {
-                    if (o.get().stats.is_none() && e.stats.is_some()) || is_cur {
-                        o.insert(e);
+                    let (old, h, c) = o.get_mut();
+                    let (h, c) = (*h || is_head, *c || is_cur);
+                    if (old.stats.is_none() && e.stats.is_some()) || is_cur {
+                        *old = e;
                     }
+                    let v = o.get_mut();
+                    v.1 = h;
+                    v.2 = c;
                 }
             }
+        }
+    }
+    // Paths borrowed from the entries, not copied.
+    let mut active: HashSet<&str> = HashSet::new();
+    let mut current_paths: HashSet<&str> = HashSet::new();
+    let mut current_entries: HashSet<&EntryKey> = HashSet::new();
+    for (k, (e, head, cur)) in &entries {
+        if *head {
+            active.insert(e.path.as_str());
+        }
+        if *cur {
+            current_paths.insert(e.path.as_str());
+            current_entries.insert(k);
         }
     }
 
@@ -1013,14 +1077,15 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     let mut ref_keys: BTreeSet<String> = BTreeSet::new();
     let mut last_path: Option<&str> = None;
     let ordered: Vec<(&EntryKey, &ManifestEntry)> = {
-        let mut v: Vec<(&EntryKey, &ManifestEntry)> = entries.iter().collect();
+        let mut v: Vec<(&EntryKey, &ManifestEntry)> =
+            entries.iter().map(|(k, (e, _, _))| (k, e)).collect();
         v.sort_by(|a, b| (a.1.content, &a.0).cmp(&(b.1.content, &b.0)));
         v
     };
     // Rows a delete file holds across its (current) entries.
     let mut delete_rows: HashMap<&str, u64> = HashMap::new();
     for (k, e) in &ordered {
-        if e.content != 0 && (current_entries.contains(*k) || !active.contains(&e.path)) {
+        if e.content != 0 && (current_entries.contains(*k) || !active.contains(e.path.as_str())) {
             *delete_rows.entry(e.path.as_str()).or_default() += e.record_count;
         }
     }
@@ -1042,8 +1107,8 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             (1, _) => FileKind::PositionDelete,
             _ => FileKind::EqualityDelete,
         };
-        let in_current = current_paths.contains(&e.path);
-        let reach = if active.contains(&e.path) {
+        let in_current = current_paths.contains(e.path.as_str());
+        let reach = if active.contains(e.path.as_str()) {
             Reachability::Active
         } else if b.retention_fused {
             Reachability::Unknown
@@ -1111,9 +1176,30 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             }
         } else {
             file_of.insert(e.path.as_str(), id);
+            // A delete file only a branch or tag holds deletes nothing the
+            // current table reads: kept, not charged to it.
+            if !in_current && reach == Reachability::Active {
+                b.files[id as usize].probe =
+                    ProbeStatus::Skipped(crate::model::PINNED_BY_REF.into());
+            }
         }
     }
     attribute_deletes(b, &ordered, &current_entries, &fragment_of, &file_of);
+    // A v3 table keeps working with v2 position delete files, but every scan
+    // reads them beside the deletion vectors until a rewrite folds them in.
+    if b.format_version.trim().parse::<u32>().is_ok_and(|v| v >= 3) {
+        let live = |k: FileKind| {
+            b.files
+                .iter()
+                .any(|f| f.kind == k && f.reachability == Reachability::Active && !f.is_pinned())
+        };
+        if live(FileKind::PositionDelete) && live(FileKind::DeletionVector) {
+            b.warn(
+                warn::MIXED_DELETES,
+                "v2 position delete files remain beside deletion vectors: rewrite_position_delete_files folds them in",
+            );
+        }
+    }
     // Metadata-type files.
     let mut active_meta_keys: BTreeSet<String> =
         active_meta.iter().filter_map(|p| resolve(p)).collect();
@@ -1151,6 +1237,10 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                         Reachability::HistoricalOnly
                     },
                 )
+            } else if hidden_path(rel) {
+                // Iceberg's remove_orphan_files never deletes these: they
+                // are not orphans it could reclaim.
+                Listed::Skip
             } else if rel.starts_with("metadata/") {
                 Listed::Unreferenced(meta_kind(rel))
             } else {
@@ -1377,7 +1467,7 @@ fn mark_dropped_columns(b: &mut Builder, schema_ids: &BTreeSet<i32>) {
 fn attribute_deletes(
     b: &mut Builder,
     ordered: &[(&EntryKey, &ManifestEntry)],
-    active_entries: &BTreeSet<EntryKey>,
+    active_entries: &HashSet<&EntryKey>,
     fragment_of: &HashMap<&str, u64>,
     file_of: &HashMap<&str, u64>,
 ) {
@@ -1394,6 +1484,17 @@ fn attribute_deletes(
         .map(|(p, _)| *p)
         .collect();
     live.sort_unstable();
+    // Data sequence numbers of the live data files: a position delete
+    // applies only to data files written no later than it.
+    let data_seq: HashMap<&str, i64> = ordered
+        .iter()
+        .filter(|(k, e)| e.content == 0 && active_entries.contains(*k))
+        .filter_map(|(_, e)| Some((e.path.as_str(), e.sequence_number?)))
+        .collect();
+    let older = |p: &str, delete_seq: Option<i64>| match (data_seq.get(p), delete_seq) {
+        (Some(d), Some(x)) => *d <= x,
+        _ => true,
+    };
     let mut targets: HashMap<u64, BTreeSet<u64>> = HashMap::new();
     let mut applies: HashMap<u64, bool> = HashMap::new();
     for &(k, e) in ordered {
@@ -1411,6 +1512,7 @@ fn attribute_deletes(
             Some(t) => match fragment_of
                 .get(t.as_str())
                 .filter(|f| frag_idx.contains_key(f))
+                .filter(|_| older(t, e.sequence_number))
             {
                 Some(&fid) => {
                     b.fragments[frag_idx[&fid]].deleted_rows += e.record_count;
@@ -1425,7 +1527,10 @@ fn attribute_deletes(
                 Some((lo, hi)) => {
                     let (lo, hi) = (String::from_utf8_lossy(lo), String::from_utf8_lossy(hi));
                     let i = live.partition_point(|p| *p < lo.as_ref());
-                    live.get(i).is_some_and(|p| *p <= hi.as_ref())
+                    live[i..]
+                        .iter()
+                        .take_while(|p| **p <= hi.as_ref())
+                        .any(|p| older(p, e.sequence_number))
                 }
                 None => true,
             },
@@ -1460,6 +1565,42 @@ fn meta_kind(rel: &str) -> FileKind {
         FileKind::Manifest
     } else {
         FileKind::Metadata
+    }
+}
+
+#[cfg(test)]
+mod partition_values {
+    use super::{Avro, avro_to_json, hidden_path};
+
+    /// D3: values with no SQL literal without their type stay objects, so
+    /// scripts never name them; uuids are text.
+    #[test]
+    fn decimals_and_binary_are_not_rendered_as_debug_text() {
+        let d = apache_avro::Decimal::new([0x01u8, 0x00]).unwrap();
+        assert_eq!(
+            avro_to_json(&Avro::Decimal(d)),
+            serde_json::json!({"decimal_unscaled": "256"})
+        );
+        let n = apache_avro::Decimal::new([0xffu8, 0x38]).unwrap();
+        assert_eq!(
+            avro_to_json(&Avro::Decimal(n)),
+            serde_json::json!({"decimal_unscaled": "-200"})
+        );
+        assert!(avro_to_json(&Avro::Bytes(vec![1, 2])).is_object());
+        let u = uuid_value();
+        assert!(avro_to_json(&u).as_str().unwrap().contains('-'));
+    }
+
+    fn uuid_value() -> Avro {
+        Avro::Uuid("67e55044-10b1-426f-9247-bb680e5fe0c8".parse().unwrap())
+    }
+
+    #[test]
+    fn hidden_paths_follow_iceberg_orphan_cleanup() {
+        assert!(hidden_path("data/_temporary/0/x.parquet"));
+        assert!(hidden_path("metadata/.v1.metadata.json.crc"));
+        assert!(!hidden_path("data/_dt=2026/x.parquet"));
+        assert!(!hidden_path("data/dt=2026/x.parquet"));
     }
 }
 

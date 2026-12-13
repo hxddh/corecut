@@ -214,8 +214,9 @@ pub struct FileRow {
 
 /// `chunks`: one row per (file, storage unit, field). The unit is a Parquet
 /// row group or a whole Lance column.
-/// `files.probe` of a data file held only by a branch or tag other than
-/// the current snapshot: kept, but not part of the table queries read.
+/// `files.probe` of a data or delete file held only by a branch or tag
+/// other than the current snapshot: kept, but not part of the table
+/// queries read.
 pub const PINNED_BY_REF: &str = "pinned by ref";
 
 impl FileRow {
@@ -225,6 +226,12 @@ impl FileRow {
         self.kind == FileKind::Data
             && self.reachability == Reachability::Active
             && !matches!(&self.probe, ProbeStatus::Skipped(r) if r == PINNED_BY_REF)
+    }
+
+    /// A file of any kind held only by a branch or tag other than the
+    /// current snapshot.
+    pub fn is_pinned(&self) -> bool {
+        matches!(&self.probe, ProbeStatus::Skipped(r) if r == PINNED_BY_REF)
     }
 
     /// A data file held only by a branch or tag other than the current

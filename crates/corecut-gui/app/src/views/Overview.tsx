@@ -5,24 +5,22 @@ import { t } from "nsh/i18n";
 import { bytes, count, num, pct, share } from "../format";
 import { plural } from "../i18n";
 import * as I from "../icons";
-import { dataset, openColumn, openFinding, setKeys, setScope, show, sortable, state } from "../store";
+import { contextMenu, copyText, dataset, openColumn, openFinding, setKeys, setScope, show, simulateFix, simulateScope, sortable, state } from "../store";
 import type { Finding } from "../types";
-import { Badge, Bar, Btn, Card, EmptyState, Icon, PageHeader, severityText, severityTone, Stat, tip } from "../ui";
+import { Badge, Btn, Card, EmptyState, Icon, PageHeader, severityText, severityTone, Stat, tip, FOCUS_RING } from "../ui";
+import { ColumnTreemap, HealthGauge, ReclaimBar, SizeHistogram } from "../charts";
 import { scopeTitle } from "./ScopeMenu";
 import { exportReport } from "../report";
 
 export function healthTone(score: number) {
   return score >= 85 ? "text-good" : score >= 60 ? "text-medium" : "text-critical";
 }
-function healthBar(score: number) {
-  return score >= 85 ? "bg-good" : score >= 60 ? "bg-medium" : "bg-critical";
-}
 function verdict(score: number) {
   return score >= 85 ? t("ov.verdict.good") : score >= 60 ? t("ov.verdict.fair") : t("ov.verdict.poor");
 }
 
 /** Known warning codes get a translated headline; the detail stays as sent. */
-const WARNINGS = new Set(["W_ANONYMOUS_S3", "W_DIFF_FORMAT_CHANGED", "W_DIFF_UNMATCHED_IDENTIFIERS", "W_ENCRYPTED_FILE", "W_EXTERNAL_DATA_LOCATION", "W_FILE_PROBE_FAILED", "W_FOOTER_SAMPLE", "W_FOREIGN_TABLE_FORMAT", "W_LANCE_FEATURE_FUSE", "W_LANCE_UNKNOWN_FEATURE", "W_METADATA_HEURISTIC", "W_ORPHAN_ANALYSIS_DISABLED", "W_PARTIAL_RESULT", "W_RANGE_IGNORED", "W_UNSUPPORTED_DATA_FILE_FORMAT"]);
+const WARNINGS = new Set(["W_ANONYMOUS_S3", "W_DIFF_FORMAT_CHANGED", "W_DIFF_UNMATCHED_IDENTIFIERS", "W_ENCRYPTED_FILE", "W_EXTERNAL_DATA_LOCATION", "W_FILE_PROBE_FAILED", "W_FOOTER_SAMPLE", "W_FOREIGN_TABLE_FORMAT", "W_LANCE_FEATURE_FUSE", "W_LANCE_UNKNOWN_FEATURE", "W_METADATA_HEURISTIC", "W_MIXED_DELETES", "W_MIXED_FILE_VERSIONS", "W_NEWER_ENCODING", "W_ORPHAN_ANALYSIS_DISABLED", "W_PARTIAL_RESULT", "W_RANGE_IGNORED", "W_UNSUPPORTED_DATA_FILE_FORMAT"]);
 export function warningTitle(code: string): string {
   return WARNINGS.has(code) ? t(`warn.${code}` as "warn.W_PARTIAL_RESULT") : code;
 }
@@ -47,10 +45,17 @@ function FindingRow(props: { f: Finding }) {
   const f = props.f;
   return (
     <View
-      role="button"
+      role="button" focusable focusVisibleStyle={FOCUS_RING}
       testID={`finding-${f.rule}`}
       accessibilityLabel={`${f.rule} ${t(`rule.${f.rule}` as "rule.R1")}`}
       onPress={() => openFinding(f.rule)}
+      onContextMenu={() =>
+        contextMenu([
+          { label: t("ctx.openFinding"), onSelect: () => openFinding(f.rule) },
+          { label: t("ctx.planFix"), onSelect: () => simulateFix(f) },
+          { label: t("ctx.copyName"), onSelect: () => void copyText(`${f.rule} ${t(`rule.${f.rule}` as "rule.R1")}`) },
+        ])
+      }
       class="flex-row items-center gap-3 rounded-lg px-2 py-2 hover:bg-accent"
     >
       <View class={`size-2 rounded-full ${severityTone[f.severity]}`} />
@@ -112,8 +117,6 @@ export function Overview() {
     for (const f of o().findings) out[f.severity] = (out[f.severity] ?? 0) + 1;
     return (["critical", "high", "medium", "low"] as const).filter((s) => out[s]).map((s) => ({ s, n: out[s] }));
   };
-  const largest = () => [...o().columns].sort((a, b) => b.compressed_bytes - a.compressed_bytes).slice(0, 6);
-  const maxCol = () => Math.max(1, ...largest().map((c) => c.compressed_bytes));
   const avgFile = () => (totals().active_data_files ? totals().active_data_bytes / totals().active_data_files : 0);
   return (
     <View testID="page-overview" class="flex-1">
@@ -130,13 +133,17 @@ export function Overview() {
                 <Text class="text-[12px] text-muted-foreground">{t("ov.health")}</Text>
                 <Icon icon={I.CircleHelp} size={12} class="text-muted-foreground" />
               </View>
-              <View class="flex-row items-end gap-2">
-                <Text testID="health" class={`text-[34px] font-semibold tabular-nums ${healthTone(o().health_score)}`}>{String(o().health_score)}</Text>
-                <Text class="pb-2 text-[13px] text-muted-foreground">/ 100</Text>
+              <View class="flex-row items-end gap-3">
+                <View class="gap-0.5">
+                  <View class="flex-row items-end gap-1.5">
+                    <Text testID="health" class={`text-[34px] font-semibold tabular-nums ${healthTone(o().health_score)}`}>{String(o().health_score)}</Text>
+                    <Text class="pb-2 text-[13px] text-muted-foreground">/ 100</Text>
+                  </View>
+                  <Text testID="verdict" class={`text-[13px] font-medium ${healthTone(o().health_score)}`}>{verdict(o().health_score)}</Text>
+                </View>
                 <View class="flex-1" />
-                <Text testID="verdict" class={`pb-2 text-[13px] font-medium ${healthTone(o().health_score)}`}>{verdict(o().health_score)}</Text>
+                <HealthGauge score={o().health_score} tone={healthTone(o().health_score)} />
               </View>
-              <Bar value={o().health_score / 100} tone={healthBar(o().health_score)} height={6} />
               <View class="flex-row flex-wrap gap-x-3 gap-y-1">
                 <If when={o().findings.length > 0} else={<Text class="text-[12px] text-muted-foreground">{t("ov.noProblems")}</Text>}>
                   <Each of={bySeverity()}>
@@ -156,8 +163,11 @@ export function Overview() {
                 <Stat label={t("ov.rows")} value={count(totals().rows)} />
                 <Stat label={t("ov.files")} value={count(totals().active_data_files)} sub={t("ov.avgFile", { bytes: bytes(avgFile()) })} />
                 <Stat label={t("ov.rowGroups")} value={count(totals().units)} sub={totals().units ? t("ov.avgGroup", { bytes: bytes(totals().active_data_bytes / totals().units) }) : undefined} />
-                <Stat testID="reclaimable" label={t("ov.reclaimable")} value={bytes(o().reclaimable.total_bytes)} tone={o().reclaimable.total_bytes > 0 ? "text-good" : "text-foreground"} hint={t("ov.reclaimableHint")} sub={o().reclaimable.total_bytes > 0 ? t("ov.reclaimParts", { orphans: bytes(o().reclaimable.orphan_bytes), historical: bytes(o().reclaimable.historical_bytes), dead: bytes(o().reclaimable.dead_column_bytes) }) : t("ov.nothingToReclaim")} />
+                <Stat testID="reclaimable" label={t("ov.reclaimable")} value={bytes(o().reclaimable.total_bytes)} tone={o().reclaimable.total_bytes > 0 ? "text-good" : "text-foreground"} hint={t("ov.reclaimableHint")} sub={o().reclaimable.total_bytes > 0 ? undefined : t("ov.nothingToReclaim")} />
               </View>
+              <If when={o().reclaimable.total_bytes > 0}>
+                <ReclaimBar r={o().reclaimable} />
+              </If>
             </Card>
           </View>
 
@@ -183,11 +193,18 @@ export function Overview() {
                   <Each of={o().hotspots!.slice(0, 6)}>
                     {(h) => (
                       <View
-                        role="button"
+                        role="button" focusable focusVisibleStyle={FOCUS_RING}
                         testID={`hotspot-${h().label}`}
                         accessibilityLabel={t("mx.scopeTo", { partition: h().label })}
                         tooltip={tip(t("mx.scopeTo", { partition: h().label }))}
                         onPress={() => setScope({ kind: "partition", value: h().partition })}
+                        onContextMenu={() =>
+                          contextMenu([
+                            { label: t("ctx.scopeTo"), onSelect: () => setScope({ kind: "partition", value: h().partition }) },
+                            { label: t("ctx.simulateDirty"), onSelect: () => simulateScope({ kind: "partition", value: h().partition }) },
+                            { label: t("ctx.copyName"), onSelect: () => void copyText(h().label) },
+                          ])
+                        }
                         class="h-8 flex-row items-center gap-2 rounded-md px-2 hover:bg-accent"
                       >
                         <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{h().label}</Text>
@@ -200,26 +217,22 @@ export function Overview() {
               </Card>
             </If>
             <Card
-              title={t("ov.largest")}
+              title={t("ov.columnsTitle")}
               testID="largest"
               class="flex-1"
               action={<Btn label={t("ov.allColumns", { n: count(o().columns.length) })} variant="ghost" size="sm" testID="all-columns" onPress={() => show("columns")} />}
             >
-              <View class="gap-2">
-                <Each of={largest()}>
-                  {(c) => (
-                    <View role="button" testID={`largest-${c().path}`} accessibilityLabel={c().path} onPress={() => (sortable().includes(c().path) ? openColumn(c().path) : show("columns"))} class="gap-1 rounded-md px-2 py-1 hover:bg-accent">
-                      <View class="flex-row items-center gap-2">
-                        <Text class="flex-1 text-[12px] text-foreground line-clamp-1">{c().path}</Text>
-                        <Text class="text-[12px] tabular-nums text-muted-foreground">{`${bytes(c().compressed_bytes)} · ${share(c().share)}`}</Text>
-                      </View>
-                      <Bar value={c().compressed_bytes / maxCol()} tone={c().is_dead ? "bg-dead" : (num(c().plain_ratio) ?? 0) >= 0.5 && c().dict_present ? "bg-high" : "bg-chart-1"} height={4} />
-                    </View>
-                  )}
-                </Each>
-              </View>
+              <Text class="text-[12px] text-muted-foreground">{t("ov.columnsHint")}</Text>
+              <ColumnTreemap columns={o().columns} onPick={(c) => (sortable().includes(c.path) ? openColumn(c.path) : show("columns"))} />
             </Card>
           </View>
+
+          <If when={(o().file_sizes ?? []).length > 1}>
+            <Card title={t("ov.sizesTitle")} testID="file-sizes">
+              <Text class="text-[12px] text-muted-foreground">{t("ov.sizesHint")}</Text>
+              <SizeHistogram buckets={o().file_sizes ?? []} targetMb={state().plan.target_file_mb} />
+            </Card>
+          </If>
 
           <If when={o().warnings.length > 0}>
             <Card title={t("ov.notes", { n: o().warnings.length })} testID="warnings">

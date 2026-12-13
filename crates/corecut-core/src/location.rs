@@ -335,9 +335,37 @@ mod tests {
     }
 }
 
+/// Whether `ip` is this machine, a private, shared or link-local network
+/// (where cloud metadata services live), or not routable at all.
+pub fn is_internal_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let o = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || o[0] == 0
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(ip) => {
+            let s0 = ip.segments()[0];
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (s0 & 0xfe00) == 0xfc00
+                || (s0 & 0xffc0) == 0xfe80
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_internal_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
 /// Whether `uri` is an http(s) URL of this machine, a private or link-local
 /// network, or a cloud metadata service: what an untrusted caller (an
-/// agent over MCP) must not make Corecut read.
+/// agent over MCP) must not make Corecut read. Names are judged as
+/// written; [`public_only`] also refuses names that resolve inside.
 pub fn is_internal_http(uri: &str) -> bool {
     let Ok(u) = url::Url::parse(uri.trim()) else {
         return false;
@@ -347,27 +375,60 @@ pub fn is_internal_http(uri: &str) -> bool {
     }
     match u.host() {
         Some(url::Host::Domain(d)) => {
-            let d = d.to_ascii_lowercase();
-            d == "localhost" || d.ends_with(".localhost") || d.ends_with(".internal")
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d.is_empty()
+                || d == "localhost"
+                || d.ends_with(".localhost")
+                || d.ends_with(".internal")
+                || d.parse::<std::net::IpAddr>().is_ok_and(is_internal_ip)
         }
-        Some(url::Host::Ipv4(ip)) => {
-            let o = ip.octets();
-            ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-                || (o[0] == 100 && (64..128).contains(&o[1]))
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            let s0 = ip.segments()[0];
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || (s0 & 0xfe00) == 0xfc00
-                || (s0 & 0xffc0) == 0xfe80
-                || ip.to_ipv4_mapped().is_some()
-        }
+        Some(url::Host::Ipv4(ip)) => is_internal_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => is_internal_ip(ip.into()),
         None => true,
+    }
+}
+
+static PUBLIC_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on, every connection this process makes resolves names itself
+/// and refuses addresses inside ([`is_internal_ip`]): set by the MCP server,
+/// whose caller is not trusted. A name that only resolves inside fails.
+pub fn set_public_only() {
+    PUBLIC_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether [`set_public_only`] was called.
+pub fn public_only() -> bool {
+    PUBLIC_ONLY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A resolver that drops addresses inside ([`is_internal_ip`]).
+#[derive(Debug, Default)]
+pub struct PublicResolver;
+
+impl reqwest::dns::Resolve for PublicResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|a| !is_internal_ip(a.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("{host} resolves only to internal addresses").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// `b` with [`PublicResolver`] (and no proxy, which would resolve for us)
+/// when the process is [`public_only`].
+pub fn guard_client(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    if public_only() {
+        b.no_proxy().dns_resolver(PublicResolver)
+    } else {
+        b
     }
 }
 
@@ -385,11 +446,29 @@ mod internal_hosts {
             "http://[::1]/t",
             "http://metadata.google.internal/",
             "http://100.100.100.200/",
+            "http://localhost./t",
+            "http://metadata.google.internal./",
+            "http://[::ffff:169.254.169.254]/",
+            "http://0.0.0.0/",
         ] {
             assert!(is_internal_http(u), "{u}");
         }
-        for u in ["https://data.example.com/t", "s3://b/t", "/local/t"] {
+        for u in [
+            "https://data.example.com/t",
+            "https://data.example.com./t",
+            "http://[::ffff:8.8.8.8]/",
+            "s3://b/t",
+            "/local/t",
+        ] {
             assert!(!is_internal_http(u), "{u}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_public_resolver_refuses_names_that_resolve_inside() {
+        use reqwest::dns::Resolve;
+        let r = super::PublicResolver;
+        let e = r.resolve("localhost".parse().unwrap()).await;
+        assert!(e.is_err());
     }
 }

@@ -178,6 +178,9 @@ pub mod warn {
     pub const DIFF_FORMAT_CHANGED: &str = "W_DIFF_FORMAT_CHANGED";
     pub const FOOTER_SAMPLE: &str = "W_FOOTER_SAMPLE";
     pub const DIFF_KEYS_ALIGNED: &str = "W_DIFF_KEYS_ALIGNED";
+    pub const NEWER_ENCODING: &str = "W_NEWER_ENCODING";
+    pub const MIXED_DELETES: &str = "W_MIXED_DELETES";
+    pub const MIXED_FILE_VERSIONS: &str = "W_MIXED_FILE_VERSIONS";
 }
 
 #[cfg(test)]

@@ -25,6 +25,18 @@ pub struct Resolved {
     pub location: String,
     /// Its current metadata file.
     pub metadata: String,
+    /// What the catalog says to read the table with: vended keys, its
+    /// store's endpoint and region (`config` / `storage-credentials`).
+    pub store: VendedStore,
+}
+
+/// How a catalog says to reach a table's files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VendedStore {
+    pub credentials: Option<crate::probe::creds::Credentials>,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub path_style: Option<bool>,
 }
 
 /// Whether `uri` is a REST catalog's `loadTable` URL.
@@ -49,13 +61,15 @@ pub fn is_table_url(uri: &str) -> bool {
 pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
     const MAX_RESPONSE_BYTES: usize = 16 << 20;
     let shown = scrub(url);
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(CoreError::network)?;
+    let client = crate::location::guard_client(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION"))),
+    )
+    .build()
+    .map_err(CoreError::network)?;
     let trimmed_token = token.map(str::trim).filter(|t| !t.is_empty());
     // A bearer token never goes out in clear text, except to this machine.
     if trimmed_token.is_some()
@@ -67,7 +81,11 @@ pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
             "{shown}: the catalog token is only sent over https"
         )));
     }
-    let mut req = client.get(url.trim()).header("Accept", "application/json");
+    // Ask for vended credentials: a catalog that has none ignores it.
+    let mut req = client
+        .get(url.trim())
+        .header("Accept", "application/json")
+        .header("X-Iceberg-Access-Delegation", "vended-credentials");
     if let Some(t) = trimmed_token {
         req = req.bearer_auth(t);
     }
@@ -129,7 +147,56 @@ fn parse(body: &Json) -> Option<Resolved> {
                     .to_string(),
             )
         })?;
-    Some(Resolved { location, metadata })
+    let store = vended(body, &location);
+    Some(Resolved {
+        location,
+        metadata,
+        store,
+    })
+}
+
+/// The table's `config` (or the `storage-credentials` entry whose prefix
+/// covers its location, the longest) as connection settings.
+fn vended(body: &Json, location: &str) -> VendedStore {
+    let creds = body
+        .get("storage-credentials")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let prefix = c.get("prefix").and_then(Json::as_str)?;
+            let config = c.get("config")?;
+            location
+                .starts_with(prefix)
+                .then_some((prefix.len(), config))
+        })
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, c)| c);
+    let from = |k: &str| {
+        creds
+            .and_then(|c| c.get(k))
+            .or_else(|| body.get("config").and_then(|c| c.get(k)))
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let credentials = from("s3.access-key-id")
+        .zip(from("s3.secret-access-key"))
+        .map(
+            |(access_key, secret_key)| crate::probe::creds::Credentials {
+                access_key,
+                secret_key,
+                session_token: from("s3.session-token"),
+                expires_at_ms: from("s3.session-token-expires-at-ms").and_then(|v| v.parse().ok()),
+            },
+        );
+    VendedStore {
+        credentials,
+        endpoint: from("s3.endpoint"),
+        region: from("client.region").or_else(|| from("s3.region")),
+        path_style: from("s3.path-style-access").map(|v| v.eq_ignore_ascii_case("true")),
+    }
 }
 
 /// The catalog token from `CORECUT_CATALOG_TOKEN`, if set.
@@ -155,6 +222,31 @@ pub async fn locate(
     if opts.metadata.is_none() {
         opts.metadata = Some(r.metadata);
     }
+    // What the user set wins; an anonymous or profile scan keeps its keys.
+    let st = &mut opts.store;
+    if !st.anonymous && st.profile.is_none() && st.vended.is_none() {
+        st.vended = r.store.credentials;
+    }
+    if st.endpoint.is_none() {
+        // An untrusted caller (MCP) must not reach inside through the
+        // catalog's answer either: an address literal skips DNS checks.
+        if let Some(e) = &r.store.endpoint
+            && crate::location::public_only()
+            && crate::location::is_internal_http(e)
+        {
+            return Err(CoreError::AccessDenied(format!(
+                "{}: the catalog points at an internal store",
+                scrub(e)
+            )));
+        }
+        st.endpoint = r.store.endpoint;
+    }
+    if st.region.is_none() {
+        st.region = r.store.region;
+    }
+    if let Some(p) = r.store.path_style {
+        st.path_style |= p;
+    }
     let loc = opts
         .rewrite_prefixes
         .iter()
@@ -170,6 +262,30 @@ pub async fn locate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vended_credentials_prefer_the_longest_matching_prefix() {
+        let body = serde_json::json!({
+            "metadata-location": "s3://b/db/t/metadata/v3.metadata.json",
+            "metadata": {"location": "s3://b/db/t"},
+            "config": {"s3.access-key-id": "A0", "s3.secret-access-key": "S0", "client.region": "eu-west-1"},
+            "storage-credentials": [
+                {"prefix": "s3://b/", "config": {"s3.access-key-id": "A1", "s3.secret-access-key": "S1"}},
+                {"prefix": "s3://b/db/t", "config": {"s3.access-key-id": "A2", "s3.secret-access-key": "S2", "s3.session-token": "T2"}},
+                {"prefix": "s3://other/", "config": {"s3.access-key-id": "A3", "s3.secret-access-key": "S3"}}
+            ]
+        });
+        let r = parse(&body).unwrap();
+        let c = r.store.credentials.unwrap();
+        assert_eq!(
+            (c.access_key.as_str(), c.session_token.as_deref()),
+            ("A2", Some("T2"))
+        );
+        assert_eq!(r.store.region.as_deref(), Some("eu-west-1"));
+        // Without any, nothing is vended.
+        let bare = serde_json::json!({"metadata-location": "s3://b/t/metadata/v1.metadata.json"});
+        assert_eq!(parse(&bare).unwrap().store, VendedStore::default());
+    }
 
     #[test]
     fn table_urls() {

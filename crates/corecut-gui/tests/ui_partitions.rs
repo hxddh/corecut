@@ -37,7 +37,7 @@ fn partitions_findings_picks_options_and_lance() {
         wait(corecut_gui::bridge().open(arc)),
         corecut_gui::bridge::Outcome::Applied
     );
-    let mut app = app();
+    let mut app = linux_app();
 
     app.wait_for("id:telemetry").unwrap();
     app.wait_for("id:finding-R3").unwrap();
@@ -61,7 +61,8 @@ fn partitions_findings_picks_options_and_lance() {
     app.wait_for("id:skyline-intra").unwrap();
     app.wait_for("id:skyline-page-index").unwrap();
     app.wait_for("id:skyline-bloom").unwrap();
-    app.press("id:span-0-0").unwrap();
+    // The strip is one chart: the span under the pointer shows.
+    app.hover("id:zone-strip").unwrap();
     app.wait_for("id:picked").unwrap();
     app.press("id:zone-column").unwrap();
     app.press("role:option[tag]").unwrap();

@@ -2,7 +2,7 @@
 // per scan in a folder), its health and bytes over time, and any two of
 // them compared — plus an "All datasets" view ranking every dataset in the
 // same folder by reclaimable waste.
-import { computed, signal, Text, View } from "nsh";
+import { computed, resource, signal, Text, View } from "nsh";
 import { DataTable } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
@@ -12,8 +12,8 @@ import { openSettings, run, scanOptions, state } from "../store";
 import type { HistoryEntry, RankedDataset } from "../types";
 import { Btn, Card, EmptyState, Keyed, PageHeader, Segmented, TABLE_CLASSES, tip } from "../ui";
 import { healthTone } from "./Overview";
+import { HistoryChart } from "../charts";
 
-const CHART = 120;
 
 type HistMode = "this" | "all";
 
@@ -29,27 +29,37 @@ export function History() {
   const mode = signal<HistMode>("this");
   const effectiveMode = (): HistMode => (state().dataset ? mode() : "all");
 
-  // Read again when the folder or the dataset changes, or after a scan.
-  const entries = computed<HistoryEntry[]>(() => {
-    const d = dir();
-    void state().revision;
-    if (!d || effectiveMode() !== "this") return [];
-    try {
-      return JSON.parse(Corecut.history(d)) as HistoryEntry[];
-    } catch {
-      return [];
-    }
-  });
-  const ranked = computed<RankedDataset[]>(() => {
-    const d = dir();
-    void state().revision;
-    if (!d || effectiveMode() !== "all") return [];
-    try {
-      return JSON.parse(Corecut.historyAll(d)) as RankedDataset[];
-    } catch {
-      return [];
-    }
-  });
+  // Loaded off the UI thread, again when the folder, the mode, the dataset
+  // or the snapshot changes (a scan with keep-history writes a new one).
+  const histKey = () => `${dir()}|${effectiveMode()}|${state().dataset?.dataset.dataset_id ?? ""}|${state().snapshot_at_ms ?? ""}`;
+  const entriesResource = resource(
+    histKey,
+    async () => {
+      const d = dir();
+      if (!d || effectiveMode() !== "this") return [] as HistoryEntry[];
+      try {
+        return JSON.parse(await Corecut.history(d)) as HistoryEntry[];
+      } catch {
+        return [] as HistoryEntry[];
+      }
+    },
+    { initialValue: [] as HistoryEntry[] },
+  );
+  const rankedResource = resource(
+    histKey,
+    async () => {
+      const d = dir();
+      if (!d || effectiveMode() !== "all") return [] as RankedDataset[];
+      try {
+        return JSON.parse(await Corecut.historyAll(d)) as RankedDataset[];
+      } catch {
+        return [] as RankedDataset[];
+      }
+    },
+    { initialValue: [] as RankedDataset[] },
+  );
+  const entries = () => entriesResource();
+  const ranked = () => rankedResource();
 
   // Track picks by snapshot path so switching datasets or scanning never indexes stale rows.
   const pickedPaths = signal<string[]>([]);
@@ -58,7 +68,6 @@ export function History() {
     const valid = new Set(listDesc().map((e) => e.path));
     return pickedPaths().filter((p) => valid.has(p));
   });
-  const maxBytes = () => Math.max(1, ...entries().map((e) => e.totals.active_data_bytes));
   const rows = computed(() =>
     listDesc().map((e) => ({
       when: whenExact(e.created_at_ms),
@@ -78,6 +87,12 @@ export function History() {
       top: r.top_title ?? "–",
     })),
   );
+  // Two snapshots at most: a third replaces the older pick.
+  const togglePick = (path: string) =>
+    pickedPaths.update((p) => {
+      const cur = p.filter((x) => listDesc().some((d) => d.path === x));
+      return cur.includes(path) ? cur.filter((x) => x !== path) : [...cur, path].slice(-2);
+    });
   const compare = () => {
     const byPath = new Map(listDesc().map((e) => [e.path, e]));
     const pair = validPicked()
@@ -151,20 +166,7 @@ export function History() {
           <If when={entries().length > 0} else={<EmptyState icon={I.Clock} title={t("hist.none")} hint={t("hist.noneHint")} testID="history-none" />}>
             <View class="flex-1 gap-4 px-6 pb-4">
               <Card title={t("hist.chart")} testID="history-chart">
-                <View class="flex-row items-end gap-1" style={{ height: CHART }}>
-                  <Each of={entries()}>
-                    {(e) => (
-                      <View class="flex-1 items-center gap-1" tooltip={tip(t("hist.point", { when: when(e().created_at_ms), health: e().health_score, size: bytes(e().totals.active_data_bytes) }))}>
-                        <Text class={`text-[11px] font-medium tabular-nums ${healthTone(e().health_score)}`}>{String(e().health_score)}</Text>
-                        <View class="w-full max-w-[36px] rounded-t-sm bg-chart-1" style={{ height: Math.max(2, (e().totals.active_data_bytes / maxBytes()) * (CHART - 20)) }} />
-                      </View>
-                    )}
-                  </Each>
-                </View>
-                <View class="flex-row">
-                  <Text class="flex-1 text-[11px] tabular-nums text-muted-foreground">{when(entries()[0]?.created_at_ms)}</Text>
-                  <Text class="text-[11px] tabular-nums text-muted-foreground">{when(entries()[entries().length - 1]?.created_at_ms)}</Text>
-                </View>
+                <HistoryChart entries={entries()} picked={validPicked()} onPick={togglePick} when={when} />
                 <Text class="text-[12px] text-muted-foreground">{t("hist.chartHint")}</Text>
               </Card>
               <View class="flex-row items-center gap-2">
@@ -190,12 +192,7 @@ export function History() {
                       columnSelectable={false}
                       onRowPress={(e: { row: number; control: boolean; platform: boolean; shift: boolean }) => {
                         const entry = listDesc()[e.row];
-                        if (!entry) return;
-                        // Two snapshots at most: a third replaces the older pick.
-                        pickedPaths.update((p) => {
-                          const cur = p.filter((x) => listDesc().some((d) => d.path === x));
-                          return cur.includes(entry.path) ? cur.filter((x) => x !== entry.path) : [...cur, entry.path].slice(-2);
-                        });
+                        if (entry) togglePick(entry.path);
                       }}
                       selectOnModifierPress={false}
                       rowClasses={listDesc().map((e) => (validPicked().includes(e.path) ? "bg-accent" : ""))}

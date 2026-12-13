@@ -96,6 +96,7 @@ fn metadata_first_then_orphans() {
                     anonymous: true,
                     region: Some("us-east-1".into()),
                     profile: None,
+                    vended: None,
                 },
                 ..Default::default()
             },

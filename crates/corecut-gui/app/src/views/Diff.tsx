@@ -1,6 +1,8 @@
 // Compare: two snapshots, before and after — the health and bytes that
 // changed, the findings resolved or introduced, and each column's change.
 import { computed, Text, View } from "nsh";
+import { warningTitle } from "./Overview";
+import { DeltaBars } from "../charts";
 import { DataTable } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
@@ -17,7 +19,7 @@ function PredictionCard() {
       <Text class="w-[200px] text-[13px] text-muted-foreground line-clamp-1">{label}</Text>
       <Text class="w-[110px] text-right text-[13px] tabular-nums text-foreground">{f(k.predicted)}</Text>
       <Text class="w-[110px] text-right text-[13px] tabular-nums text-foreground">{f(k.actual)}</Text>
-      <Text class="w-[70px] text-right text-[12px] tabular-nums text-muted-foreground">{k.error === null ? "–" : k.in_points ? `${Number(k.error) >= 0 ? "+" : ""}${(Number(k.error) * 100).toFixed(1)} pts` : signed(Math.round(Number(k.error) * 100)) + "%"}</Text>
+      <Text class="w-[70px] text-right text-[12px] tabular-nums text-muted-foreground">{k.error === null ? "–" : k.in_points ? t("diff.points", { v: `${Number(k.error) >= 0 ? "+" : ""}${(Number(k.error) * 100).toFixed(1)}` }) : signed(Math.round(Number(k.error) * 100)) + "%"}</Text>
     </View>
   );
   return (
@@ -182,12 +184,13 @@ export function Diff() {
                 {(w) => (
                   <View class="flex-row items-center gap-2">
                     <Icon icon={I.Info} size={13} class="text-medium" />
-                    <Text class="text-[12px] text-medium select-text">{`${w().code}: ${w().message}`}</Text>
+                    <Text class="text-[12px] text-medium select-text">{`${warningTitle(w().code)}: ${w().message}`}</Text>
                   </View>
                 )}
               </Each>
               <View class="flex-1 gap-2">
                 <Text class="text-[13px] font-semibold text-foreground">{t("diff.columns")}</Text>
+                <DeltaBars columns={r().columns} />
                 <Keyed id={`${t("diff.h.column")}:${intra()}`}>
                   {() => (
                     <DataTable
