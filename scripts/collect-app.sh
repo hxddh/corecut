@@ -20,7 +20,11 @@ case "$target" in
     stage=$(mktemp -d)
     cp -R "${apps[0]}" "$stage/"
     ln -s /Applications "$stage/Applications"
-    hdiutil create -volname Corecut -srcfolder "$stage" -format UDZO -ov "$dist/${base}-$(uname -m).dmg"
+    # hdiutil's own estimate of the image size from a folder can fall
+    # short ("No space left on device" inside the image): size it from
+    # what the folder holds, with room for the file system.
+    mb=$(( $(du -sm "$stage" | cut -f1) * 12 / 10 + 64 ))
+    hdiutil create -volname Corecut -srcfolder "$stage" -size "${mb}m" -fs HFS+ -format UDZO -ov "$dist/${base}-$(uname -m).dmg"
     ;;
   windows)
     for f in "$build"/*.zip; do cp "$f" "$dist/${base}-x86_64.zip"; done
