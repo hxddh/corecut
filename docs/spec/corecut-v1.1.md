@@ -305,6 +305,28 @@
 
 ---
 
+
+### 0.21 v5.0：Delta Lake、多核解码、凭证与 MCP、Native Shell 0.10（2026-12-17）
+
+依据：`docs/evaluations/v5.0-evaluation.md`。一次发布，零新第三方依赖。
+
+| 项 | 结论 |
+|---|---|
+| Delta | 含 `_delta_log/` 的目录按 Delta 读取：`_last_checkpoint` → 最新完整 checkpoint（经典、多部分、v2 + sidecar）→ 其后的提交；提交缺号报错，checkpoint 不可用时回退更早的或从 0 回放并 `W_DELTA_CHECKPOINT_FALLBACK`；存活文件以（路径, DV id）为键；保留期内的 remove 为历史而非孤儿，孤儿宽限取 max(`--orphan-grace`, 保留期)；DV 基数进入 R6；列映射按逻辑名报告；`delta.clustering` 为查询键；reader feature 白名单之外或 minReaderVersion > 3 报 `E_UNSUPPORTED`；variant 只识别（`W_DELTA_RECOGNIZED_ONLY`）；`--as-parquet` 保留旧读法 |
+| 脚本 | Delta：Spark `OPTIMIZE [WHERE] [ZORDER BY]` / `CLUSTER BY`、`REORG … APPLY (PURGE)`、`VACUUM RETAIN`；Trino `optimize`、`system.vacuum`；DuckDB 只读 `delta_scan` |
+| R10 | variant 切分浪费：残留 `value` 占值字节 ≥ 50%，或某个 `typed_value` 列 ≥ 90% 为空；列小于 16 MiB 不判 |
+| R2 | 一列所有列块都有 SizeStatistics 时用未编码字节，否则沿用估算 |
+| Iceberg | 无目标文件的位置删除只作用于同一 spec、同一分区中更早的数据文件；DV 行数取 Puffin footer 的 `cardinality`；`W_ROW_LINEAGE`、`W_ENCRYPTED` |
+| 路径 | `s3n://` 视同 `s3://`；比对删除目标与孤儿前统一 scheme 并合并连续 `/` |
+| 解码 | footer 与 manifest 在核数大小的阻塞线程池上解码，I/O 并发不变；合成字段 id 按首个文件与列位置编号，结果与到达顺序无关；同一 schema 只解码一次；不能作排序键的列跳过统计 |
+| 采样 | 文件中列名与表不同（Delta 列映射、Iceberg 重命名）时按 Parquet field id 对应到表的列名 |
+| 凭证 | catalog 下发的临时凭证到期前 5 分钟刷新（优先 catalog 声明的 credentials 端点），失败则沿用旧凭证至真正过期；`AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`；IRSA 经 STS `AssumeRoleWithWebIdentity`（POST，令牌在表单体中；除 IMDS 令牌外唯一的写方法请求）；顺序：环境变量 → web identity → profile → 容器 → IMDS |
+| HTTP | 响应体中途断开时按剩余区间续读，以 ETag `If-Match` 固定版本；列表带 `encoding-type=url`；一页装得下的前缀只发一次请求，否则按 `/` 分区（至多 3 层）并行列出 |
+| MCP | 读循环与调用分离：`ping` 即时应答，`notifications/cancelled` 取消调用且不回复，带 `progressToken` 的长调用发 `notifications/progress`（≤ 5 次/秒）；协议 2026-07-28（`_meta` 代替 `initialize`、`resultType`、`server/discover`）与旧版本并存；工具带 `title`、`annotations`、`outputSchema`；存档缓存按约 2 GiB 字节上限 LRU |
+| App | Native Shell 0.10；macOS source list 侧栏（`SplitView` 宽度 min/ideal/max）与 Dock 最近数据集；快捷键由 `keystrokesFor` 显示；系统保存对话框 + 在文件管理器中显示；历史移到废纸篓；拖放列/分区到对比、范围与 SQL；⌘F 查找；`accentColor`、字号；`role="status"`；鼠标前进后退；分区 × 时间热力图（`Cell`，≤ 120 分区 × 24 段）；按（存档, 范围）缓存派生报告 |
+| 性能预算 | `scale_bench` 用 `WorkCounts::since`，覆盖打开快照、切换分区与每一页，并设缓存命中下限；新增 10,000 列 × 2,000 文件用例 |
+| 规则版本 | `RULES_VERSION = 6` |
+| 兼容 | 归档格式不变，新字段取默认值；含 `_delta_log/` 的目录结果改变（已删除文件不再计入） |
 ## 1. 产品定义
 
 - **名称**：应用名 `Corecut`；仓库、CLI 命令、快照扩展名均为小写 `corecut`。
