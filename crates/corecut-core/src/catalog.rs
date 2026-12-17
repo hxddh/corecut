@@ -6,7 +6,10 @@
 //! GET; the scan then reads the table as it reads any Iceberg table (as
 //! with `--metadata`). The only authentication is a bearer token from
 //! `CORECUT_CATALOG_TOKEN`. It is sent to the catalog and nowhere else, and
-//! never stored.
+//! never written anywhere: it stays in memory for the scan, to fetch fresh
+//! vended credentials (the table's `/credentials` endpoint when the catalog
+//! advertises it in `/v1/config`, else `loadTable` again) before the first
+//! ones expire.
 
 use std::time::Duration;
 
@@ -57,11 +60,8 @@ pub fn is_table_url(uri: &str) -> bool {
         && segs[..n - 4].contains(&"v1")
 }
 
-/// Asks the catalog at `url` (a [`is_table_url`]) for the table.
-pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
-    const MAX_RESPONSE_BYTES: usize = 16 << 20;
-    let shown = scrub(url);
-    let client = crate::location::guard_client(
+fn catalog_client() -> Result<reqwest::Client> {
+    crate::location::guard_client(
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
@@ -69,7 +69,13 @@ pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
             .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION"))),
     )
     .build()
-    .map_err(CoreError::network)?;
+    .map_err(CoreError::network)
+}
+
+/// GET `url` from the catalog as JSON (asking for vended credentials).
+async fn get_json(client: &reqwest::Client, url: &str, token: Option<&str>) -> Result<Json> {
+    const MAX_RESPONSE_BYTES: usize = 16 << 20;
+    let shown = scrub(url);
     let trimmed_token = token.map(str::trim).filter(|t| !t.is_empty());
     // A bearer token never goes out in clear text, except to this machine.
     if trimmed_token.is_some()
@@ -110,17 +116,104 @@ pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
             return Err(CoreError::corrupt(
                 "iceberg",
                 &shown,
-                "loadTable response exceeds 16 MiB",
+                "catalog response exceeds 16 MiB",
             ));
         }
         bytes.extend_from_slice(&chunk);
     }
-    let body: Json = serde_json::from_slice(&bytes).map_err(|e| {
-        CoreError::corrupt("iceberg", &shown, format!("not a loadTable response: {e}"))
-    })?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        CoreError::corrupt(
+            "iceberg",
+            &shown,
+            format!("not a JSON catalog response: {e}"),
+        )
+    })
+}
+
+/// Asks the catalog at `url` (a [`is_table_url`]) for the table.
+pub async fn resolve(url: &str, token: Option<&str>) -> Result<Resolved> {
+    let shown = scrub(url);
+    let body = get_json(&catalog_client()?, url, token).await?;
     parse(&body).ok_or_else(|| {
         CoreError::corrupt("iceberg", &shown, "the response has no metadata-location")
     })
+}
+
+/// The REST spec's name of the table credentials endpoint, as `/v1/config`
+/// lists it in `endpoints`.
+const CREDENTIALS_ENDPOINT: &str =
+    "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials";
+
+/// `…/v1/config` for a table URL: the catalog's root is the path up to the
+/// last `v1` before `namespaces`.
+fn config_url(table_url: &str) -> Option<String> {
+    let mut u = url::Url::parse(table_url.trim()).ok()?;
+    let segs: Vec<String> = u
+        .path()
+        .trim_end_matches('/')
+        .split('/')
+        .map(str::to_string)
+        .collect();
+    let n = segs.len();
+    let v1 = segs[..n.checked_sub(4)?].iter().rposition(|s| s == "v1")?;
+    let path = format!("{}/config", segs[..=v1].join("/"));
+    u.set_path(&path);
+    u.set_query(None);
+    Some(u.to_string())
+}
+
+/// Fetches fresh vended credentials for one table from its catalog.
+struct CatalogRefresh {
+    url: String,
+    token: Option<String>,
+    location: String,
+    /// Whether the catalog advertises the credentials endpoint (asked once).
+    has_credentials_endpoint: tokio::sync::OnceCell<bool>,
+}
+
+impl CatalogRefresh {
+    async fn advertises_credentials(&self, client: &reqwest::Client) -> bool {
+        *self
+            .has_credentials_endpoint
+            .get_or_init(|| async {
+                let Some(cfg) = config_url(&self.url) else {
+                    return false;
+                };
+                get_json(client, &cfg, self.token.as_deref())
+                    .await
+                    .ok()
+                    .and_then(|b| b.get("endpoints").and_then(Json::as_array).cloned())
+                    .is_some_and(|eps| {
+                        eps.iter()
+                            .any(|e| e.as_str().map(str::trim) == Some(CREDENTIALS_ENDPOINT))
+                    })
+            })
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::probe::creds::CredentialSource for CatalogRefresh {
+    async fn fetch(&self) -> Result<crate::probe::creds::Credentials> {
+        let client = catalog_client()?;
+        if self.advertises_credentials(&client).await {
+            let creds_url = format!("{}/credentials", self.url.trim().trim_end_matches('/'));
+            if let Ok(body) = get_json(&client, &creds_url, self.token.as_deref()).await
+                && let Some(c) = vended(&body, &self.location).credentials
+            {
+                return Ok(c);
+            }
+        }
+        let body = get_json(&client, &self.url, self.token.as_deref()).await?;
+        parse(&body)
+            .and_then(|r| r.store.credentials)
+            .ok_or_else(|| {
+                CoreError::Credentials(format!(
+                    "{}: the catalog vended no new credentials",
+                    scrub(&self.url)
+                ))
+            })
+    }
 }
 
 /// The location and metadata file of a `loadTable` response.
@@ -219,13 +312,25 @@ pub async fn locate(
         return crate::location::Location::parse(uri);
     }
     let r = resolve(uri, token).await?;
+    let refresh = CatalogRefresh {
+        url: uri.trim().to_string(),
+        token: token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string),
+        location: r.location.clone(),
+        has_credentials_endpoint: tokio::sync::OnceCell::new(),
+    };
     if opts.metadata.is_none() {
         opts.metadata = Some(r.metadata);
     }
     // What the user set wins; an anonymous or profile scan keeps its keys.
     let st = &mut opts.store;
     if !st.anonymous && st.profile.is_none() && st.vended.is_none() {
-        st.vended = r.store.credentials;
+        st.vended = r
+            .store
+            .credentials
+            .map(|c| crate::probe::creds::Vended::refreshing(c, refresh));
     }
     if st.endpoint.is_none() {
         // An untrusted caller (MCP) must not reach inside through the
