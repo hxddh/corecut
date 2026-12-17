@@ -6,7 +6,7 @@ import { tk } from "../i18n";
 import { Btn, SectionTitle } from "../ui";
 import { openWindow } from "../windows";
 
-const RULES = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"];
+const RULES = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10"];
 
 export function RulesContent(props: { onDone?: () => void }) {
   return (

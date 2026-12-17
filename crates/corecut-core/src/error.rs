@@ -181,6 +181,8 @@ pub mod warn {
     pub const NEWER_ENCODING: &str = "W_NEWER_ENCODING";
     pub const MIXED_DELETES: &str = "W_MIXED_DELETES";
     pub const MIXED_FILE_VERSIONS: &str = "W_MIXED_FILE_VERSIONS";
+    pub const ENCRYPTED: &str = "W_ENCRYPTED";
+    pub const ROW_LINEAGE: &str = "W_ROW_LINEAGE";
 }
 
 #[cfg(test)]

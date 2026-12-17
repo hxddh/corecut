@@ -24,9 +24,12 @@ every format to one model of files, row groups (fragments) and column chunks.
 - **Encoding and bytes.** Compressed bytes per column, codecs, dictionary
   pages that fell back to PLAIN, dead (dropped or tombstoned) columns,
   deleted rows, orphan and historical files.
-- **Rules R1–R9.** Dictionary degradation, uncompressed columns, out-of-order
+- **Rules R1–R10.** Dictionary degradation, uncompressed columns (judged on
+  the values' real size when Parquet size statistics record it), out-of-order
   data on a query key (row groups and whole files), small files, index gaps, accumulated deletes, dead columns, snapshot
-  retention and orphans. Each finding links to the SQL that proves it.
+  retention, orphans, and variant columns whose shredding misses the data
+  (R10: bytes left in the residual `value`, `typed_value` columns that stay
+  null). Each finding links to the SQL that proves it.
 - **Relayout simulation.** Projects a rewrite (ORDER BY, Z-order or Hilbert,
   codec, Bloom filters, target file size): stage 1 from statistics alone,
   stage 2 calibrated on sampled row groups. Emits DuckDB, Spark, Iceberg,

@@ -442,6 +442,10 @@ pub struct FragmentCell {
     /// The file format versions of its data files (Lance: 2.0, 2.1, …).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_versions: Vec<String>,
+    /// Lance 2.1+: columns per structural encoding (`mini-block`,
+    /// `full-zip`, `all-null`, `blob`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub structural_encodings: BTreeMap<String, u64>,
 }
 
 /// How much of the dataset an index covers.
@@ -484,9 +488,17 @@ pub fn fragment_matrix(s: &Snapshot) -> FragmentMatrix {
     let frag_of_file: BTreeMap<u64, u64> = active_data(ds)
         .filter_map(|f| f.fragment_id.map(|g| (f.file_id, g)))
         .collect();
+    let mut layouts_of: BTreeMap<u64, BTreeMap<String, u64>> = BTreeMap::new();
     for c in &ds.chunks {
         if let Some(g) = frag_of_file.get(&c.file_id) {
             cols_of.entry(*g).or_default().insert(c.field_id);
+            if let Some(l) = crate::formats::lance::chunk_layout(c) {
+                *layouts_of
+                    .entry(*g)
+                    .or_default()
+                    .entry(l.to_string())
+                    .or_default() += 1;
+            }
         }
     }
     let mut frags: Vec<&crate::model::FragmentRow> = ds
@@ -523,6 +535,7 @@ pub fn fragment_matrix(s: &Snapshot) -> FragmentMatrix {
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .collect(),
+                structural_encodings: layouts_of.remove(&f.fragment_id).unwrap_or_default(),
             }
         })
         .collect();

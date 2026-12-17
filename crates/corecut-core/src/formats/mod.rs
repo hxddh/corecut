@@ -72,6 +72,48 @@ impl FieldRegistry {
         id < SYNTHETIC_BASE
     }
 
+    /// Renumber the made-up ids in the order `key` gives (fields without a
+    /// key last, by path), so they do not depend on the order footers
+    /// arrived in. Returns the ids that changed, old to new.
+    pub fn renumber_synthetic(
+        &mut self,
+        key: impl Fn(i32) -> Option<(u64, usize)>,
+    ) -> BTreeMap<i32, i32> {
+        type Keyed = (Option<(u64, usize)>, String, i32);
+        let mut synthetic: Vec<Keyed> = self
+            .rows
+            .values()
+            .filter(|r| !Self::is_explicit(r.field_id))
+            .map(|r| (key(r.field_id), r.path.clone(), r.field_id))
+            .collect();
+        synthetic.sort_by(|a, b| (a.0.is_none(), a.0, &a.1).cmp(&(b.0.is_none(), b.0, &b.1)));
+        let map: BTreeMap<i32, i32> = synthetic
+            .iter()
+            .enumerate()
+            .map(|(i, (_, _, old))| (*old, SYNTHETIC_BASE + i as i32))
+            .filter(|(old, new)| old != new)
+            .collect();
+        if map.is_empty() {
+            return map;
+        }
+        let rows = std::mem::take(&mut self.rows);
+        self.rows = rows
+            .into_values()
+            .map(|mut r| {
+                if let Some(n) = map.get(&r.field_id) {
+                    r.field_id = *n;
+                }
+                (r.field_id, r)
+            })
+            .collect();
+        for id in self.by_path.values_mut() {
+            if let Some(n) = map.get(id) {
+                *id = *n;
+            }
+        }
+        map
+    }
+
     pub fn id_for_path(&self, path: &str) -> Option<i32> {
         self.by_path.get(path).copied()
     }

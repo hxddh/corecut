@@ -212,6 +212,16 @@ fn safety_preflight(c: &str, s: &Snapshot, retention_hours: u64) -> String {
             "{c} SAFETY: non-main Iceberg branches/tags pin additional files; expire_snapshots retains ref-pinned snapshots until those refs expire.\n"
         ));
     }
+    if s.dataset
+        .meta
+        .warnings
+        .iter()
+        .any(|w| w.code == crate::error::warn::ROW_LINEAGE)
+    {
+        out.push_str(&format!(
+            "{c} NOTE: this v3 table tracks row lineage; rewrites keep _row_id only on engines that copy it with _last_updated_sequence_number; others assign new row ids.\n"
+        ));
+    }
     out
 }
 

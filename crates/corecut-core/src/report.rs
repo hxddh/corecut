@@ -299,6 +299,10 @@ pub struct ColumnPhysics {
     pub page_index_ratio: Option<f64>,
     #[serde(default, with = "fixed6::opt")]
     pub bloom_ratio: Option<f64>,
+    /// Lance 2.1+: the column's bytes per structural encoding
+    /// (`mini-block`, `full-zip`, `all-null`, `blob`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub structural_encodings: BTreeMap<String, u64>,
 }
 
 /// `(file_id, unit_ordinal, field_id)`.
@@ -419,6 +423,13 @@ pub fn column_physics(
         widest,
         page_index_ratio: share(|c| c.has_page_index),
         bloom_ratio: share(|c| c.has_bloom),
+        structural_encodings: chunks
+            .iter()
+            .filter_map(|c| Some((crate::formats::lance::chunk_layout(c)?, c.compressed_bytes)))
+            .fold(BTreeMap::new(), |mut m, (l, b)| {
+                *m.entry(l.to_string()).or_default() += b;
+                m
+            }),
     })
 }
 

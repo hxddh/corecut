@@ -179,6 +179,10 @@ pub fn rule_text(rule: RuleId) -> (&'static str, &'static str) {
             "Files under the table's location that no snapshot references.",
             "Remove orphan files with the engine's maintenance procedure, after the grace period.",
         ),
+        RuleId::R10 => (
+            "A shredded variant column keeps most of its values in the binary residual, or shreds them into typed columns that stay null: queries still parse the residual, and the typed columns cost bytes for nothing.",
+            "Rewrite the column with a shredding schema that matches the fields and types the data has.",
+        ),
     }
 }
 

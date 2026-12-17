@@ -58,7 +58,8 @@ impl Location {
             return Ok(Self::Local(PathBuf::from(s)));
         }
         let lower = s.to_ascii_lowercase();
-        for scheme in ["s3://", "s3a://"] {
+        // Hadoop's `s3a://` and legacy `s3n://` name the same objects.
+        for scheme in ["s3://", "s3a://", "s3n://"] {
             if lower.starts_with(scheme) {
                 let rest = &s[scheme.len()..];
                 let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
@@ -204,6 +205,52 @@ pub fn path_to_key(p: &Path) -> String {
     }
 }
 
+/// Collapse runs of `/` in `s` after byte `from` into one.
+fn collapse_slashes(s: &str, from: usize) -> std::borrow::Cow<'_, str> {
+    let tail = &s[from..];
+    if !tail.contains("//") {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..from]);
+    let mut prev = false;
+    for c in tail.chars() {
+        if c == '/' && prev {
+            continue;
+        }
+        prev = c == '/';
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// A key with runs of `/` inside it collapsed (`t//data/x` → `t/data/x`).
+/// Writers that build paths by string concatenation record such keys in
+/// table metadata while Hadoop-style file systems store the collapsed
+/// form: compare keys in this form. A leading `//` (UNC) is kept.
+pub fn normalize_key(key: &str) -> std::borrow::Cow<'_, str> {
+    collapse_slashes(key, if key.starts_with("//") { 2 } else { 0 })
+}
+
+/// A URI in the form paths found in table metadata are compared in:
+/// `s3a://` and `s3n://` read as `s3://`, and runs of `/` in the path
+/// collapsed ([`normalize_key`]). Only for comparisons: objects are read by
+/// the key the metadata names.
+pub fn normalize_uri(uri: &str) -> std::borrow::Cow<'_, str> {
+    let Some(pos) = uri.find("://") else {
+        return normalize_key(uri);
+    };
+    let scheme = &uri[..pos];
+    let s3_alias = scheme.eq_ignore_ascii_case("s3a") || scheme.eq_ignore_ascii_case("s3n");
+    // The path starts after the authority (`file:///x` has an empty one).
+    let after = pos + 3;
+    let path_at = uri[after..].find('/').map_or(uri.len(), |i| after + i);
+    match (s3_alias, collapse_slashes(uri, path_at)) {
+        (false, c) => c,
+        (true, c) => std::borrow::Cow::Owned(format!("s3{}", &c[pos..])),
+    }
+}
+
 /// Join a key prefix and a relative path with exactly one `/`.
 pub fn join_key(prefix: &str, rel: &str) -> String {
     let rel = rel.trim_start_matches('/');
@@ -272,6 +319,33 @@ mod tests {
             }
         );
         assert!(Location::parse("s3:///x").is_err());
+        assert_eq!(
+            Location::parse("s3n://bkt/a").unwrap(),
+            Location::S3 {
+                bucket: "bkt".into(),
+                key: "a".into()
+            }
+        );
+    }
+
+    #[test]
+    fn uris_and_keys_compare_normalized() {
+        assert_eq!(
+            normalize_uri("s3a://b/t//data///x.parquet"),
+            "s3://b/t/data/x.parquet"
+        );
+        assert_eq!(normalize_uri("S3N://b/t/x"), "s3://b/t/x");
+        assert_eq!(normalize_uri("s3://b/t/x"), "s3://b/t/x");
+        assert!(matches!(
+            normalize_uri("s3://b/t/x"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(normalize_uri("file:///w//t/x"), "file:///w/t/x");
+        assert_eq!(normalize_uri("/w//t"), "/w/t");
+        assert_eq!(normalize_key("t//data/x"), "t/data/x");
+        assert_eq!(normalize_key("//srv/share//x"), "//srv/share/x");
+        let s3 = Location::parse("s3://b/t").unwrap();
+        assert_eq!(s3.resolve_uri("s3n://b/t/x").as_deref(), Some("t/x"));
     }
 
     #[test]
