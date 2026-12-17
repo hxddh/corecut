@@ -13,6 +13,7 @@ pub enum Format {
     Parquet,
     Iceberg,
     Lance,
+    Delta,
 }
 
 /// Whether orphan / retention analysis (R8, R9) may be trusted.

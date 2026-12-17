@@ -1,7 +1,7 @@
 # Corecut
 
 A read-only physical inspector for columnar data and lakehouse tables:
-Parquet, Apache Iceberg v1–v3 and Lance. Corecut reads footers and table
+Parquet, Apache Iceberg v1–v3, Delta Lake and Lance. Corecut reads footers and table
 metadata with suffix `Range` requests, never writes to storage, and reduces
 every format to one model of files, row groups (fragments) and column chunks.
 
@@ -11,8 +11,8 @@ every format to one model of files, row groups (fragments) and column chunks.
   table can be sorted by one key, so every other high-cardinality column
   looks out of order. Corecut judges order on query keys only — declared
   (`--key`, the app's Columns page), else the table's own (an Iceberg sort
-  order or identifier fields, Parquet `sorting_columns`, Lance scalar
-  indices), else the column the data is visibly written by. With none
+  order or identifier fields, Delta liquid clustering columns, Parquet
+  `sorting_columns`, Lance scalar indices), else the column the data is visibly written by. With none
   known, it names candidates instead of guessing.
 - **Zone-map overlap.** Every column chunk's `[min, max]` is an interval on
   the column's value axis. The **EBSF** (expected byte scan fraction) is the
@@ -30,7 +30,9 @@ every format to one model of files, row groups (fragments) and column chunks.
 - **Relayout simulation.** Projects a rewrite (ORDER BY, Z-order or Hilbert,
   codec, Bloom filters, target file size): stage 1 from statistics alone,
   stage 2 calibrated on sampled row groups. Emits DuckDB, Spark, Iceberg,
-  Trino or Lance maintenance scripts.
+  Trino or Lance maintenance scripts (for Delta: Spark `OPTIMIZE`/`ZORDER BY`
+  or `CLUSTER BY`, `REORG … APPLY (PURGE)`, `VACUUM`; Trino `optimize` and
+  `vacuum`; DuckDB `delta_scan` checks).
 
 - **Scopes.** Any slice of a dataset — the files a finding points at, one
   partition, one writer, recent files — re-assessed in memory. A partition
@@ -104,9 +106,18 @@ corecut rank ./history --top 10 --sort waste --fail-on high          # rank ever
 CORECUT_CATALOG_TOKEN=… corecut scan https://catalog.example.com/api/catalog/v1/wh/namespaces/sales/tables/orders
 ```
 
-`--no-orphans` skips orphan analysis: Iceberg and Lance tables are then
-listed by their metadata directories only, never `data/`, which is much
+`--no-orphans` skips orphan analysis: Iceberg, Delta and Lance tables are
+then listed by their metadata directories only, never `data/`, which is much
 faster on tables with millions of objects.
+
+**Delta Lake.** A directory with a `_delta_log/` is read as a Delta table:
+the last checkpoint (classic, multi-part, or v2 with sidecars) and the
+commits after it are replayed, so removed files no longer count, deletion
+vectors count as deleted rows, and column-mapped files report logical
+column names. Removed files inside `delta.deletedFileRetentionDuration`
+are history, not orphans. A table that requires a reader feature Corecut
+does not know is refused (`E_UNSUPPORTED`) rather than misread.
+`--as-parquet` reads the directory as plain Parquet files, as before.
 
 `corecut report` writes a snapshot's diagnosis as a document to hand on:
 Markdown, or one self-contained HTML page (no scripts, no external

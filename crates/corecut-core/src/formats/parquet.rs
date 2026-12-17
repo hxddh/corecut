@@ -702,6 +702,20 @@ pub async fn scan_files(ctx: &ScanCtx<'_>, b: &mut Builder, files: &[ListEntry])
 
 /// Fill the rows of one probed file. Returns its format version.
 pub fn add_footer(b: &mut Builder, file_id: u64, size: u64, footer: ParquetFooter) -> String {
+    add_footer_with(b, file_id, size, footer, &|md, reg| {
+        register_fields(md, reg, &|_| None)
+    })
+}
+
+/// [`add_footer`], with `register` assigning the field id of each leaf
+/// column (Delta maps physical column names back to logical ones).
+pub fn add_footer_with(
+    b: &mut Builder,
+    file_id: u64,
+    size: u64,
+    footer: ParquetFooter,
+    register: &dyn Fn(&ParquetMetaData, &mut FieldRegistry) -> Vec<i32>,
+) -> String {
     let f = &mut b.files[file_id as usize];
     f.size_bytes = size;
     f.meta_bytes = Some(footer.meta_bytes);
@@ -728,7 +742,7 @@ pub fn add_footer(b: &mut Builder, file_id: u64, size: u64, footer: ParquetFoote
     if let Some(frag) = f.fragment_id.and_then(|fid| b.fragment_mut(fid)) {
         frag.row_count = facts.row_count;
     }
-    let ids = register_fields(&md, &mut b.fields, &|_| None);
+    let ids = register(&md, &mut b.fields);
     for (d, id) in md.file_metadata().schema_descr().columns().iter().zip(&ids) {
         if key_kind(d) == KeyKind::Decimal {
             b.decimal_scales.insert((file_id, *id), d.type_scale());

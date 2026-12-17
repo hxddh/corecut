@@ -246,6 +246,7 @@ pub fn keys_line(k: &corecut_core::keys::QueryKeys) -> String {
                     KeySource::SortOrder => "table sort order",
                     KeySource::Identifier => "identifier field",
                     KeySource::Index => "scalar index",
+                    KeySource::Clustering => "clustering column",
                     KeySource::Inferred => "inferred from the layout",
                 };
                 format!("{} ({src})", q.path)

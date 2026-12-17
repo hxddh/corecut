@@ -165,7 +165,10 @@ pub fn forensics(s: &Snapshot) -> Forensics {
     let ds = &s.dataset;
     let key = key_column(s);
     let dirty = scope::dirty_files(ds, &s.assessment);
-    let parquet = matches!(ds.meta.format, Format::Parquet | Format::Iceberg);
+    let parquet = matches!(
+        ds.meta.format,
+        Format::Parquet | Format::Iceberg | Format::Delta
+    );
 
     let mut by_writer: BTreeMap<String, Vec<&crate::model::FileRow>> = BTreeMap::new();
     // Writers are known where footers were read: files modelled from their

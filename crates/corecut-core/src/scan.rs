@@ -55,6 +55,9 @@ pub struct ScanOptions {
     /// Declared query keys (column paths): they always get per-file
     /// intervals on a table modelled from its manifests.
     pub keys: Vec<String>,
+    /// Read a directory with a `_delta_log/` as plain Parquet files, as
+    /// Corecut did before it read Delta logs (`--as-parquet`).
+    pub as_parquet: bool,
 }
 
 impl Default for ScanOptions {
@@ -73,6 +76,7 @@ impl Default for ScanOptions {
             full_footers: false,
             footer_sample: crate::formats::manifest_stats::DEFAULT_FOOTER_SAMPLE,
             keys: Vec::new(),
+            as_parquet: false,
         }
     }
 }
@@ -278,7 +282,7 @@ pub async fn scan_with(
     let calib = WindowCalibrator::new(opts.initial_window);
     let root_key = loc.root_key();
     let tree = if opts.skip_orphans {
-        metadata_listing(loc, reader.as_ref(), &root_key, opts.metadata.is_some(), cx).await?
+        metadata_listing(loc, reader.as_ref(), &root_key, opts, cx).await?
     } else {
         None
     };
@@ -317,6 +321,7 @@ pub async fn scan_with(
         }
         (Format::Lance, None) => formats::lance::scan_dataset(&ctx, &mut b).await?,
         (Format::Iceberg, _) => formats::iceberg::scan_table(&ctx, &mut b).await?,
+        (Format::Delta, _) => formats::delta::scan_table(&ctx, &mut b).await?,
         (Format::Parquet, None) => {
             let files = formats::parquet::select_data_files(&ctx, &mut b);
             formats::parquet::scan_files(&ctx, &mut b, &files).await?;
@@ -328,16 +333,17 @@ pub async fn scan_with(
 /// Why orphan analysis is off under [`ScanOptions::skip_orphans`].
 pub const SKIPPED_ORPHANS: &str = "orphan listing skipped (--no-orphans)";
 
-/// The metadata directories of an Iceberg or Lance table at a directory
+/// The metadata directories of an Iceberg, Delta or Lance table at a directory
 /// location, or `None` when it is neither (or not a directory): the scan
 /// then lists the whole location. A missing directory lists as empty.
 async fn metadata_listing(
     loc: &Location,
     reader: &dyn RangeReader,
     root_key: &str,
-    explicit_iceberg: bool,
+    opts: &ScanOptions,
     cx: &ProbeCx,
 ) -> Result<Option<Vec<ListEntry>>> {
+    let explicit_iceberg = opts.metadata.is_some();
     let dir = match loc {
         Location::S3 { key, .. } if key.is_empty() || key.ends_with('/') => key.clone(),
         Location::S3 { key, .. } => format!("{key}/"),
@@ -370,6 +376,17 @@ async fn metadata_listing(
         .filter_map(rel)
         .any(|r| r.ends_with(".manifest"))
     {
+        // Not Lance: a Delta log, or a plain directory listed whole.
+        if !opts.as_parquet {
+            let log = list("_delta_log").await?;
+            if log
+                .iter()
+                .filter_map(rel)
+                .any(|r| formats::delta::is_delta_log(&r))
+            {
+                return Ok(Some(log));
+            }
+        }
         return Ok(None);
     }
     versions.extend(list("_indices").await?);
@@ -428,6 +445,7 @@ fn detect_format(ctx: &ScanCtx<'_>) -> Format {
     }
     let mut lance = false;
     let mut iceberg = false;
+    let mut delta = false;
     for e in ctx.listing {
         let Some(rel) = ctx.rel(&e.key) else { continue };
         if rel.starts_with("_versions/") && rel.ends_with(".manifest") {
@@ -440,9 +458,16 @@ fn detect_format(ctx: &ScanCtx<'_>) -> Format {
         {
             iceberg = true;
         }
+        if !ctx.opts.as_parquet && formats::delta::is_delta_log(rel) {
+            delta = true;
+        }
     }
+    // A UniForm table keeps Iceberg metadata beside its Delta log: the log
+    // is the source of truth.
     if lance {
         Format::Lance
+    } else if delta {
+        Format::Delta
     } else if iceberg {
         Format::Iceberg
     } else {
@@ -608,6 +633,9 @@ pub struct Builder {
     pub dry_run: Option<DryRunEstimate>,
     /// Decimal scale per (file, field), for aligning keys across files.
     pub decimal_scales: BTreeMap<(u64, i32), i32>,
+    /// Grace period for unreferenced files when the format asks for a
+    /// longer one than the scan's (a Delta table's file retention).
+    pub orphan_grace_hours: Option<u64>,
     failures: BTreeMap<String, u64>,
     /// The format's classification of listed objects ([`Builder::add_listed`]).
     listed: Option<(Classifier, usize)>,
@@ -641,6 +669,7 @@ impl Builder {
             retention_fused: false,
             dry_run: None,
             decimal_scales: BTreeMap::new(),
+            orphan_grace_hours: None,
             failures: BTreeMap::new(),
             listed: None,
             suppressed: None,
@@ -667,13 +696,24 @@ impl Builder {
     pub fn add_listed(&mut self, ctx: &ScanCtx<'_>, classify: Classifier) {
         let start = self.files.len();
         let orphans = self.orphans_enabled();
+        let grace_ms = self.grace_ms(ctx);
         for e in ctx.listing {
             let Some(rel) = ctx.rel(&e.key) else { continue };
-            if let Some(row) = listed_row(&classify, e, rel, orphans, ctx.now_ms, ctx.grace_ms()) {
+            if let Some(row) = listed_row(&classify, e, rel, orphans, ctx.now_ms, grace_ms) {
                 self.add_file(row);
             }
         }
         self.listed = Some((classify, start));
+    }
+
+    /// The grace period applied to unreferenced files.
+    fn grace_hours(&self, ctx: &ScanCtx<'_>) -> u64 {
+        self.orphan_grace_hours
+            .unwrap_or(ctx.opts.orphan_grace_hours)
+    }
+
+    fn grace_ms(&self, ctx: &ScanCtx<'_>) -> i64 {
+        (self.grace_hours(ctx) as i64).saturating_mul(3_600_000)
     }
 
     /// Remember a reason that came after `--no-orphans` disabled analysis.
@@ -734,7 +774,7 @@ impl Builder {
         let has_table_sort = self
             .table_keys
             .iter()
-            .any(|k| k.source == KeySource::SortOrder);
+            .any(|k| matches!(k.source, KeySource::SortOrder | KeySource::Clustering));
         if !has_table_sort {
             for (id, n) in &self.sort_votes {
                 if probed > 0 && (2 * n > probed || (probed == 1 && *n == 1)) {
@@ -808,13 +848,14 @@ impl Builder {
                     listing_start,
                     root_key: ctx.root_key.clone(),
                     now_ms: ctx.now_ms,
-                    grace_ms: ctx.grace_ms(),
+                    grace_ms: self.grace_ms(ctx),
                     suppressed: self.suppressed.take(),
                 })
             }
             _ => None,
         };
         self.finish_table_keys();
+        let orphan_grace_hours = self.grace_hours(ctx);
         let location = ctx.loc.display_safe();
         let mut h = Sha256::new();
         h.update(location.as_bytes());
@@ -831,7 +872,7 @@ impl Builder {
             reader_feature_flags: self.reader_feature_flags,
             writer_feature_flags: self.writer_feature_flags,
             orphan_analysis: self.orphan_analysis,
-            orphan_grace_hours: ctx.opts.orphan_grace_hours,
+            orphan_grace_hours,
             warnings: self.warnings.into_iter().collect(),
             telemetry: ctx.cx.telemetry.snapshot(),
             partial: self.partial,
