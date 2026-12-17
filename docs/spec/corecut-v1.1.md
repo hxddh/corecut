@@ -324,7 +324,7 @@
 | HTTP | 响应体中途断开时按剩余区间续读，以 ETag `If-Match` 固定版本；列表带 `encoding-type=url`；一页装得下的前缀只发一次请求，否则按 `/` 分区（至多 3 层）并行列出 |
 | MCP | 读循环与调用分离：`ping` 即时应答，`notifications/cancelled` 取消调用且不回复，带 `progressToken` 的长调用发 `notifications/progress`（≤ 5 次/秒）；协议 2026-07-28（`_meta` 代替 `initialize`、`resultType`、`server/discover`）与旧版本并存；工具带 `title`、`annotations`、`outputSchema`；存档缓存按约 2 GiB 字节上限 LRU |
 | App | Native Shell 0.10；macOS source list 侧栏（`SplitView` 宽度 min/ideal/max）与 Dock 最近数据集；快捷键由 `keystrokesFor` 显示；系统保存对话框 + 在文件管理器中显示；历史移到废纸篓；拖放列/分区到对比、范围与 SQL；⌘F 查找；`accentColor`、字号；`role="status"`；鼠标前进后退；分区 × 时间热力图（`Cell`，≤ 120 分区 × 24 段）；按（存档, 范围）缓存派生报告 |
-| 性能预算 | `scale_bench` 用 `WorkCounts::since`，覆盖打开快照、切换分区与每一页，并设缓存命中下限；新增 10,000 列 × 2,000 文件用例 |
+| 性能预算 | `scale_bench` 用 `WorkCounts::since`，覆盖打开快照、切换分区与每一页，并设缓存命中下限；新增 10,000 列 × 200 文件用例（2,000 文件即 2,000 万列块，超出 16 GB 的 CI 机器） |
 | 规则版本 | `RULES_VERSION = 6` |
 | 兼容 | 归档格式不变，新字段取默认值；含 `_delta_log/` 的目录结果改变（已删除文件不再计入） |
 ## 1. 产品定义

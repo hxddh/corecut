@@ -300,7 +300,8 @@ fn scale_bench() {
     }
 }
 
-/// 10,000 columns in 2,000 files: the Columns page and the column picker
+/// 10,000 columns in 200 files (2 million column chunks; 2,000 files, 20
+/// million chunks, exhaust a 16 GB CI runner): the Columns page and the column picker
 /// draw the rows in view, not every column.
 #[test]
 #[ignore = "a benchmark: cargo test --release -p corecut-gui --test scale_bench -- --ignored"]
@@ -309,18 +310,14 @@ fn scale_bench_wide() {
     let data = t.path().join("data");
     // Two rows a file: the footers (10,000 column chunks each) are the weight.
     let wide = parquet_gen::wide_file(10_000, 2);
-    let files: Vec<GenFile> = (0..2_000)
+    let files: Vec<GenFile> = (0..200)
         .map(|k| GenFile::new(&format!("part-{k:04}.parquet"), wide.clone()))
         .collect();
     write_dir(&data, &files);
-    let mut r = Report::new("2,000 files × 10,000 columns");
+    let mut r = Report::new("200 files × 10,000 columns");
     let t0 = Instant::now();
     let arc = archive_of(&data, &t.path().join("wide.corecut"));
-    r.row(
-        "scan 2,000 files and write the snapshot",
-        t0.elapsed(),
-        None,
-    );
+    r.row("scan 200 files and write the snapshot", t0.elapsed(), None);
     drop(files);
     std::fs::remove_dir_all(&data).ok();
     let (mut app, open, idle) = launch_and_open(&mut r, arc);
