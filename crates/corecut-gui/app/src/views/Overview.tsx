@@ -45,7 +45,7 @@ function FindingRow(props: { f: Finding }) {
   const f = props.f;
   return (
     <View
-      role="button" focusable focusVisibleStyle={FOCUS_RING}
+      role="button" focusable focusVisibleStyle={FOCUS_RING()}
       testID={`finding-${f.rule}`}
       accessibilityLabel={`${f.rule} ${t(`rule.${f.rule}` as "rule.R1")}`}
       onPress={() => openFinding(f.rule)}
@@ -193,7 +193,7 @@ export function Overview() {
                   <Each of={o().hotspots!.slice(0, 6)}>
                     {(h) => (
                       <View
-                        role="button" focusable focusVisibleStyle={FOCUS_RING}
+                        role="button" focusable focusVisibleStyle={FOCUS_RING()}
                         testID={`hotspot-${h().label}`}
                         accessibilityLabel={t("mx.scopeTo", { partition: h().label })}
                         tooltip={tip(t("mx.scopeTo", { partition: h().label }))}

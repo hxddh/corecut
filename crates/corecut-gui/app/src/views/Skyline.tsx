@@ -1,7 +1,7 @@
 // Zone maps (or fragments): each row group's [min, max] span of one column in
 // file order, and the overlap depth across the value range below. Wide,
 // stacked spans are what keep a filter from skipping row groups.
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, Scroll, signal, Text, token, View } from "nsh";
 import { Area, Bar, Plot } from "nsh/base/plot";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
@@ -173,7 +173,7 @@ function ZoneMaps() {
               xScale={{ type: "linear", domain: [0, 1] }}
               motion={MOTION}
               appearGeneration={p()!.column.path}
-              colorScale={{ type: "ordinal", domain: ["ok", "wide", "hit", "picked"], range: [ACCENT(), "var(--high)", "var(--chart-4)", "var(--foreground)"] }}
+              colorScale={{ type: "ordinal", domain: ["ok", "wide", "hit", "picked"], range: [ACCENT(), token("high"), token("chart-4"), token("foreground")] }}
               accessibilityLabel={t("chart.strip", { n: stripRows().length, column: p()!.column.path })}
               accessibilityValue={hovered() ? { text: t("sky.spanLabel", { file: hovered()!.file_id, unit: hovered()!.unit_ordinal }) } : null}
               onHoverChange={(e) => hoverRow.set(e.index)}
@@ -234,7 +234,7 @@ function ZoneMaps() {
                 <View class="gap-0.5">
                   <Each of={p()!.widest}>
                     {(c) => (
-                      <View role="button" focusable focusVisibleStyle={FOCUS_RING} testID={`widest-${c().file_id}-${c().unit_ordinal}`} accessibilityLabel={c().path} onPress={() => choose(c())} class={`h-7 flex-row items-center gap-2 rounded-md px-2 hover:bg-accent ${isPicked(c()) ? "bg-accent" : ""}`}>
+                      <View role="button" focusable focusVisibleStyle={FOCUS_RING()} testID={`widest-${c().file_id}-${c().unit_ordinal}`} accessibilityLabel={c().path} onPress={() => choose(c())} class={`h-7 flex-row items-center gap-2 rounded-md px-2 hover:bg-accent ${isPicked(c()) ? "bg-accent" : ""}`}>
                         <Text class="w-[48px] text-[12px] tabular-nums text-high">{share((c().x1 ?? 0) - (c().x0 ?? 0))}</Text>
                         <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{`${tail(c().path)} · #${c().unit_ordinal}`}</Text>
                         <Text class="text-[12px] tabular-nums text-muted-foreground">{bytes(c().compressed_bytes)}</Text>

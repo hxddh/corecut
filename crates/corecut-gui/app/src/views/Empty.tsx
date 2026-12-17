@@ -15,7 +15,7 @@ import { RecentList } from "./Recent";
 function Way(props: { icon: string; title: string; hint: string; shortcut: ActionName; testID: string; onPress: () => void }) {
   return (
     <View
-      role="button" focusable focusVisibleStyle={FOCUS_RING}
+      role="button" focusable focusVisibleStyle={FOCUS_RING()}
       testID={props.testID}
       accessibilityLabel={props.title}
       onPress={props.onPress}

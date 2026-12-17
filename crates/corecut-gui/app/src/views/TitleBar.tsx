@@ -42,7 +42,7 @@ function DatasetSwitch() {
       popupClass="w-[560px] gap-2 rounded-xl border border-border bg-popover p-3 shadow-xl"
       trigger={
         <View
-          role="button" focusable focusVisibleStyle={FOCUS_RING}
+          role="button" focusable focusVisibleStyle={FOCUS_RING()}
           testID="source"
           accessibilityLabel={t("switch.title")}
           tooltip={tip(state().source ?? t("switch.title"), "corecut::OpenLocation")}

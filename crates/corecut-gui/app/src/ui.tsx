@@ -2,7 +2,7 @@
 // readers, tooltips) with one look drawn from the theme's tokens.
 import { reduceMotion } from "nsh";
 import type { JSX } from "nsh";
-import { platform, Text, View } from "nsh";
+import { platform, Text, token, View } from "nsh";
 import { Button, Select, Switch, Toggle, ToggleGroup, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Icon } from "corecut-native";
@@ -360,7 +360,7 @@ export const spin = () => (reduceMotion() ? "" : "animate-spin");
 
 /** The keyboard focus ring of a pressable view that is not a `Btn`: the
  *  theme's ring color, as `focus-visible:ring-2 focus-visible:ring-ring`. */
-export const FOCUS_RING = { outlineWidth: 2, outlineColor: "var(--ring)", outlineOffset: 1 } as const;
+export const FOCUS_RING = () => ({ outlineWidth: 2, outlineColor: token("ring"), outlineOffset: 1 }) as const;
 
 /** What a drag shows under the pointer: the item's name in a pill. */
 export function DragPill(props: { label: string }) {
