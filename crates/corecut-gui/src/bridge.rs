@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Instant;
 
 use corecut_core::archive::{self, Archive, DEFAULT_MEM_BUDGET, Snapshot};
@@ -327,6 +327,155 @@ struct Derived {
     summary: Option<ScopeSummary>,
     forensics: Forensics,
     matrix: FragmentMatrix,
+    heat: Option<PartitionHeat>,
+}
+
+/// Small files written per partition per time bucket: the partition × time
+/// heat map (the Writers & History page). Partitions are those with the most
+/// small files, at most [`HEAT_PARTITIONS`]; the time buckets span the small
+/// files' modification times.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PartitionHeat {
+    /// A file under this size counts as small (a quarter of the rules'
+    /// target file size, as R4 counts them).
+    pub small_bytes: u64,
+    /// The start of each bucket (ms); every bucket is `bucket_ms` long.
+    pub buckets: Vec<i64>,
+    pub bucket_ms: i64,
+    /// The partitions shown, most small files first: their JSON and label.
+    pub partitions: Vec<HeatPartition>,
+    /// Partitions holding a small file, shown or not.
+    pub partition_count: usize,
+    /// The non-empty cells.
+    pub cells: Vec<HeatCell>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HeatPartition {
+    pub partition: String,
+    pub label: String,
+    pub files: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HeatCell {
+    /// Index in [`PartitionHeat::partitions`].
+    pub p: usize,
+    /// Index in [`PartitionHeat::buckets`].
+    pub b: usize,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Most partitions the heat map shows (as the treemaps' tiles).
+pub const HEAT_PARTITIONS: usize = 120;
+/// Time buckets of the heat map.
+pub const HEAT_BUCKETS: usize = 24;
+
+/// The partition × time heat map of `snap`, `None` with fewer than two
+/// partitions holding small files or without modification times.
+pub fn partition_heat(snap: &Snapshot) -> Option<PartitionHeat> {
+    let ds = &snap.dataset;
+    let small_bytes = (snap.assessment.config.r4_target_file_bytes / 4).max(1);
+    let part_of: BTreeMap<u64, &str> = ds
+        .fragments
+        .iter()
+        .filter_map(|f| f.partition.as_deref().map(|p| (f.fragment_id, p)))
+        .collect();
+    let small: Vec<(&str, i64, u64)> = ds
+        .files
+        .iter()
+        .filter(|f| f.is_live_data() && f.size_bytes < small_bytes)
+        .filter_map(|f| {
+            let p = f.fragment_id.and_then(|i| part_of.get(&i)).copied()?;
+            Some((p, f.mtime_ms?, f.size_bytes))
+        })
+        .collect();
+    let mut per_part: BTreeMap<&str, u64> = BTreeMap::new();
+    for (p, _, _) in &small {
+        *per_part.entry(p).or_insert(0) += 1;
+    }
+    if per_part.len() < 2 {
+        return None;
+    }
+    let mut ranked: Vec<(&str, u64)> = per_part.iter().map(|(p, n)| (*p, *n)).collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    ranked.truncate(HEAT_PARTITIONS);
+    let index: BTreeMap<&str, usize> = ranked
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| (*p, i))
+        .collect();
+    let lo = small.iter().map(|x| x.1).min()?;
+    let hi = small.iter().map(|x| x.1).max()?;
+    let bucket_ms = ((hi - lo) / HEAT_BUCKETS as i64 + 1).max(60_000);
+    let n = (((hi - lo) / bucket_ms) as usize + 1).min(HEAT_BUCKETS);
+    let mut grid: BTreeMap<(usize, usize), (u64, u64)> = BTreeMap::new();
+    for (p, at, size) in &small {
+        let Some(&pi) = index.get(p) else { continue };
+        let b = (((at - lo) / bucket_ms) as usize).min(n - 1);
+        let c = grid.entry((pi, b)).or_insert((0, 0));
+        c.0 += 1;
+        c.1 += size;
+    }
+    Some(PartitionHeat {
+        small_bytes,
+        buckets: (0..n).map(|i| lo + i as i64 * bucket_ms).collect(),
+        bucket_ms,
+        partitions: ranked
+            .iter()
+            .map(|(p, files)| HeatPartition {
+                partition: (*p).to_string(),
+                label: scope::partition_label(p),
+                files: *files,
+            })
+            .collect(),
+        partition_count: per_part.len(),
+        cells: grid
+            .into_iter()
+            .map(|((p, b), (files, bytes))| HeatCell { p, b, files, bytes })
+            .collect(),
+    })
+}
+
+/// Reports derived per (archive, scope), most recent first: going back to
+/// a scope seen before (a partition, then another, then the first again)
+/// derives nothing. An entry holds its archive weakly; the allocation a
+/// `Weak` keeps cannot be reused by another archive, so the pointer is its
+/// identity (a new scan, new keys or a reconciled listing is a new archive).
+type DerivedCache = Vec<(Weak<Archive>, Scope, Arc<Derived>)>;
+static DERIVED: Mutex<DerivedCache> = Mutex::new(Vec::new());
+/// Scopes kept derived.
+const DERIVED_KEPT: usize = 8;
+/// How many times reports were derived (not taken from [`DERIVED`]).
+static DERIVE_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// How many times the reports of a scope were derived, process-wide.
+pub fn derive_runs() -> u64 {
+    DERIVE_RUNS.load(Ordering::Relaxed)
+}
+
+/// [`derive`], or the reports derived before for this archive and scope.
+fn derived_for(current: &Arc<Archive>, sc: &Scope, snap: &Snapshot) -> Arc<Derived> {
+    let same = |w: &Weak<Archive>| std::ptr::eq(w.as_ptr(), Arc::as_ptr(current));
+    {
+        let mut c = DERIVED.lock().unwrap_or_else(|e| e.into_inner());
+        c.retain(|(w, _, _)| w.strong_count() > 0);
+        if let Some(i) = c.iter().position(|(w, s, _)| s == sc && same(w)) {
+            let hit = c.remove(i);
+            let d = Arc::clone(&hit.2);
+            c.insert(0, hit);
+            return d;
+        }
+    }
+    DERIVE_RUNS.fetch_add(1, Ordering::Relaxed);
+    let d = Arc::new(derive(current, sc, snap));
+    let mut c = DERIVED.lock().unwrap_or_else(|e| e.into_inner());
+    if !c.iter().any(|(w, s, _)| s == sc && same(w)) {
+        c.insert(0, (Arc::downgrade(current), sc.clone(), Arc::clone(&d)));
+        c.truncate(DERIVED_KEPT);
+    }
+    d
 }
 
 /// A rescan's result: the current dataset, compared with how it was.
@@ -374,6 +523,7 @@ fn derive(current: &Archive, sc: &Scope, snap: &Snapshot) -> Derived {
         summary,
         forensics: fx,
         matrix: forensics::fragment_matrix(snap),
+        heat: partition_heat(snap),
     }
 }
 
@@ -416,7 +566,7 @@ impl State {
 
     fn rederive(&mut self) {
         self.derived = match (&self.current, self.snapshot()) {
-            (Some(a), Some(snap)) => Some(Arc::new(derive(a, &self.scope, &snap))),
+            (Some(a), Some(snap)) => Some(derived_for(a, &self.scope, &snap)),
             _ => None,
         };
     }
@@ -1101,12 +1251,28 @@ impl AppBridge {
 
     /// A maintenance script for the current plan.
     pub fn script(&self, dialect: &str, table: Option<String>) -> Result<String> {
+        self.script_of(None, dialect, table)
+    }
+
+    /// The maintenance script of `plan` (`None`: the plan in view) on the
+    /// snapshot in view: a saved plan's script, to hold against the current one.
+    pub fn script_of(
+        &self,
+        plan: Option<SimPlan>,
+        dialect: &str,
+        table: Option<String>,
+    ) -> Result<String> {
         let (a, plan, proj, sc) = {
             let s = lock(&self.state);
+            let proj = if plan.is_none() {
+                s.projection.clone()
+            } else {
+                None
+            };
             (
                 s.snapshot(),
-                s.plan.clone(),
-                s.projection.clone(),
+                plan.unwrap_or_else(|| s.plan.clone()),
+                proj,
                 s.scope.clone(),
             )
         };
@@ -1520,7 +1686,7 @@ impl AppBridge {
                         other => Some(Arc::new(scope::slice(&a.snapshot, other)?)),
                     };
                     let snap: &Snapshot = scoped.as_deref().unwrap_or(&a.snapshot);
-                    let derived = Arc::new(derive(&a, &sc, snap));
+                    let derived = derived_for(&a, &sc, snap);
                     Ok(ScopeComputed {
                         columns: sortable_of(snap),
                         projection: sim::project(snap, &plan, None).ok(),
@@ -1597,6 +1763,14 @@ impl AppBridge {
     /// The fragment matrix of the snapshot in view.
     pub fn matrix(&self) -> Option<FragmentMatrix> {
         lock(&self.state).derived.as_ref().map(|d| d.matrix.clone())
+    }
+
+    /// The partition × time heat map of small files in view.
+    pub fn heat(&self) -> Option<PartitionHeat> {
+        lock(&self.state)
+            .derived
+            .as_ref()
+            .and_then(|d| d.heat.clone())
     }
 
     pub fn state_json(&self) -> String {
@@ -2136,5 +2310,90 @@ mod tests {
         let ranked = history_all(&hist).unwrap();
         assert_eq!(ranked.len(), 2);
         assert!(ranked[0].label.contains("beta"), "{ranked:?}");
+    }
+
+    /// Four Hive partitions of one small file each.
+    fn four_partitions(dir: &Path) {
+        let files: Vec<corecut_testkit::GenFile> = (0..4)
+            .map(|p| {
+                corecut_testkit::GenFile::new(
+                    &format!("dt=2026-01-0{}/part-0.parquet", p + 1),
+                    corecut_testkit::parquet_gen::int_file(&(0..400).collect::<Vec<_>>(), 4, 100),
+                )
+            })
+            .collect();
+        corecut_testkit::write_dir(dir, &files);
+    }
+
+    fn derived_of(b: &AppBridge) -> Arc<Derived> {
+        Arc::clone(lock(&b.state).derived.as_ref().unwrap())
+    }
+
+    #[test]
+    fn a_scope_seen_before_is_not_derived_again() {
+        let t = tempfile::tempdir().unwrap();
+        four_partitions(t.path());
+        let b = AppBridge::new();
+        assert_eq!(
+            wait(
+                b.open_paths(vec![t.path().to_path_buf()], ScanRequest::default())
+                    .unwrap()
+            ),
+            Outcome::Applied
+        );
+        let whole = derived_of(&b);
+        let a = Scope::Partition(r#"{"dt":"2026-01-01"}"#.into());
+        let c = Scope::Partition(r#"{"dt":"2026-01-02"}"#.into());
+        b.set_scope(a.clone()).unwrap();
+        let first = derived_of(&b);
+        assert!(!Arc::ptr_eq(&whole, &first));
+        b.set_scope(c.clone()).unwrap();
+        let second = derived_of(&b);
+        assert!(!Arc::ptr_eq(&first, &second));
+        // Back to a partition seen before, and to the whole table: the same
+        // reports, derived once.
+        b.set_scope(a).unwrap();
+        assert!(Arc::ptr_eq(&first, &derived_of(&b)));
+        assert_eq!(wait(b.set_scope_async(c)), Outcome::Applied);
+        assert!(Arc::ptr_eq(&second, &derived_of(&b)));
+        assert_eq!(wait(b.set_scope_async(Scope::All)), Outcome::Applied);
+        assert!(Arc::ptr_eq(&whole, &derived_of(&b)));
+        // Another archive of the same table derives its own.
+        assert_eq!(
+            wait(
+                b.open_paths(vec![t.path().to_path_buf()], ScanRequest::default())
+                    .unwrap()
+            ),
+            Outcome::Applied
+        );
+        assert!(!Arc::ptr_eq(&whole, &derived_of(&b)));
+    }
+
+    #[test]
+    fn the_heat_map_counts_small_files_per_partition_and_time() {
+        let t = tempfile::tempdir().unwrap();
+        four_partitions(t.path());
+        let b = AppBridge::new();
+        assert_eq!(
+            wait(
+                b.open_paths(vec![t.path().to_path_buf()], ScanRequest::default())
+                    .unwrap()
+            ),
+            Outcome::Applied
+        );
+        let h = b.heat().expect("four partitions of small files");
+        assert_eq!(h.partition_count, 4);
+        assert_eq!(h.partitions.len(), 4);
+        assert!(
+            h.partitions.iter().any(|p| p.label == "dt=2026-01-03"),
+            "{h:?}"
+        );
+        assert!(!h.buckets.is_empty() && h.buckets.len() <= HEAT_BUCKETS);
+        assert_eq!(h.cells.iter().map(|c| c.files).sum::<u64>(), 4);
+        assert!(h.cells.iter().all(|c| c.p < 4 && c.b < h.buckets.len()));
+        // One partition in view: nothing to set side by side.
+        b.set_scope(Scope::Partition(r#"{"dt":"2026-01-01"}"#.into()))
+            .unwrap();
+        assert!(b.heat().is_none());
     }
 }

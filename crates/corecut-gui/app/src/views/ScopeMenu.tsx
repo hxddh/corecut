@@ -6,7 +6,7 @@ import { Input, Popover } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, count } from "../format";
 import * as I from "../icons";
-import { choices, contextMenu, copyText, dataset, sameScope, setScope, simulateScope, state } from "../store";
+import { asDragItem, choices, contextMenu, copyText, dataset, dropOnScope, sameScope, setScope, simulateScope, state } from "../store";
 import type { Scope, ScopeChoice } from "../types";
 import { Badge, Btn, Icon, INPUT, tip, spin, FOCUS_RING } from "../ui";
 
@@ -107,8 +107,21 @@ export function ScopeMenu() {
     return out;
   });
   const listHeight = () => items().reduce((h, x) => h + (x.kind === "row" ? 30 : 26), 4) || 44;
+  // A partition dropped on the scope (from a table, a treemap or a
+  // finding) becomes the part in view.
+  const over = signal(false);
   return (
-    <View class="flex-row items-center">
+    <View
+      testID="scope-drop"
+      class={`flex-row items-center rounded-md ${over() ? "ring-2 ring-primary" : ""}`}
+      canDrop={(v: unknown) => asDragItem(v)?.kind === "partition"}
+      onDragEnter={() => over.set(true)}
+      onDragLeave={() => over.set(false)}
+      onDrop={(e: { value: unknown }) => {
+        over.set(false);
+        dropOnScope(e.value);
+      }}
+    >
       <Popover
         open={open()}
         onOpenChange={({ open: o }: { open: boolean }) => {

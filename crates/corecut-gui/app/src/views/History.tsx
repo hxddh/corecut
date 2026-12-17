@@ -2,15 +2,16 @@
 // per scan in a folder), its health and bytes over time, and any two of
 // them compared — plus an "All datasets" view ranking every dataset in the
 // same folder by reclaimable waste.
-import { computed, resource, signal, Text, View } from "nsh";
+import { computed, Loading, signal, Text, View } from "nsh";
+import { AlertDialog } from "nsh/base";
 import { DataTable } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { bytes, count, when, whenExact } from "../format";
 import * as I from "../icons";
-import { openSettings, run, scanOptions, state } from "../store";
+import { contextMenu, notify, openSettings, run, scanOptions, state } from "../store";
 import type { HistoryEntry, RankedDataset } from "../types";
-import { Btn, Card, EmptyState, Keyed, PageHeader, Segmented, TABLE_CLASSES, tip } from "../ui";
+import { Btn, Card, EmptyState, Icon, Keyed, PageHeader, Segmented, spin, stableRows, TABLE_CLASSES, tip, TYPE } from "../ui";
 import { healthTone } from "./Overview";
 import { HistoryChart } from "../charts";
 
@@ -24,17 +25,54 @@ export function chooseHistoryFolder() {
   });
 }
 
+/** The History page; its lists load off the UI thread, a spinner until the first does. */
 export function History() {
+  return (
+    <Loading
+      fallback={
+        <View testID="history-loading" class="flex-1 items-center justify-center">
+          <Icon icon={I.RefreshCw} size={16} class={`${spin()} text-muted-foreground`} />
+        </View>
+      }
+    >
+      <HistoryPage />
+    </Loading>
+  );
+}
+
+/** Moves a kept snapshot to the trash (the user can put it back), once they confirm. */
+async function trashSnapshot(path: string, label: string, done: () => void) {
+  const r = await AlertDialog.show({
+    title: t("hist.trashTitle"),
+    description: t("hist.trashText", { when: label }),
+    actions: [
+      { label: t("common.cancel"), id: "cancel", role: "cancel" },
+      { label: t("hist.trash"), id: "trash", role: "destructive" },
+    ],
+  });
+  if (r.action !== "trash") return;
+  try {
+    await Corecut.trashSnapshot(path);
+    notify(t("toast.trashed", { when: label }));
+  } catch (e) {
+    notify(String((e as Error)?.message ?? e));
+  }
+  done();
+}
+
+function HistoryPage() {
   const dir = () => scanOptions().history_dir ?? "";
   const mode = signal<HistMode>("this");
   const effectiveMode = (): HistMode => (state().dataset ? mode() : "all");
 
   // Loaded off the UI thread, again when the folder, the mode, the dataset
   // or the snapshot changes (a scan with keep-history writes a new one).
-  const histKey = () => `${dir()}|${effectiveMode()}|${state().dataset?.dataset.dataset_id ?? ""}|${state().snapshot_at_ms ?? ""}`;
-  const entriesResource = resource(
-    histKey,
+  // A snapshot moved to the trash reloads the lists.
+  const reload = signal(0);
+  const histKey = computed(() => `${dir()}|${effectiveMode()}|${state().dataset?.dataset.dataset_id ?? ""}|${state().snapshot_at_ms ?? ""}|${reload()}`);
+  const entries = computed(
     async () => {
+      histKey();
       const d = dir();
       if (!d || effectiveMode() !== "this") return [] as HistoryEntry[];
       try {
@@ -45,9 +83,9 @@ export function History() {
     },
     { initialValue: [] as HistoryEntry[] },
   );
-  const rankedResource = resource(
-    histKey,
+  const ranked = computed(
     async () => {
+      histKey();
       const d = dir();
       if (!d || effectiveMode() !== "all") return [] as RankedDataset[];
       try {
@@ -58,8 +96,6 @@ export function History() {
     },
     { initialValue: [] as RankedDataset[] },
   );
-  const entries = () => entriesResource();
-  const ranked = () => rankedResource();
 
   // Track picks by snapshot path so switching datasets or scanning never indexes stale rows.
   const pickedPaths = signal<string[]>([]);
@@ -68,25 +104,36 @@ export function History() {
     const valid = new Set(listDesc().map((e) => e.path));
     return pickedPaths().filter((p) => valid.has(p));
   });
+  const keepRows = stableRows<Record<string, string>>();
+  const keepAll = stableRows<Record<string, string>>();
   const rows = computed(() =>
-    listDesc().map((e) => ({
+    keepRows(listDesc().map((e) => [e.path, {
       when: whenExact(e.created_at_ms),
       health: String(e.health_score),
       size: bytes(e.totals.active_data_bytes),
       files: count(e.totals.active_data_files),
       findings: e.findings.length ? e.findings.map(([r]) => r).join(", ") : "–",
-    })),
+    }] as const)),
   );
   const allRows = computed(() =>
-    ranked().map((r) => ({
+    keepAll(ranked().map((r) => [r.path, {
       dataset: r.label || r.dataset_id,
       health: String(r.health_score),
       reclaim: bytes(r.reclaimable_bytes),
       affected: bytes(r.affected_bytes),
       surplus: count(r.surplus_files),
       top: r.top_title ?? "–",
-    })),
+    }] as const)),
   );
+  // The picked snapshots, to the trash.
+  const trashPicked = () => {
+    const byPath = new Map(listDesc().map((e) => [e.path, e]));
+    const e = validPicked().map((p) => byPath.get(p)).find((x) => x !== undefined);
+    if (e) void trashSnapshot(e.path, whenExact(e.created_at_ms), () => {
+      pickedPaths.update((p) => p.filter((x) => x !== e.path));
+      reload.update((n) => n + 1);
+    });
+  };
   // Two snapshots at most: a third replaces the older pick.
   const togglePick = (path: string) =>
     pickedPaths.update((p) => {
@@ -170,7 +217,8 @@ export function History() {
                 <Text class="text-[12px] text-muted-foreground">{t("hist.chartHint")}</Text>
               </Card>
               <View class="flex-row items-center gap-2">
-                <Text class="flex-1 text-[12px] text-muted-foreground">{t("hist.pickTwo")}</Text>
+                <Text class={`flex-1 ${TYPE.caption} text-muted-foreground`}>{t("hist.pickTwo")}</Text>
+                <Btn label={t("hist.trash")} icon={I.Trash2} size="sm" variant="ghost" testID="history-trash" disabled={validPicked().length !== 1} tooltip={t("hist.trashHint")} onPress={trashPicked} />
                 <Btn label={t("hist.compare")} icon={I.GitCompareArrows} size="sm" variant="primary" testID="history-compare" disabled={validPicked().length !== 2} onPress={compare} />
               </View>
               <View class="flex-1">
@@ -193,6 +241,13 @@ export function History() {
                       onRowPress={(e: { row: number; control: boolean; platform: boolean; shift: boolean }) => {
                         const entry = listDesc()[e.row];
                         if (entry) togglePick(entry.path);
+                      }}
+                      onContextMenu={(e: { row?: number | null }) => {
+                        const entry = e.row !== null && e.row !== undefined ? listDesc()[e.row] : null;
+                        if (entry)
+                          contextMenu([
+                            { label: t("hist.trash"), onSelect: () => void trashSnapshot(entry.path, whenExact(entry.created_at_ms), () => reload.update((n) => n + 1)) },
+                          ]);
                       }}
                       selectOnModifierPress={false}
                       rowClasses={listDesc().map((e) => (validPicked().includes(e.path) ? "bg-accent" : ""))}

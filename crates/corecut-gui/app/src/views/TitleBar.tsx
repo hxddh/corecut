@@ -7,7 +7,7 @@ import { Corecut } from "corecut-native";
 import { baseName } from "../format";
 import * as I from "../icons";
 import { busy, cancelAll, copyText, dataset, diffReport, drawerOpen, rescanAndCompare, run, scanOptionsJson, sidebarOpen, state, switcherOpen } from "../store";
-import { Btn, IS_MAC, Icon, INPUT, keys, tip, spin, FOCUS_RING } from "../ui";
+import { Btn, IS_MAC, Icon, INPUT, tip, spin, FOCUS_RING } from "../ui";
 import { openLocation, RecentList } from "./Recent";
 import { ScopeMenu } from "./ScopeMenu";
 
@@ -45,7 +45,7 @@ function DatasetSwitch() {
           role="button" focusable focusVisibleStyle={FOCUS_RING}
           testID="source"
           accessibilityLabel={t("switch.title")}
-          tooltip={tip(state().source ?? t("switch.title"), "mod+k")}
+          tooltip={tip(state().source ?? t("switch.title"), "corecut::OpenLocation")}
           class="h-7 max-w-[340px] flex-row items-center gap-2 rounded-md px-2 hover:bg-accent"
         >
           <Icon icon={sourceIcon(state().source, state().can_rescan)} size={15} class="text-muted-foreground" />
@@ -83,10 +83,10 @@ function Activity() {
   const label = () => busy().map((b) => t("busy.requests", { label: t(`busy.${b.phase ?? b.kind}` as "busy.load"), n: b.requests })).join(" · ");
   return (
     <If when={busy().length > 0}>
-      <View testID="busy" accessibilityLiveRegion="polite" class="flex-row items-center gap-2 rounded-md bg-muted py-0.5 pl-2 pr-0.5">
+      <View testID="busy" role="status" accessibilityLabel={label()} class="flex-row items-center gap-2 rounded-md bg-muted py-0.5 pl-2 pr-0.5">
         <Icon icon={I.RefreshCw} size={13} class={`${spin()} text-muted-foreground`} />
         <Text class="max-w-[260px] text-[12px] text-muted-foreground line-clamp-1">{label()}</Text>
-        <Btn label={t("common.cancel")} size="sm" variant="ghost" testID="cancel" shortcut="escape" onPress={cancelAll} />
+        <Btn label={t("common.cancel")} size="sm" variant="ghost" testID="cancel" shortcut="corecut::Cancel" onPress={cancelAll} />
       </View>
     </If>
   );
@@ -111,7 +111,7 @@ export function WindowBar() {
         <View class="mx-1 h-5 w-px bg-border" />
       </If>
       <If when={content()}>
-        <Btn label={t("bar.sidebar")} icon={I.PanelLeft} iconOnly variant="ghost" size="sm" testID="sidebar-toggle" shortcut="mod+alt+s" selected={false} onPress={() => sidebarOpen.update((o) => !o)} />
+        <Btn label={t("bar.sidebar")} icon={I.PanelLeft} iconOnly variant="ghost" size="sm" testID="sidebar-toggle" shortcut="corecut::ToggleSidebar" selected={false} onPress={() => sidebarOpen.update((o) => !o)} />
       </If>
       <DatasetSwitch />
       <If when={has()}>
@@ -121,9 +121,9 @@ export function WindowBar() {
       <Activity />
       <If when={has()}>
         <View class="flex-row items-center gap-0.5">
-          <Btn label={t("menu.rescan")} icon={I.RefreshCw} iconOnly variant="ghost" size="sm" testID="rescan" shortcut="mod+r" disabled={!state().can_rescan || busy().length > 0} onPress={() => void run(Corecut.rescan(scanOptionsJson()))} />
-          <Btn label={t("menu.rescanCompare")} icon={I.GitCompareArrows} iconOnly variant="ghost" size="sm" testID="rescan-compare" shortcut="mod+shift+r" disabled={!state().can_rescan || busy().length > 0} onPress={rescanAndCompare} />
-          <Btn label={t("menu.drawer")} icon={I.SquareTerminal} iconOnly variant="ghost" size="sm" testID="evidence-toggle" shortcut="mod+e" selected={drawerOpen()} onPress={() => drawerOpen.update((o) => !o)} />
+          <Btn label={t("menu.rescan")} icon={I.RefreshCw} iconOnly variant="ghost" size="sm" testID="rescan" shortcut="corecut::Rescan" disabled={!state().can_rescan || busy().length > 0} onPress={() => void run(Corecut.rescan(scanOptionsJson()))} />
+          <Btn label={t("menu.rescanCompare")} icon={I.GitCompareArrows} iconOnly variant="ghost" size="sm" testID="rescan-compare" shortcut="corecut::RescanCompare" disabled={!state().can_rescan || busy().length > 0} onPress={rescanAndCompare} />
+          <Btn label={t("menu.drawer")} icon={I.SquareTerminal} iconOnly variant="ghost" size="sm" testID="evidence-toggle" shortcut="corecut::ToggleEvidence" selected={drawerOpen()} onPress={() => drawerOpen.update((o) => !o)} />
         </View>
       </If>
       </View>
@@ -131,4 +131,3 @@ export function WindowBar() {
   );
 }
 
-export { keys };

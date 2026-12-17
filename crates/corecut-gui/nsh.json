@@ -3,7 +3,7 @@
   "id": "dev.corecut.workbench",
   "version": "4.0.0",
   "build": 14,
-  "nsh": ">=0.9, <0.10",
+  "nsh": ">=0.10, <0.11",
   "entry": "app/App.tsx",
   "rust": ".",
   "theme": "app/theme.json",
@@ -23,6 +23,7 @@
     "application": true,
     "clipboard": true,
     "notifications": true,
+    "picker": true,
     "windows": { "kinds": ["normal"], "max": 3 },
     "network": { "hosts": [] }
   }

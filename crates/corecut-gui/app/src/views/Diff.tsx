@@ -1,6 +1,6 @@
 // Compare: two snapshots, before and after — the health and bytes that
 // changed, the findings resolved or introduced, and each column's change.
-import { computed, Text, View } from "nsh";
+import { computed, signal, Text, View } from "nsh";
 import { warningTitle } from "./Overview";
 import { DeltaBars } from "../charts";
 import { DataTable } from "nsh/base";
@@ -8,8 +8,8 @@ import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { baseName, bytes, count, fixed, num, pct, signed, signedBytes } from "../format";
 import * as I from "../icons";
-import { act, dataset, diffReport, rescanAndCompare, run, state } from "../store";
-import { Badge, Btn, Card, Icon, PageHeader, TABLE_CLASSES, Keyed, tip } from "../ui";
+import { act, asDragItem, dataset, diffColumn, diffReport, dropOnDiff, rescanAndCompare, run, state } from "../store";
+import { Badge, Btn, Card, Icon, PageHeader, TABLE_CLASSES, Keyed, stableRows, tip, TYPE } from "../ui";
 
 /** The plan in view, held against the rescan: predicted and actual. */
 function PredictionCard() {
@@ -90,18 +90,26 @@ function Findings(props: { title: string; list: string[]; tone: string; testID: 
 export function Diff() {
   const d = () => diffReport();
   const intra = () => (d()?.columns ?? []).some((c) => c.before_intra_ebsf != null || c.after_intra_ebsf != null);
+  // A column dropped here (or on Compare in the sidebar): the page follows it.
+  const focus = () => {
+    const c = diffColumn();
+    return c && (d()?.columns ?? []).some((x) => x.path === c) ? c : null;
+  };
+  const cols = computed(() => (d()?.columns ?? []).filter((c) => !focus() || c.path === focus()));
+  const keep = stableRows<Record<string, string>>();
+  const over = signal(false);
   const data = computed(() =>
-    (d()?.columns ?? []).map((c) => ({
+    keep(cols().map((c) => [c.path, {
       path: c.path,
       bytes: `${bytes(c.before_bytes)} → ${bytes(c.after_bytes)}`,
       delta: signedBytes(c.delta_bytes),
       ebsf: `${fixed(c.before_ebsf)} → ${fixed(c.after_ebsf)}`,
       intra: c.before_intra_ebsf != null || c.after_intra_ebsf != null ? `${fixed(c.before_intra_ebsf ?? null)} → ${fixed(c.after_intra_ebsf ?? null)}` : "–",
-    })),
+    }] as const)),
   );
   const cellClasses = computed(() => {
     const out: { row: number; column: number; class: string }[] = [];
-    (d()?.columns ?? []).forEach((c, row) => {
+    cols().forEach((c, row) => {
       if (c.delta_bytes !== 0) out.push({ row, column: 2, class: c.delta_bytes < 0 ? "text-good" : "text-high" });
       const e = num(c.ebsf_delta);
       if (e !== null && e !== 0) out.push({ row, column: 3, class: e < 0 ? "text-good" : "text-high" });
@@ -111,7 +119,17 @@ export function Diff() {
     return out;
   });
   return (
-    <View testID="page-diff" class="flex-1">
+    <View
+      testID="page-diff"
+      class={`flex-1 ${over() ? "bg-accent/40" : ""}`}
+      canDrop={(v: unknown) => asDragItem(v)?.kind === "column"}
+      onDragEnter={() => over.set(true)}
+      onDragLeave={() => over.set(false)}
+      onDrop={(e: { value: unknown }) => {
+        over.set(false);
+        dropOnDiff(e.value);
+      }}
+    >
       <If
         when={d()}
         else={
@@ -189,8 +207,18 @@ export function Diff() {
                 )}
               </Each>
               <View class="flex-1 gap-2">
-                <Text class="text-[13px] font-semibold text-foreground">{t("diff.columns")}</Text>
-                <DeltaBars columns={r().columns} />
+                <View class="flex-row items-center gap-2">
+                  <Text class={`flex-1 ${TYPE.headline} text-foreground`}>{t("diff.columns")}</Text>
+                  <If when={focus()} else={<Text class={`${TYPE.caption} text-muted-foreground`}>{t("diff.dropHint")}</Text>}>
+                    {(c) => (
+                      <View testID="diff-focus" class="flex-row items-center gap-1 rounded-md bg-accent py-0.5 pl-2 pr-0.5">
+                        <Text class={`${TYPE.mono} text-foreground line-clamp-1`}>{c()}</Text>
+                        <Btn label={t("diff.allColumns")} icon={I.X} iconOnly variant="ghost" size="sm" testID="diff-focus-clear" onPress={() => diffColumn.set(null)} />
+                      </View>
+                    )}
+                  </If>
+                </View>
+                <DeltaBars columns={cols()} />
                 <Keyed id={`${t("diff.h.column")}:${intra()}`}>
                   {() => (
                     <DataTable

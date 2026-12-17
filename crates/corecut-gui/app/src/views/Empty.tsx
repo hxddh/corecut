@@ -7,11 +7,12 @@ import { Corecut } from "corecut-native";
 import { bytes, count } from "../format";
 import * as I from "../icons";
 import { address, openSettings, run, scanOptionsJson, scanUri, state } from "../store";
-import { Btn, Icon, INPUT, keys, FOCUS_RING } from "../ui";
+import { Btn, Icon, INPUT, FOCUS_RING } from "../ui";
+import { shortcutLabel, type ActionName } from "../keys";
 import { RecentList } from "./Recent";
 
 /** One way in: an icon, a title, what it opens and its shortcut. */
-function Way(props: { icon: string; title: string; hint: string; shortcut: string; testID: string; onPress: () => void }) {
+function Way(props: { icon: string; title: string; hint: string; shortcut: ActionName; testID: string; onPress: () => void }) {
   return (
     <View
       role="button" focusable focusVisibleStyle={FOCUS_RING}
@@ -25,7 +26,7 @@ function Way(props: { icon: string; title: string; hint: string; shortcut: strin
         <Text class="flex-1 text-[13px] font-medium text-foreground line-clamp-1">{props.title}</Text>
       </View>
       <Text class="flex-1 text-[12px] text-muted-foreground line-clamp-3">{props.hint}</Text>
-      <Text class="text-[11px] text-muted-foreground">{keys(props.shortcut)}</Text>
+      <Text class="text-[11px] text-muted-foreground">{shortcutLabel(props.shortcut)}</Text>
     </View>
   );
 }
@@ -58,9 +59,9 @@ export function Empty(props: { dragging: boolean }) {
           </View>
         </View>
         <View class="flex-row gap-2">
-          <Way icon={I.FileArchive} title={t("empty.open")} hint={t("empty.openHint")} shortcut="mod+o" testID="open" onPress={() => void run(Corecut.pickArchive())} />
-          <Way icon={I.FolderOpen} title={t("empty.scanFolder")} hint={t("empty.scanFolderHint")} shortcut="mod+shift+o" testID="scan-folder" onPress={() => void run(Corecut.pickFolder(scanOptionsJson()))} />
-          <Way icon={I.GitCompareArrows} title={t("empty.compare")} hint={t("empty.compareHint")} shortcut="mod+d" testID="compare" onPress={() => void run(Corecut.pickDiff())} />
+          <Way icon={I.FileArchive} title={t("empty.open")} hint={t("empty.openHint")} shortcut="corecut::Open" testID="open" onPress={() => void run(Corecut.pickArchive())} />
+          <Way icon={I.FolderOpen} title={t("empty.scanFolder")} hint={t("empty.scanFolderHint")} shortcut="corecut::ScanFolder" testID="scan-folder" onPress={() => void run(Corecut.pickFolder(scanOptionsJson()))} />
+          <Way icon={I.GitCompareArrows} title={t("empty.compare")} hint={t("empty.compareHint")} shortcut="corecut::Compare" testID="compare" onPress={() => void run(Corecut.pickDiff())} />
         </View>
         <If when={state().dry_run}>
           {(d: () => { source: string; estimate: { objects_listed: number; files_to_probe: number; metadata_objects: number; estimated_requests: number; estimated_wire_bytes: number } }) => (
