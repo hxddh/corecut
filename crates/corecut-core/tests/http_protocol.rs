@@ -429,7 +429,9 @@ async fn no_orphans_lists_only_the_metadata_directories() {
     let out = run(&s3, "s3://bkt/lance/ds", &quick, &ProbeCx::unlimited())
         .await
         .unwrap();
-    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 5); // metadata/ probe + 4 Lance dirs
+    // metadata/ probe + 4 Lance dirs, + 1 for _indices/: its index
+    // directory is found by a delimited listing, then listed itself.
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 6);
     assert_eq!(active(&out.dataset).len(), truth.data_files);
     assert!(
         out.dataset

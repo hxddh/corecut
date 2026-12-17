@@ -152,9 +152,12 @@ Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
 0 ok, 1 error, 2 usage, 3 partial (budget reached), 4 cancelled, 5 SQL
 rejected, 6 a finding at or above `--fail-on`.
 
-S3 credentials follow the AWS chain: environment, profile (static keys in
-`~/.aws/credentials` or `~/.aws/config`; SSO, role and `credential_process`
-profiles through `aws configure export-credentials`), ECS, IMDSv2.
+S3 credentials follow the AWS chain: environment, web identity (IRSA:
+`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` through STS), profile (static
+keys in `~/.aws/credentials` or `~/.aws/config`; SSO, role and
+`credential_process` profiles through `aws configure export-credentials`),
+container (ECS, EKS Pod Identity's `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`),
+IMDSv2. Keys a REST catalog vends are fetched again before they expire.
 `--profile`, `--endpoint`, `--region`, `--path-style` and `--no-sign`
 override it.
 

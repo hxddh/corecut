@@ -1,13 +1,19 @@
-//! AWS credential chain: environment → profile (static keys from the
-//! credentials or config file; SSO, assumed-role and `credential_process`
-//! profiles through `aws configure export-credentials`) → ECS container
-//! endpoint → EC2 IMDSv2. Secrets never appear in `Debug` output.
+//! AWS credential chain, in the AWS SDKs' order: environment keys → web
+//! identity (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`, through STS
+//! `AssumeRoleWithWebIdentity`) → profile (static keys from the credentials
+//! or config file; SSO, assumed-role and `credential_process` profiles
+//! through `aws configure export-credentials`) → container endpoint (ECS,
+//! EKS Pod Identity) → EC2 IMDSv2. Keys a catalog vended for a table come
+//! before all of them and are fetched again before they expire. Secrets
+//! never appear in `Debug` output.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use crate::error::{CoreError, Result};
@@ -30,6 +36,106 @@ impl fmt::Debug for Credentials {
     }
 }
 
+/// Credentials closer to expiry than this are fetched again.
+const REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
+/// After a refresh attempt, how long to keep using what we have before
+/// asking the source again.
+const REFRESH_BACKOFF_MS: i64 = 30 * 1000;
+
+fn near_expiry(c: &Credentials, now_ms: i64) -> bool {
+    c.expires_at_ms
+        .is_some_and(|e| e - now_ms <= REFRESH_MARGIN_MS)
+}
+
+/// Fetches a fresh set of vended credentials (a catalog's keys for one table).
+#[async_trait]
+pub trait CredentialSource: Send + Sync {
+    async fn fetch(&self) -> Result<Credentials>;
+}
+
+/// Keys a catalog vended for one table, and how to get new ones: the chain
+/// stores the way to fetch them, not only the copy it got first. Clones
+/// share the refreshed keys.
+#[derive(Clone)]
+pub struct Vended {
+    inner: Arc<VendedInner>,
+}
+
+struct VendedInner {
+    state: Mutex<VendedState>,
+    source: Option<Box<dyn CredentialSource>>,
+}
+
+struct VendedState {
+    creds: Credentials,
+    /// No refresh is attempted before this time (ms since the epoch)
+    /// while the keys we have still work.
+    next_attempt_ms: i64,
+}
+
+impl fmt::Debug for Vended {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vended")
+            .field("refreshable", &self.inner.source.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Vended {
+    fn new(creds: Credentials, source: Option<Box<dyn CredentialSource>>) -> Self {
+        Self {
+            inner: Arc::new(VendedInner {
+                state: Mutex::new(VendedState {
+                    creds,
+                    next_attempt_ms: i64::MIN,
+                }),
+                source,
+            }),
+        }
+    }
+
+    /// Keys that are used as they are until they expire.
+    pub fn fixed(creds: Credentials) -> Self {
+        Self::new(creds, None)
+    }
+
+    /// Keys that `source` replaces when they come within 5 minutes of expiry.
+    pub fn refreshing(creds: Credentials, source: impl CredentialSource + 'static) -> Self {
+        Self::new(creds, Some(Box::new(source)))
+    }
+
+    /// The keys to sign with now: fetched again near expiry. A failed
+    /// refresh keeps the old keys until they really expire, then fails.
+    pub async fn get(&self) -> Result<Credentials> {
+        self.get_at(chrono::Utc::now().timestamp_millis()).await
+    }
+
+    async fn get_at(&self, now: i64) -> Result<Credentials> {
+        let mut st = self.inner.state.lock().await;
+        let Some(source) = &self.inner.source else {
+            return Ok(st.creds.clone());
+        };
+        if !near_expiry(&st.creds, now) {
+            return Ok(st.creds.clone());
+        }
+        let expired = st.creds.expires_at_ms.is_some_and(|e| e <= now);
+        if !expired && now < st.next_attempt_ms {
+            return Ok(st.creds.clone());
+        }
+        st.next_attempt_ms = now.saturating_add(REFRESH_BACKOFF_MS);
+        match source.fetch().await {
+            Ok(fresh) => {
+                st.creds = fresh;
+                Ok(st.creds.clone())
+            }
+            Err(_) if !expired => Ok(st.creds.clone()),
+            Err(e) => Err(CoreError::Credentials(crate::redact::scrub(&format!(
+                "the catalog's credentials for this table expired and could not be refreshed: {e}"
+            )))),
+        }
+    }
+}
+
 /// Environment lookup, injectable for tests.
 pub type EnvFn = fn(&str) -> Option<String>;
 
@@ -46,7 +152,7 @@ pub struct CredentialChain {
     cache: Mutex<Option<Credentials>>,
     client: reqwest::Client,
     /// Keys a catalog vended for one table: used first.
-    vended: Option<Credentials>,
+    vended: Option<Vended>,
 }
 
 impl fmt::Debug for CredentialChain {
@@ -87,7 +193,7 @@ impl CredentialChain {
 
     /// Signs with `vended` (a catalog's keys for the table) before any
     /// other source.
-    pub fn with_vended(mut self, vended: Option<Credentials>) -> Self {
+    pub fn with_vended(mut self, vended: Option<Vended>) -> Self {
         self.vended = vended;
         self
     }
@@ -97,7 +203,7 @@ impl CredentialChain {
         let mut guard = self.cache.lock().await;
         let now = chrono::Utc::now().timestamp_millis();
         if let Some(c) = guard.as_ref()
-            && c.expires_at_ms.is_none_or(|e| e - now > 5 * 60 * 1000)
+            && !near_expiry(c, now)
         {
             return Ok(Some(c.clone()));
         }
@@ -108,7 +214,7 @@ impl CredentialChain {
 
     async fn resolve(&self) -> Result<Option<Credentials>> {
         if let Some(v) = &self.vended {
-            return Ok(Some(v.clone()));
+            return v.get().await.map(Some);
         }
         let env = self.env;
         if let Some(name) = &self.profile {
@@ -126,6 +232,9 @@ impl CredentialChain {
                 session_token: env("AWS_SESSION_TOKEN"),
                 expires_at_ms: None,
             }));
+        }
+        if let Some(c) = self.load_web_identity().await? {
+            return Ok(Some(c));
         }
         if let Some(c) = self.load_profile().await? {
             return Ok(Some(c));
@@ -258,7 +367,18 @@ impl CredentialChain {
             return Ok(None);
         };
         let mut req = self.client.get(&url);
-        if let Some(tok) = (self.env)("AWS_CONTAINER_AUTHORIZATION_TOKEN") {
+        // EKS Pod Identity rotates its token in a file: read it every time.
+        let token = if let Some(file) = (self.env)("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") {
+            let t = std::fs::read_to_string(&file).map_err(|e| {
+                CoreError::Credentials(crate::redact::scrub(&format!(
+                    "cannot read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE `{file}`: {e}"
+                )))
+            })?;
+            Some(t.trim().to_string()).filter(|t| !t.is_empty())
+        } else {
+            (self.env)("AWS_CONTAINER_AUTHORIZATION_TOKEN")
+        };
+        if let Some(tok) = token {
             req = req.header("Authorization", tok);
         }
         let resp = req.send().await.map_err(|e| {
@@ -274,6 +394,89 @@ impl CredentialChain {
             CoreError::Credentials(crate::redact::scrub(&format!("container endpoint: {e}")))
         })?;
         parse_json_creds(&body).map(Some)
+    }
+
+    /// IRSA: `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` (and optionally
+    /// `AWS_ROLE_SESSION_NAME`) exchanged through STS
+    /// `AssumeRoleWithWebIdentity`, an unsigned call. The token file is read
+    /// on every exchange (it is rotated).
+    async fn load_web_identity(&self) -> Result<Option<Credentials>> {
+        let env = self.env;
+        let (Some(file), Some(role)) = (env("AWS_WEB_IDENTITY_TOKEN_FILE"), env("AWS_ROLE_ARN"))
+        else {
+            return Ok(None);
+        };
+        let token = std::fs::read_to_string(&file).map_err(|e| {
+            CoreError::Credentials(crate::redact::scrub(&format!(
+                "cannot read AWS_WEB_IDENTITY_TOKEN_FILE `{file}`: {e}"
+            )))
+        })?;
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(CoreError::Credentials(format!(
+                "AWS_WEB_IDENTITY_TOKEN_FILE `{}` is empty",
+                crate::redact::scrub(&file)
+            )));
+        }
+        let session = env("AWS_ROLE_SESSION_NAME")
+            .unwrap_or_else(|| format!("corecut-{}", chrono::Utc::now().timestamp_millis()));
+        let endpoint = match env("AWS_ENDPOINT_URL_STS") {
+            Some(e) => e,
+            None => match self.region() {
+                Some(r) if is_region_name(&r) => format!("https://sts.{r}.amazonaws.com/"),
+                Some(r) => {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "`{}` is not an AWS region name",
+                        crate::redact::scrub(&r)
+                    )));
+                }
+                None => "https://sts.amazonaws.com/".to_string(),
+            },
+        };
+        let client = crate::location::guard_client(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .user_agent(concat!("corecut/", env!("CARGO_PKG_VERSION"))),
+        )
+        .build()
+        .map_err(CoreError::network)?;
+        let enc = crate::probe::sigv4::encode_query;
+        let form = format!(
+            "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={}&RoleSessionName={}&WebIdentityToken={}",
+            enc(&role),
+            enc(&session),
+            enc(token)
+        );
+        let fail = |why: String| {
+            CoreError::Credentials(crate::redact::scrub(&format!(
+                "STS AssumeRoleWithWebIdentity for `{role}`: {why}"
+            )))
+        };
+        // STS takes the web identity token in a form body, never in a URL;
+        // this request goes to STS, never to storage.
+        #[allow(clippy::disallowed_methods)]
+        let resp = client
+            .post(&endpoint)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/xml")
+            .body(form)
+            .send()
+            .await
+            .map_err(|e| fail(e.to_string()))?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| fail(e.to_string()))?;
+        if !status.is_success() {
+            let code = crate::probe::http::xml_tag(&body, "Code").unwrap_or_default();
+            let msg = crate::probe::http::xml_tag(&body, "Message")
+                .map(crate::probe::http::xml_unescape)
+                .unwrap_or_default();
+            return Err(fail(format!("HTTP {} {code} {msg}", status.as_u16())));
+        }
+        parse_sts_creds(&body)
+            .map(Some)
+            .map_err(|_| fail("the response has no credentials".into()))
     }
 
     async fn load_imds(&self) -> Result<Option<Credentials>> {
@@ -329,6 +532,34 @@ impl CredentialChain {
         })?;
         parse_json_creds(&body).map(Some)
     }
+}
+
+/// Whether `r` looks like an AWS region (it becomes part of a host name).
+fn is_region_name(r: &str) -> bool {
+    !r.is_empty()
+        && r.len() <= 32
+        && r.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The `Credentials` of an STS `AssumeRole*` XML response.
+fn parse_sts_creds(xml: &str) -> Result<Credentials> {
+    use crate::probe::http::{xml_tag, xml_unescape};
+    let block = xml_tag(xml, "Credentials")
+        .ok_or_else(|| CoreError::Credentials("STS response lacks credentials".into()))?;
+    let field = |k: &str| xml_tag(block, k).map(|v| xml_unescape(v.trim()));
+    let (Some(access_key), Some(secret_key)) = (field("AccessKeyId"), field("SecretAccessKey"))
+    else {
+        return Err(CoreError::Credentials("STS response lacks keys".into()));
+    };
+    Ok(Credentials {
+        access_key,
+        secret_key,
+        session_token: field("SessionToken"),
+        expires_at_ms: field("Expiration")
+            .and_then(|e| chrono::DateTime::parse_from_rfc3339(&e).ok())
+            .map(|d| d.timestamp_millis()),
+    })
 }
 
 fn parse_json_creds(body: &str) -> Result<Credentials> {
@@ -701,5 +932,315 @@ mod tests {
         let c = parse_json_creds(r#"{"AccessKeyId":"A","SecretAccessKey":"B","Token":"T","Expiration":"2030-01-01T00:00:00Z"}"#).unwrap();
         assert_eq!(c.session_token.as_deref(), Some("T"));
         assert!(c.expires_at_ms.is_some());
+    }
+
+    /// A server that answers every request with `status` and `body`, and
+    /// records each request's head and body.
+    async fn serve(
+        status: u16,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = l.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    if let Some(h) = text.find("\r\n\r\n") {
+                        let len = text[..h]
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= h + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                rec.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+        req.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then_some(v.trim())
+        })
+    }
+
+    static CONTAINER_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static TOKEN_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+
+    fn token_dir() -> &'static std::path::Path {
+        TOKEN_DIR
+            .get_or_init(|| tempfile::tempdir().unwrap())
+            .path()
+    }
+
+    fn env_container_file(k: &str) -> Option<String> {
+        match k {
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI" => CONTAINER_URL.get().cloned(),
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE" => {
+                Some(token_dir().join("pod-identity").display().to_string())
+            }
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN" => Some("inline-token".into()),
+            "AWS_EC2_METADATA_DISABLED" => Some("true".into()),
+            "HOME" => Some(token_dir().display().to_string()),
+            _ => None,
+        }
+    }
+
+    fn env_container_inline(k: &str) -> Option<String> {
+        match k {
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE" => None,
+            other => env_container_file(other),
+        }
+    }
+
+    #[tokio::test]
+    async fn pod_identity_reads_the_token_file_every_time() {
+        let (url, seen) = serve(
+            200,
+            r#"{"AccessKeyId":"POD","SecretAccessKey":"s","Token":"t","Expiration":"2099-01-01T00:00:00Z"}"#,
+        )
+        .await;
+        CONTAINER_URL.set(format!("{url}/v1/credentials")).unwrap();
+        let file = token_dir().join("pod-identity");
+        std::fs::write(&file, "  first-token\n").unwrap();
+        let c = CredentialChain::with_env(env_container_file)
+            .get()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.access_key, "POD");
+        std::fs::write(&file, "second-token\n").unwrap();
+        CredentialChain::with_env(env_container_file)
+            .get()
+            .await
+            .unwrap();
+        // The inline token still works without a file.
+        CredentialChain::with_env(env_container_inline)
+            .get()
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        let auth: Vec<_> = seen.iter().map(|r| header(r, "authorization")).collect();
+        assert_eq!(
+            auth,
+            [
+                Some("first-token"),
+                Some("second-token"),
+                Some("inline-token")
+            ]
+        );
+        assert!(seen[0].starts_with("GET /v1/credentials "), "{}", seen[0]);
+    }
+
+    static STS_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static STS_FAIL_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    fn env_web_identity(k: &str) -> Option<String> {
+        match k {
+            "AWS_WEB_IDENTITY_TOKEN_FILE" => Some(token_dir().join("irsa").display().to_string()),
+            "AWS_ROLE_ARN" => Some("arn:aws:iam::123456789012:role/reader".into()),
+            "AWS_ROLE_SESSION_NAME" => Some("my session".into()),
+            "AWS_ENDPOINT_URL_STS" => STS_URL.get().cloned(),
+            // A profile with keys comes after web identity.
+            other => env_files_and_keys(other).filter(|_| {
+                !other.starts_with("AWS_ACCESS")
+                    && !other.starts_with("AWS_SECRET")
+                    && !other.starts_with("AWS_SESSION")
+            }),
+        }
+    }
+
+    fn env_web_identity_failing(k: &str) -> Option<String> {
+        match k {
+            "AWS_ENDPOINT_URL_STS" => STS_FAIL_URL.get().cloned(),
+            other => env_web_identity(other),
+        }
+    }
+
+    fn env_web_identity_and_keys(k: &str) -> Option<String> {
+        env_web_identity(k).or_else(|| env_keys(k))
+    }
+
+    const STS_OK: &str = r#"<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleWithWebIdentityResult>
+    <SubjectFromWebIdentityToken>system:serviceaccount:ns:sa</SubjectFromWebIdentityToken>
+    <Credentials>
+      <SessionToken>FwoG&amp;tok</SessionToken>
+      <SecretAccessKey>wJalr</SecretAccessKey>
+      <Expiration>2099-01-01T00:00:00Z</Expiration>
+      <AccessKeyId>ASIAIRSA</AccessKeyId>
+    </Credentials>
+  </AssumeRoleWithWebIdentityResult>
+</AssumeRoleWithWebIdentityResponse>"#;
+
+    #[tokio::test]
+    async fn web_identity_assumes_the_role_through_sts_before_the_profile() {
+        let (url, seen) = serve(200, STS_OK).await;
+        STS_URL.set(format!("{url}/")).unwrap();
+        std::fs::write(token_dir().join("irsa"), "eyJhbGciOi.jwt+/=\n").unwrap();
+        let c = CredentialChain::with_env(env_web_identity)
+            .get()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.access_key, "ASIAIRSA");
+        assert_eq!(c.secret_key, "wJalr");
+        assert_eq!(c.session_token.as_deref(), Some("FwoG&tok"));
+        assert!(c.expires_at_ms.is_some());
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            let req = &seen[0];
+            assert!(req.starts_with("POST / "), "{req}");
+            assert!(header(req, "authorization").is_none(), "unsigned: {req}");
+            let body = req.split("\r\n\r\n").nth(1).unwrap();
+            for part in [
+                "Action=AssumeRoleWithWebIdentity",
+                "Version=2011-06-15",
+                "RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Freader",
+                "RoleSessionName=my%20session",
+                "WebIdentityToken=eyJhbGciOi.jwt%2B%2F%3D",
+            ] {
+                assert!(body.split('&').any(|p| p == part), "{part} in {body}");
+            }
+        }
+        // Environment keys still come first.
+        let c = CredentialChain::with_env(env_web_identity_and_keys)
+            .get()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.access_key, "AKIDEXAMPLE");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_web_identity_says_why_without_the_token() {
+        let (url, _) = serve(
+            403,
+            "<ErrorResponse><Error><Code>AccessDenied</Code><Message>Not authorized to perform sts:AssumeRoleWithWebIdentity</Message></Error></ErrorResponse>",
+        )
+        .await;
+        STS_FAIL_URL.set(format!("{url}/")).unwrap();
+        std::fs::write(token_dir().join("irsa"), "eyJhbGciOi.jwt+/=\n").unwrap();
+        let e = CredentialChain::with_env(env_web_identity_failing)
+            .get()
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "E_CREDENTIALS");
+        let m = e.to_string();
+        assert!(m.contains("AccessDenied") && m.contains("HTTP 403"), "{m}");
+        assert!(!m.contains("eyJhbGciOi"), "{m}");
+    }
+
+    #[test]
+    fn sts_xml() {
+        let c = parse_sts_creds(STS_OK).unwrap();
+        assert_eq!(c.access_key, "ASIAIRSA");
+        assert!(parse_sts_creds("<x/>").is_err());
+    }
+
+    struct Source {
+        calls: Arc<std::sync::atomic::AtomicU32>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl CredentialSource for Source {
+        async fn fetch(&self) -> Result<Credentials> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err(CoreError::AccessDenied("catalog said no".into()));
+            }
+            Ok(Credentials {
+                access_key: format!("NEW{n}"),
+                secret_key: "s".into(),
+                session_token: None,
+                expires_at_ms: Some(10_000_000),
+            })
+        }
+    }
+
+    fn expiring(at: i64) -> Credentials {
+        Credentials {
+            access_key: "OLD".into(),
+            secret_key: "s".into(),
+            session_token: None,
+            expires_at_ms: Some(at),
+        }
+    }
+
+    #[tokio::test]
+    async fn vended_keys_refresh_inside_the_margin() {
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let src = Source {
+            calls: Arc::clone(&calls),
+            fail: false,
+        };
+        let v = Vended::refreshing(expiring(1_000_000), src);
+        // Far from expiry: no fetch.
+        assert_eq!(v.get_at(0).await.unwrap().access_key, "OLD");
+        // Within 5 minutes: fetched once, then the new keys are kept.
+        let t = 1_000_000 - 4 * 60 * 1000;
+        assert_eq!(v.get_at(t).await.unwrap().access_key, "NEW0");
+        assert_eq!(v.get_at(t + 1).await.unwrap().access_key, "NEW0");
+        // Clones share the refreshed keys.
+        assert_eq!(v.clone().get_at(t + 2).await.unwrap().access_key, "NEW0");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Fixed keys never refresh.
+        let f = Vended::fixed(expiring(1));
+        assert_eq!(f.get_at(10).await.unwrap().access_key, "OLD");
+    }
+
+    #[tokio::test]
+    async fn a_failed_vended_refresh_backs_off_then_fails_at_expiry() {
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let n = || calls.load(std::sync::atomic::Ordering::SeqCst);
+        let v = Vended::refreshing(
+            expiring(1_000_000),
+            Source {
+                calls: Arc::clone(&calls),
+                fail: true,
+            },
+        );
+        let t = 1_000_000 - 60_000;
+        assert_eq!(v.get_at(t).await.unwrap().access_key, "OLD");
+        assert_eq!(n(), 1);
+        // Within the backoff no new attempt; after it, another one.
+        assert_eq!(v.get_at(t + 1_000).await.unwrap().access_key, "OLD");
+        assert_eq!(n(), 1);
+        assert_eq!(v.get_at(t + 31_000).await.unwrap().access_key, "OLD");
+        assert_eq!(n(), 2);
+        let e = v.get_at(1_000_001).await.unwrap_err();
+        assert_eq!(n(), 3);
+        assert_eq!(e.code(), "E_CREDENTIALS");
+        assert!(e.to_string().contains("catalog said no"), "{e}");
     }
 }

@@ -33,6 +33,13 @@ pub struct Modes {
     pub delay_ms: AtomicU64,
     /// Delay before answering listings, in milliseconds.
     pub list_delay_ms: AtomicU64,
+    /// Break off this many responses with a body (objects, listings) after
+    /// [`Modes::drop_after_bytes`] body bytes, closing the connection.
+    pub drop_body_next: AtomicU32,
+    /// How many body bytes go out before a dropped response breaks off.
+    pub drop_after_bytes: AtomicU64,
+    /// Ignore `encoding-type=url` in listings (as some S3-compatible stores do).
+    pub ignore_encoding_type: AtomicBool,
 }
 
 /// Request counters.
@@ -47,16 +54,34 @@ pub struct Counters {
     pub open_connections: AtomicU64,
 }
 
+#[derive(Clone)]
+enum JsonDoc {
+    Fixed(String),
+    Dynamic(JsonFn),
+}
+
+impl std::fmt::Debug for JsonDoc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JsonDoc")
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     objects: Mutex<BTreeMap<String, Obj>>,
     /// JSON documents by path (a REST catalog's endpoints), with the bearer
     /// token each requires.
-    json: Mutex<BTreeMap<String, (Option<String>, String)>>,
+    json: Mutex<BTreeMap<String, (Option<String>, JsonDoc)>>,
+    /// Requests served per JSON path.
+    json_hits: Mutex<BTreeMap<String, u64>>,
     modes: Modes,
     counters: Counters,
     page_size: AtomicU64,
 }
+
+/// A JSON document that changes per request: called with the request's
+/// 0-based number for its path.
+pub type JsonFn = Arc<dyn Fn(u64) -> String + Send + Sync>;
 
 /// Handle to a running mock server.
 #[derive(Debug, Clone)]
@@ -122,8 +147,32 @@ impl MockS3 {
     pub fn put_json(&self, path: &str, bearer: Option<&str>, body: &str) {
         self.state.json.lock().expect("lock").insert(
             path.to_string(),
-            (bearer.map(str::to_string), body.to_string()),
+            (bearer.map(str::to_string), JsonDoc::Fixed(body.to_string())),
         );
+    }
+
+    /// Like [`MockS3::put_json`], with a body computed per request.
+    pub fn put_json_fn(
+        &self,
+        path: &str,
+        bearer: Option<&str>,
+        body: impl Fn(u64) -> String + Send + Sync + 'static,
+    ) {
+        self.state.json.lock().expect("lock").insert(
+            path.to_string(),
+            (bearer.map(str::to_string), JsonDoc::Dynamic(Arc::new(body))),
+        );
+    }
+
+    /// How many requests the JSON document at `path` answered.
+    pub fn json_hits(&self, path: &str) -> u64 {
+        self.state
+            .json_hits
+            .lock()
+            .expect("lock")
+            .get(path)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn modes(&self) -> &Modes {
@@ -176,6 +225,21 @@ fn pct_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// S3's `encoding-type=url`: percent-encoding, `+` for a space, `/` kept.
+fn url_encode_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn xml_escape(s: &str) -> String {
@@ -234,8 +298,18 @@ async fn handle(mut sock: TcpStream, st: &State) -> std::io::Result<()> {
     }
 
     let json = st.json.lock().expect("lock").get(&path).cloned();
-    if let Some((bearer, body)) = json {
+    if let Some((bearer, doc)) = json {
         st.counters.other.fetch_add(1, Ordering::SeqCst);
+        let n = {
+            let mut hits = st.json_hits.lock().expect("lock");
+            let h = hits.entry(path.clone()).or_insert(0);
+            *h += 1;
+            *h - 1
+        };
+        let body = match doc {
+            JsonDoc::Fixed(b) => b,
+            JsonDoc::Dynamic(f) => f(n),
+        };
         let ok = bearer.is_none_or(|b| {
             headers.get("authorization").map(String::as_str) == Some(&format!("Bearer {b}"))
         });
@@ -272,24 +346,60 @@ async fn handle(mut sock: TcpStream, st: &State) -> std::io::Result<()> {
         let page = st.page_size.load(Ordering::SeqCst) as usize;
         let objs = st.objects.lock().expect("lock").clone();
         let full_prefix = format!("{bucket}/{prefix}");
-        let matching: Vec<(&String, &Obj)> = objs
+        let delimiter = q.get("delimiter").cloned().filter(|d| !d.is_empty());
+        let encode = q.get("encoding-type").map(String::as_str) == Some("url")
+            && !st.modes.ignore_encoding_type.load(Ordering::SeqCst);
+        let enc = |k: &str| {
+            if encode {
+                url_encode_key(k)
+            } else {
+                xml_escape(k)
+            }
+        };
+        // Objects and (with a delimiter) common prefixes, in key order; the
+        // continuation token is the last name returned.
+        let mut items: Vec<(String, Option<&Obj>)> = Vec::new();
+        for (k, o) in objs.iter().filter(|(k, _)| k.starts_with(&full_prefix)) {
+            let key = &k[bucket.len() + 1..];
+            let rest = &key[prefix.len()..];
+            match delimiter
+                .as_ref()
+                .and_then(|d| rest.find(d.as_str()).map(|i| i + d.len()))
+            {
+                Some(end) => {
+                    let p = format!("{prefix}{}", &rest[..end]);
+                    if items.last().is_none_or(|(n, _)| n != &p) {
+                        items.push((p, None));
+                    }
+                }
+                None => items.push((key.to_string(), Some(o))),
+            }
+        }
+        let matching: Vec<&(String, Option<&Obj>)> = items
             .iter()
-            .filter(|(k, _)| k.starts_with(&full_prefix))
-            .filter(|(k, _)| start_after.as_ref().is_none_or(|s| k.as_str() > s.as_str()))
+            .filter(|(n, _)| start_after.as_ref().is_none_or(|s| n.as_str() > s.as_str()))
             .collect();
         let truncated = matching.len() > page;
         let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>");
+        if encode {
+            xml.push_str("<EncodingType>url</EncodingType>");
+        }
         let mut last = None;
-        for (k, o) in matching.iter().take(page) {
-            let key = &k[bucket.len() + 1..];
-            xml.push_str(&format!(
-                "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
-                xml_escape(key),
-                o.last_modified,
-                xml_escape(&o.etag),
-                o.data.len()
-            ));
-            last = Some((*k).clone());
+        for (name, o) in matching.iter().take(page) {
+            match o {
+                Some(o) => xml.push_str(&format!(
+                    "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
+                    enc(name),
+                    o.last_modified,
+                    xml_escape(&o.etag),
+                    o.data.len()
+                )),
+                None => xml.push_str(&format!(
+                    "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                    enc(name)
+                )),
+            }
+            last = Some(name.clone());
         }
         xml.push_str(&format!("<IsTruncated>{truncated}</IsTruncated>"));
         if truncated && let Some(l) = last {
@@ -453,6 +563,25 @@ async fn respond(
     }
     head.push_str("\r\n");
     sock.write_all(head.as_bytes()).await?;
+    let mut body = body;
+    if !body.is_empty() {
+        let mut cur = st.modes.drop_body_next.load(Ordering::SeqCst);
+        while let Some(next) = cur.checked_sub(1) {
+            match st.modes.drop_body_next.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    let n = st.modes.drop_after_bytes.load(Ordering::SeqCst) as usize;
+                    body = &body[..n.min(body.len().saturating_sub(1))];
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
     for chunk in body.chunks(16 * 1024) {
         if sock.write_all(chunk).await.is_err() {
             break;

@@ -310,7 +310,7 @@
 - **名称**：应用名 `Corecut`；仓库、CLI 命令、快照扩展名均为小写 `corecut`。
 - **定位**：本地优先的列式数据 / 数据湖物理显微镜与重排推演台。支持 Parquet（v1/v2 页格式）、Apache Iceberg（format-version 1/2/3）、Lance（文件格式 v1、v2.0–2.2+；表格式 manifest）。
 - **核心承诺**：
-  - 对远端存储**严格只读**：代码中不存在任何对存储的 PUT / POST(写) / DELETE 请求路径（唯一的 PUT 是向固定的 IMDSv2 地址取会话令牌）。
+  - 对远端存储**严格只读**：代码中不存在任何对存储的 PUT / POST(写) / DELETE 请求路径（唯一的 PUT 是向固定的 IMDSv2 地址取会话令牌；唯一的 POST 是向 STS 发 `AssumeRoleWithWebIdentity`，令牌放在表单体里）。
   - **默认不泄露业务明文**：MCP 不返回任何原始统计值（min/max、坐标轴跨度）或行数据（分区值只以数据集自己的路径与标签出现）；CLI 与 GUI 只显示截断后的统计值。
   - 无常驻守护进程、无外部数据库服务、无遥测外联。
 - **非目标（v1.1 明确不做）**：Hive/Glue Catalog 接入（v2.6 起支持 Iceberg REST catalog 的表地址，只解析位置，见 §0.16；其余通过 `--metadata` 显式指定元数据文件）；Delta Lake / Hudi 解析（只做识别与告警）；GCS / Azure 原生协议（S3 兼容端点可用）；任何对远端的写入或自动修复。
@@ -355,7 +355,7 @@ corecut/
 
 - 判定顺序：`s3://bucket/prefix` → `https://`（仅单对象，无 LIST） → `file://` → 其余一律按本地路径处理。
 - Windows 盘符（`C:\x`、`C:/x`）、UNC（`\\server\share`）、`\\?\` 前缀**不得**进入 `Url::parse`；用 `std::path` 判定绝对路径后再转为内部 `Location::Local(PathBuf)`。
-- S3 配置来源：环境变量（`AWS_ACCESS_KEY_ID` 等）→ `AWS_PROFILE`（或显式 `--profile`）指定的 profile → ECS 容器凭据 → IMDSv2。profile 先取 credentials 文件 `[name]`、再取 config 文件 `[profile name]` 中的静态密钥；只配置了登录方式（`sso_session` / `sso_start_url` / `role_arn` / `credential_process`）的 profile 调用一次 `aws configure export-credentials --profile <name> --format process`（30 秒超时，按 `Expiration` 缓存），不解析 SSO 私有缓存、不实现 STS；本机没有 AWS CLI v2 或登录过期时给出一句可操作的错误。region：显式 profile 的 region 优先于 `AWS_REGION` / `AWS_DEFAULT_REGION`，否则环境变量优先。自定义端点用 `--endpoint` 或 `AWS_ENDPOINT_URL`；支持 path-style（`--path-style`）。
+- S3 配置来源：环境变量（`AWS_ACCESS_KEY_ID` 等）→ web identity（`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`，可选 `AWS_ROLE_SESSION_NAME`，经区域 STS 端点 `AssumeRoleWithWebIdentity`，不签名；`AWS_ENDPOINT_URL_STS` 可覆盖端点）→ `AWS_PROFILE`（或显式 `--profile`）指定的 profile → 容器凭据（ECS；EKS Pod Identity 的 `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` 每次重读，优先于 `AWS_CONTAINER_AUTHORIZATION_TOKEN`）→ IMDSv2。REST catalog 下发的临时凭证在到期前 5 分钟重新获取（catalog 在 `/v1/config` 声明了 `/credentials` 端点就用它，否则重新 `loadTable`）；刷新失败时继续用旧钥匙直到真正过期，30 秒内不重试。profile 先取 credentials 文件 `[name]`、再取 config 文件 `[profile name]` 中的静态密钥；只配置了登录方式（`sso_session` / `sso_start_url` / `role_arn` / `credential_process`）的 profile 调用一次 `aws configure export-credentials --profile <name> --format process`（30 秒超时，按 `Expiration` 缓存），不解析 SSO 私有缓存、除 web identity 外不实现 STS；本机没有 AWS CLI v2 或登录过期时给出一句可操作的错误。region：显式 profile 的 region 优先于 `AWS_REGION` / `AWS_DEFAULT_REGION`，否则环境变量优先。自定义端点用 `--endpoint` 或 `AWS_ENDPOINT_URL`；支持 path-style（`--path-style`）。
 
 ### 3.2 只读接口与自适应尾部探针
 
