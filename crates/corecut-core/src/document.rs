@@ -217,6 +217,7 @@ fn format_name(f: crate::model::Format) -> &'static str {
         crate::model::Format::Parquet => "Parquet",
         crate::model::Format::Iceberg => "Iceberg",
         crate::model::Format::Lance => "Lance",
+        crate::model::Format::Delta => "Delta",
     }
 }
 

@@ -451,7 +451,8 @@ async fn no_orphans_lists_only_the_metadata_directories() {
         .await
         .unwrap();
     assert_eq!(out.dataset.files.len(), 3);
-    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 3);
+    // metadata/, _versions/ and _delta_log/ probes, then the whole listing.
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]

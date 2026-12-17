@@ -184,6 +184,13 @@ fn safety_preflight(c: &str, s: &Snapshot, retention_hours: u64) -> String {
     let t = &s.assessment.totals;
     // Lance cleanup has no orphan step to omit.
     if s.dataset.meta.orphan_analysis != OrphanAnalysis::Enabled
+        && s.dataset.meta.format == Format::Delta
+    {
+        out.push_str(&format!(
+            "{c} SAFETY: orphan analysis was not enabled or complete during this scan; VACUUM is omitted.\n\
+             {c}         Re-scan with orphan listing enabled before vacuuming.\n"
+        ));
+    } else if s.dataset.meta.orphan_analysis != OrphanAnalysis::Enabled
         && s.dataset.meta.format != crate::model::Format::Lance
     {
         out.push_str(&format!(
@@ -749,6 +756,99 @@ pub fn emit(
                 ));
             }
         }
+        (Dialect::Spark, Format::Delta) => {
+            out.push_str(&delta_spark(
+                s, plan, proj, opts, &sel, &part_rows, retention,
+            )?);
+        }
+        (Dialect::Trino, Format::Delta) => {
+            let table = need_table(opts)?;
+            let tq = dotted(table, ident_dq);
+            let parts: Vec<&str> = table.split('.').collect();
+            if parts.len() < 3 {
+                return Err(CoreError::InvalidArgument(
+                    "pass --table <catalog>.<schema>.<table> for Trino".into(),
+                ));
+            }
+            let catalog = parts[0];
+            out.push_str(&header("--", s, proj, opts));
+            out.push_str(&surgical_note("--", proj, &sel));
+            out.push_str(&safety_preflight("--", s, retention));
+            out.push_str(&format!(
+                "SET SESSION {}.compression_codec = {};\n",
+                ident_dq(catalog),
+                sql_str(&dialect_codec(Dialect::Trino, &codec.name))
+            ));
+            if !plan.order_by.is_empty() {
+                out.push_str("-- Trino's Delta connector cannot cluster or Z-order: optimize only compacts.\n");
+            }
+            out.push_str(&format!(
+                "SET SESSION {}.target_max_file_size = {};\n",
+                ident_dq(catalog),
+                sql_str(&format!("{}MB", plan.target_file_mb))
+            ));
+            // optimize rewrites only files smaller than the threshold.
+            let threshold_mb = if plan.codec.is_some() {
+                let largest = s
+                    .dataset
+                    .files
+                    .iter()
+                    .filter(|f| f.is_live_data())
+                    .map(|f| f.size_bytes)
+                    .max()
+                    .unwrap_or(0);
+                (largest >> 20)
+                    .saturating_add(1)
+                    .max(plan.target_file_mb.saturating_mul(2))
+            } else {
+                plan.target_file_mb
+            };
+            out.push_str(&format!(
+                "ALTER TABLE {tq} EXECUTE optimize(file_size_threshold => {}){};\n",
+                sql_str(&format!("{threshold_mb}MB")),
+                if part_rows.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n  WHERE {}", predicate(&part_rows, ident_dq, sql_str))
+                }
+            ));
+            if orphans_safe {
+                let schema = parts[1..parts.len() - 1].join(".");
+                out.push_str(&format!(
+                    "CALL {}.system.vacuum({}, {}, {});\n",
+                    ident_dq(catalog),
+                    sql_str(&schema),
+                    sql_str(parts[parts.len() - 1]),
+                    // Trino refuses less than `delta.vacuum.min-retention` (7 days).
+                    sql_str(&format!("{}h", delta_vacuum_hours(s, retention)))
+                ));
+            }
+        }
+        (Dialect::Duckdb, Format::Delta) => {
+            let loc = location(s)?;
+            out.push_str(&header("--", s, proj, opts));
+            out.push_str(&surgical_note("--", proj, &sel));
+            out.push_str(
+                "-- DuckDB cannot rewrite a Delta table: these read-only queries verify the table\n\
+                 -- before and after running the Spark or Trino script.\n",
+            );
+            let src = format!("delta_scan({})", sql_str(&loc));
+            let filter = if part_rows.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", predicate(&part_rows, ident_dq, sql_str))
+            };
+            out.push_str("INSTALL delta;\nLOAD delta;\n");
+            out.push_str(&format!(
+                "SELECT count(*) AS live_rows FROM {src}{filter};\n"
+            ));
+            if let Some(k) = plan.order_by.first() {
+                let col = quote_path(s, k, ident_dq);
+                out.push_str(&format!(
+                    "SELECT min({col}) AS min_key, max({col}) AS max_key, count(DISTINCT {col}) AS distinct_keys FROM {src}{filter};\n"
+                ));
+            }
+        }
         (Dialect::LanceMaintenance, Format::Lance) => {
             let loc = location(s)?;
             out.push_str(&header("#", s, proj, opts));
@@ -782,9 +882,112 @@ pub fn emit(
         }
         (d, f) => {
             return Err(CoreError::InvalidArgument(format!(
-                "the {d:?} dialect does not apply to {f:?} datasets (Parquet: duckdb, spark; Iceberg: iceberg, spark, trino; Lance: lance-maintenance)"
+                "the {d:?} dialect does not apply to {f:?} datasets (Parquet: duckdb, spark; Iceberg: iceberg, spark, trino; Delta: spark, trino, duckdb; Lance: lance-maintenance)"
             )));
         }
+    }
+    Ok(out)
+}
+
+/// VACUUM's retention in hours: the plan's, never below the table's file
+/// retention or the 7 days Spark and Trino enforce by default.
+fn delta_vacuum_hours(s: &Snapshot, retention: u64) -> u64 {
+    retention.max(s.dataset.meta.orphan_grace_hours).max(168)
+}
+
+/// The table's liquid clustering columns, by path.
+fn delta_clustering(s: &Snapshot) -> Vec<String> {
+    s.dataset
+        .meta
+        .table_keys
+        .iter()
+        .filter(|k| k.source == crate::keys::KeySource::Clustering)
+        .filter_map(|k| {
+            s.dataset
+                .fields
+                .iter()
+                .find(|f| f.field_id == k.field_id)
+                .map(|f| f.path.clone())
+        })
+        .collect()
+}
+
+/// Spark SQL for a Delta table: `OPTIMIZE` (with `ZORDER BY`, or
+/// `CLUSTER BY` on a clustered table), `REORG … APPLY (PURGE)` for
+/// deletion vectors, and `VACUUM`.
+fn delta_spark(
+    s: &Snapshot,
+    plan: &SimPlan,
+    proj: &Projection,
+    opts: &ScriptOptions,
+    sel: &Selection,
+    part_rows: &[Vec<(String, Option<Lit>)>],
+    retention: u64,
+) -> Result<String> {
+    // A catalog name when given, else the table by its path.
+    let tq = match opts.table.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(t) => dotted(t, ident_bt),
+        None => format!("delta.{}", ident_bt(&location(s)?)),
+    };
+    let mut out = header("--", s, proj, opts);
+    out.push_str(&surgical_note("--", proj, sel));
+    out.push_str(&safety_preflight("--", s, retention));
+    let codec = plan.codec.clone().unwrap_or(super::CodecSpec {
+        name: "ZSTD".into(),
+        level: Some(3),
+    });
+    out.push_str(&format!(
+        "SET spark.sql.parquet.compression.codec = {};\n",
+        dialect_codec(Dialect::Spark, &codec.name)
+    ));
+    out.push_str(&format!(
+        "SET spark.databricks.delta.optimize.maxFileSize = {};\n\n",
+        (plan.target_file_mb.max(1)) << 20
+    ));
+    let filter = if part_rows.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", predicate(part_rows, ident_bt, spark_str))
+    };
+    let cols = |c: &[String]| {
+        c.iter()
+            .map(|x| quote_path(s, x, ident_bt))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let clustering = delta_clustering(s);
+    if !clustering.is_empty() {
+        // Clustered tables take no partition predicate or ZORDER BY.
+        if plan.order_by.iter().any(|c| !clustering.contains(c)) {
+            out.push_str(&format!(
+                "ALTER TABLE {tq} CLUSTER BY ({});\n",
+                cols(&plan.order_by)
+            ));
+            out.push_str("-- OPTIMIZE clusters new and changed files; OPTIMIZE ... FULL (Delta 3.3+) reclusters every file.\n");
+        }
+        out.push_str(&format!("OPTIMIZE {tq};\n"));
+    } else if plan.order_by.is_empty() {
+        out.push_str(&format!("OPTIMIZE {tq}{filter};\n"));
+    } else {
+        if plan.curve != Curve::ZOrder {
+            out.push_str("-- Delta orders data by Z-order only: ZORDER BY stands in for the planned order.\n");
+        }
+        out.push_str(&format!(
+            "OPTIMIZE {tq}{filter} ZORDER BY ({});\n",
+            cols(&plan.order_by)
+        ));
+    }
+    let deleted: u64 = s.dataset.fragments.iter().map(|f| f.deleted_rows).sum();
+    if deleted > 0 {
+        out.push_str(&format!(
+            "\n-- {deleted} rows are deleted through deletion vectors: rewrite the files that carry them.\nREORG TABLE {tq}{filter} APPLY (PURGE);\n"
+        ));
+    }
+    if s.dataset.meta.orphan_analysis == crate::model::OrphanAnalysis::Enabled {
+        out.push_str(&format!(
+            "\nVACUUM {tq} RETAIN {} HOURS;\n",
+            delta_vacuum_hours(s, retention)
+        ));
     }
     Ok(out)
 }

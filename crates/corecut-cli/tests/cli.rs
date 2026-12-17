@@ -1211,3 +1211,73 @@ fn mcp_refuses_what_an_agent_should_not_do() {
         "{sky}"
     );
 }
+
+/// A directory with a `_delta_log/` is read as Delta (removed files do not
+/// count); `--as-parquet` reads every Parquet file, as before 5.0.
+#[test]
+fn delta_logs_are_replayed_unless_as_parquet() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("tbl");
+    let file = |from: i64| parquet_gen::int_file(&(from..from + 100).collect::<Vec<_>>(), 4, 100);
+    let schema = json!({"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "tag", "type": "string", "nullable": true, "metadata": {}}]})
+    .to_string();
+    let add = |p: &str| json!({"add": {"path": p, "partitionValues": {}, "size": 1, "modificationTime": 0, "dataChange": true}});
+    let lines = |v: &[Value]| {
+        v.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes()
+    };
+    write_dir(
+        &data,
+        &[
+            GenFile::new(
+                "_delta_log/00000000000000000000.json",
+                lines(&[
+                    json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+                    json!({"metaData": {"id": "t", "schemaString": schema, "partitionColumns": [], "configuration": {}}}),
+                    add("a.parquet"),
+                    add("b.parquet"),
+                    add("c.parquet"),
+                ]),
+            ),
+            GenFile::new(
+                "_delta_log/00000000000000000001.json",
+                lines(&[
+                    json!({"remove": {"path": "a.parquet", "deletionTimestamp": 0, "dataChange": true}}),
+                ]),
+            ),
+            GenFile::new("a.parquet", file(0)),
+            GenFile::new("b.parquet", file(100)),
+            GenFile::new("c.parquet", file(200)),
+        ],
+    );
+    let arc = t.path().join("d.corecut");
+    let o = scan_to(&data, &arc, &[]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(json_of(&o)["data"]["totals"]["active_data_files"], 2);
+    let o = scan_to(&data, &arc, &["--as-parquet"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let env = json_of(&o);
+    assert_eq!(env["data"]["totals"]["active_data_files"], 3);
+    assert!(
+        env["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "W_FOREIGN_TABLE_FORMAT")
+    );
+}

@@ -259,6 +259,7 @@ pub async fn run(cli: Cli) -> u8 {
             rewrite_prefix,
             no_orphans,
             full_footers,
+            as_parquet,
             price_profile,
             store,
             gate: gate_args,
@@ -284,6 +285,7 @@ pub async fn run(cli: Cli) -> u8 {
                     rewrite_prefixes: parse_rewrites(&rewrite_prefix)?,
                     skip_orphans: no_orphans,
                     full_footers,
+                    as_parquet,
                     keys: gate_args.keys.clone(),
                     ..ScanOptions::default()
                 };

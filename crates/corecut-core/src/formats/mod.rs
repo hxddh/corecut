@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::keycodec::KeyKind;
 use crate::model::FieldRow;
 
+pub mod delta;
 pub mod iceberg;
 pub mod lance;
 pub mod manifest_stats;

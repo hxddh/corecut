@@ -1075,7 +1075,10 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
 
     let mut units: BTreeMap<(u64, u32), u64> = BTreeMap::new();
     // Row groups are known where footers were read.
-    if matches!(c.ds.meta.format, Format::Parquet | Format::Iceberg) {
+    if matches!(
+        c.ds.meta.format,
+        Format::Parquet | Format::Iceberg | Format::Delta
+    ) {
         for x in c.ds.chunks.iter().filter(|x| c.detailed(x)) {
             *units.entry((x.file_id, x.unit_ordinal)).or_default() += x.compressed_bytes;
         }
@@ -1118,7 +1121,7 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
              UNION ALL\n\
              SELECT 'row_groups', count(*), median(b), sum(b), coalesce(sum(b) FILTER (WHERE b < {rg}), 0)\n\
              FROM (SELECT sum(c.compressed_bytes) AS b FROM chunks c JOIN files fi USING (file_id)\n      \
-             WHERE (SELECT format FROM dataset_meta) IN ('parquet', 'iceberg') AND fi.probe = 'ok'\n      \
+             WHERE (SELECT format FROM dataset_meta) IN ('parquet', 'iceberg', 'delta') AND fi.probe = 'ok'\n      \
              GROUP BY c.file_id, c.unit_ordinal)",
             rg = cfg.r4_small_row_group_bytes
         ),

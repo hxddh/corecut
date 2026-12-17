@@ -154,6 +154,8 @@ const STRUCTURAL: &[&str] = &[
     "_indices",
     "_transactions",
     "_delta_log",
+    "_sidecars",
+    "_change_data",
     ".hoodie",
 ];
 

@@ -181,6 +181,8 @@ pub mod warn {
     pub const NEWER_ENCODING: &str = "W_NEWER_ENCODING";
     pub const MIXED_DELETES: &str = "W_MIXED_DELETES";
     pub const MIXED_FILE_VERSIONS: &str = "W_MIXED_FILE_VERSIONS";
+    pub const DELTA_CHECKPOINT_FALLBACK: &str = "W_DELTA_CHECKPOINT_FALLBACK";
+    pub const DELTA_RECOGNIZED_ONLY: &str = "W_DELTA_RECOGNIZED_ONLY";
 }
 
 #[cfg(test)]

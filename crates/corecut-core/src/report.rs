@@ -401,7 +401,10 @@ pub fn column_physics(
         w(b).total_cmp(&w(a)).then(a.file_id.cmp(&b.file_id))
     });
     widest.truncate(10);
-    let parquet = matches!(ds.meta.format, Format::Parquet | Format::Iceberg);
+    let parquet = matches!(
+        ds.meta.format,
+        Format::Parquet | Format::Iceberg | Format::Delta
+    );
     let total: u64 = chunks.iter().map(|c| c.compressed_bytes).sum();
     let share = |has: fn(&ChunkRow) -> bool| {
         let b: u64 = chunks
