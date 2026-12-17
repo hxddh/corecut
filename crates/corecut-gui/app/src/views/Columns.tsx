@@ -71,7 +71,7 @@ export function ColumnChooser(props: {
           offset={4}
           popupClass="w-[320px] gap-1 rounded-xl border border-border bg-popover p-1.5 shadow-xl"
           trigger={
-            <View role="button" focusable focusVisibleStyle={FOCUS_RING} testID={`${props.prefix}-columns`} accessibilityLabel={t("cols.all", { n: all().length })} class="h-7 flex-row items-center gap-1 rounded-md px-2 hover:bg-accent">
+            <View role="button" focusable focusVisibleStyle={FOCUS_RING()} testID={`${props.prefix}-columns`} accessibilityLabel={t("cols.all", { n: all().length })} class="h-7 flex-row items-center gap-1 rounded-md px-2 hover:bg-accent">
               <Text class="text-[12px] tabular-nums text-muted-foreground">{t("cols.all", { n: all().length })}</Text>
               <Icon icon={I.ChevronDown} size={12} class="text-muted-foreground" />
             </View>
@@ -81,7 +81,7 @@ export function ColumnChooser(props: {
           <List each={matches()} keyExtractor={(c) => c} estimatedItemSize={28} style={{ height: Math.min(300, Math.max(28, matches().length * 30)) }}>
             {(c) => (
               <View
-                role="button" focusable focusVisibleStyle={FOCUS_RING}
+                role="button" focusable focusVisibleStyle={FOCUS_RING()}
                 testID={`${props.prefix}-pick-${c()}`}
                 accessibilityState={{ selected: props.selected.includes(c()) }}
                 onPress={() => props.onPick(c())}

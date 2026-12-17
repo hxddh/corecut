@@ -60,7 +60,7 @@ function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
       <If when={f.partition}>
         {(p) => (
           <View
-            role="button" focusable focusVisibleStyle={FOCUS_RING}
+            role="button" focusable focusVisibleStyle={FOCUS_RING()}
             testID={`fragment-partition-${f.fragment_id}`}
             accessibilityLabel={t("mx.scopeTo", { partition: partitionLabel(p()) })}
             onPress={() => setScope({ kind: "partition", value: p() })}

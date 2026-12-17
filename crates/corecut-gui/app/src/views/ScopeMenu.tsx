@@ -43,7 +43,7 @@ function Row(props: { c: ScopeChoice; label: string; testID: string; mono?: bool
   const on = () => sameScope(state().scope, props.c.scope);
   return (
     <View
-      role="button" focusable focusVisibleStyle={FOCUS_RING}
+      role="button" focusable focusVisibleStyle={FOCUS_RING()}
       testID={props.testID}
       accessibilityLabel={props.label}
       accessibilityState={{ selected: on() }}
@@ -133,7 +133,7 @@ export function ScopeMenu() {
         popupClass="w-[460px] gap-0.5 rounded-xl border border-border bg-popover p-1.5 shadow-xl"
         trigger={
           <View
-            role="button" focusable focusVisibleStyle={FOCUS_RING}
+            role="button" focusable focusVisibleStyle={FOCUS_RING()}
             testID="scope"
             accessibilityLabel={t("scope.title")}
             tooltip={tip(t("scope.hint"))}

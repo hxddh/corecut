@@ -2,7 +2,7 @@
 // stepping (← → Home End), a screen-reader description and motion that
 // follows the system's reduce-motion setting. They draw only what the core
 // computed; pressing a mark scopes the pages to it or opens its evidence.
-import { accentColor, computed, signal, Text, View } from "nsh";
+import { accentColor, computed, signal, Text, token, View } from "nsh";
 import { Arc, Area, Bar, Cell, Dot, Grid, Line, Plot, PlotAxis, Treemap } from "nsh/base/plot";
 import { t } from "nsh/i18n";
 import { bytes, count, num, share } from "./format";
@@ -14,7 +14,7 @@ const TILES = 120;
 
 /** The charts' main color: the accent the user chose in the system's
  *  settings (macOS, Windows, the desktop portal), else the theme's. */
-export const ACCENT = (): string => accentColor() ?? "var(--chart-1)";
+export const ACCENT = (): string => accentColor() ?? token("chart-1");
 
 /** The motion every chart shares: short, and none with reduced motion. */
 export const MOTION = { appear: { duration: 260 }, update: { duration: 200 } };
@@ -115,7 +115,7 @@ export function ColumnTreemap(props: { columns: ColumnStats[]; onPick: (c: Colum
       data={rows()}
       motion={MOTION}
       appearGeneration={0}
-      colorScale={{ type: "ordinal", domain: ["ok", "plain", "dead"], range: [ACCENT(), "var(--high)", "var(--dead)"] }}
+      colorScale={{ type: "ordinal", domain: ["ok", "plain", "dead"], range: [ACCENT(), token("high"), token("dead")] }}
       accessibilityLabel={t("chart.columns", { n: rows().length })}
       accessibilityValue={at() ? { text: `${at()!.id} ${bytes(at()!.value)}` } : null}
       onHoverChange={(e) => hover.set(e.index)}
@@ -162,7 +162,7 @@ export function SizeHistogram(props: { buckets: Overview["file_sizes"]; targetMb
       y="files"
       motion={MOTION}
       appearGeneration={0}
-      colorScale={{ type: "ordinal", domain: ["small", "ok", "target"], range: ["var(--high)", ACCENT(), "var(--good)"] }}
+      colorScale={{ type: "ordinal", domain: ["small", "ok", "target"], range: [token("high"), ACCENT(), token("good")] }}
       accessibilityLabel={t("chart.sizes", { n: rows().length })}
       accessibilityValue={at() ? { text: t("chart.sizeBucket", { from: bytes(at()!.lo), to: bytes(at()!.hi), files: count(at()!.files) }) } : null}
       onHoverChange={(e) => hover.set(e.index)}
@@ -279,7 +279,7 @@ export function WriterBubbles(props: { cohorts: WriterCohort[]; onPick: (writer:
       yScale={{ type: "linear", domain: [0, 1] }}
       motion={MOTION}
       appearGeneration={0}
-      colorScale={{ type: "ordinal", domain: codecs(), range: [ACCENT(), "var(--chart-2)", "var(--chart-3)", "var(--chart-4)", "var(--chart-5)"] }}
+      colorScale={{ type: "ordinal", domain: codecs(), range: [ACCENT(), token("chart-2"), token("chart-3"), token("chart-4"), token("chart-5")] }}
       accessibilityLabel={t("chart.writers", { n: rows().length })}
       accessibilityValue={at() ? { text: at()!.c.writer } : null}
       onHoverChange={(e) => hover.set(e.index)}
@@ -319,7 +319,7 @@ export function HistoryChart(props: { entries: HistoryEntry[]; picked: string[];
       y2Scale={{ type: "linear", domain: [0, 100] }}
       motion={MOTION}
       appearGeneration={0}
-      colorScale={{ type: "ordinal", domain: ["ok", "picked"], range: [ACCENT(), "var(--foreground)"] }}
+      colorScale={{ type: "ordinal", domain: ["ok", "picked"], range: [ACCENT(), token("foreground")] }}
       accessibilityLabel={t("chart.history", { n: rows().length })}
       accessibilityValue={at() ? { text: t("hist.point", { when: props.when(at()!.x), health: at()!.health, size: bytes(at()!.bytes) }) } : null}
       onHoverChange={(e) => hover.set(e.index)}
@@ -373,7 +373,7 @@ export function PartitionTreemap(props: { parts: ScopeChoice[]; picked: string |
       data={rows()}
       motion={MOTION}
       appearGeneration={0}
-      colorScale={{ type: "sequential", domain: [0, 1], range: [ACCENT(), "var(--high)"] }}
+      colorScale={{ type: "sequential", domain: [0, 1], range: [ACCENT(), token("high")] }}
       accessibilityLabel={t("chart.partitions", { n: props.parts.length })}
       accessibilityValue={at() && at()!.p ? { text: `${at()!.p!.label} ${bytes(at()!.p!.bytes)}` } : null}
       onHoverChange={(e) => hover.set(e.index)}
@@ -502,7 +502,7 @@ export function DeltaBars(props: { columns: ColumnDiff[] }) {
         xScale={{ type: "linear", domain: [-span(), span()] }}
         motion={MOTION}
         appearGeneration={0}
-        colorScale={{ type: "ordinal", domain: ["saved", "grew"], range: ["var(--good)", "var(--high)"] }}
+        colorScale={{ type: "ordinal", domain: ["saved", "grew"], range: [token("good"), token("high")] }}
         accessibilityLabel={t("chart.delta", { n: rows().length })}
         accessibilityValue={at() ? { text: `${at()!.path} ${at()!.delta < 0 ? "−" : "+"}${bytes(Math.abs(at()!.delta))}` } : null}
         onHoverChange={(e) => hover.set(e.index)}
@@ -544,7 +544,7 @@ export function PartitionHeatmap(props: { heat: PartitionHeat; when: (ms: number
       data={rows()}
       xScale={{ type: "band", domain: xs(), paddingInner: 0.08, paddingOuter: 0 }}
       yScale={{ type: "band", domain: parts().map((p) => p.label), paddingInner: 0.08, paddingOuter: 0 }}
-      colorScale={{ type: "sequential", domain: [0, max()], range: ["var(--muted)", ACCENT()] }}
+      colorScale={{ type: "sequential", domain: [0, max()], range: [token("muted"), ACCENT()] }}
       motion={MOTION}
       appearGeneration={0}
       accessibilityLabel={t("chart.heat", { partitions: parts().length, buckets: xs().length })}

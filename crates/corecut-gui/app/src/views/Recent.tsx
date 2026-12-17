@@ -33,7 +33,7 @@ export function RecentList(props: { onPick?: () => void; limit?: number }) {
         <Each of={items()}>
           {(r, i) => (
             <View
-              role="button" focusable focusVisibleStyle={FOCUS_RING}
+              role="button" focusable focusVisibleStyle={FOCUS_RING()}
               testID={`recent-${i()}`}
               accessibilityLabel={r().location}
               onPress={() => {
