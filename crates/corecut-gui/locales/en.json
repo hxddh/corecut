@@ -200,6 +200,7 @@
   "fix.R7": "Rewrite the files that still carry the dead columns.",
   "fix.R8": "Expire old snapshots, and drop the branches or tags that pin them.",
   "fix.R9": "Remove orphan files with the engine's maintenance procedure, after the grace period.",
+  "fix.R10": "Rewrite the column with a shredding schema that matches the fields and types the data has.",
   "fx.bucket": "From %{from}: %{files} files, %{bytes}",
   "fx.bytes": "Size",
   "fx.codecs": "Codecs",
@@ -497,6 +498,7 @@
   "rule.R7": "Dead column bytes (tombstoned or dropped)",
   "rule.R8": "Snapshot retention bloat",
   "rule.R9": "Orphan files",
+  "rule.R10": "Variant shredding waste",
   "ruleShort.R1": "PLAIN pages",
   "ruleShort.R2": "Uncompressed",
   "ruleShort.R3": "Out of order",
@@ -506,6 +508,7 @@
   "ruleShort.R7": "Dead columns",
   "ruleShort.R8": "Old snapshots",
   "ruleShort.R9": "Orphans",
+  "ruleShort.R10": "Variant shredding",
   "rules.intro": "What each rule looks for, why it costs and how to fix it.",
   "rules.title": "Rule Reference",
   "scope.all": "Whole table",
@@ -710,5 +713,6 @@
   "why.R6": "Deleted rows are still stored and filtered out at read time: scans read and discard them.",
   "why.R7": "Columns that were dropped, or are always null, still take space in old files.",
   "why.R8": "Old snapshots keep files alive that the current table no longer reads.",
-  "why.R9": "Files under the table's location that no snapshot references."
+  "why.R9": "Files under the table's location that no snapshot references.",
+  "why.R10": "A shredded variant column keeps most of its values in the binary residual, or shreds them into typed columns that stay null: queries still parse the residual, and the typed columns cost bytes for nothing."
 }

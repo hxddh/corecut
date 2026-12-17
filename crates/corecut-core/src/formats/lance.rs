@@ -252,6 +252,63 @@ fn gb0(tail: &Tail, footer: &V2Footer) -> Option<(u64, u64)> {
     (pos.checked_add(len)? <= body_end).then_some((pos, len))
 }
 
+/// `chunks.encodings` entries naming a Lance column's structural encoding
+/// start with this (`layout:mini-block`, `layout:full-zip`, …).
+pub const LAYOUT_PREFIX: &str = "layout:";
+
+/// The structural layout of one page (file format 2.1+): which arm of its
+/// `PageLayout` is set. `None` for 2.0 encodings or bytes that do not
+/// decode as one.
+pub fn page_layout(encoding: &[u8]) -> Option<&'static str> {
+    use corecut_proto::file2::{Any, Encoding, PageLayout};
+    let direct = Encoding::decode(encoding).ok()?.direct?;
+    let any = Any::decode(direct.encoding.as_slice()).ok()?;
+    if !any.type_url.ends_with("PageLayout") {
+        return None;
+    }
+    let l = PageLayout::decode(any.value.as_slice()).ok()?;
+    if l.mini_block_layout.is_some() {
+        Some("mini-block")
+    } else if l.full_zip_layout.is_some() {
+        Some("full-zip")
+    } else if l.blob_layout.is_some() {
+        Some("blob")
+    } else if l.all_null_layout.is_some() {
+        Some("all-null")
+    } else {
+        None
+    }
+}
+
+/// A column's structural encoding: the layout of most of its page bytes
+/// (all-null pages count only when every page is one).
+fn column_layout(cm: &ColumnMetadata) -> Option<String> {
+    let mut bytes: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for p in &cm.pages {
+        if let Some(l) = p.encoding.as_deref().and_then(page_layout) {
+            let b = p
+                .buffer_sizes
+                .iter()
+                .fold(0u64, |a, &x| a.saturating_add(x));
+            *bytes.entry(l).or_default() += b.max(1);
+        }
+    }
+    let data = bytes
+        .iter()
+        .filter(|(l, _)| **l != "all-null")
+        .max_by_key(|(l, b)| (**b, std::cmp::Reverse(**l)))
+        .map(|(l, _)| *l);
+    data.or_else(|| bytes.keys().next().copied())
+        .map(str::to_string)
+}
+
+/// A chunk's Lance structural encoding, if recorded.
+pub fn chunk_layout(c: &ChunkRow) -> Option<&str> {
+    c.encodings
+        .iter()
+        .find_map(|e| e.strip_prefix(LAYOUT_PREFIX))
+}
+
 /// Physical facts of one Lance data file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataFileStats {
@@ -259,6 +316,10 @@ pub struct DataFileStats {
     /// v2: bytes per column index.
     pub column_bytes: Vec<u64>,
     pub column_pages: Vec<u64>,
+    /// v2.1+: the structural encoding of each column index (by the layout
+    /// holding most of its page bytes); `None` for 2.0 (legacy) encodings.
+    #[serde(default)]
+    pub column_layouts: Vec<Option<String>>,
     /// v1: bytes per field id.
     pub field_bytes: BTreeMap<i32, u64>,
     pub rows: Option<u64>,
@@ -313,6 +374,7 @@ pub fn parse_data_file(tail: &Tail, key: &str, fields: &[i32]) -> Result<DataFil
             .column_bytes
             .push(page_bytes.saturating_add(col_bytes));
         stats.column_pages.push(cm.pages.len() as u64);
+        stats.column_layouts.push(column_layout(&cm));
     }
     let mut meta_start = footer.column_meta_start;
     if let Some((gb0_pos, gb0_len)) = gb0(tail, &footer)
@@ -1298,8 +1360,15 @@ fn add_data_file(
             row_count: rows,
             compressed_bytes: bytes,
             uncompressed_bytes: None,
+            unencoded_bytes: None,
             codec: None,
-            encodings: Vec::new(),
+            encodings: stats
+                .column_layouts
+                .get(unit as usize)
+                .cloned()
+                .flatten()
+                .map(|l| vec![format!("{LAYOUT_PREFIX}{l}")])
+                .unwrap_or_default(),
             data_page_plain_ratio: None,
             dict_present: false,
             null_count: None,
@@ -1471,6 +1540,34 @@ mod tests {
             etag: None,
             gap_reads: 0,
         }
+    }
+
+    #[test]
+    fn structural_encodings_of_2_1_columns() {
+        use corecut_testkit::lance_gen::{page_layout_encoding, v2_file_with_layouts};
+        assert_eq!(page_layout(&page_layout_encoding(1)), Some("mini-block"));
+        assert_eq!(page_layout(&page_layout_encoding(2)), Some("all-null"));
+        assert_eq!(page_layout(&page_layout_encoding(3)), Some("full-zip"));
+        assert_eq!(page_layout(&page_layout_encoding(4)), Some("blob"));
+        // 2.0 encodings and garbage are not layouts.
+        assert_eq!(page_layout(&[0x12, 0x02, 0x08, 0x01]), None);
+        assert_eq!(page_layout(&[0xff]), None);
+        let f = v2_file_with_layouts(
+            &[vec![10, 10], vec![50], vec![5]],
+            100,
+            &[(0, "a"), (1, "b"), (2, "c")],
+            (2, 1),
+            &[1, 3, 2],
+        );
+        let st = parse_data_file(&whole(f.bytes), "k", &[]).unwrap();
+        assert_eq!(
+            st.column_layouts,
+            vec![
+                Some("mini-block".to_string()),
+                Some("full-zip".to_string()),
+                Some("all-null".to_string())
+            ]
+        );
     }
 
     #[test]

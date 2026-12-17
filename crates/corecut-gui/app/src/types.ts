@@ -248,7 +248,7 @@ export interface Forensics {
   writers_sampled?: boolean;
 }
 
-export interface FragmentCell { fragment_id: number; partition: string | null; rows: number; deleted_rows: number; delete_ratio: Ratio; data_files: number; data_bytes: number; tombstoned_bytes: number; columns: number; index_covered: boolean | null; file_versions?: string[] }
+export interface FragmentCell { fragment_id: number; partition: string | null; rows: number; deleted_rows: number; delete_ratio: Ratio; data_files: number; data_bytes: number; tombstoned_bytes: number; columns: number; index_covered: boolean | null; file_versions?: string[]; structural_encodings?: Record<string, number> }
 
 export interface FragmentMatrix {
   fragments: FragmentCell[];
@@ -378,6 +378,8 @@ export interface ColumnPhysics {
   widest: ChunkView[];
   page_index_ratio: Ratio | null;
   bloom_ratio: Ratio | null;
+  /** Lance 2.1+: bytes per structural encoding (mini-block, full-zip, …). */
+  structural_encodings?: Record<string, number>;
 }
 
 export interface Checked {

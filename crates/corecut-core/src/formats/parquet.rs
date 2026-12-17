@@ -7,13 +7,16 @@ use parquet::DecodeResult;
 use parquet::basic::{
     Compression, ConvertedType, Encoding, LogicalType, PageType, TimeUnit, Type as PhysicalType,
 };
+use parquet::file::metadata::ParquetStatisticsPolicy;
 use parquet::file::metadata::{
     ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions,
     ParquetMetaDataPushDecoder, ParquetMetaDataReader,
 };
 use parquet::file::statistics::Statistics;
-use parquet::schema::types::ColumnDescriptor;
+use parquet::schema::types::{ColumnDescriptor, SchemaDescPtr, SchemaDescriptor, Type};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::{FieldRegistry, field_row};
 use crate::error::warn;
@@ -62,6 +65,146 @@ pub struct ParquetFooter {
 
 /// Decode the footer from a tail that satisfies [`need`].
 pub fn parse_footer(tail: &Tail, key: &str) -> Result<ParquetFooter> {
+    parse_footer_with(tail, key, None)
+}
+
+/// What a footer of a known schema is decoded with.
+#[derive(Debug)]
+struct SchemaPlan {
+    /// The `schema` field's bytes (compared, not only hashed).
+    bytes: Vec<u8>,
+    schema: SchemaDescPtr,
+    stats: ParquetStatisticsPolicy,
+}
+
+/// The hash and bytes of a schema field not seen yet.
+type NewSchema = ([u8; 32], Vec<u8>);
+
+/// Distinct schemas remembered per table (a table rarely has more).
+const MAX_SCHEMAS: usize = 64;
+
+/// The footer decoder of one table's scan (`None` when decoding as before
+/// 5.0, see [`crate::scan::set_inline_decode`]).
+pub fn footer_decoder() -> Option<Arc<FooterDecoder>> {
+    (!crate::scan::inline_decode()).then(|| Arc::new(FooterDecoder::default()))
+}
+
+/// Decodes the footers of one table. The schema decoded from the first
+/// footer of each distinct schema is reused for the others (their
+/// `schema` bytes are compared, byte for byte), and the statistics of
+/// columns no rule or report reads are not decoded (see
+/// [`stats_policy`]). Shared by the decode tasks of a scan.
+#[derive(Debug, Default)]
+pub struct FooterDecoder {
+    schemas: std::sync::Mutex<HashMap<[u8; 32], Arc<SchemaPlan>>>,
+}
+
+impl FooterDecoder {
+    /// The plan of a footer whose schema was seen, and the hash and bytes
+    /// of its schema field otherwise (to learn it).
+    fn plan(&self, footer: &[u8]) -> (Option<Arc<SchemaPlan>>, Option<NewSchema>) {
+        let Ok(Some(span)) = thrift_lite::field_span(footer, 2) else {
+            return (None, None);
+        };
+        let bytes = &footer[span];
+        let h = *blake3::hash(bytes).as_bytes();
+        let known = self
+            .schemas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&h)
+            .cloned();
+        match known {
+            Some(p) if p.bytes == bytes => (Some(p), None),
+            Some(_) => (None, None),
+            None => (None, Some((h, bytes.to_vec()))),
+        }
+    }
+
+    fn learn(&self, h: [u8; 32], bytes: Vec<u8>, md: &ParquetMetaData) {
+        let mut m = self.schemas.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() < MAX_SCHEMAS {
+            let schema = md.file_metadata().schema_descr_ptr();
+            let stats = stats_policy(&schema);
+            m.entry(h).or_insert_with(|| {
+                Arc::new(SchemaPlan {
+                    bytes,
+                    schema,
+                    stats,
+                })
+            });
+        }
+    }
+}
+
+/// Leaves whose `Statistics` no rule, report or plan reads: columns of a
+/// type without a sort key (INT96, intervals, geometry and geography, whose
+/// bounding boxes are separate statistics), outside a variant group (R10
+/// reads its sub-columns' null counts). Every other column keeps them:
+/// any orderable column can become a query key after the scan.
+pub fn stats_policy(schema: &SchemaDescriptor) -> ParquetStatisticsPolicy {
+    let keep: Vec<usize> = stats_kept(schema)
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| **k)
+        .map(|(i, _)| i)
+        .collect();
+    if keep.len() == schema.num_columns() {
+        ParquetStatisticsPolicy::KeepAll
+    } else {
+        ParquetStatisticsPolicy::skip_except(&keep)
+    }
+}
+
+/// Whether each leaf's `Statistics` are kept (see [`stats_policy`]). The
+/// rows of a chunk use only these, however its footer was decoded, so a
+/// scan's output does not depend on which footer of a schema came first.
+pub fn stats_kept(schema: &SchemaDescriptor) -> Vec<bool> {
+    let variants = variant_groups(schema);
+    schema
+        .columns()
+        .iter()
+        .map(|d| {
+            key_kind(d) != KeyKind::Unsupported || {
+                let path = dotted(d);
+                variants
+                    .iter()
+                    .any(|(g, _)| path.starts_with(g.as_str()) && path[g.len()..].starts_with('.'))
+            }
+        })
+        .collect()
+}
+
+/// Dotted paths (and field ids) of the groups annotated as variants.
+pub fn variant_groups(schema: &SchemaDescriptor) -> Vec<(String, Option<i32>)> {
+    fn walk(t: &Type, prefix: &str, out: &mut Vec<(String, Option<i32>)>) {
+        for f in t.get_fields() {
+            if !f.is_group() {
+                continue;
+            }
+            let info = f.get_basic_info();
+            let path = if prefix.is_empty() {
+                info.name().to_string()
+            } else {
+                format!("{prefix}.{}", info.name())
+            };
+            if matches!(info.logical_type_ref(), Some(LogicalType::Variant(_))) {
+                out.push((path.clone(), info.has_id().then(|| info.id())));
+            }
+            walk(f, &path, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(schema.root_schema(), "", &mut out);
+    out
+}
+
+/// [`parse_footer`], with the schema reuse and statistics policy of `dec`.
+pub fn parse_footer_with(
+    tail: &Tail,
+    key: &str,
+    dec: Option<&FooterDecoder>,
+) -> Result<ParquetFooter> {
     let meta_bytes = need(tail)?;
     let last = tail
         .last(meta_bytes)
@@ -77,17 +220,28 @@ pub fn parse_footer(tail: &Tail, key: &str) -> Result<ParquetFooter> {
     let footer = &last[..last.len() - 8];
     // FileMetaData field 8 = encryption_algorithm (plaintext-footer mode).
     let plaintext_encrypted = thrift_lite::has_field(footer, 8).unwrap_or(false);
-    let opts = ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false);
+    let mut opts = ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false);
+    let (known, learn) = dec.map(|d| d.plan(footer)).unwrap_or((None, None));
+    if let Some(p) = &known {
+        opts = opts
+            .with_schema(p.schema.clone())
+            .with_column_stats_policy(p.stats.clone());
+    }
     match ParquetMetaDataReader::decode_metadata_with_options(footer, Some(&opts)) {
-        Ok(md) => Ok(ParquetFooter {
-            meta_bytes,
-            encryption: if plaintext_encrypted {
-                Encryption::PlaintextFooter
-            } else {
-                Encryption::None
-            },
-            metadata: Some(md),
-        }),
+        Ok(md) => {
+            if let (Some(d), Some((h, bytes))) = (dec, learn) {
+                d.learn(h, bytes, &md);
+            }
+            Ok(ParquetFooter {
+                meta_bytes,
+                encryption: if plaintext_encrypted {
+                    Encryption::PlaintextFooter
+                } else {
+                    Encryption::None
+                },
+                metadata: Some(md),
+            })
+        }
         Err(_) if plaintext_encrypted => Ok(ParquetFooter {
             meta_bytes,
             encryption: Encryption::PlaintextFooter,
@@ -367,7 +521,8 @@ pub fn register_fields(
     reg: &mut FieldRegistry,
     external: &dyn Fn(&str) -> Option<i32>,
 ) -> Vec<i32> {
-    md.file_metadata()
+    let ids = md
+        .file_metadata()
         .schema_descr()
         .columns()
         .iter()
@@ -389,18 +544,86 @@ pub fn register_fields(
                 ),
             )
         })
-        .collect()
+        .collect();
+    // Variant groups are fields too (after the leaves, so leaf ids do not
+    // move): R10 finds their `value` and `typed_value` sub-columns by path.
+    for (path, id) in variant_groups(md.file_metadata().schema_descr()) {
+        let name = path.rsplit('.').next().unwrap_or(&path).to_string();
+        reg.register(
+            external(&path).or(id),
+            field_row(
+                &name,
+                &path,
+                "GROUP",
+                Some(VARIANT_LOGICAL.into()),
+                KeyKind::Unsupported,
+            ),
+        );
+    }
+    ids
+}
+
+/// `fields.logical_type` of a Parquet variant group.
+pub const VARIANT_LOGICAL: &str = "Variant";
+
+/// The bytes of a `BYTE_ARRAY` column's values before any encoding or
+/// compression (`SizeStatistics.unencoded_byte_array_data_bytes`: the
+/// values themselves, no lengths or levels). `None` without size
+/// statistics.
+pub fn unencoded_bytes(c: &ColumnChunkMetaData) -> Option<u64> {
+    if c.column_descr().physical_type() != PhysicalType::BYTE_ARRAY {
+        return None;
+    }
+    u64::try_from(c.unencoded_byte_array_data_bytes()?).ok()
+}
+
+/// Nulls of a non-repeated column from its definition level histogram
+/// (`SizeStatistics`): every value below the maximum level is a null, at
+/// some depth. For chunks whose writer kept size statistics but no
+/// `Statistics` (or whose `Statistics` are not read).
+pub fn histogram_nulls(c: &ColumnChunkMetaData) -> Option<u64> {
+    let d = c.column_descr();
+    if d.max_rep_level() > 0 {
+        return None;
+    }
+    if d.max_def_level() == 0 {
+        return c.definition_level_histogram().map(|_| 0);
+    }
+    let h = c.definition_level_histogram()?.values();
+    let max = d.max_def_level() as usize;
+    (h.len() == max + 1).then(|| h[..max].iter().map(|v| (*v).max(0) as u64).sum())
+}
+
+/// A sort key and its display text.
+type Bound = (Vec<u8>, String);
+
+/// The zone of a geometry or geography column chunk: its bounding box's
+/// x range as sort keys, the box as display text (`None` without one, or
+/// for a box that wraps the antimeridian).
+fn geo_zone(c: &ColumnChunkMetaData) -> Option<(Bound, Bound)> {
+    let b = c.geo_statistics()?.bounding_box()?;
+    let (x0, x1, y0, y1) = (b.get_xmin(), b.get_xmax(), b.get_ymin(), b.get_ymax());
+    if x0 > x1 || !x0.is_finite() || !x1.is_finite() {
+        return None;
+    }
+    Some((
+        (keycodec::float_key(x0)?, format!("POINT({x0} {y0})")),
+        (keycodec::float_key(x1)?, format!("POINT({x1} {y1})")),
+    ))
 }
 
 /// One chunk row per (row group, leaf column).
 pub fn chunk_rows(md: &ParquetMetaData, file_id: u64, field_ids: &[i32]) -> Vec<ChunkRow> {
     let mut out = Vec::new();
+    let kept = stats_kept(md.file_metadata().schema_descr());
     for (rg_i, rg) in md.row_groups().iter().enumerate() {
         for (ci, c) in rg.columns().iter().enumerate() {
             let d = c.column_descr();
             let kind = key_kind(d);
             let encodings: Vec<Encoding> = c.encodings().collect();
-            let stats = c.statistics();
+            let stats = c
+                .statistics()
+                .filter(|_| kept.get(ci).copied().unwrap_or(true));
             // Deprecated `min`/`max` were compared as signed values by old
             // writers: only trustworthy for signed physical integers (not
             // strings, binary decimals, Float16, or unsigned integers).
@@ -425,6 +648,12 @@ pub fn chunk_rows(md: &ParquetMetaData, file_id: u64, field_ids: &[i32]) -> Vec<
             } else {
                 (min, max)
             };
+            // Geometry and geography have no sort order; their bounding
+            // box is the zone a spatial filter prunes by.
+            let (min, max) = match (min, max) {
+                (None, None) => geo_zone(c).map_or((None, None), |(a, b)| (Some(a), Some(b))),
+                other => other,
+            };
             out.push(ChunkRow {
                 file_id,
                 unit_ordinal: rg_i as u32,
@@ -432,12 +661,15 @@ pub fn chunk_rows(md: &ParquetMetaData, file_id: u64, field_ids: &[i32]) -> Vec<
                 row_count: rg.num_rows().max(0) as u64,
                 compressed_bytes: c.compressed_size().max(0) as u64,
                 uncompressed_bytes: Some(c.uncompressed_size().max(0) as u64),
+                unencoded_bytes: unencoded_bytes(c),
                 codec: Some(codec_name(c.compression())),
                 encodings: encodings.iter().map(|e| format!("{e:?}")).collect(),
                 data_page_plain_ratio: data_page_plain_ratio(c),
                 dict_present: c.dictionary_page_offset().is_some()
                     || encodings.iter().any(|e| is_dict_encoding(*e)),
-                null_count: stats.and_then(|s| s.null_count_opt()),
+                null_count: stats
+                    .and_then(|s| s.null_count_opt())
+                    .or_else(|| histogram_nulls(c)),
                 distinct_count: stats.and_then(|s| s.distinct_count_opt()),
                 min_sort_key: min.as_ref().map(|(k, _)| k.clone()),
                 max_sort_key: max.as_ref().map(|(k, _)| k.clone()),
@@ -662,26 +894,38 @@ pub async fn scan_files(ctx: &ScanCtx<'_>, b: &mut Builder, files: &[ListEntry])
         return Ok(());
     }
     let mut versions = BTreeMap::<String, u64>::new();
+    let dec = footer_decoder();
     ctx.probe_each(
         ids,
-        |(_, e)| async move {
-            let known = (e.size > 0).then_some(e.size);
-            let tail = fetch_tail(
-                ctx.reader,
-                &e.key,
-                FetchOpts {
-                    known_size: known,
-                    meta_hint: None,
-                    max_gaps: 1,
-                },
-                ctx.calib,
-                ctx.cx,
-                need,
-            )
-            .await?;
-            match tail {
-                None => Ok(None),
-                Some(t) => Ok(Some((t.total_size, parse_footer(&t, &e.key)?))),
+        |(_, e)| {
+            let dec = dec.clone();
+            async move {
+                let known = (e.size > 0).then_some(e.size);
+                let tail = fetch_tail(
+                    ctx.reader,
+                    &e.key,
+                    FetchOpts {
+                        known_size: known,
+                        meta_hint: None,
+                        max_gaps: 1,
+                    },
+                    ctx.calib,
+                    ctx.cx,
+                    need,
+                )
+                .await?;
+                match tail {
+                    None => Ok(None),
+                    Some(t) => {
+                        let key = e.key.clone();
+                        let size = t.total_size;
+                        let footer = crate::scan::decode(move || {
+                            parse_footer_with(&t, &key, dec.as_deref())
+                        })
+                        .await?;
+                        Ok(Some((size, footer)))
+                    }
+                }
             }
         },
         |(id, _), r| match r {
@@ -792,6 +1036,107 @@ mod tests {
         assert_eq!(f16_to_f64(&[0x00, 0x3c]), Some(1.0));
         assert_eq!(f16_to_f64(&[0x00, 0xc0]), Some(-2.0));
         assert_eq!(f16_to_f64(&[0x00, 0x7c]), Some(f64::INFINITY));
+    }
+
+    fn geometry_metadata(bbox: Option<(f64, f64, f64, f64)>) -> ParquetMetaData {
+        use parquet::basic::Repetition;
+        use parquet::file::metadata::{FileMetaData, RowGroupMetaData};
+        use parquet::geospatial::bounding_box::BoundingBox;
+        use parquet::geospatial::statistics::GeospatialStatistics;
+        let leaf = Type::primitive_type_builder("g", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(Some(LogicalType::geometry(None)))
+            .build()
+            .unwrap();
+        let schema = Type::group_type_builder("s")
+            .with_fields(vec![Arc::new(leaf)])
+            .build()
+            .unwrap();
+        let descr = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+        let mut col = ColumnChunkMetaData::builder(descr.column(0)).set_num_values(10);
+        if let Some((x0, x1, y0, y1)) = bbox {
+            col = col.set_geo_statistics(Box::new(GeospatialStatistics::new(
+                Some(BoundingBox::new(x0, x1, y0, y1)),
+                None,
+            )));
+        }
+        let rg = RowGroupMetaData::builder(descr.clone())
+            .set_num_rows(10)
+            .set_column_metadata(vec![col.build().unwrap()])
+            .build()
+            .unwrap();
+        ParquetMetaData::new(FileMetaData::new(1, 10, None, None, descr, None), vec![rg])
+    }
+
+    #[test]
+    fn a_geometry_bounding_box_is_the_chunks_zone() {
+        let rows = chunk_rows(&geometry_metadata(Some((1.0, 5.0, -2.0, 3.0))), 0, &[7]);
+        assert_eq!(rows[0].min_sort_key, keycodec::float_key(1.0));
+        assert_eq!(rows[0].max_sort_key, keycodec::float_key(5.0));
+        assert_eq!(rows[0].min_display.as_deref(), Some("POINT(1 -2)"));
+        assert_eq!(rows[0].max_display.as_deref(), Some("POINT(5 3)"));
+        // A box across the antimeridian is no interval on x.
+        let wrap = chunk_rows(&geometry_metadata(Some((170.0, -170.0, 0.0, 1.0))), 0, &[7]);
+        assert_eq!(wrap[0].min_sort_key, None);
+        let none = chunk_rows(&geometry_metadata(None), 0, &[7]);
+        assert_eq!(none[0].max_sort_key, None);
+        // Its column statistics are never needed.
+        let md = geometry_metadata(None);
+        assert!(!stats_kept(md.file_metadata().schema_descr())[0]);
+    }
+
+    fn footer_tail(file: &[u8]) -> Tail {
+        Tail {
+            bytes: Bytes::copy_from_slice(file),
+            total_size: file.len() as u64,
+            etag: None,
+            gap_reads: 0,
+        }
+    }
+
+    #[test]
+    fn footers_of_one_schema_share_its_decoding() {
+        let a = corecut_testkit::parquet_gen::int_file(&(0..100).collect::<Vec<_>>(), 4, 50);
+        let b = corecut_testkit::parquet_gen::int_file(&(5..90).collect::<Vec<_>>(), 2, 20);
+        let other = corecut_testkit::parquet_gen::wide_file(3, 10);
+        let dec = FooterDecoder::default();
+        let md = |f: &[u8]| {
+            parse_footer_with(&footer_tail(f), "k", Some(&dec))
+                .unwrap()
+                .metadata
+                .unwrap()
+        };
+        let (ma, mb, mo) = (md(&a), md(&b), md(&other));
+        assert!(Arc::ptr_eq(
+            &ma.file_metadata().schema_descr_ptr(),
+            &mb.file_metadata().schema_descr_ptr()
+        ));
+        assert!(!Arc::ptr_eq(
+            &ma.file_metadata().schema_descr_ptr(),
+            &mo.file_metadata().schema_descr_ptr()
+        ));
+        // Decoded with a reused schema, a footer reads as it did alone.
+        let alone = parse_footer(&footer_tail(&b), "k")
+            .unwrap()
+            .metadata
+            .unwrap();
+        assert_eq!(chunk_rows(&mb, 1, &[1, 2]), chunk_rows(&alone, 1, &[1, 2]));
+        assert_eq!(file_facts(&mb), file_facts(&alone));
+    }
+
+    #[test]
+    fn the_schema_field_is_found_without_decoding() {
+        let f = corecut_testkit::parquet_gen::int_file(&[1, 2, 3], 1, 10);
+        let len = u32::from_le_bytes(f[f.len() - 8..f.len() - 4].try_into().unwrap()) as usize;
+        let footer = &f[f.len() - 8 - len..f.len() - 8];
+        let span = thrift_lite::field_span(footer, 2).unwrap().unwrap();
+        let (fields, _) = thrift_lite::decode_struct(footer).unwrap();
+        let schema = thrift_lite::field(&fields, 2).unwrap();
+        let mut re = Vec::new();
+        thrift_lite::put_struct(&mut re, &[(2, schema.clone())]);
+        // The span holds exactly the list's bytes.
+        assert!(re.windows(span.len()).any(|w| w == &footer[span.clone()]));
+        assert_eq!(thrift_lite::field_span(footer, 99).unwrap(), None);
     }
 
     #[test]

@@ -288,6 +288,34 @@ pub fn has_field(buf: &[u8], target: i16) -> Result<bool> {
     }
 }
 
+/// The bytes of top-level field `target`'s value in a Thrift Compact struct
+/// at `buf[0]`, without decoding anything (fields before it are skipped,
+/// fields after it are not read).
+pub fn field_span(buf: &[u8], target: i16) -> Result<Option<std::ops::Range<usize>>> {
+    let mut r = Reader { buf, pos: 0 };
+    let mut last: i16 = 0;
+    loop {
+        let h = r.byte()?;
+        if h == 0 {
+            return Ok(None);
+        }
+        let ty = h & 0x0f;
+        let delta = h >> 4;
+        let id = if delta == 0 {
+            r.zigzag()? as i16
+        } else {
+            last.checked_add(i16::from(delta))
+                .ok_or_else(|| err("field id overflow"))?
+        };
+        let start = r.pos;
+        r.skip_value(ty, 0)?;
+        if id == target {
+            return Ok(Some(start..r.pos));
+        }
+        last = id;
+    }
+}
+
 /// Decode a struct starting at `buf[0]`. Returns the fields and the number of bytes consumed.
 pub fn decode_struct(buf: &[u8]) -> Result<(Vec<(i16, TValue)>, usize)> {
     let mut r = Reader { buf, pos: 0 };

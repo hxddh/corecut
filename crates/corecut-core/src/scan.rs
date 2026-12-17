@@ -570,6 +570,62 @@ impl ScanCtx<'_> {
     }
 }
 
+/// Decode work in flight on the blocking pool: one per core.
+fn decode_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        Arc::new(tokio::sync::Semaphore::new(n))
+    })
+}
+
+static INLINE_DECODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Decode on the async worker that read the bytes, as before 5.0 (tests
+/// compare the two; results are the same).
+#[doc(hidden)]
+pub fn set_inline_decode(inline: bool) {
+    INLINE_DECODE.store(inline, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[doc(hidden)]
+pub fn inline_decode() -> bool {
+    INLINE_DECODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Run CPU-bound decoding (a Parquet footer, an Avro manifest) on Tokio's
+/// blocking pool, at most one task per core at a time, so the async
+/// workers keep driving I/O: [`ScanCtx::probe_each`]'s pending futures
+/// still bound how many reads are in flight, and only the decode waits for
+/// a slot. Outside a runtime it runs in place.
+pub async fn decode<R, F>(f: F) -> Result<R>
+where
+    R: Send + 'static,
+    F: FnOnce() -> Result<R> + Send + 'static,
+{
+    if inline_decode() {
+        return f();
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return f();
+    };
+    let Ok(permit) = decode_slots().clone().acquire_owned().await else {
+        return f();
+    };
+    match rt
+        .spawn_blocking(move || {
+            let _slot = permit;
+            f()
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // The runtime is shutting down.
+        Err(_) => Err(CoreError::Cancelled),
+    }
+}
+
 /// Rescale decimal sort keys of a field to the largest scale any file uses,
 /// so keys compare by value across files. A bound that overflows `i128` at the
 /// larger scale is dropped (unknown bytes) rather than kept out of order.
@@ -812,9 +868,53 @@ impl Builder {
         *self.failures.entry(err.code().to_string()).or_default() += 1;
     }
 
+    /// Made-up field ids are handed out as footers arrive; renumber them
+    /// by the first file (and column position in it) that has each, so a
+    /// directory of files of several schemas gets the same ids however its
+    /// reads and decodes finish. Expects chunks sorted by file.
+    fn renumber_synthetic_fields(&mut self) {
+        let mut first: HashMap<i32, (u64, usize)> = HashMap::new();
+        let (mut file, mut pos) = (None, 0usize);
+        for c in &self.chunks {
+            if file == Some(c.file_id) {
+                pos += 1;
+            } else {
+                (file, pos) = (Some(c.file_id), 0);
+            }
+            if !FieldRegistry::is_explicit(c.field_id) {
+                first.entry(c.field_id).or_insert((c.file_id, pos));
+            }
+        }
+        let map = self.fields.renumber_synthetic(|id| first.get(&id).copied());
+        if map.is_empty() {
+            return;
+        }
+        let re = |id: i32| map.get(&id).copied().unwrap_or(id);
+        for c in &mut self.chunks {
+            c.field_id = re(c.field_id);
+        }
+        self.decimal_scales = std::mem::take(&mut self.decimal_scales)
+            .into_iter()
+            .map(|((f, id), s)| ((f, re(id)), s))
+            .collect();
+        self.sort_votes = std::mem::take(&mut self.sort_votes)
+            .into_iter()
+            .map(|(id, n)| (re(id), n))
+            .collect();
+        for k in &mut self.table_keys {
+            k.field_id = re(k.field_id);
+        }
+        for i in &mut self.indices {
+            for f in &mut i.fields {
+                *f = re(*f);
+            }
+        }
+    }
+
     fn finish(mut self, ctx: &ScanCtx<'_>) -> ScanOutput {
         // Footers arrive in any order: the model does not.
         self.chunks.sort_by_key(|c| c.file_id);
+        self.renumber_synthetic_fields();
         align_decimal_scales(&mut self.chunks, &self.decimal_scales);
         for (code, n) in std::mem::take(&mut self.failures) {
             self.warn(

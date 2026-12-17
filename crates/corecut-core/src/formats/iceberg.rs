@@ -1,5 +1,6 @@
 //! Apache Iceberg table probing, format versions 1–3 (spec §3.3.2).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 
@@ -11,6 +12,7 @@ use super::manifest_stats::{self, EntryStats, MANIFEST, StatsPlan};
 use super::{FieldRegistry, field_row};
 use crate::error::{CoreError, Result, warn};
 use crate::keycodec::KeyKind;
+use crate::location::{normalize_key, normalize_uri};
 use crate::model::{
     ChunkRow, Encryption, FileKind, FileRow, FragmentRow, ProbeStatus, Reachability, SnapshotRow,
 };
@@ -572,6 +574,8 @@ pub struct ManifestRef {
     pub files: Option<u64>,
     /// Its sequence number (v2+): what its entries without one inherit.
     pub sequence_number: Option<i64>,
+    /// The partition spec its entries were written with.
+    pub spec_id: Option<i32>,
 }
 
 /// One live or deleted entry of a manifest.
@@ -597,6 +601,14 @@ pub struct ManifestEntry {
     /// A live data file of a table modelled from its manifests whose footer
     /// is not read: its column statistics from the manifest.
     pub stats: Option<Box<EntryStats>>,
+    /// The partition spec of `partition`, inherited from its manifest: a
+    /// position delete without a referenced data file applies only to data
+    /// files of the same spec and partition.
+    pub spec_id: Option<i32>,
+    /// v3 row lineage: the row id of the file's first row.
+    pub first_row_id: Option<i64>,
+    /// The file is encrypted (`key_metadata` is set).
+    pub encrypted: bool,
 }
 
 /// A manifest entry's identity: its file, and for deletion vectors the data
@@ -637,6 +649,7 @@ pub fn parse_manifest_list(rows: &[Avro]) -> Vec<ManifestRef> {
                         .map(|(a, e)| (a.max(0) + e.max(0)) as u64)
                 },
                 sequence_number: as_i64(rec(r, "sequence_number")),
+                spec_id: as_i64(rec(r, "partition_spec_id")).map(|v| v as i32),
             })
         })
         .collect()
@@ -693,6 +706,12 @@ pub fn parse_manifest_with(
                     }
                 },
                 stats,
+                spec_id: None,
+                first_row_id: as_i64(rec(df, "first_row_id")),
+                encrypted: match rec(df, "key_metadata").map(unwrap_union) {
+                    Some(Avro::Bytes(b) | Avro::Fixed(_, b)) => !b.is_empty(),
+                    _ => false,
+                },
             })
         })
         .collect()
@@ -848,7 +867,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                 CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
             })?;
             let bytes = read_whole(ctx, &key).await?;
-            Ok(parse_manifest_list(&read_avro(&bytes, &key)?))
+            crate::scan::decode(move || Ok(parse_manifest_list(&read_avro(&bytes, &key)?))).await
         })
         .await?;
     let mut list_map: HashMap<String, Vec<ManifestRef>> = HashMap::new();
@@ -880,6 +899,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     content: 0,
                     files: None,
                     sequence_number: None,
+                    spec_id: None,
                 })
                 .collect(),
         }
@@ -954,9 +974,12 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
                 })?;
                 let bytes = read_whole(ctx, &key).await?;
-                let mut extra = HashMap::new();
-                let entries = read_manifest(&bytes, &key, plan.as_deref(), &mut extra)?;
-                Ok((entries, extra))
+                crate::scan::decode(move || {
+                    let mut extra = HashMap::new();
+                    let entries = read_manifest(&bytes, &key, plan.as_deref(), &mut extra)?;
+                    Ok((entries, extra))
+                })
+                .await
             }
         })
         .await?;
@@ -993,6 +1016,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     // (is_head, is_current) for each manifest path.
     let mut manifest_flags: HashMap<String, (bool, bool)> = HashMap::new();
     let mut manifest_seq: HashMap<String, i64> = HashMap::new();
+    let mut manifest_spec: HashMap<String, i32> = HashMap::new();
     for s in &snaps {
         let is_head = heads.contains(&s.id);
         let is_cur = active_table_snaps.contains(&s.id);
@@ -1010,6 +1034,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             if let Some(seq) = m.sequence_number {
                 manifest_seq.insert(m.path.clone(), seq);
             }
+            if let Some(spec) = m.spec_id {
+                manifest_spec.insert(m.path.clone(), spec);
+            }
             let f = manifest_flags.entry(m.path).or_default();
             f.0 |= is_head;
             f.1 |= is_cur;
@@ -1023,6 +1050,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             continue;
         };
         let inherited = manifest_seq.get(&path).copied();
+        let spec = manifest_spec.get(&path).copied();
         for mut e in list {
             if e.status == 2 {
                 continue;
@@ -1030,6 +1058,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             if e.sequence_number.is_none() {
                 e.sequence_number = inherited;
             }
+            e.spec_id = spec;
             // Only the current table's files become chunks: statistics of
             // historical entries would only take memory.
             if !is_cur {
@@ -1057,6 +1086,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             }
         }
     }
+    puffin_cardinalities(ctx, &mut entries).await?;
     // Paths borrowed from the entries, not copied.
     let mut active: HashSet<&str> = HashSet::new();
     let mut current_paths: HashSet<&str> = HashSet::new();
@@ -1072,7 +1102,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     }
 
     // Data and delete files.
-    let mut fragment_of: HashMap<&str, u64> = HashMap::new();
+    // Paths compare normalized (`s3a://` = `s3://`, no `//` runs): a
+    // deletion vector may name its data file in another spelling.
+    let mut fragment_of: HashMap<Cow<'_, str>, u64> = HashMap::new();
     let mut probes = Vec::new();
     let mut ref_keys: BTreeSet<String> = BTreeSet::new();
     let mut last_path: Option<&str> = None;
@@ -1089,7 +1121,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             *delete_rows.entry(e.path.as_str()).or_default() += e.record_count;
         }
     }
-    let mut file_of: HashMap<&str, u64> = HashMap::new();
+    let mut file_of: HashMap<Cow<'_, str>, u64> = HashMap::new();
     for &(_, e) in &ordered {
         // Entries of one file are adjacent (sorted by content, then path).
         if last_path == Some(e.path.as_str()) {
@@ -1098,9 +1130,15 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         last_path = Some(e.path.as_str());
         let key = resolve(&e.path);
         if let Some(k) = &key {
-            ref_keys.insert(k.clone());
+            ref_keys.insert(normalize_key(k).into_owned());
         }
-        let listed = key.as_deref().and_then(|k| ctx.listed(k));
+        let listed = key.as_deref().and_then(|k| listed_entry(ctx, k));
+        // Read the object by the key it is listed under (the metadata may
+        // spell it with `//` runs the store collapsed).
+        let key = match (key, listed) {
+            (Some(_), Some(l)) => Some(l.key.clone()),
+            (k, _) => k,
+        };
         let kind = match (e.content, e.file_format.as_str()) {
             (0, _) => FileKind::Data,
             (1, "PUFFIN") => FileKind::DeletionVector,
@@ -1143,7 +1181,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         });
         if kind == FileKind::Data {
             if in_current {
-                fragment_of.insert(e.path.as_str(), id);
+                fragment_of.insert(normalize_uri(&e.path), id);
                 b.files[id as usize].fragment_id = Some(id);
                 b.fragments.push(FragmentRow {
                     fragment_id: id,
@@ -1175,7 +1213,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     ProbeStatus::Skipped(crate::model::PINNED_BY_REF.into());
             }
         } else {
-            file_of.insert(e.path.as_str(), id);
+            file_of.insert(normalize_uri(&e.path), id);
             // A delete file only a branch or tag holds deletes nothing the
             // current table reads: kept, not charged to it.
             if !in_current && reach == Reachability::Active {
@@ -1185,6 +1223,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         }
     }
     attribute_deletes(b, &ordered, &current_entries, &fragment_of, &file_of);
+    v3_notes(b, &md, &ordered, &current_entries);
     // A v3 table keeps working with v2 position delete files, but every scan
     // reads them beside the deletion vectors until a rewrite folds them in.
     if b.format_version.trim().parse::<u32>().is_ok_and(|v| v >= 3) {
@@ -1219,16 +1258,24 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         }
     }
     all_meta_keys.extend(active_meta_keys.iter().cloned());
+    // Orphan matching compares normalized keys.
+    let norm = |set: BTreeSet<String>| -> BTreeSet<String> {
+        set.into_iter()
+            .map(|k| normalize_key(&k).into_owned())
+            .collect()
+    };
+    let (active_meta_keys, all_meta_keys) = (norm(active_meta_keys), norm(all_meta_keys));
 
     let fused = b.retention_fused;
     b.add_listed(
         ctx,
         Classifier(Arc::new(move |e, rel| {
-            if ref_keys.contains(&e.key) {
+            let key = normalize_key(&e.key);
+            if ref_keys.contains(key.as_ref()) {
                 Listed::Skip
-            } else if active_meta_keys.contains(&e.key) {
+            } else if active_meta_keys.contains(key.as_ref()) {
                 Listed::Fixed(meta_kind(rel), Reachability::Active)
-            } else if all_meta_keys.contains(&e.key) {
+            } else if all_meta_keys.contains(key.as_ref()) {
                 Listed::Fixed(
                     meta_kind(rel),
                     if fused {
@@ -1250,28 +1297,36 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     );
 
     // Probe active Parquet data files, folding each footer in as it comes.
+    let dec = super::parquet::footer_decoder();
     ctx.probe_each(
         probes,
-        |(_, key, size)| async move {
-            let tail = fetch_tail(
-                ctx.reader,
-                &key,
-                FetchOpts {
-                    known_size: (size > 0).then_some(size),
-                    meta_hint: None,
-                    max_gaps: 1,
-                },
-                ctx.calib,
-                ctx.cx,
-                super::parquet::need,
-            )
-            .await?;
-            match tail {
-                None => Ok(None),
-                Some(t) => Ok(Some((
-                    t.total_size,
-                    super::parquet::parse_footer(&t, &key)?,
-                ))),
+        |(_, key, size)| {
+            let dec = dec.clone();
+            async move {
+                let tail = fetch_tail(
+                    ctx.reader,
+                    &key,
+                    FetchOpts {
+                        known_size: (size > 0).then_some(size),
+                        meta_hint: None,
+                        max_gaps: 1,
+                    },
+                    ctx.calib,
+                    ctx.cx,
+                    super::parquet::need,
+                )
+                .await?;
+                match tail {
+                    None => Ok(None),
+                    Some(t) => {
+                        let size = t.total_size;
+                        let footer = crate::scan::decode(move || {
+                            super::parquet::parse_footer_with(&t, &key, dec.as_deref())
+                        })
+                        .await?;
+                        Ok(Some((size, footer)))
+                    }
+                }
             }
         },
         |(id, _, _), r| match r {
@@ -1421,6 +1476,7 @@ fn add_manifest_chunks(b: &mut Builder, id: u64, e: &ManifestEntry) {
             row_count: e.record_count,
             compressed_bytes: c.bytes,
             uncompressed_bytes: None,
+            unencoded_bytes: None,
             codec: None,
             encodings: Vec::new(),
             data_page_plain_ratio: None,
@@ -1459,17 +1515,25 @@ fn mark_dropped_columns(b: &mut Builder, schema_ids: &BTreeSet<i32>) {
     }
 }
 
+/// A live data file's data sequence number, spec and partition.
+type DataFacts<'a> = (Option<i64>, Option<i32>, Option<&'a str>);
+
 /// Charges each active position delete or deletion vector to the data file
 /// it applies to. A delete whose target is no longer live (rewritten since)
 /// applies to nothing: its file is marked [`DANGLING`] and R6 ignores it.
 /// Equality deletes are never charged as rows: their count is of delete
 /// keys, which may match any number of rows (or none).
+///
+/// A position delete without a referenced data file applies only to data
+/// files of its own partition spec and partition, written no later than it
+/// (Iceberg spec, "Scan Planning"): its `file_path` bounds alone would
+/// reach files of other partitions on a table whose spec changed.
 fn attribute_deletes(
     b: &mut Builder,
     ordered: &[(&EntryKey, &ManifestEntry)],
     active_entries: &HashSet<&EntryKey>,
-    fragment_of: &HashMap<&str, u64>,
-    file_of: &HashMap<&str, u64>,
+    fragment_of: &HashMap<Cow<'_, str>, u64>,
+    file_of: &HashMap<Cow<'_, str>, u64>,
 ) {
     let frag_idx: HashMap<u64, usize> = b
         .fragments
@@ -1481,27 +1545,52 @@ fn attribute_deletes(
     let mut live: Vec<&str> = fragment_of
         .iter()
         .filter(|(_, id)| frag_idx.contains_key(id))
-        .map(|(p, _)| *p)
+        .map(|(p, _)| p.as_ref())
         .collect();
     live.sort_unstable();
-    // Data sequence numbers of the live data files: a position delete
-    // applies only to data files written no later than it.
-    let data_seq: HashMap<&str, i64> = ordered
+    // Data sequence number, spec and partition of each live data file.
+    let data_of: HashMap<Cow<'_, str>, DataFacts<'_>> = ordered
         .iter()
         .filter(|(k, e)| e.content == 0 && active_entries.contains(*k))
-        .filter_map(|(_, e)| Some((e.path.as_str(), e.sequence_number?)))
+        .map(|(_, e)| {
+            (
+                normalize_uri(&e.path),
+                (e.sequence_number, e.spec_id, e.partition.as_deref()),
+            )
+        })
         .collect();
-    let older = |p: &str, delete_seq: Option<i64>| match (data_seq.get(p), delete_seq) {
-        (Some(d), Some(x)) => *d <= x,
-        _ => true,
+    // Whether a position delete `d` can apply to the data file at `p`: the
+    // data file is no newer, and (without a referenced data file) of the
+    // same spec and partition. Unknown facts do not exclude.
+    let applies_to = |p: &str, d: &ManifestEntry| {
+        let Some(&(seq, spec, part)) = data_of.get(p) else {
+            return true;
+        };
+        if let (Some(ds), Some(x)) = (seq, d.sequence_number)
+            && ds > x
+        {
+            return false;
+        }
+        if d.referenced_data_file.is_some() {
+            return true;
+        }
+        let same_spec = match (spec, d.spec_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        same_spec && part == d.partition.as_deref()
     };
+    let live_parts: HashSet<(Option<i32>, Option<&str>)> = data_of
+        .values()
+        .map(|(_, spec, part)| (*spec, *part))
+        .collect();
     let mut targets: HashMap<u64, BTreeSet<u64>> = HashMap::new();
     let mut applies: HashMap<u64, bool> = HashMap::new();
     for &(k, e) in ordered {
         if e.content != 1 || !active_entries.contains(k) {
             continue;
         }
-        let Some(&id) = file_of.get(e.path.as_str()) else {
+        let Some(&id) = file_of.get(normalize_uri(&e.path).as_ref()) else {
             continue;
         };
         let single = e.referenced_data_file.clone().or_else(|| {
@@ -1509,30 +1598,45 @@ fn attribute_deletes(
             (lo == hi).then(|| String::from_utf8_lossy(lo).into_owned())
         });
         let hit = match &single {
-            Some(t) => match fragment_of
-                .get(t.as_str())
-                .filter(|f| frag_idx.contains_key(f))
-                .filter(|_| older(t, e.sequence_number))
-            {
-                Some(&fid) => {
-                    b.fragments[frag_idx[&fid]].deleted_rows += e.record_count;
-                    targets.entry(id).or_default().insert(fid);
-                    true
+            Some(t) => {
+                let t = normalize_uri(t);
+                match fragment_of
+                    .get(t.as_ref())
+                    .filter(|f| frag_idx.contains_key(f))
+                    .filter(|_| applies_to(&t, e))
+                {
+                    Some(&fid) => {
+                        b.fragments[frag_idx[&fid]].deleted_rows += e.record_count;
+                        targets.entry(id).or_default().insert(fid);
+                        true
+                    }
+                    None => false,
                 }
-                None => false,
-            },
+            }
             // Bounds on `file_path` (truncated bounds still enclose the
             // true range): does any live data file fall inside?
             None => match &e.path_bounds {
                 Some((lo, hi)) => {
-                    let (lo, hi) = (String::from_utf8_lossy(lo), String::from_utf8_lossy(hi));
+                    let lo = String::from_utf8_lossy(lo);
+                    let hi = String::from_utf8_lossy(hi);
+                    let (lo, hi) = (normalize_uri(&lo), normalize_uri(&hi));
                     let i = live.partition_point(|p| *p < lo.as_ref());
                     live[i..]
                         .iter()
                         .take_while(|p| **p <= hi.as_ref())
-                        .any(|p| older(p, e.sequence_number))
+                        .any(|p| applies_to(p, e))
                 }
-                None => true,
+                // No bounds: any live data file of its partition.
+                None => {
+                    let part = e.partition.as_deref();
+                    match e.spec_id {
+                        Some(spec) => {
+                            live_parts.contains(&(Some(spec), part))
+                                || live_parts.contains(&(None, part))
+                        }
+                        None => live_parts.iter().any(|(_, p)| *p == part),
+                    }
+                }
             },
         };
         let a = applies.entry(id).or_insert(false);
@@ -1559,6 +1663,176 @@ pub const DANGLING: &str = "dangling";
 /// `files.probe` of a deletion-vector file whose rows are charged to
 /// several data files.
 pub const SPREAD: &str = "spread";
+
+/// Facts of the table a reader of its byte statistics, or a rewrite of it,
+/// should know: encryption (`encryption-keys`, `key_metadata`) and v3 row
+/// lineage (`next-row-id`, `first_row_id`).
+fn v3_notes(
+    b: &mut Builder,
+    md: &Json,
+    ordered: &[(&EntryKey, &ManifestEntry)],
+    current: &HashSet<&EntryKey>,
+) {
+    let table_keys = md
+        .get("encryption-keys")
+        .and_then(Json::as_array)
+        .is_some_and(|k| !k.is_empty());
+    let encrypted_files = ordered
+        .iter()
+        .filter(|(k, e)| e.encrypted && current.contains(*k))
+        .count();
+    if table_keys || encrypted_files > 0 {
+        b.warn(
+            warn::ENCRYPTED,
+            format!(
+                "the table is encrypted ({} encryption keys in its metadata, {encrypted_files} files with key metadata): byte statistics are of ciphertext, and files Corecut cannot decrypt are listed without column detail",
+                if table_keys { "with" } else { "no" }
+            ),
+        );
+    }
+    let next_row_id = md.get("next-row-id").and_then(Json::as_i64);
+    let with_ids = ordered
+        .iter()
+        .filter(|(k, e)| e.content == 0 && e.first_row_id.is_some() && current.contains(*k))
+        .count();
+    if let Some(next) = next_row_id
+        && b.format_version.trim().parse::<u32>().is_ok_and(|v| v >= 3)
+    {
+        b.warn(
+            warn::ROW_LINEAGE,
+            format!(
+                "row lineage is tracked (next-row-id {next}; {with_ids} live data files carry first_row_id): a rewrite keeps row ids only on engines that copy _row_id and _last_updated_sequence_number, others assign new ones"
+            ),
+        );
+    }
+}
+
+/// Deletion vectors whose manifest entry records no row count take their
+/// cardinality from the Puffin footer's blob properties (the bitmap itself
+/// is never read or decoded).
+async fn puffin_cardinalities(
+    ctx: &ScanCtx<'_>,
+    entries: &mut BTreeMap<EntryKey, (ManifestEntry, bool, bool)>,
+) -> Result<()> {
+    let unknown: BTreeMap<String, u64> = entries
+        .values()
+        .filter(|(e, _, cur)| {
+            *cur && e.content == 1
+                && e.file_format == "PUFFIN"
+                && e.record_count == 0
+                && e.content_offset.is_some()
+        })
+        .map(|(e, _, _)| (e.path.clone(), e.file_size))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let read = ctx
+        .probe_all(unknown.into_iter().collect(), |(p, size)| async move {
+            let key = ctx.resolve(&p).ok_or_else(|| {
+                CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
+            })?;
+            let tail = fetch_tail(
+                ctx.reader,
+                &key,
+                FetchOpts {
+                    known_size: (size > 0).then_some(size),
+                    meta_hint: None,
+                    max_gaps: 1,
+                },
+                ctx.calib,
+                ctx.cx,
+                puffin_need,
+            )
+            .await?;
+            match tail {
+                Some(t) => parse_puffin_cardinalities(&t, &key),
+                None => Ok(HashMap::new()),
+            }
+        })
+        .await?;
+    let mut by_file: HashMap<String, HashMap<u64, u64>> = HashMap::new();
+    for ((p, _), r) in read {
+        match r {
+            Ok(m) => {
+                by_file.insert(p, m);
+            }
+            Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
+            Err(_) => {}
+        }
+    }
+    for (e, _, _) in entries.values_mut() {
+        if e.record_count == 0
+            && let Some(n) = by_file
+                .get(&e.path)
+                .zip(e.content_offset)
+                .and_then(|(m, off)| m.get(&off))
+        {
+            e.record_count = *n;
+        }
+    }
+    Ok(())
+}
+
+const PUFFIN_MAGIC: &[u8; 4] = b"PFA1";
+
+/// `need` of a Puffin file: its footer (magic, payload, size, flags, magic).
+pub fn puffin_need(tail: &crate::probe::tail::Tail) -> Result<u64> {
+    let last = tail
+        .last(12)
+        .ok_or_else(|| CoreError::corrupt("puffin", "<tail>", "file shorter than 12 bytes"))?;
+    if &last[8..12] != PUFFIN_MAGIC {
+        return Err(CoreError::corrupt("puffin", "<tail>", "missing PFA1 magic"));
+    }
+    let n = u32::from_le_bytes([last[0], last[1], last[2], last[3]]);
+    Ok(u64::from(n) + 16)
+}
+
+/// Cardinality of each deletion vector of a Puffin file, by blob offset,
+/// from its footer (an LZ4-compressed footer yields nothing).
+pub fn parse_puffin_cardinalities(
+    tail: &crate::probe::tail::Tail,
+    key: &str,
+) -> Result<HashMap<u64, u64>> {
+    let n = puffin_need(tail)?;
+    let all = tail
+        .last(n)
+        .ok_or_else(|| CoreError::corrupt("puffin", key, "footer outside the tail"))?;
+    if &all[..4] != PUFFIN_MAGIC {
+        return Err(CoreError::corrupt("puffin", key, "missing footer magic"));
+    }
+    let flags = &all[all.len() - 8..all.len() - 4];
+    if flags[0] & 1 != 0 {
+        return Ok(HashMap::new());
+    }
+    let footer: Json = serde_json::from_slice(&all[4..all.len() - 12])
+        .map_err(|e| CoreError::corrupt("puffin", key, e))?;
+    Ok(footer
+        .get("blobs")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(Json::as_str) == Some("deletion-vector-v1"))
+        .filter_map(|b| {
+            let off = b.get("offset").and_then(Json::as_u64)?;
+            let card = b.get("properties")?.get("cardinality")?;
+            let card = card
+                .as_str()
+                .and_then(|s| s.trim().parse().ok())
+                .or_else(|| card.as_u64())?;
+            Some((off, card))
+        })
+        .collect())
+}
+
+/// The listing entry of `key`, or of its normalized form when the
+/// metadata spells it with `//` runs.
+fn listed_entry<'c>(ctx: &'c ScanCtx<'_>, key: &str) -> Option<&'c crate::probe::ListEntry> {
+    ctx.listed(key).or_else(|| match normalize_key(key) {
+        Cow::Owned(n) => ctx.listed(&n),
+        Cow::Borrowed(_) => None,
+    })
+}
 
 fn meta_kind(rel: &str) -> FileKind {
     if rel.ends_with(".avro") {

@@ -329,3 +329,138 @@ pub fn decimal_file(
         .expect("decimal type");
     column_file(name, Arc::new(a), rows_per_group)
 }
+
+/// Bytes that do not compress: a xorshift stream.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// One binary column `blob` of `rows` distinct incompressible values of
+/// `len` bytes, dictionary-encoded throughout (one row group, ZSTD). With
+/// `size_stats` the writer records statistics, `SizeStatistics` among them;
+/// without, none.
+pub fn unique_binary_file(rows: usize, len: usize, size_stats: bool) -> Vec<u8> {
+    let values: Vec<Vec<u8>> = (0..rows).map(|i| noise(i as u64 + 1, len)).collect();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "blob",
+        DataType::Binary,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(arrow_array::BinaryArray::from_iter_values(values.iter())) as ArrayRef],
+    )
+    .expect("batch");
+    write(
+        &batch,
+        WriterProperties::builder()
+            .set_statistics_enabled(if size_stats {
+                EnabledStatistics::Chunk
+            } else {
+                EnabledStatistics::None
+            })
+            .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).expect("level")))
+            .set_dictionary_enabled(true)
+            .set_dictionary_page_size_limit(64 << 20)
+            .set_max_row_group_row_count(Some(rows.max(1)))
+            .build(),
+    )
+}
+
+/// A Parquet file with `id: int64` and a shredded variant column `v`
+/// (group annotated `VARIANT(1)`: `metadata`, `value`, `typed_value:
+/// int64`), written uncompressed in one row group. Rows below `typed_rows`
+/// are shredded into `typed_value`; the others keep `residual_len` bytes
+/// in the residual `value`.
+pub fn variant_file(rows: usize, typed_rows: usize, residual_len: usize) -> Vec<u8> {
+    use parquet::basic::{LogicalType, Repetition, Type as Physical};
+    use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::types::Type;
+
+    let leaf = |name: &str, ty: Physical, rep: Repetition| {
+        Arc::new(
+            Type::primitive_type_builder(name, ty)
+                .with_repetition(rep)
+                .build()
+                .expect("leaf"),
+        )
+    };
+    let v = Type::group_type_builder("v")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_logical_type(Some(LogicalType::variant(Some(1))))
+        .with_fields(vec![
+            leaf("metadata", Physical::BYTE_ARRAY, Repetition::REQUIRED),
+            leaf("value", Physical::BYTE_ARRAY, Repetition::OPTIONAL),
+            leaf("typed_value", Physical::INT64, Repetition::OPTIONAL),
+        ])
+        .build()
+        .expect("variant group");
+    let schema = Type::group_type_builder("schema")
+        .with_fields(vec![
+            leaf("id", Physical::INT64, Repetition::REQUIRED),
+            Arc::new(v),
+        ])
+        .build()
+        .expect("schema");
+    let props = WriterProperties::builder()
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let mut buf = Vec::new();
+    let mut w =
+        SerializedFileWriter::new(&mut buf, Arc::new(schema), Arc::new(props)).expect("writer");
+    let mut rg = w.next_row_group().expect("row group");
+    let typed = |i: usize| i < typed_rows;
+    let mut col_i = 0;
+    while let Some(mut col) = rg.next_column().expect("column") {
+        match col_i {
+            0 => {
+                let ids: Vec<i64> = (0..rows as i64).collect();
+                col.typed::<Int64Type>()
+                    .write_batch(&ids, None, None)
+                    .expect("id");
+            }
+            1 => {
+                let meta: Vec<ByteArray> = (0..rows)
+                    .map(|_| ByteArray::from(vec![1u8, 0, 0]))
+                    .collect();
+                let defs = vec![1i16; rows];
+                col.typed::<ByteArrayType>()
+                    .write_batch(&meta, Some(&defs), None)
+                    .expect("metadata");
+            }
+            2 => {
+                let vals: Vec<ByteArray> = (0..rows)
+                    .filter(|i| !typed(*i))
+                    .map(|i| ByteArray::from(noise(i as u64 + 7, residual_len)))
+                    .collect();
+                let defs: Vec<i16> = (0..rows).map(|i| if typed(i) { 1 } else { 2 }).collect();
+                col.typed::<ByteArrayType>()
+                    .write_batch(&vals, Some(&defs), None)
+                    .expect("value");
+            }
+            _ => {
+                let vals: Vec<i64> = (0..rows).filter(|i| typed(*i)).map(|i| i as i64).collect();
+                let defs: Vec<i16> = (0..rows).map(|i| if typed(i) { 2 } else { 1 }).collect();
+                col.typed::<Int64Type>()
+                    .write_batch(&vals, Some(&defs), None)
+                    .expect("typed_value");
+            }
+        }
+        col.close().expect("close column");
+        col_i += 1;
+    }
+    rg.close().expect("close row group");
+    w.close().expect("close");
+    buf
+}
