@@ -300,7 +300,7 @@ pub struct ColumnPhysics {
     #[serde(default, with = "fixed6::opt")]
     pub bloom_ratio: Option<f64>,
     /// Lance 2.1+: the column's bytes per structural encoding
-    /// (`mini-block`, `full-zip`, `all-null`, `blob`).
+    /// (`mini-block`, `full-zip`, `constant`, `blob`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub structural_encodings: BTreeMap<String, u64>,
 }

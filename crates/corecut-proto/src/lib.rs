@@ -149,14 +149,14 @@ pub mod file2 {
         pub value: Vec<u8>,
     }
 
-    /// `lance.encodings21.PageLayout`: the `layout` oneof, each arm kept
+    /// `lance.encodings21.PageLayout` (checked against lance-encoding 15): the `layout` oneof, each arm kept
     /// opaque (only which arm is set is read).
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct PageLayout {
         #[prost(bytes = "vec", optional, tag = "1")]
         pub mini_block_layout: Option<Vec<u8>>,
         #[prost(bytes = "vec", optional, tag = "2")]
-        pub all_null_layout: Option<Vec<u8>>,
+        pub constant_layout: Option<Vec<u8>>,
         #[prost(bytes = "vec", optional, tag = "3")]
         pub full_zip_layout: Option<Vec<u8>>,
         #[prost(bytes = "vec", optional, tag = "4")]

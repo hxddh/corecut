@@ -273,15 +273,15 @@ pub fn page_layout(encoding: &[u8]) -> Option<&'static str> {
         Some("full-zip")
     } else if l.blob_layout.is_some() {
         Some("blob")
-    } else if l.all_null_layout.is_some() {
-        Some("all-null")
+    } else if l.constant_layout.is_some() {
+        Some("constant")
     } else {
         None
     }
 }
 
 /// A column's structural encoding: the layout of most of its page bytes
-/// (all-null pages count only when every page is one).
+/// (constant pages count only when every page is one).
 fn column_layout(cm: &ColumnMetadata) -> Option<String> {
     let mut bytes: BTreeMap<&'static str, u64> = BTreeMap::new();
     for p in &cm.pages {
@@ -295,7 +295,7 @@ fn column_layout(cm: &ColumnMetadata) -> Option<String> {
     }
     let data = bytes
         .iter()
-        .filter(|(l, _)| **l != "all-null")
+        .filter(|(l, _)| **l != "constant")
         .max_by_key(|(l, b)| (**b, std::cmp::Reverse(**l)))
         .map(|(l, _)| *l);
     data.or_else(|| bytes.keys().next().copied())
@@ -1546,7 +1546,7 @@ mod tests {
     fn structural_encodings_of_2_1_columns() {
         use corecut_testkit::lance_gen::{page_layout_encoding, v2_file_with_layouts};
         assert_eq!(page_layout(&page_layout_encoding(1)), Some("mini-block"));
-        assert_eq!(page_layout(&page_layout_encoding(2)), Some("all-null"));
+        assert_eq!(page_layout(&page_layout_encoding(2)), Some("constant"));
         assert_eq!(page_layout(&page_layout_encoding(3)), Some("full-zip"));
         assert_eq!(page_layout(&page_layout_encoding(4)), Some("blob"));
         // 2.0 encodings and garbage are not layouts.
@@ -1565,7 +1565,7 @@ mod tests {
             vec![
                 Some("mini-block".to_string()),
                 Some("full-zip".to_string()),
-                Some("all-null".to_string())
+                Some("constant".to_string())
             ]
         );
     }

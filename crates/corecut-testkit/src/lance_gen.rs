@@ -48,14 +48,14 @@ pub fn v2_file(
 }
 
 /// The `Encoding` of a 2.1+ page with structural layout `layout`
-/// (`PageLayout` arm: 1 mini-block, 2 all-null, 3 full-zip, 4 blob) wrapped
+/// (`PageLayout` arm: 1 mini-block, 2 constant, 3 full-zip, 4 blob) wrapped
 /// in a `google.protobuf.Any`.
 pub fn page_layout_encoding(arm: u32) -> Vec<u8> {
     use corecut_proto::file2::{Any, PageLayout};
     let some = Some(vec![0x08, 0x01]);
     let layout = PageLayout {
         mini_block_layout: (arm == 1).then(|| some.clone()).flatten(),
-        all_null_layout: (arm == 2).then(Vec::new),
+        constant_layout: (arm == 2).then(Vec::new),
         full_zip_layout: (arm == 3).then(|| some.clone()).flatten(),
         blob_layout: (arm == 4).then(|| some.clone()).flatten(),
     };

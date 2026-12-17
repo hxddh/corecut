@@ -446,7 +446,7 @@ pub struct FragmentCell {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_versions: Vec<String>,
     /// Lance 2.1+: columns per structural encoding (`mini-block`,
-    /// `full-zip`, `all-null`, `blob`).
+    /// `full-zip`, `constant`, `blob`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub structural_encodings: BTreeMap<String, u64>,
 }
