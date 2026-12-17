@@ -1,9 +1,9 @@
 // The fix plan: a rewrite planned on the left, what it would change on the
 // right (files, row groups, bytes, the bytes a query reads and the pruning
 // funnel), and the maintenance script that carries it out below.
-import { Clipboard, computed, effect, resource, Scroll, signal, Text, View } from "nsh";
+import { Clipboard, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { FunnelChart, RoiChart } from "../charts";
-import { Input } from "nsh/base";
+import { DiffView, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { bytes, count, fixed, num, pct, share } from "../format";
@@ -12,7 +12,8 @@ import * as I from "../icons";
 import { act, busy, dataset, notify, projection, rescanAndCompare, run, sampleMb, simulateFix, state } from "../store";
 import type { Finding, SimPlan } from "../types";
 import { deletePlan, savedPlans, savePlan } from "../prefs";
-import { Badge, Btn, Card, Field, Icon, INPUT, PageHeader, Picker, Segmented, SwitchRow, tip, spin } from "../ui";
+import { Badge, Btn, Card, Field, Icon, INPUT, PageHeader, Picker, Segmented, SwitchRow, tip, spin, TYPE } from "../ui";
+import { askSavePath, savedToast } from "../report";
 import { ColumnChooser } from "./Columns";
 import { FIXABLE } from "./Findings";
 import { datasetLine } from "./Overview";
@@ -267,10 +268,11 @@ function SavedPlans() {
   type Row = { saved: ReturnType<typeof list>[number]; p: NonNullable<ReturnType<typeof projection>> | null };
   // Projected off the UI thread, again when the projection in view changes
   // (a new scope or snapshot) or the list does.
-  const rows = resource(
-    () => ({ key: projection(), plans: list() }),
-    async ({ plans }) =>
-      Promise.all(
+  const rows = computed(
+    async () => {
+      projection();
+      const plans = list();
+      return Promise.all(
         plans.map(async (x): Promise<Row> => {
           try {
             return { saved: x, p: JSON.parse(await Corecut.projectPlan(JSON.stringify(x.plan))) };
@@ -278,7 +280,8 @@ function SavedPlans() {
             return { saved: x, p: null };
           }
         }),
-      ),
+      );
+    },
     { initialValue: [] as Row[] },
   );
   const cur = () => projection();
@@ -455,18 +458,52 @@ function ScriptPanel() {
   const table = signal("");
   // Written off the UI thread, again only when what it depends on changes:
   // the dialect, the table, the projection (plan and scope) in view.
-  const scriptResource = resource(
-    () => JSON.stringify([dialect(), table(), state().plan, state().scope, state().snapshot_at_ms]),
+  const scriptLoad = computed(
     async () => {
+      const [d, tbl] = [dialect(), table()];
+      void [state().plan, state().scope, state().snapshot_at_ms];
       try {
-        return await Corecut.script(dialect(), table());
+        return await Corecut.script(d, tbl);
       } catch (e) {
         return `-- ${String((e as Error)?.message ?? e)}`;
       }
     },
     { initialValue: "" },
   );
-  const script = () => scriptResource();
+  const script = () => scriptLoad();
+  // A saved plan's script beside the current one: what changes between them.
+  const id = () => dataset()?.dataset.dataset_id ?? "";
+  const against = signal<string>("");
+  const saved = () => savedPlans(id()).find((p) => p.name === against()) ?? null;
+  effect(() => {
+    if (against() && !saved()) against.set("");
+  });
+  const savedScript = computed(
+    async () => {
+      const sp = saved();
+      const [d, tbl] = [dialect(), table()];
+      void [state().scope, state().snapshot_at_ms];
+      if (!sp) return null;
+      try {
+        return await Corecut.scriptOf(JSON.stringify(sp.plan), d, tbl);
+      } catch (e) {
+        return `-- ${String((e as Error)?.message ?? e)}`;
+      }
+    },
+    { initialValue: null as string | null },
+  );
+  const stats = computed(() => (savedScript() !== null ? DiffView.stats(savedScript()!, script()) : null));
+  const saveScript = async () => {
+    const lance = dialect() === "lance-maintenance";
+    try {
+      const path = await askSavePath(`corecut-maintenance.${lance ? "py" : "sql"}`, lance ? { name: "Python", ext: "py" } : { name: "SQL", ext: "sql" });
+      if (!path) return;
+      const written = await Corecut.writeScript(path, dialect(), table(), "");
+      savedToast(t("toast.scriptSaved", { path: written }), written);
+    } catch (e) {
+      notify(String((e as Error)?.message ?? e));
+    }
+  };
   const copy = async (text: string) => {
     const r = await Clipboard.writeText(text);
     notify(r === "failed" ? t("toast.copyFailed") : t("toast.copied"));
@@ -482,16 +519,46 @@ function ScriptPanel() {
         </If>
         <View class="flex-1" />
         <Btn label={t("sim.copyScript")} icon={I.Copy} size="sm" testID="copy-script" onPress={() => void copy(script())} />
-        <Btn label={t("sim.saveScript")} icon={I.Download} size="sm" variant="ghost" testID="save-script" onPress={() => void Corecut.saveScript(dialect(), table()).then((p: string) => p && notify(t("toast.scriptSaved", { path: p })), (e: unknown) => notify(String((e as Error)?.message ?? e)))} />
+        <Btn label={t("sim.saveScript")} icon={I.Download} size="sm" variant="ghost" testID="save-script" onPress={() => void saveScript()} />
         <Btn label={t("sim.copyCli")} size="sm" variant="ghost" testID="copy-cli" tooltip={t("sim.copyCliHint")} onPress={() => void copy(Corecut.repro())} />
         <If when={state().can_rescan}>
           <Btn label={t("diff.rescan")} icon={I.GitCompareArrows} size="sm" variant="ghost" testID="sim-rescan-diff" tooltip={t("sim.rescanHint")} onPress={rescanAndCompare} />
         </If>
       </View>
+      <If when={scriptOpen() && savedPlans(id()).length > 0}>
+        <View class="flex-row items-center gap-2 px-4">
+          <Text class={`${TYPE.caption} text-muted-foreground`}>{t("sim.scriptAgainst")}</Text>
+          <Picker
+            testID="script-against"
+            label={t("sim.scriptAgainst")}
+            items={[{ value: "", title: t("sim.scriptAgainstNone") }, ...savedPlans(id()).map((p) => ({ value: p.name, title: p.name }))]}
+            value={against()}
+            onChange={(v) => against.set(v)}
+            size="sm"
+            width={220}
+          />
+          <If when={stats()}>
+            {(st) => (
+              <Text testID="script-diff-stats" class={`${TYPE.caption} tabular-nums text-muted-foreground`}>
+                {st().added + st().deleted === 0 ? t("sim.scriptSame") : t("sim.scriptStats", { added: st().added, deleted: st().deleted, hunks: st().hunks })}
+              </Text>
+            )}
+          </If>
+        </View>
+      </If>
       <If when={scriptOpen()}>
-        <Scroll class="mx-4 mb-3 flex-1 rounded-lg bg-muted p-3">
-          <Text testID="script" class="font-mono text-[12px] leading-5 text-foreground select-text">{script()}</Text>
-        </Scroll>
+        <If
+          when={saved() && savedScript() !== null}
+          else={
+            <Scroll class="mx-4 mb-3 flex-1 rounded-lg bg-muted p-3">
+              <Text testID="script" class={`${TYPE.mono} leading-5 text-foreground select-text`}>{script()}</Text>
+            </Scroll>
+          }
+        >
+          <View testID="script-diff" class="mx-4 mb-3 flex-1 overflow-hidden rounded-lg border border-border">
+            <DiffView oldValue={savedScript() ?? ""} newValue={script()} language={dialect() === "lance-maintenance" ? "python" : "sql"} layout="split" fontSize={12} lineHeight={18} contextLines={2} class="flex-1" />
+          </View>
+        </If>
       </If>
     </Card>
   );
@@ -524,7 +591,7 @@ export function Simulator() {
                 <View class="flex-row items-center gap-2">
                   <Icon icon={I.RefreshCw} size={13} class={`${spin()} text-muted-foreground`} />
                   <Text testID="sample-progress" class="text-[12px] tabular-nums text-muted-foreground">{t("sim.sampling", { requests: count(b().requests), bytes: bytes(b().wire_bytes), secs: (b().elapsed_ms / 1000).toFixed(1) })}</Text>
-                  <Btn label={t("common.cancel")} size="sm" testID="sample-cancel" shortcut="escape" onPress={() => act(() => Corecut.cancel("sample"))} />
+                  <Btn label={t("common.cancel")} size="sm" testID="sample-cancel" shortcut="corecut::Cancel" onPress={() => act(() => Corecut.cancel("sample"))} />
                 </View>
               )}
             </If>

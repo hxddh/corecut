@@ -13,6 +13,7 @@ pub enum Format {
     Parquet,
     Iceberg,
     Lance,
+    Delta,
 }
 
 /// Whether orphan / retention analysis (R8, R9) may be trusted.
@@ -250,6 +251,12 @@ pub struct ChunkRow {
     pub row_count: u64,
     pub compressed_bytes: u64,
     pub uncompressed_bytes: Option<u64>,
+    /// Bytes of the values before any encoding or compression, from
+    /// Parquet `SizeStatistics` (`BYTE_ARRAY` columns; no lengths or
+    /// levels): what R2 judges compression by when every chunk of a
+    /// column has it.
+    #[serde(default)]
+    pub unencoded_bytes: Option<u64>,
     pub codec: Option<String>,
     pub encodings: Vec<String>,
     /// Share of data pages that are PLAIN; `None` without `encoding_stats`.

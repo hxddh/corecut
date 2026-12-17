@@ -666,6 +666,7 @@ mod tests {
             row_count: rows,
             compressed_bytes: bytes,
             uncompressed_bytes: None,
+            unencoded_bytes: None,
             codec: None,
             encodings: vec![],
             data_page_plain_ratio: None,

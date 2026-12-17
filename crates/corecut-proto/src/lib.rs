@@ -137,6 +137,31 @@ pub mod file2 {
         #[prost(message, optional, tag = "2")]
         pub direct: Option<DirectEncoding>,
     }
+
+    /// `google.protobuf.Any`: a direct encoding's bytes are one, naming
+    /// the encoding message (`…lance.encodings21.PageLayout` for the
+    /// structural encodings of file format 2.1+, `…ArrayEncoding` before).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct Any {
+        #[prost(string, tag = "1")]
+        pub type_url: String,
+        #[prost(bytes = "vec", tag = "2")]
+        pub value: Vec<u8>,
+    }
+
+    /// `lance.encodings21.PageLayout` (checked against lance-encoding 15): the `layout` oneof, each arm kept
+    /// opaque (only which arm is set is read).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct PageLayout {
+        #[prost(bytes = "vec", optional, tag = "1")]
+        pub mini_block_layout: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "2")]
+        pub constant_layout: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "3")]
+        pub full_zip_layout: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "4")]
+        pub blob_layout: Option<Vec<u8>>,
+    }
 }
 
 /// `lance.table` (table format).

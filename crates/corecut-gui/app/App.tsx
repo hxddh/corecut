@@ -2,20 +2,23 @@
 // the toolbar; a sidebar of pages in the order of an investigation; the page;
 // and the evidence pane below it. Settings live in a window of their own.
 import { computed, effect, keymap, mount, Notifications, setColorScheme, setTheme, signal, Text, untracked, View } from "nsh";
-import { AlertDialog, ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import type { JSX } from "nsh";
+import { AlertDialog, ResizablePanel, ResizablePanelGroup, SplitView } from "nsh/base";
 import { Application, currentWindow, focusedWindow, Menu } from "nsh/desktop";
 import { setLocale, t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import * as I from "./src/icons";
-import { clearRecent, keptScan, loadPrefs, prefs, remember, updatePrefs, type Appearance, type Language } from "./src/prefs";
+import { applyTextScale, clearRecent, keptScan, loadPrefs, prefs, remember, updatePrefs, type Appearance, type Language } from "./src/prefs";
 import { exportReport } from "./src/report";
 import { History } from "./src/views/History";
 import { reopen } from "./src/views/Recent";
 import { openRules } from "./src/views/Rules";
 import { scopeTitle } from "./src/views/ScopeMenu";
-import { applySavedKeys, cancelAll, scanUri, copyText, drawerOpen, errorText, openSettings, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, settingsRequest, show, sidebarOpen, state, switcherOpen, toast } from "./src/store";
+import { applySavedKeys, cancelAll, scanUri, copyText, drawerOpen, errorText, findOpen, openSettings, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, settingsRequest, show, sidebarOpen, state, switcherOpen, toast } from "./src/store";
 import { PAPER } from "./src/themes";
-import { Btn, Icon, IS_MAC } from "./src/ui";
+import { Btn, Icon, IS_MAC, TYPE } from "./src/ui";
+import { loadKeymap, onAction, pageAction, shortcutOf, type ActionName } from "./src/keys";
+import type { ViewName } from "./src/types";
 import { ColumnsPage } from "./src/views/ColumnsPage";
 import { Diff } from "./src/views/Diff";
 import { Drawer, runDrawerQuery } from "./src/views/Drawer";
@@ -63,6 +66,7 @@ function restorePrefs() {
   prefsReady = loadPrefs().then((p) => {
     if (p.appearance !== "system") setAppearance(p.appearance, false);
     if (p.language !== "system") setLanguage(p.language, false);
+    applyTextScale(p.textScale);
     if (Object.keys(p.scan).length > 0) scanOptions.set({ ...scanOptions(), ...p.scan });
     if (p.layout) {
       sidebarWidth.set(Math.min(320, Math.max(176, p.layout.sidebarWidth)));
@@ -141,7 +145,7 @@ function menus() {
   effect(() => {
     const has = state().dataset !== null;
     const open_ = has || state().diff !== null;
-    const settings = { label: t("menu.settings"), shortcut: "mod+,", onSelect: () => openSettings() };
+    const settings = { label: t("menu.settings"), shortcut: shortcutOf("corecut::Settings"), onSelect: () => openSettings() };
     Menu.setApplicationMenu([
       IS_MAC && {
         label: "Corecut",
@@ -150,8 +154,8 @@ function menus() {
       {
         label: t("menu.file"),
         submenu: [
-          { label: t("menu.open"), shortcut: "mod+o", onSelect: open },
-          { label: t("menu.openLocation"), shortcut: "mod+k", onSelect: () => switcherOpen.set(true) },
+          { label: t("menu.open"), shortcut: shortcutOf("corecut::Open"), onSelect: open },
+          { label: t("menu.openLocation"), shortcut: shortcutOf("corecut::OpenLocation"), onSelect: () => switcherOpen.set(true) },
           {
             label: t("menu.openRecent"),
             submenu: [
@@ -160,11 +164,11 @@ function menus() {
               { label: t("menu.clearRecent"), disabled: prefs().recent.length === 0, onSelect: clearRecent },
             ],
           },
-          { label: t("menu.scanFolder"), shortcut: "mod+shift+o", onSelect: scanFolder },
+          { label: t("menu.scanFolder"), shortcut: shortcutOf("corecut::ScanFolder"), onSelect: scanFolder },
           { type: "separator" },
-          { label: t("menu.compare"), shortcut: "mod+d", onSelect: compare },
-          { label: t("menu.rescan"), shortcut: "mod+r", disabled: !state().can_rescan, onSelect: rescan },
-          { label: t("menu.rescanCompare"), shortcut: "mod+shift+r", disabled: !state().can_rescan, onSelect: rescanAndCompare },
+          { label: t("menu.compare"), shortcut: shortcutOf("corecut::Compare"), onSelect: compare },
+          { label: t("menu.rescan"), shortcut: shortcutOf("corecut::Rescan"), disabled: !state().can_rescan, onSelect: rescan },
+          { label: t("menu.rescanCompare"), shortcut: shortcutOf("corecut::RescanCompare"), disabled: !state().can_rescan, onSelect: rescanAndCompare },
           { type: "separator" },
           { label: t("menu.export"), disabled: !has, onSelect: () => void run(Corecut.export(false, "")) },
           { label: t("menu.exportRedacted"), disabled: !has, onSelect: () => void run(Corecut.export(true, saltPath())) },
@@ -177,7 +181,7 @@ function menus() {
             ],
           },
           { type: "separator" },
-          { label: t("menu.close"), shortcut: "mod+shift+w", disabled: !open_, onSelect: closeInMain },
+          { label: t("menu.close"), shortcut: shortcutOf("corecut::Close"), disabled: !open_, onSelect: closeInMain },
           { role: "close" },
           !IS_MAC && { type: "separator" },
           !IS_MAC && settings,
@@ -187,21 +191,31 @@ function menus() {
       },
       {
         label: t("menu.edit"),
-        submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }],
+        submenu: [
+          { role: "undo" },
+          { role: "redo" },
+          { type: "separator" },
+          { role: "cut" },
+          { role: "copy" },
+          { role: "paste" },
+          { role: "selectAll" },
+          { type: "separator" },
+          { label: t("menu.find"), shortcut: shortcutOf("corecut::Find"), disabled: !has, onSelect: openFind },
+        ],
       },
       {
         label: t("menu.view"),
         submenu: [
           ...visiblePages().map((p, i) => ({
             label: p.label(),
-            shortcut: i < 9 ? `mod+${i + 1}` : undefined,
+            shortcut: pageAction(i) ? shortcutOf(pageAction(i)!) : undefined,
             checked: state().view === p.view,
             disabled: !has && p.view !== "diff",
             onSelect: () => show(p.view),
           })),
           { type: "separator" },
-          { label: sidebarOpen() ? t("menu.hideSidebar") : t("menu.showSidebar"), shortcut: "mod+alt+s", disabled: !hasContent(), onSelect: () => sidebarOpen.update((o) => !o) },
-          { label: t("menu.drawer"), shortcut: "mod+e", checked: drawerOpen(), disabled: !has, onSelect: () => drawerOpen.update((o) => !o) },
+          { label: sidebarOpen() ? t("menu.hideSidebar") : t("menu.showSidebar"), shortcut: shortcutOf("corecut::ToggleSidebar"), disabled: !hasContent(), onSelect: () => sidebarOpen.update((o) => !o) },
+          { label: t("menu.drawer"), shortcut: shortcutOf("corecut::ToggleEvidence"), checked: drawerOpen(), disabled: !has, onSelect: () => drawerOpen.update((o) => !o) },
           { type: "separator" },
           { role: "toggleFullScreen" },
         ],
@@ -218,31 +232,53 @@ function menus() {
   });
 }
 
+/** Find in the evidence pane (mod+F): opens it when a dataset is open. */
+function openFind() {
+  if (state().dataset === null) return;
+  drawerOpen.set(true);
+  findOpen.set(true);
+}
+
+/** The Dock's menu on macOS: the datasets opened last, reopened in one choice. */
+function dockMenu() {
+  effect(() => {
+    const recent = prefs().recent.slice(0, 8);
+    try {
+      Menu.setDockMenu(recent.length > 0 ? recent.map((r) => ({ label: r.label, onSelect: () => reopen(r) })) : null);
+    } catch {
+      // No Dock (other platforms do nothing; tests).
+    }
+  });
+}
+
 function shortcuts() {
-  const pages: Record<string, () => void> = {};
-  for (let i = 0; i < 9; i++) pages[`mod+${i + 1}`] = () => {
-    const p = visiblePages()[i];
-    if (p && (state().dataset !== null || p.view === "diff")) show(p.view);
-  };
-  keymap.bind(
-    {
-      ...pages,
-      "mod+e": () => state().dataset !== null && drawerOpen.update((o) => !o),
-      "mod+,": () => openSettings(),
-      "mod+alt+s": () => hasContent() && sidebarOpen.update((o) => !o),
-      "mod+r": () => state().can_rescan && rescan(),
-      "mod+shift+r": () => state().can_rescan && rescanAndCompare(),
-      "mod+k": () => switcherOpen.set(true),
-      "mod+enter": () => drawerOpen() && runDrawerQuery()?.(),
-      "mod+shift+w": () => (state().dataset !== null || state().diff !== null) && closeInMain(),
-    },
-    { scope: "app" },
-  );
-  // Esc cancels what runs; with nothing running it closes the evidence pane.
+  // The keys come from the action keymap (`keys.ts`): menus and tooltips
+  // read them back from it, so they show what runs.
+  loadKeymap();
+  for (let i = 0; i < 9; i++)
+    onAction(pageAction(i)!, () => {
+      const p = visiblePages()[i];
+      if (p && (state().dataset !== null || p.view === "diff")) show(p.view);
+    });
+  const actions: [ActionName, () => unknown][] = [
+    ["corecut::ToggleEvidence", () => state().dataset !== null && drawerOpen.update((o) => !o)],
+    ["corecut::Settings", () => openSettings()],
+    ["corecut::ToggleSidebar", () => hasContent() && sidebarOpen.update((o) => !o)],
+    ["corecut::Rescan", () => state().can_rescan && rescan()],
+    ["corecut::RescanCompare", () => state().can_rescan && rescanAndCompare()],
+    ["corecut::OpenLocation", () => switcherOpen.set(true)],
+    ["corecut::RunQuery", () => drawerOpen() && runDrawerQuery()?.()],
+    ["corecut::Close", () => (state().dataset !== null || state().diff !== null) && closeInMain()],
+    ["corecut::Find", openFind],
+  ];
+  for (const [name, run_] of actions) onAction(name, () => void run_());
+  // Esc cancels what runs; with nothing running it closes the find bar,
+  // then the evidence pane.
   keymap.bind(
     "escape",
     () => {
       if (state().busy.length > 0) cancelAll();
+      else if (findOpen()) findOpen.set(false);
       else drawerOpen.set(false);
     },
     { scope: "app", when: "notEditing" },
@@ -255,6 +291,41 @@ function shortcuts() {
     const unbind = keymap.bind("escape", () => cancelAll(), { scope: "app", when: "notEditing", overFocused: true });
     return unbind;
   });
+}
+
+/** The pages seen, most recent last: the mouse's back button returns
+ *  through them, its forward button undoes that. */
+const backStack: ViewName[] = [];
+const forwardStack: ViewName[] = [];
+/** The page a back or forward press is going to: reaching it is no new visit. */
+let arriving: ViewName | null = null;
+function followViews() {
+  let last: ViewName | null = null;
+  effect(() => {
+    const v = state().view;
+    if (last !== null && v !== last) {
+      if (v === arriving) {
+        arriving = null;
+      } else {
+        backStack.push(last);
+        if (backStack.length > 50) backStack.shift();
+        forwardStack.length = 0;
+      }
+    }
+    last = v;
+  });
+}
+function goBack(forward = false) {
+  const from = forward ? forwardStack : backStack;
+  const to = forward ? backStack : forwardStack;
+  while (from.length > 0) {
+    const v = from.pop()!;
+    if (v === state().view || (state().dataset === null && v !== "diff")) continue;
+    to.push(state().view);
+    arriving = v;
+    show(v);
+    return;
+  }
 }
 
 /** The error banner hidden by its ×, until another error comes. */
@@ -302,6 +373,53 @@ function Page() {
       <If when={state().view === "diff"}><Diff /></If>
       <If when={state().view === "history" && state().dataset}><History /></If>
     </View>
+  );
+}
+
+/** The page over the evidence pane. */
+function MainColumn() {
+  return (
+    <ResizablePanelGroup axis="vertical" class="flex-1" handleClass="h-px bg-border" handleAccessibilityLabel={t("drawer.resize")}>
+      <ResizablePanel minSize={240}>
+        <Page />
+      </ResizablePanel>
+      <ResizablePanel size={evidenceHeight()} minSize={140} fixed visible={drawerOpen() && state().dataset !== null} onResize={(e: { size: number }) => evidenceHeight.set(e.size)}>
+        <Drawer />
+      </ResizablePanel>
+    </ResizablePanelGroup>
+  );
+}
+
+/** Windows and Linux: the sidebar a panel the user resizes, in the app's own colors. */
+function PanelLayout(props: { main: JSX.Element }) {
+  return (
+    <ResizablePanelGroup axis="horizontal" class="flex-1" handleClass="w-px bg-border" handleAccessibilityLabel={t("bar.sidebarResize")}>
+      <ResizablePanel size={sidebarWidth()} minSize={176} maxSize={320} fixed visible={sidebarOpen()} onResize={(e: { size: number }) => sidebarWidth.set(e.size)}>
+        <Sidebar />
+      </ResizablePanel>
+      <ResizablePanel minSize={600}>{props.main}</ResizablePanel>
+    </ResizablePanelGroup>
+  );
+}
+
+/** macOS: a source list, the split view's sidebar column between its
+ *  minimum, ideal and maximum widths, drawn in the system's sidebar
+ *  material (the desktop shows through it, as in Finder and Mail). */
+function SourceListLayout(props: { main: JSX.Element }) {
+  return (
+    <SplitView
+      testID="split"
+      class="flex-1"
+      sidebarWidth={{ min: 176, ideal: sidebarWidth(), max: 320 }}
+      columnVisibility={sidebarOpen() ? "all" : "detailOnly"}
+      onColumnVisibilityChange={(e: { columnVisibility: string }) => sidebarOpen.set(e.columnVisibility !== "detailOnly")}
+      sidebar={
+        <View class="flex-1" macos={{ backdrop: { material: "sidebar", blending: "behindWindow", state: "followsWindowActiveState" } }}>
+          <Sidebar sourceList />
+        </View>
+      }
+      detail={<View class="flex-1 bg-background">{props.main}</View>}
+    />
   );
 }
 
@@ -409,7 +527,9 @@ function Workbench() {
     openSettingsWindow(settings);
   });
   menus();
+  dockMenu();
   shortcuts();
+  followViews();
   progress();
   restorePrefs();
   // .corecut files opened from the Finder, Explorer or a file manager.
@@ -422,6 +542,10 @@ function Workbench() {
     <View
       testID="workbench"
       class="flex-1 bg-background"
+      onAuxClick={(e: { button: string }) => {
+        if (e.button === "back") goBack();
+        else if (e.button === "forward") goBack(true);
+      }}
       onFileDragEnter={() => dragging.set(true)}
       onFileDragLeave={() => dragging.set(false)}
       onFileDrop={(e: { uris: string[]; links?: string[] }) => {
@@ -438,21 +562,9 @@ function Workbench() {
       <WindowBar />
       <Banners />
       <If when={hasContent()} else={<Empty dragging={dragging()} />}>
-        <ResizablePanelGroup axis="horizontal" class="flex-1" handleClass="w-px bg-border" handleAccessibilityLabel={t("bar.sidebarResize")}>
-          <ResizablePanel size={sidebarWidth()} minSize={176} maxSize={320} fixed visible={sidebarOpen()} onResize={(e: { size: number }) => sidebarWidth.set(e.size)}>
-            <Sidebar />
-          </ResizablePanel>
-          <ResizablePanel minSize={600}>
-            <ResizablePanelGroup axis="vertical" class="flex-1" handleClass="h-px bg-border" handleAccessibilityLabel={t("drawer.resize")}>
-              <ResizablePanel minSize={240}>
-                <Page />
-              </ResizablePanel>
-              <ResizablePanel size={evidenceHeight()} minSize={140} fixed visible={drawerOpen() && state().dataset !== null} onResize={(e: { size: number }) => evidenceHeight.set(e.size)}>
-                <Drawer />
-              </ResizablePanel>
-            </ResizablePanelGroup>
-          </ResizablePanel>
-        </ResizablePanelGroup>
+        <If when={IS_MAC} else={<PanelLayout main={<MainColumn />} />}>
+          <SourceListLayout main={<MainColumn />} />
+        </If>
         <If when={dragging()}>
           <View class="absolute inset-0 items-center justify-center bg-background/80">
             <View class="items-center gap-2 rounded-2xl border-2 border-dashed border-primary px-10 py-8">
@@ -463,9 +575,19 @@ function Workbench() {
         </If>
       </If>
       <If when={toast()}>
-        {(message) => (
-          <View testID="toast" role="button" accessibilityLabel={message()} accessibilityLiveRegion="polite" focusable onPress={() => toast.set(null)} class="absolute bottom-6 self-center max-w-[520px] flex-row items-center gap-2 rounded-full bg-foreground px-4 py-2 shadow-xl">
-            <Text class="text-[12px] text-background">{message()}</Text>
+        {(tst) => (
+          <View testID="toast" role="status" accessibilityLabel={tst().message} class="absolute bottom-6 self-center max-w-[560px] flex-row items-center gap-2 rounded-full bg-foreground py-1.5 pl-4 pr-1.5 shadow-xl">
+            <Text class={`flex-1 ${TYPE.caption} text-background line-clamp-2`}>{tst().message}</Text>
+            <If when={tst().action}>
+              {(a) => (
+                <View role="button" focusable testID="toast-action" accessibilityLabel={a().label} onPress={() => { toast.set(null); a().run(); }} class="h-6 justify-center rounded-full bg-background/15 px-2.5 hover:bg-background/25">
+                  <Text class={`${TYPE.caption} font-medium text-background`}>{a().label}</Text>
+                </View>
+              )}
+            </If>
+            <View role="button" focusable testID="toast-dismiss" accessibilityLabel={t("banner.dismiss")} onPress={() => toast.set(null)} class="size-6 items-center justify-center rounded-full hover:bg-background/15">
+              <Icon icon={I.X} size={12} class="text-background" />
+            </View>
           </View>
         )}
       </If>
@@ -483,5 +605,6 @@ void Promise.race([loadPrefs(), new Promise((r) => setTimeout(r, 150))]).then(()
   const p = prefs();
   if (p.appearance !== "system") setAppearance(p.appearance, false);
   if (p.language !== "system") setLanguage(p.language, false);
+  applyTextScale(p.textScale);
   mount(() => <Workbench />);
 });

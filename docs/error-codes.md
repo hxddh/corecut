@@ -33,7 +33,7 @@ test in `corecut-core` (`error::tests::codes_are_documented`).
 
 | Code | Meaning |
 |---|---|
-| `W_FOREIGN_TABLE_FORMAT` | `_delta_log/` or `.hoodie/` found; analysed as plain Parquet |
+| `W_FOREIGN_TABLE_FORMAT` | `.hoodie/` found, or `_delta_log/` read with `--as-parquet` (or holding no valid log); analysed as plain Parquet |
 | `W_METADATA_HEURISTIC` | Iceberg metadata chosen by file number; pass `--metadata` |
 | `W_ORPHAN_ANALYSIS_DISABLED` | reachability evidence incomplete; R9 disabled |
 | `W_LANCE_UNKNOWN_FEATURE` | a Lance feature bit Corecut does not know |
@@ -44,7 +44,11 @@ test in `corecut-core` (`error::tests::codes_are_documented`).
 | `W_ENCRYPTED_FILE` | encrypted Parquet footers recorded without column detail |
 | `W_NEWER_ENCODING` | data written in a format older readers cannot decode (Parquet's ALP encoding, Lance 2.3+ files) |
 | `W_MIXED_FILE_VERSIONS` | a Lance dataset's data files are of several file format versions |
+| `W_DELTA_CHECKPOINT_FALLBACK` | a Delta checkpoint named by `_last_checkpoint` is missing or unreadable; an older checkpoint or a replay from commit 0 was used |
+| `W_DELTA_RECOGNIZED_ONLY` | a Delta table uses a feature Corecut recognises but does not analyse (variant columns) |
 | `W_MIXED_DELETES` | an Iceberg v3 table still holds v2 position delete files beside deletion vectors |
+| `W_ENCRYPTED` | an Iceberg table is encrypted (`encryption-keys`, file `key_metadata`): byte statistics are of ciphertext; nothing is decrypted |
+| `W_ROW_LINEAGE` | an Iceberg v3 table tracks row lineage (`next-row-id`, `first_row_id`): script plans note whether a rewrite keeps row ids |
 | `W_ANONYMOUS_S3` | S3 requests were sent unsigned |
 | `W_RANGE_IGNORED` | a server ignored `Range` at least once |
 | `W_PARTIAL_RESULT` | the budget stopped probing early |

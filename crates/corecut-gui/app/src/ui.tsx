@@ -4,31 +4,75 @@ import { reduceMotion } from "nsh";
 import type { JSX } from "nsh";
 import { platform, Text, View } from "nsh";
 import { Button, Select, Switch, Toggle, ToggleGroup, Tooltip } from "nsh/base";
+import { t } from "nsh/i18n";
 import { Icon } from "corecut-native";
 import * as I from "./icons";
+import { shortcutLabel, type ActionName } from "./keys";
 
 const MAC = platform.os === "macos";
 export const IS_MAC = MAC;
+export const IS_WINDOWS = platform.os === "windows";
 
-/** A shortcut as the platform writes it: `mod+shift+o` is ⇧⌘O on macOS, Ctrl+Shift+O elsewhere. */
-export function keys(spec: string): string {
-  const parts = spec.split("+");
-  const raw = parts.pop()!;
-  const named: Record<string, [string, string]> = { enter: ["↩", "Enter"], escape: ["⎋", "Esc"], comma: [",", ","], ",": [",", ","] };
-  const key = named[raw] ? named[raw][MAC ? 0 : 1] : raw.toUpperCase();
-  const mods = parts.map((m) => (MAC ? ({ mod: "⌘", shift: "⇧", alt: "⌥", ctrl: "⌃" } as Record<string, string>)[m] : ({ mod: "Ctrl", shift: "Shift", alt: "Alt", ctrl: "Ctrl" } as Record<string, string>)[m]));
-  if (MAC) return [...mods.reverse(), key].join("");
-  return [...mods, key].join("+");
-}
+/** The type scale every page and control draws its text with: one size and
+ *  weight per role, so a page's hierarchy reads the same everywhere. */
+export const TYPE = {
+  /** A page's title. */
+  title: "text-[19px] font-semibold",
+  /** A finding's or a dialog's title. */
+  heading: "text-[16px] font-semibold",
+  /** A card's or a section's title. */
+  headline: "text-[13px] font-semibold",
+  /** Running text, controls' labels. */
+  body: "text-[13px]",
+  /** Hints, secondary lines, table headers. */
+  caption: "text-[12px]",
+  /** Axis labels, badges, counts. */
+  micro: "text-[11px]",
+  /** Code, paths and SQL. */
+  mono: "font-mono text-[12px]",
+  /** A big number (a stat). */
+  figure: "text-[22px] font-semibold tabular-nums",
+} as const;
 
-/** A hint bubble: the text, and the shortcut when there is one. */
-export function tip(text: string, shortcut?: string) {
+/** A hint bubble: the text, and the key of `action` when one runs it. */
+export function tip(text: string, action?: ActionName) {
+  const key = action ? shortcutLabel(action) : "";
   return (
     <Tooltip delay={600} class="flex-row items-center gap-2 rounded-md bg-foreground px-2 py-1 shadow-md">
-      <Text class="text-[12px] text-background">{text}</Text>
-      {shortcut ? <Text class="text-[11px] text-background opacity-70">{keys(shortcut)}</Text> : null}
+      <Text class={`${TYPE.caption} text-background`}>{text}</Text>
+      {key ? <Text class={`${TYPE.micro} text-background opacity-70`}>{key}</Text> : null}
     </Tooltip>
   );
+}
+
+/** "Show in Finder", "Show in Explorer" or "Show in Folder": revealing a file, as the platform says it. */
+export function revealLabel(): string {
+  return MAC ? t("file.revealMac") : IS_WINDOWS ? t("file.revealWindows") : t("file.reveal");
+}
+
+/** Row objects that stay the same objects while their content does: a
+ *  `DataTable` keeps a row's layout and text by its object, so a new
+ *  revision that changes a few rows lays out only those. `key` names a
+ *  row across revisions (a column's path, a partition's label). */
+export function stableRows<R extends object>() {
+  let prev = new Map<string, R>();
+  const same = (a: R, b: R) => {
+    const ka = Object.keys(a);
+    if (ka.length !== Object.keys(b).length) return false;
+    for (const k of ka) if ((a as Record<string, unknown>)[k] !== (b as Record<string, unknown>)[k]) return false;
+    return true;
+  };
+  return (rows: readonly (readonly [string, R])[]): R[] => {
+    const next = new Map<string, R>();
+    const out = rows.map(([key, row]) => {
+      const old = prev.get(key);
+      const kept = old !== undefined && same(old, row) ? old : row;
+      next.set(key, kept);
+      return kept;
+    });
+    prev = next;
+    return out;
+  };
 }
 
 type Variant = "primary" | "default" | "ghost" | "danger";
@@ -57,7 +101,7 @@ export function Btn(props: {
   size?: "sm" | "md";
   disabled?: boolean;
   testID?: string;
-  shortcut?: string;
+  shortcut?: ActionName;
   tooltip?: string;
   selected?: boolean;
   busy?: boolean;
@@ -78,7 +122,7 @@ export function Btn(props: {
       class={`flex-row items-center justify-center gap-1.5 rounded-md transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 ${sm() ? "h-7" : "h-8"} ${only() ? (sm() ? "w-7" : "w-8") : sm() ? "px-2.5" : "px-3"} ${BTN[v()]} ${props.selected ? "bg-accent" : ""} ${props.class ?? ""}`}
     >
       {props.icon ? <Icon icon={props.icon} size={sm() ? 14 : 15} class={BTN_TEXT[v()]} /> : null}
-      {only() ? null : <Text class={`font-medium ${sm() ? "text-[12px]" : "text-[13px]"} ${BTN_TEXT[v()]} line-clamp-1`}>{props.label}</Text>}
+      {only() ? null : <Text class={`font-medium ${sm() ? TYPE.caption : TYPE.body} ${BTN_TEXT[v()]} line-clamp-1`}>{props.label}</Text>}
     </Button>
   );
 }
@@ -117,8 +161,8 @@ export function SwitchRow(props: { label: string; hint?: string; checked: boolea
   return (
     <View class="flex-row items-start gap-3">
       <View class="flex-1 gap-0.5">
-        <Text class="text-[13px] text-foreground">{props.label}</Text>
-        {props.hint ? <Text class="text-[12px] text-muted-foreground">{props.hint}</Text> : null}
+        <Text class={`${TYPE.body} text-foreground`}>{props.label}</Text>
+        {props.hint ? <Text class={`${TYPE.caption} text-muted-foreground`}>{props.hint}</Text> : null}
       </View>
       <Switch
         testID={props.testID}
@@ -182,9 +226,9 @@ export function Picker(props: {
 export function Field(props: { label: string; hint?: string; hintTestID?: string; children?: JSX.Element }) {
   return (
     <View class="gap-1.5">
-      <Text class="text-[12px] font-medium text-foreground">{props.label}</Text>
+      <Text class={`${TYPE.caption} font-medium text-foreground`}>{props.label}</Text>
       {props.children}
-      {props.hint ? <Text testID={props.hintTestID} class="text-[12px] text-muted-foreground">{props.hint}</Text> : null}
+      {props.hint ? <Text testID={props.hintTestID} class={`${TYPE.caption} text-muted-foreground`}>{props.hint}</Text> : null}
     </View>
   );
 }
@@ -198,7 +242,7 @@ export function Card(props: { title?: string; action?: JSX.Element; children?: J
     <View testID={props.testID} style={props.style} class={`rounded-xl border border-border bg-card ${props.pad === false ? "" : "p-4"} gap-3 ${props.class ?? ""}`}>
       {props.title ? (
         <View class={`flex-row items-center gap-2 ${props.pad === false ? "px-4 pt-3" : ""}`}>
-          <Text class="flex-1 text-[13px] font-semibold text-foreground">{props.title}</Text>
+          <Text class={`flex-1 ${TYPE.headline} text-foreground`}>{props.title}</Text>
           {props.action ?? null}
         </View>
       ) : null}
@@ -212,11 +256,11 @@ export function Stat(props: { label: string; value: string; testID?: string; ton
   return (
     <View testID={props.testID} class="min-w-[112px] gap-1" tooltip={props.hint ? tip(props.hint) : undefined}>
       <View class="flex-row items-center gap-1">
-        <Text class="text-[12px] text-muted-foreground">{props.label}</Text>
+        <Text class={`${TYPE.caption} text-muted-foreground`}>{props.label}</Text>
         {props.hint ? <Icon icon={I.CircleHelp} size={12} class="text-muted-foreground" /> : null}
       </View>
-      <Text class={`text-[22px] font-semibold tabular-nums ${props.tone ?? "text-foreground"}`}>{props.value}</Text>
-      {props.sub ? <Text class="text-[12px] text-muted-foreground line-clamp-1">{props.sub}</Text> : null}
+      <Text class={`${TYPE.figure} ${props.tone ?? "text-foreground"}`}>{props.value}</Text>
+      {props.sub ? <Text class={`${TYPE.caption} text-muted-foreground line-clamp-1`}>{props.sub}</Text> : null}
     </View>
   );
 }
@@ -249,7 +293,7 @@ export const severityText: Record<string, string> = {
 export function Badge(props: { label: string; tone?: string; testID?: string; mono?: boolean }) {
   return (
     <View testID={props.testID} class="rounded-md bg-muted px-1.5 py-0.5">
-      <Text class={`text-[11px] font-medium ${props.mono ? "font-mono" : ""} ${props.tone ?? "text-muted-foreground"} line-clamp-1`}>{props.label}</Text>
+      <Text class={`${TYPE.micro} font-medium ${props.mono ? "font-mono" : ""} ${props.tone ?? "text-muted-foreground"} line-clamp-1`}>{props.label}</Text>
     </View>
   );
 }
@@ -262,7 +306,7 @@ export function EmptyState(props: { icon: string; title: string; hint?: string; 
         <Icon icon={props.icon} size={18} class="text-muted-foreground" />
       </View>
       <Text class="text-[14px] font-medium text-foreground">{props.title}</Text>
-      {props.hint ? <Text class="max-w-[440px] text-center text-[12px] text-muted-foreground">{props.hint}</Text> : null}
+      {props.hint ? <Text class={`max-w-[440px] text-center ${TYPE.caption} text-muted-foreground`}>{props.hint}</Text> : null}
       {props.action ?? null}
     </View>
   );
@@ -273,8 +317,8 @@ export function PageHeader(props: { title: string; subtitle?: string; actions?: 
   return (
     <View testID={props.testID} class="flex-row items-end gap-3 px-6 pb-3 pt-5">
       <View class="flex-1 gap-0.5">
-        <Text class="text-[19px] font-semibold text-foreground line-clamp-1">{props.title}</Text>
-        {props.subtitle ? <Text testID="page-subtitle" class="text-[12px] text-muted-foreground line-clamp-1">{props.subtitle}</Text> : null}
+        <Text role="header" class={`${TYPE.title} text-foreground line-clamp-1`}>{props.title}</Text>
+        {props.subtitle ? <Text testID="page-subtitle" class={`${TYPE.caption} text-muted-foreground line-clamp-1`}>{props.subtitle}</Text> : null}
       </View>
       {props.actions ?? null}
     </View>
@@ -285,8 +329,8 @@ export function PageHeader(props: { title: string; subtitle?: string; actions?: 
 export function SectionTitle(props: { title: string; hint?: string }) {
   return (
     <View class="gap-0.5">
-      <Text class="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{props.title}</Text>
-      {props.hint ? <Text class="text-[12px] text-muted-foreground">{props.hint}</Text> : null}
+      <Text class={`${TYPE.micro} font-semibold uppercase tracking-wide text-muted-foreground`}>{props.title}</Text>
+      {props.hint ? <Text class={`${TYPE.caption} text-muted-foreground`}>{props.hint}</Text> : null}
     </View>
   );
 }
@@ -317,3 +361,32 @@ export const spin = () => (reduceMotion() ? "" : "animate-spin");
 /** The keyboard focus ring of a pressable view that is not a `Btn`: the
  *  theme's ring color, as `focus-visible:ring-2 focus-visible:ring-ring`. */
 export const FOCUS_RING = { outlineWidth: 2, outlineColor: "var(--ring)", outlineOffset: 1 } as const;
+
+/** What a drag shows under the pointer: the item's name in a pill. */
+export function DragPill(props: { label: string }) {
+  return (
+    <View class="flex-row items-center gap-1.5 rounded-md border border-border bg-popover px-2 py-1 shadow-lg">
+      <Icon icon={I.GripVertical} size={12} class="text-muted-foreground" />
+      <Text class={`${TYPE.mono} text-foreground line-clamp-1`}>{props.label}</Text>
+    </View>
+  );
+}
+
+/** The picked column or partition as something to drag: onto Compare,
+ *  the scope or the evidence pane (`hint` says where it goes). */
+export function DragChip(props: { label: string; value: unknown; hint: string; testID?: string }) {
+  return (
+    <View
+      testID={props.testID}
+      accessibilityLabel={props.label}
+      accessibilityHint={props.hint}
+      dragValue={props.value ?? undefined}
+      dragPreview={<DragPill label={props.label} />}
+      tooltip={tip(props.hint)}
+      class="h-7 max-w-[340px] flex-row items-center gap-1.5 rounded-md border border-dashed border-border bg-background px-2 hover:bg-accent data-dragging:opacity-50"
+    >
+      <Icon icon={I.GripVertical} size={13} class="text-muted-foreground" />
+      <Text class={`${TYPE.mono} text-foreground line-clamp-1`}>{props.label}</Text>
+    </View>
+  );
+}

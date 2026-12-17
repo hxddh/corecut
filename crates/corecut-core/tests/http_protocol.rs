@@ -276,7 +276,8 @@ async fn listing_pagination() {
         .await
         .unwrap();
     assert_eq!(out.dataset.files.len(), 5, "pg2/ must not leak into pg/");
-    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 3);
+    // One plain page, truncated, then the delimited stream of three pages.
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]
@@ -429,7 +430,8 @@ async fn no_orphans_lists_only_the_metadata_directories() {
     let out = run(&s3, "s3://bkt/lance/ds", &quick, &ProbeCx::unlimited())
         .await
         .unwrap();
-    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 5); // metadata/ probe + 4 Lance dirs
+    // metadata/ probe + 4 Lance dirs, each small enough for one page.
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 5);
     assert_eq!(active(&out.dataset).len(), truth.data_files);
     assert!(
         out.dataset
@@ -451,7 +453,8 @@ async fn no_orphans_lists_only_the_metadata_directories() {
         .await
         .unwrap();
     assert_eq!(out.dataset.files.len(), 3);
-    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 3);
+    // metadata/, _versions/ and _delta_log/ probes, then the whole listing.
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]

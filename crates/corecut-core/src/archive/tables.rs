@@ -153,6 +153,7 @@ pub const CHUNKS: TableSpec = TableSpec {
         ("has_page_index", Bool),
         ("min_rank", U64),
         ("max_rank", U64),
+        ("unencoded_bytes", U64),
     ],
 };
 
@@ -412,7 +413,11 @@ fn cell(spec: &TableSpec, name: &str, col: Col, a: &dyn Array, i: usize) -> Resu
 
 /// Columns added after `corecut.archive/v1` was first written, which older
 /// archives lack.
-const ADDED_COLUMNS: &[(&str, &str)] = &[("dataset_meta", "table_keys"), ("fields", "extra_bytes")];
+const ADDED_COLUMNS: &[(&str, &str)] = &[
+    ("dataset_meta", "table_keys"),
+    ("fields", "extra_bytes"),
+    ("chunks", "unencoded_bytes"),
+];
 
 /// Record batch → rows.
 pub fn from_batch<T: DeserializeOwned>(spec: &TableSpec, batch: &RecordBatch) -> Result<Vec<T>> {

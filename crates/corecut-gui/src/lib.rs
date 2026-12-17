@@ -62,6 +62,26 @@ fn optional_path(p: &str) -> Option<PathBuf> {
     Some(p.trim()).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
+/// A plan as JSON, "" for none.
+fn parse_plan(json: &str) -> Result<Option<SimPlan>, String> {
+    if json.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(json)
+        .map(Some)
+        .map_err(|e| format!("invalid plan: {e}"))
+}
+
+/// Writes `bytes` to the absolute `path`; resolves with the path.
+fn write_file(path: &str, bytes: &[u8]) -> Result<String, String> {
+    let p = PathBuf::from(path);
+    if !p.is_absolute() {
+        return Err(format!("`{path}` is not an absolute path"));
+    }
+    std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(p.display().to_string())
+}
+
 fn kind(s: &str) -> Option<JobKind> {
     match s {
         "load" => Some(JobKind::Load),
@@ -330,12 +350,14 @@ impl Corecut {
             .collect()
     }
 
-    /// Asks where, then writes the diagnosis in view as a document: `format`
-    /// md or html, `labels` translated labels (JSON), `scope` the scope in
-    /// words ("" for the whole table), with the plan (and its script in
-    /// `dialect`, "" for none) when `with_plan`. Resolves with the path, or
-    /// "" when cancelled.
-    pub async fn export_report(
+    /// Writes the diagnosis in view as a document to `path` (the app asked
+    /// where with `pickSavePath`): `format` md or html, `labels` translated
+    /// labels (JSON), `scope` the scope in words ("" for the whole table),
+    /// with the plan (and its script in `dialect`, "" for none) when
+    /// `with_plan`. Resolves with the path written.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_report(
+        path: String,
         format: String,
         labels: String,
         scope: String,
@@ -344,57 +366,81 @@ impl Corecut {
         table: String,
     ) -> Result<String, String> {
         let fmt: corecut_core::document::DocFormat = format.parse().map_err(err)?;
-        let ext = if fmt == corecut_core::document::DocFormat::Html {
-            "html"
-        } else {
-            "md"
-        };
         let labels: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&labels).map_err(|e| format!("invalid labels: {e}"))?;
-        let doc = bridge()
-            .report_doc(
-                fmt,
-                labels,
-                Some(scope).filter(|s| !s.trim().is_empty()),
-                with_plan,
-                Some(dialect)
-                    .filter(|d| !d.is_empty())
-                    .map(|d| (d, Some(table).filter(|t| !t.trim().is_empty()))),
-            )
-            .map_err(err)?;
-        let name = format!("corecut-report.{ext}");
-        match pick_save_path(SaveDialog::new().file_name(name)).await {
-            Ok(Some(path)) => {
-                std::fs::write(&path, doc.as_bytes())
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                Ok(path.display().to_string())
-            }
-            Ok(None) => Ok(String::new()),
-            Err(e) => Err(e.to_string()),
-        }
+        bridge()
+            .off_ui(move || {
+                let doc = bridge()
+                    .report_doc(
+                        fmt,
+                        labels,
+                        Some(scope).filter(|s| !s.trim().is_empty()),
+                        with_plan,
+                        Some(dialect)
+                            .filter(|d| !d.is_empty())
+                            .map(|d| (d, Some(table).filter(|t| !t.trim().is_empty()))),
+                    )
+                    .map_err(err)?;
+                write_file(&path, doc.as_bytes())
+            })
+            .await
     }
 
-    /// Asks where, then writes the plan's maintenance script in `dialect`
-    /// (`table` for catalog dialects). Resolves with the path, or "".
-    pub async fn save_script(dialect: String, table: String) -> Result<String, String> {
-        let text = bridge()
-            .script(&dialect, Some(table).filter(|t| !t.trim().is_empty()))
-            .map_err(err)?;
-        let ext = if dialect == "lance-maintenance" {
-            "py"
-        } else {
-            "sql"
-        };
-        match pick_save_path(SaveDialog::new().file_name(format!("corecut-maintenance.{ext}")))
+    /// Writes the maintenance script in `dialect` (`table` for catalog
+    /// dialects) to `path`: of the saved plan `plan` (JSON `SimPlan`), or of
+    /// the plan in view when `plan` is "". Resolves with the path written.
+    pub async fn write_script(
+        path: String,
+        dialect: String,
+        table: String,
+        plan: String,
+    ) -> Result<String, String> {
+        let plan = parse_plan(&plan)?;
+        bridge()
+            .off_ui(move || {
+                let text = bridge()
+                    .script_of(plan, &dialect, Some(table).filter(|t| !t.trim().is_empty()))
+                    .map_err(err)?;
+                write_file(&path, text.as_bytes())
+            })
             .await
-        {
-            Ok(Some(path)) => {
-                std::fs::write(&path, text.as_bytes())
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                Ok(path.display().to_string())
-            }
+    }
+
+    /// The maintenance script of a saved plan (JSON `SimPlan`; "" for the
+    /// plan in view) on the snapshot in view, in `dialect`.
+    pub async fn script_of(plan: String, dialect: String, table: String) -> Result<String, String> {
+        let plan = parse_plan(&plan)?;
+        bridge()
+            .off_ui(move || {
+                bridge()
+                    .script_of(plan, &dialect, Some(table).filter(|t| !t.trim().is_empty()))
+                    .map_err(err)
+            })
+            .await
+    }
+
+    /// Shows the file at `path` selected in the file manager (Finder,
+    /// File Explorer): a report or script the app just wrote there.
+    pub async fn reveal(path: String) -> Result<(), String> {
+        let p = PathBuf::from(&path);
+        if !p.is_absolute() {
+            return Err(format!("`{path}` is not an absolute path"));
+        }
+        reveal_path(p).await
+    }
+
+    /// Moves a snapshot of the History folder to the trash, where the user
+    /// can restore it. Only a `.corecut` file is trashed. Resolves with
+    /// where it went when the system says (macOS), else "".
+    pub async fn trash_snapshot(path: String) -> Result<String, String> {
+        let p = PathBuf::from(&path);
+        if !p.is_absolute() || !bridge::is_archive(&p) || !p.is_file() {
+            return Err(format!("`{path}` is not a snapshot"));
+        }
+        match move_to_trash(p).await {
+            Ok(Some(to)) => Ok(to.display().to_string()),
             Ok(None) => Ok(String::new()),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e),
         }
     }
 
@@ -558,6 +604,14 @@ impl Corecut {
     pub async fn matrix() -> String {
         bridge()
             .off_ui(|| serde_json::to_string(&bridge().matrix()).unwrap_or_else(|_| "null".into()))
+            .await
+    }
+
+    /// Small files per partition per time bucket in view (JSON
+    /// `PartitionHeat`, `null` with fewer than two such partitions).
+    pub async fn heat() -> String {
+        bridge()
+            .off_ui(|| serde_json::to_string(&bridge().heat()).unwrap_or_else(|_| "null".into()))
             .await
     }
 }

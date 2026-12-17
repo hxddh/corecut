@@ -248,7 +248,7 @@ export interface Forensics {
   writers_sampled?: boolean;
 }
 
-export interface FragmentCell { fragment_id: number; partition: string | null; rows: number; deleted_rows: number; delete_ratio: Ratio; data_files: number; data_bytes: number; tombstoned_bytes: number; columns: number; index_covered: boolean | null; file_versions?: string[] }
+export interface FragmentCell { fragment_id: number; partition: string | null; rows: number; deleted_rows: number; delete_ratio: Ratio; data_files: number; data_bytes: number; tombstoned_bytes: number; columns: number; index_covered: boolean | null; file_versions?: string[]; structural_encodings?: Record<string, number> }
 
 export interface FragmentMatrix {
   fragments: FragmentCell[];
@@ -378,6 +378,8 @@ export interface ColumnPhysics {
   widest: ChunkView[];
   page_index_ratio: Ratio | null;
   bloom_ratio: Ratio | null;
+  /** Lance 2.1+: bytes per structural encoding (mini-block, full-zip, …). */
+  structural_encodings?: Record<string, number>;
 }
 
 export interface Checked {
@@ -395,3 +397,21 @@ export interface PredictionCheck {
   key?: string;
   within: boolean;
 }
+
+/** Small files per partition per time bucket (`PartitionHeat` in Rust). */
+export interface PartitionHeat {
+  /** A file under this size is small. */
+  small_bytes: number;
+  /** Each bucket's start (ms); each is `bucket_ms` long. */
+  buckets: number[];
+  bucket_ms: number;
+  /** The partitions shown, most small files first. */
+  partitions: { partition: string; label: string; files: number }[];
+  /** Partitions holding a small file, shown or not. */
+  partition_count: number;
+  /** The non-empty cells: partition and bucket indices. */
+  cells: { p: number; b: number; files: number; bytes: number }[];
+}
+
+/** What a drag carries between the pages (`dragValue`). */
+export type DragItem = { kind: "column"; path: string; field_id: number } | { kind: "partition"; value: string; label: string };

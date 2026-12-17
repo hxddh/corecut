@@ -1,4 +1,4 @@
-//! Diagnostics R1–R9, the health score and the evidence SQL behind every
+//! Diagnostics R1–R10, the health score and the evidence SQL behind every
 //! number (spec §5.3, §6).
 //!
 //! Every finding carries an `evidence_sql_id`; running that query in the
@@ -38,6 +38,14 @@ pub struct RuleConfig {
     pub r7_min_ratio: f64,
     pub r7_min_bytes: u64,
     pub r8_min_ratio: f64,
+    /// R10: a shredded variant column whose residual `value` holds at
+    /// least this share of its value bytes.
+    pub r10_residual_ratio: f64,
+    /// R10: a `typed_value` sub-column at least this null is shredded to a
+    /// type the data does not have.
+    pub r10_typed_null_ratio: f64,
+    /// R10 judges variant columns of at least this many bytes.
+    pub r10_min_column_bytes: u64,
     /// Partitions are judged with partition-sized thresholds (inside
     /// partitions and when one partition is in view): R2's column floor
     /// becomes `r2_min_partition_column_bytes` and R4 drops its
@@ -60,6 +68,9 @@ impl RuleConfig {
         RuleConfig {
             r2_min_column_bytes: self
                 .r2_min_column_bytes
+                .min(self.r2_min_partition_column_bytes),
+            r10_min_column_bytes: self
+                .r10_min_column_bytes
                 .min(self.r2_min_partition_column_bytes),
             r4_min_total_targets: 0,
             ..self.clone()
@@ -87,6 +98,9 @@ impl Default for RuleConfig {
             r7_min_ratio: 0.01,
             r7_min_bytes: GIB,
             r8_min_ratio: 0.20,
+            r10_residual_ratio: 0.5,
+            r10_typed_null_ratio: 0.9,
+            r10_min_column_bytes: 16 * MIB,
             partition_scaled: true,
             r2_min_partition_column_bytes: 4 * MIB,
             r4_min_total_targets: 0,
@@ -107,10 +121,11 @@ pub enum RuleId {
     R7,
     R8,
     R9,
+    R10,
 }
 
 impl RuleId {
-    pub const ALL: [RuleId; 9] = [
+    pub const ALL: [RuleId; 10] = [
         Self::R1,
         Self::R2,
         Self::R3,
@@ -120,6 +135,7 @@ impl RuleId {
         Self::R7,
         Self::R8,
         Self::R9,
+        Self::R10,
     ];
 
     /// Health score weight (spec §5.3).
@@ -134,6 +150,7 @@ impl RuleId {
             Self::R7 => 0.20,
             Self::R8 => 0.15,
             Self::R9 => 0.25,
+            Self::R10 => 0.15,
         }
     }
 
@@ -148,6 +165,7 @@ impl RuleId {
             Self::R7 => "Dead column bytes (tombstoned or dropped)",
             Self::R8 => "Snapshot retention bloat",
             Self::R9 => "Orphan files",
+            Self::R10 => "Variant shredding waste",
         }
     }
 
@@ -320,7 +338,7 @@ pub struct Assessment {
 /// severity by size (Corecut 3.0); 4 judges a composite sort order by its
 /// first column, reads overlapping files as opened (not read), counts
 /// only mergeable small files and leaves ref-pinned files out (3.2).
-pub const RULES_VERSION: u32 = 5;
+pub const RULES_VERSION: u32 = 6;
 
 /// Dataset-level byte and row totals.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -830,9 +848,17 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         let all_unc = cs
             .iter()
             .all(|x| x.codec.as_deref() == Some("UNCOMPRESSED"));
-        let weak = (unc as f64) < cfg.r2_min_compression_ratio * comp as f64;
         let dict_only = cs.iter().all(|x| x.data_page_plain_ratio == Some(0.0));
-        if (all_unc || weak) && !dict_only {
+        // Size statistics give the values' real PLAIN size: compression
+        // and encoding (a dictionary) are judged together on it. Without
+        // them the encoded size is all there is, and a dictionary-only
+        // column is given the benefit of the doubt.
+        let real: Option<u64> = cs.iter().map(|x| x.unencoded_bytes).sum();
+        let weak = match real {
+            Some(r) => (r as f64) < cfg.r2_min_compression_ratio * comp as f64,
+            None => (unc as f64) < cfg.r2_min_compression_ratio * comp as f64 && !dict_only,
+        };
+        if (all_unc && !dict_only) || weak {
             hit_fields.push(*fid);
             bytes += col_bytes;
             files.extend(cs.iter().map(|x| x.file_id));
@@ -851,10 +877,11 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
              AND c.codec IS NOT NULL AND c.uncompressed_bytes IS NOT NULL\n\
              GROUP BY f.path, c.field_id\n\
              HAVING sum(c.compressed_bytes) >= {min_measured}\n   \
-             AND (bool_and(c.codec = 'UNCOMPRESSED') OR sum(c.uncompressed_bytes)::DOUBLE < {} * sum(c.compressed_bytes))\n   \
-             AND NOT bool_and(coalesce(c.data_page_plain_ratio = 0, false))\n\
+             AND ((bool_and(c.codec = 'UNCOMPRESSED') AND NOT bool_and(coalesce(c.data_page_plain_ratio = 0, false)))\n     \
+             OR CASE WHEN count(c.unencoded_bytes) = count(*) THEN sum(c.unencoded_bytes)::DOUBLE < {r} * sum(c.compressed_bytes)\n        \
+             ELSE sum(c.uncompressed_bytes)::DOUBLE < {r} * sum(c.compressed_bytes) AND NOT bool_and(coalesce(c.data_page_plain_ratio = 0, false)) END)\n\
              ORDER BY compressed_bytes DESC",
-            cfg.r2_min_compression_ratio
+            r = cfg.r2_min_compression_ratio
         ),
     };
     if hit_fields.is_empty() {
@@ -1075,7 +1102,10 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
 
     let mut units: BTreeMap<(u64, u32), u64> = BTreeMap::new();
     // Row groups are known where footers were read.
-    if matches!(c.ds.meta.format, Format::Parquet | Format::Iceberg) {
+    if matches!(
+        c.ds.meta.format,
+        Format::Parquet | Format::Iceberg | Format::Delta
+    ) {
         for x in c.ds.chunks.iter().filter(|x| c.detailed(x)) {
             *units.entry((x.file_id, x.unit_ordinal)).or_default() += x.compressed_bytes;
         }
@@ -1118,7 +1148,7 @@ fn r4(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
              UNION ALL\n\
              SELECT 'row_groups', count(*), median(b), sum(b), coalesce(sum(b) FILTER (WHERE b < {rg}), 0)\n\
              FROM (SELECT sum(c.compressed_bytes) AS b FROM chunks c JOIN files fi USING (file_id)\n      \
-             WHERE (SELECT format FROM dataset_meta) IN ('parquet', 'iceberg') AND fi.probe = 'ok'\n      \
+             WHERE (SELECT format FROM dataset_meta) IN ('parquet', 'iceberg', 'delta') AND fi.probe = 'ok'\n      \
              GROUP BY c.file_id, c.unit_ordinal)",
             rg = cfg.r4_small_row_group_bytes
         ),
@@ -1438,6 +1468,138 @@ fn r9(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     (Some(with_files(f, ids)), ev)
 }
 
+/// Whether a field is a variant column (a Parquet group annotated
+/// `VARIANT`, an Iceberg `variant`).
+pub fn is_variant(f: &crate::model::FieldRow) -> bool {
+    f.logical_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("variant"))
+}
+
+/// What one sub-column of a shredded variant holds: its last path segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VariantPart {
+    /// `metadata`: the dictionary of field names.
+    Metadata,
+    /// `value`: values left unshredded (binary variant encoding).
+    Residual,
+    /// `typed_value`: values shredded into a typed column.
+    Typed,
+}
+
+fn variant_part(group: &str, path: &str) -> Option<VariantPart> {
+    let rest = path.strip_prefix(group)?.strip_prefix('.')?;
+    match rest.rsplit('.').next()? {
+        "typed_value" => Some(VariantPart::Typed),
+        "value" => Some(VariantPart::Residual),
+        "metadata" if rest == "metadata" => Some(VariantPart::Metadata),
+        _ => None,
+    }
+}
+
+/// R10: a variant column shredded into typed sub-columns pays for them only
+/// when values land there. Bytes left in the residual `value` are parsed
+/// by every query; `typed_value` columns that are almost all null were
+/// shredded to a type the data does not have.
+fn r10(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let cfg = c.cfg;
+    let ev = EvidenceQuery {
+        id: RuleId::R10.evidence_id(),
+        title: "Bytes of shredded variant columns left in the residual value, and typed sub-columns that are mostly null".into(),
+        sql: "SELECT g.path AS variant_column,\n       \
+              sum(CASE WHEN f.path LIKE '%.value' THEN c.compressed_bytes ELSE 0 END) AS residual_bytes,\n       \
+              sum(CASE WHEN f.path LIKE '%.typed_value' THEN c.compressed_bytes ELSE 0 END) AS typed_bytes,\n       \
+              sum(CASE WHEN f.path LIKE '%.typed_value' THEN c.null_count ELSE 0 END) AS typed_nulls,\n       \
+              sum(CASE WHEN f.path LIKE '%.typed_value' THEN c.row_count ELSE 0 END) AS typed_rows\n\
+              FROM fields g JOIN fields f ON left(f.path, length(g.path) + 1) = g.path || '.'\n\
+              JOIN chunks c ON c.field_id = f.field_id\n\
+              WHERE lower(g.logical_type) = 'variant' AND NOT g.is_tombstoned\n\
+              GROUP BY g.path ORDER BY residual_bytes DESC"
+            .into(),
+    };
+    let groups: Vec<&crate::model::FieldRow> =
+        c.ds.fields
+            .iter()
+            .filter(|f| is_variant(f) && !f.is_tombstoned && !c.dead.contains(&f.field_id))
+            .collect();
+    if groups.is_empty() {
+        return (None, ev);
+    }
+    let path_of: BTreeMap<i32, &str> =
+        c.ds.fields
+            .iter()
+            .map(|f| (f.field_id, f.path.as_str()))
+            .collect();
+    let scale = c.detail_scale();
+    let mut affected = 0f64;
+    let mut ids = Vec::new();
+    let mut files = BTreeSet::new();
+    let mut detail = Vec::new();
+    for g in groups {
+        // (bytes, rows, nulls) per sub-column.
+        let mut parts: BTreeMap<i32, (VariantPart, u64, u64, Option<u64>)> = BTreeMap::new();
+        let mut group_files = BTreeSet::new();
+        for x in c.ds.chunks.iter().filter(|x| c.detailed(x)) {
+            let Some(part) = path_of
+                .get(&x.field_id)
+                .and_then(|p| variant_part(&g.path, p))
+            else {
+                continue;
+            };
+            let e = parts.entry(x.field_id).or_insert((part, 0, 0, Some(0)));
+            e.1 += x.compressed_bytes;
+            e.2 += x.row_count;
+            e.3 = e.3.zip(x.null_count).map(|(a, b)| a + b);
+            group_files.insert(x.file_id);
+        }
+        let sum = |want: VariantPart| -> u64 {
+            parts.values().filter(|p| p.0 == want).map(|p| p.1).sum()
+        };
+        let (residual, typed) = (sum(VariantPart::Residual), sum(VariantPart::Typed));
+        let total = residual + typed + sum(VariantPart::Metadata);
+        // Not shredded at all: nothing to judge.
+        if !parts.values().any(|p| p.0 == VariantPart::Typed)
+            || ((total as f64 * scale) as u64) < cfg.r10_min_column_bytes
+        {
+            continue;
+        }
+        let share = ratio(residual, residual + typed);
+        let null_typed: Vec<(i32, u64)> = parts
+            .iter()
+            .filter(|(_, p)| p.0 == VariantPart::Typed && p.2 > 0)
+            .filter(|(_, p)| {
+                p.3.is_some_and(|n| n as f64 >= cfg.r10_typed_null_ratio * p.2 as f64)
+            })
+            .map(|(id, p)| (*id, p.1))
+            .collect();
+        let unshredded = share >= cfg.r10_residual_ratio;
+        if !unshredded && null_typed.is_empty() {
+            continue;
+        }
+        let wasted =
+            if unshredded { residual } else { 0 } + null_typed.iter().map(|(_, b)| b).sum::<u64>();
+        affected += wasted as f64 * scale;
+        ids.push(g.field_id);
+        files.extend(group_files);
+        detail.push(serde_json::json!({
+            "field_id": g.field_id,
+            "residual_bytes": residual,
+            "typed_bytes": typed,
+            "residual_share": metrics::ratio_str(share),
+            "mostly_null_typed_columns": null_typed.len(),
+        }));
+    }
+    if ids.is_empty() {
+        return (None, ev);
+    }
+    let base = c.all_column_bytes();
+    let bytes = (affected.round() as u64).min(base);
+    let mut f = finding(RuleId::R10, bytes, base, ratio(bytes, base));
+    f.field_ids = ids;
+    f.detail = serde_json::Value::Array(detail);
+    (Some(with_files(f, files)), ev)
+}
+
 /// Standard queries present in every archive.
 fn base_evidence() -> Vec<EvidenceQuery> {
     vec![
@@ -1514,6 +1676,7 @@ pub fn assess_with(
         r7(&ctx),
         r8(&ctx),
         r9(&ctx),
+        r10(&ctx),
     ] {
         evidence.push(ev);
         if let Some(f) = f {

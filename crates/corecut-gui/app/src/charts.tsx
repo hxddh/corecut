@@ -2,14 +2,19 @@
 // stepping (← → Home End), a screen-reader description and motion that
 // follows the system's reduce-motion setting. They draw only what the core
 // computed; pressing a mark scopes the pages to it or opens its evidence.
-import { computed, signal, Text, View } from "nsh";
-import { Arc, Area, Bar, Dot, Grid, Line, Plot, PlotAxis, Treemap } from "nsh/base/plot";
+import { accentColor, computed, signal, Text, View } from "nsh";
+import { Arc, Area, Bar, Cell, Dot, Grid, Line, Plot, PlotAxis, Treemap } from "nsh/base/plot";
 import { t } from "nsh/i18n";
 import { bytes, count, num, share } from "./format";
-import type { ColumnDiff, ColumnStats, HistoryEntry, Overview, PartitionRoi, ScopeChoice, TimeBucket, WriterCohort } from "./types";
+import { DragPill } from "./ui";
+import type { ColumnDiff, ColumnStats, DragItem, HistoryEntry, Overview, PartitionHeat, PartitionRoi, ScopeChoice, TimeBucket, WriterCohort } from "./types";
 
 /** At most this many tiles in a treemap: the rest are too small to read. */
 const TILES = 120;
+
+/** The charts' main color: the accent the user chose in the system's
+ *  settings (macOS, Windows, the desktop portal), else the theme's. */
+export const ACCENT = (): string => accentColor() ?? "var(--chart-1)";
 
 /** The motion every chart shares: short, and none with reduced motion. */
 export const MOTION = { appear: { duration: 260 }, update: { duration: 200 } };
@@ -101,13 +106,16 @@ export function ColumnTreemap(props: { columns: ColumnStats[]; onPick: (c: Colum
       .map((c) => ({ id: c.path, value: c.compressed_bytes, tone: columnTone(c), c }));
   const hover = signal<number | null>(null);
   const at = () => (hover() === null ? null : rows()[hover()!] ?? null);
+  // The tile under the pointer drags its column (onto Compare or the evidence pane).
+  const drag = (): DragItem | undefined => (at() ? { kind: "column", path: at()!.c.path, field_id: at()!.c.field_id } : undefined);
   return (
+    <View dragValue={drag()} dragPreview={at() ? <DragPill label={at()!.id} /> : undefined}>
     <Plot
       testID="column-treemap"
       data={rows()}
       motion={MOTION}
       appearGeneration={0}
-      colorScale={{ type: "ordinal", domain: ["ok", "plain", "dead"], range: ["var(--chart-1)", "var(--high)", "var(--dead)"] }}
+      colorScale={{ type: "ordinal", domain: ["ok", "plain", "dead"], range: [ACCENT(), "var(--high)", "var(--dead)"] }}
       accessibilityLabel={t("chart.columns", { n: rows().length })}
       accessibilityValue={at() ? { text: `${at()!.id} ${bytes(at()!.value)}` } : null}
       onHoverChange={(e) => hover.set(e.index)}
@@ -128,6 +136,7 @@ export function ColumnTreemap(props: { columns: ColumnStats[]; onPick: (c: Colum
         labelClass="text-[11px] text-white"
       />
     </Plot>
+    </View>
   );
 }
 
@@ -153,7 +162,7 @@ export function SizeHistogram(props: { buckets: Overview["file_sizes"]; targetMb
       y="files"
       motion={MOTION}
       appearGeneration={0}
-      colorScale={{ type: "ordinal", domain: ["small", "ok", "target"], range: ["var(--high)", "var(--chart-1)", "var(--good)"] }}
+      colorScale={{ type: "ordinal", domain: ["small", "ok", "target"], range: ["var(--high)", ACCENT(), "var(--good)"] }}
       accessibilityLabel={t("chart.sizes", { n: rows().length })}
       accessibilityValue={at() ? { text: t("chart.sizeBucket", { from: bytes(at()!.lo), to: bytes(at()!.hi), files: count(at()!.files) }) } : null}
       onHoverChange={(e) => hover.set(e.index)}
@@ -270,7 +279,7 @@ export function WriterBubbles(props: { cohorts: WriterCohort[]; onPick: (writer:
       yScale={{ type: "linear", domain: [0, 1] }}
       motion={MOTION}
       appearGeneration={0}
-      colorScale={{ type: "ordinal", domain: codecs(), range: ["var(--chart-1)", "var(--chart-2)", "var(--chart-3)", "var(--chart-4)", "var(--chart-5)"] }}
+      colorScale={{ type: "ordinal", domain: codecs(), range: [ACCENT(), "var(--chart-2)", "var(--chart-3)", "var(--chart-4)", "var(--chart-5)"] }}
       accessibilityLabel={t("chart.writers", { n: rows().length })}
       accessibilityValue={at() ? { text: at()!.c.writer } : null}
       onHoverChange={(e) => hover.set(e.index)}
@@ -310,7 +319,7 @@ export function HistoryChart(props: { entries: HistoryEntry[]; picked: string[];
       y2Scale={{ type: "linear", domain: [0, 100] }}
       motion={MOTION}
       appearGeneration={0}
-      colorScale={{ type: "ordinal", domain: ["ok", "picked"], range: ["var(--chart-1)", "var(--foreground)"] }}
+      colorScale={{ type: "ordinal", domain: ["ok", "picked"], range: [ACCENT(), "var(--foreground)"] }}
       accessibilityLabel={t("chart.history", { n: rows().length })}
       accessibilityValue={at() ? { text: t("hist.point", { when: props.when(at()!.x), health: at()!.health, size: bytes(at()!.bytes) }) } : null}
       onHoverChange={(e) => hover.set(e.index)}
@@ -352,13 +361,19 @@ export function PartitionTreemap(props: { parts: ScopeChoice[]; picked: string |
   });
   const hover = signal<number | null>(null);
   const at = () => (hover() === null ? null : rows()[hover()!] ?? null);
+  // The tile under the pointer drags its partition (onto the scope or the evidence pane).
+  const drag = (): DragItem | undefined => {
+    const p = at()?.p;
+    return p && p.scope.kind === "partition" ? { kind: "partition", value: p.scope.value, label: p.label } : undefined;
+  };
   return (
+    <View dragValue={drag()} dragPreview={drag() ? <DragPill label={at()!.p!.label} /> : undefined}>
     <Plot
       testID="partition-treemap"
       data={rows()}
       motion={MOTION}
       appearGeneration={0}
-      colorScale={{ type: "sequential", domain: [0, 1], range: ["var(--chart-1)", "var(--high)"] }}
+      colorScale={{ type: "sequential", domain: [0, 1], range: [ACCENT(), "var(--high)"] }}
       accessibilityLabel={t("chart.partitions", { n: props.parts.length })}
       accessibilityValue={at() && at()!.p ? { text: `${at()!.p!.label} ${bytes(at()!.p!.bytes)}` } : null}
       onHoverChange={(e) => hover.set(e.index)}
@@ -389,6 +404,7 @@ export function PartitionTreemap(props: { parts: ScopeChoice[]; picked: string |
         groupClass="fill-muted"
       />
     </Plot>
+    </View>
   );
 }
 
@@ -499,5 +515,51 @@ export function DeltaBars(props: { columns: ColumnDiff[] }) {
         <PlotAxis placement="left" labelClass={`${AXIS} font-mono`} format={(i) => rows()[i]?.path ?? ""} />
       </Plot>
     </If>
+  );
+}
+
+/** At most this many rows in the heat map (the partitions with most small files). */
+const HEAT_ROWS = 120;
+
+/** Small files written per partition per time bucket: which partitions
+ *  keep getting small files, and when. Each cell's color is its count; a
+ *  cell pressed (or the arrow keys and Return) picks its partition. */
+export function PartitionHeatmap(props: { heat: PartitionHeat; when: (ms: number | null) => string; onPick: (partition: string, label: string) => void }) {
+  const parts = () => props.heat.partitions.slice(0, HEAT_ROWS);
+  const xs = () => props.heat.buckets.map((_, i) => String(i));
+  const rows = computed(() =>
+    props.heat.cells
+      .filter((c) => c.p < HEAT_ROWS)
+      .map((c) => ({ x: String(c.b), y: props.heat.partitions[c.p].label, files: c.files, bytes: c.bytes, p: props.heat.partitions[c.p], at: props.heat.buckets[c.b] })),
+  );
+  const max = () => Math.max(1, ...rows().map((r) => r.files));
+  const hover = signal<number | null>(null);
+  const at = () => (hover() === null ? null : rows()[hover()!] ?? null);
+  const drag = (): DragItem | undefined => (at() ? { kind: "partition", value: at()!.p.partition, label: at()!.p.label } : undefined);
+  // The cell under the pointer drags its partition (onto the scope or the evidence pane).
+  return (
+    <View dragValue={drag()} dragPreview={at() ? <DragPill label={at()!.p.label} /> : undefined}>
+    <Plot
+      testID="partition-heatmap"
+      data={rows()}
+      xScale={{ type: "band", domain: xs(), paddingInner: 0.08, paddingOuter: 0 }}
+      yScale={{ type: "band", domain: parts().map((p) => p.label), paddingInner: 0.08, paddingOuter: 0 }}
+      colorScale={{ type: "sequential", domain: [0, max()], range: ["var(--muted)", ACCENT()] }}
+      motion={MOTION}
+      appearGeneration={0}
+      accessibilityLabel={t("chart.heat", { partitions: parts().length, buckets: xs().length })}
+      accessibilityValue={at() ? { text: t("chart.heatCell", { partition: at()!.p.label, from: props.when(at()!.at), n: count(at()!.files) }) } : null}
+      onHoverChange={(e) => hover.set(e.index)}
+      onMouseUp={() => at() && props.onPick(at()!.p.partition, at()!.p.label)}
+      tooltipPlacement="pointer"
+      tooltipContent={at() ? <ChartTip title={at()!.p.label} lines={[props.when(at()!.at), t("chart.filesWritten", { n: count(at()!.files), bytes: bytes(at()!.bytes) })]} /> : undefined}
+      class="w-full rounded-md pb-5 pl-[132px] focus-visible:ring-2 focus-visible:ring-ring"
+      style={{ height: Math.min(420, Math.max(96, parts().length * 14 + 28)) }}
+    >
+      <Cell x="x" y="y" value="files" cornerRadii={2} inactiveOpacity={0.55} hoverCellClass="rounded-sm outline-2 outline-foreground" />
+      <PlotAxis placement="left" labelClass={`${AXIS} font-mono`} ticks={Math.min(parts().length, 12)} />
+      <PlotAxis placement="bottom" ticks={Math.min(xs().length, 4)} labelClass={AXIS} format={(i) => props.when(props.heat.buckets[i] ?? null)} />
+    </Plot>
+    </View>
   );
 }

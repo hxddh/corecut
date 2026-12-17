@@ -219,6 +219,60 @@ fn ranks(col: &ArrayRef, bits: u32) -> Result<Vec<u32>> {
 }
 
 /// Reorder the sample per the plan.
+/// Top-level columns whose Parquet field id names a top-level table field
+/// of another name: file name -> table name.
+fn logical_names(
+    schema: &arrow_schema::Schema,
+    fields: &[crate::model::FieldRow],
+) -> BTreeMap<String, String> {
+    schema
+        .fields()
+        .iter()
+        .filter_map(|f| {
+            let id: i32 = f
+                .metadata()
+                .get(parquet::arrow::PARQUET_FIELD_ID_META_KEY)?
+                .parse()
+                .ok()?;
+            let t = fields
+                .iter()
+                .find(|t| t.field_id == id && !t.path.contains('.'))?;
+            (t.path != *f.name()).then(|| (f.name().clone(), t.path.clone()))
+        })
+        .collect()
+}
+
+fn rename_path(path: &str, renames: &BTreeMap<String, String>) -> String {
+    let (head, tail) = path
+        .split_once('.')
+        .map_or((path, None), |(h, t)| (h, Some(t)));
+    match (renames.get(head), tail) {
+        (Some(n), Some(t)) => format!("{n}.{t}"),
+        (Some(n), None) => n.clone(),
+        (None, _) => path.to_string(),
+    }
+}
+
+fn rename_top_level(batch: RecordBatch, renames: &BTreeMap<String, String>) -> Result<RecordBatch> {
+    if renames.is_empty() {
+        return Ok(batch);
+    }
+    let fields: Vec<arrow_schema::FieldRef> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| match renames.get(f.name()) {
+            Some(n) => Arc::new(f.as_ref().clone().with_name(n.clone())),
+            None => f.clone(),
+        })
+        .collect();
+    let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        batch.schema().metadata().clone(),
+    ));
+    RecordBatch::try_new(schema, batch.columns().to_vec()).map_err(perr)
+}
+
 fn reorder(batch: &RecordBatch, plan: &SimPlan) -> Result<RecordBatch> {
     if plan.order_by.is_empty() {
         return Ok(batch.clone());
@@ -483,6 +537,14 @@ pub async fn run(
     let schema = schema.ok_or_else(|| CoreError::InvalidArgument("no readable sample".into()))?;
     let sample = arrow_select::concat::concat_batches(&schema, &batches).map_err(perr)?;
     drop(batches);
+    // Files may name a column differently from the table (Delta column
+    // mapping, an Iceberg rename): the plan uses the table's names.
+    let renames = logical_names(&schema, &ds.fields);
+    let sample = rename_top_level(sample, &renames)?;
+    let base_codecs: BTreeMap<String, Compression> = base_codecs
+        .into_iter()
+        .map(|(path, c)| (rename_path(&path, &renames), c))
+        .collect();
     let groups = sampled_rgs.max(2) as usize;
     let rows_per_group = (sample.num_rows() / groups).max(1);
 
@@ -629,6 +691,53 @@ mod tests {
             })
             .collect();
         assert!(select(&mut few, 1).len() >= 2, "at least two row groups");
+    }
+
+    #[test]
+    fn columns_named_differently_in_files_take_the_table_name() {
+        use crate::keycodec::KeyKind;
+        use crate::model::FieldRow;
+        let field = |id: i32, path: &str| FieldRow {
+            field_id: id,
+            name: path.rsplit('.').next().unwrap().into(),
+            path: path.into(),
+            physical_type: "INT64".into(),
+            logical_type: None,
+            is_system_lineage: false,
+            is_tombstoned: false,
+            key_kind: KeyKind::Int,
+            extra_bytes: 0,
+        };
+        let with_id = |name: &str, id: &str| {
+            arrow_schema::Field::new(name, arrow_schema::DataType::Int64, true).with_metadata(
+                std::collections::HashMap::<String, String>::from([(
+                    parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(),
+                    id.to_string(),
+                )]),
+            )
+        };
+        let schema = arrow_schema::Schema::new(vec![
+            with_id("col-5f1e", "1"),
+            with_id("tag", "2"),
+            arrow_schema::Field::new("plain", arrow_schema::DataType::Int64, true),
+        ]);
+        let renames = logical_names(&schema, &[field(1, "id"), field(2, "tag")]);
+        assert_eq!(renames.len(), 1);
+        assert_eq!(renames["col-5f1e"], "id");
+        assert_eq!(rename_path("col-5f1e.x", &renames), "id.x");
+        assert_eq!(rename_path("plain", &renames), "plain");
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![1])) as ArrayRef,
+                Arc::new(arrow_array::Int64Array::from(vec![2])),
+                Arc::new(arrow_array::Int64Array::from(vec![3])),
+            ],
+        )
+        .unwrap();
+        let out = rename_top_level(batch, &renames).unwrap();
+        assert!(out.column_by_name("id").is_some());
+        assert!(out.column_by_name("col-5f1e").is_none());
     }
 
     #[test]

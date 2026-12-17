@@ -1,14 +1,16 @@
 // The sidebar: the pages in the order of an investigation — what is wrong,
 // where, why, then what to do about it and whether it worked.
-import { Scroll, Text, View } from "nsh";
+import { signal, Scroll, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, count } from "../format";
 import { plural } from "../i18n";
 import * as I from "../icons";
-import { choices, dataset, show, state } from "../store";
+import { asDragItem, choices, dataset, dropOnDiff, show, state } from "../store";
 import type { ViewName } from "../types";
-import { Icon, keys, severityTone, tip } from "../ui";
+import { baseName } from "../format";
+import { Icon, severityTone, tip, TYPE } from "../ui";
+import { pageAction } from "../keys";
 
 export interface NavItem {
   view: ViewName;
@@ -77,7 +79,10 @@ function Item(props: { item: NavItem }) {
   const index = () => visiblePages().findIndex((i) => i.view === props.item.view);
   const on = () => state().view === props.item.view;
   const enabled = () => dataset() !== null || props.item.view === "diff";
-  return (
+  // Compare takes a column dropped on it: the page then follows that column.
+  const takesDrops = props.item.view === "diff";
+  const over = signal(false);
+  const button = (
     <Button
       testID={`nav-${props.item.view}`}
       accessibilityLabel={props.item.label()}
@@ -85,8 +90,8 @@ function Item(props: { item: NavItem }) {
       selected={on()}
       disabled={!enabled()}
       onPress={() => show(props.item.view)}
-      tooltip={index() >= 0 && index() < 9 ? tip(props.item.label(), `mod+${index() + 1}`) : undefined}
-      class={`h-7 flex-row items-center gap-2 rounded-md px-2 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 ${on() ? "bg-sidebar-accent" : "hover:bg-sidebar-accent"}`}
+      tooltip={tip(props.item.label(), index() >= 0 ? pageAction(index()) : undefined)}
+      class={`h-7 flex-row items-center gap-2 rounded-md px-2 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 ${on() ? "bg-sidebar-accent" : "hover:bg-sidebar-accent"} ${over() ? "ring-2 ring-primary" : ""}`}
     >
       <Icon icon={props.item.icon} size={15} class={on() ? "text-foreground" : "text-muted-foreground"} />
       <Text class={`flex-1 text-[13px] ${on() ? "font-medium text-foreground" : "text-sidebar-foreground"} line-clamp-1`}>{props.item.label()}</Text>
@@ -100,9 +105,61 @@ function Item(props: { item: NavItem }) {
       </If>
     </Button>
   );
+  if (!takesDrops) return button;
+  return (
+    <View
+      testID={`drop-${props.item.view}`}
+      canDrop={(v: unknown) => asDragItem(v)?.kind === "column"}
+      onDragEnter={() => over.set(true)}
+      onDragLeave={() => over.set(false)}
+      onDrop={(e: { value: unknown }) => {
+        over.set(false);
+        dropOnDiff(e.value);
+      }}
+    >
+      {button}
+    </View>
+  );
 }
 
-export function Sidebar() {
+/** A section title of the macOS source list. */
+function SourceHeader(props: { title: string }) {
+  return <Text role="header" class={`px-2 pb-1 pt-1 ${TYPE.micro} font-semibold text-muted-foreground`}>{props.title}</Text>;
+}
+
+/** macOS: a source list in the system's sidebar material, its sections the
+ *  dataset (what is open, and its size) and its views. */
+function SourceList() {
+  return (
+    <View testID="sidebar" role="navigation" class="flex-1">
+      <Scroll class="flex-1">
+        <View class="gap-4 px-2 pb-3 pt-2">
+          <View testID="sidebar-section-dataset" class="gap-0.5">
+            <SourceHeader title={t("nav.dataset")} />
+            <If when={dataset()} else={<Text class={`px-2 ${TYPE.caption} text-muted-foreground`}>{state().diff ? t("bar.comparison") : t("nav.noDataset")}</Text>}>
+              {(d) => (
+                <View testID="sidebar-dataset" class="gap-0.5 rounded-md px-2 py-1">
+                  <Text class={`${TYPE.body} font-medium text-foreground line-clamp-1`}>{state().source ? baseName(state().source!) : d().dataset.format}</Text>
+                  <Text class={`${TYPE.micro} tabular-nums text-muted-foreground line-clamp-1`}>{`${d().dataset.format}${d().dataset.format_version ? ` v${d().dataset.format_version}` : ""} · ${plural("ov.files", d().totals.active_data_files)} · ${bytes(d().totals.active_data_bytes)}`}</Text>
+                  <If when={d().dataset.partial}>
+                    <Text class={`${TYPE.micro} text-medium`}>{t("ov.partial")}</Text>
+                  </If>
+                </View>
+              )}
+            </If>
+          </View>
+          <View testID="sidebar-section-views" class="gap-0.5">
+            <SourceHeader title={t("nav.views")} />
+            <Each of={NAV.filter((x) => x.shown?.() ?? true)}>{(x) => <Item item={x()} />}</Each>
+          </View>
+        </View>
+      </Scroll>
+    </View>
+  );
+}
+
+export function Sidebar(props: { sourceList?: boolean }) {
+  if (props.sourceList) return <SourceList />;
   const o = () => dataset();
   return (
     <View testID="sidebar" role="navigation" class="flex-1 bg-sidebar">
@@ -133,4 +190,3 @@ export function Sidebar() {
   );
 }
 
-export { keys };

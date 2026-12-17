@@ -1,6 +1,6 @@
 // Preferences and recent sources, kept on the device by nsh's `Storage` (the
 // platform's app data directory; memory in tests).
-import { signal, Storage } from "nsh";
+import { setFontScale, signal, Storage } from "nsh";
 import type { ScanRequest, SimPlan } from "./types";
 
 export type Appearance = "system" | "light" | "dark" | "paper";
@@ -27,7 +27,12 @@ export interface Prefs {
   keys: Record<string, string[]>;
   /** The window's layout as the user left it. */
   layout?: Layout;
+  /** The app's text size: the system's, or a scale of its own (Settings). */
+  textScale?: number | "system";
 }
+
+/** The text sizes Settings offers, as scales of the default. */
+export const TEXT_SCALES = [0.9, 1, 1.15, 1.3] as const;
 
 /** The parts of the window the user sizes, shows and hides. */
 export interface Layout {
@@ -75,6 +80,7 @@ async function readPrefs(): Promise<Prefs> {
         plans: p.plans && typeof p.plans === "object" ? p.plans : {},
         keys: p.keys && typeof p.keys === "object" ? p.keys : {},
         layout: p.layout && typeof p.layout === "object" ? p.layout : undefined,
+        textScale: p.textScale === "system" || (typeof p.textScale === "number" && p.textScale > 0 && p.textScale < 3) ? p.textScale : undefined,
       });
     }
   } catch {
@@ -150,4 +156,20 @@ export function saveKeys(datasetId: string, keys: string[]) {
     else delete next[datasetId];
     return { ...p, keys: next };
   });
+}
+
+/** The app's text size: the system's, or a scale of its own (Settings ›
+ *  General), at once for every text that allows font scaling. */
+export function applyTextScale(scale: number | "system" | undefined) {
+  try {
+    setFontScale(scale === undefined ? "system" : scale);
+  } catch {
+    // An invalid scale, or no renderer to tell (tests): the system's.
+  }
+}
+
+/** Sets the app's text size and keeps it. */
+export function setTextScale(scale: number | "system") {
+  applyTextScale(scale);
+  updatePrefs((p) => ({ ...p, textScale: scale }));
 }

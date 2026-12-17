@@ -52,10 +52,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The nsh CLI at the line the app is built against; it downloads
       # TypeScript's native compiler (checked against its pinned hash).
-      - run: cargo install nsh-cli --version '~0.9' --locked
+      - run: cargo install nsh-cli --version '~0.10' --locked
+      # Machine-readable diagnostics (nsh 0.10): each one becomes an
+      # annotation at its file and line in the PR; any error fails the job.
       - name: nsh check
         working-directory: crates/corecut-gui
-        run: nsh check
+        run: |
+          set +e
+          nsh check --format json > nsh-check.json
+          status=$?
+          set -e
+          jq -r '.diagnostics[] | "::\(if .severity == "error" then "error" else "warning" end)\(if .file then " file=crates/corecut-gui/\(.file)\(if .line then ",line=\(.line),col=\(.column // 1)" else "" end)" else "" end)::\(.code): \(.message | gsub("\n"; " "))"' nsh-check.json || cat nsh-check.json
+          jq -r '"nsh check: \(.errors) error(s), \(.warnings) warning(s)"' nsh-check.json || true
+          exit $status
 
   scale:
     name: Scale benchmark (work budgets)
@@ -64,7 +73,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release -p corecut-gui --test scale_bench --locked -- --ignored --nocapture
+      - run: cargo test --release -p corecut-gui --test scale_bench --locked -- --ignored --nocapture --test-threads=1
 
   scale-gate:
     name: Scale gate (a million Iceberg files from manifests)

@@ -43,7 +43,7 @@ pub struct GateArgs {
 #[command(
     name = "corecut",
     version,
-    about = "Physical inspector for Parquet, Iceberg and Lance datasets"
+    about = "Physical inspector for Parquet, Iceberg, Delta Lake and Lance datasets"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -108,8 +108,8 @@ pub enum Command {
         /// Rewrite metadata path prefixes, FROM=TO (repeatable).
         #[arg(long = "rewrite-prefix", value_name = "FROM=TO")]
         rewrite_prefix: Vec<String>,
-        /// Skip orphan analysis: Iceberg and Lance tables are listed by their
-        /// metadata directories only, never data/.
+        /// Skip orphan analysis: Iceberg, Delta and Lance tables are listed by
+        /// their metadata directories only, never data/.
         #[arg(long)]
         no_orphans: bool,
         /// Read every data file's footer. By default an Iceberg table of more
@@ -117,6 +117,10 @@ pub enum Command {
         /// footers of a 200-file sample.
         #[arg(long)]
         full_footers: bool,
+        /// Read a directory with a `_delta_log/` as plain Parquet files
+        /// (every file, removed ones included), as before Delta support.
+        #[arg(long)]
+        as_parquet: bool,
         /// TOML price profile for cost estimates.
         #[arg(long)]
         price_profile: Option<PathBuf>,
@@ -218,7 +222,8 @@ pub enum Command {
         /// Emit a script: duckdb, spark, iceberg, trino, lance-maintenance.
         #[arg(long)]
         emit_sql: Option<String>,
-        /// Catalog table identifier for iceberg/trino scripts.
+        /// Catalog table identifier for iceberg/trino scripts (optional for
+        /// Delta spark scripts, which otherwise name the table by its path).
         #[arg(long)]
         table: Option<String>,
         /// Snapshot retention used by expiry statements.

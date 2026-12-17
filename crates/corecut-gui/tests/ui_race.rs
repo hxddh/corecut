@@ -38,7 +38,13 @@ fn sampling_result_of_an_old_plan_is_dropped() {
     assert!(corecut_gui::bridge().state().sample.is_none());
 
     // Cancel with Esc: the projection stays estimated and nothing is busy.
+    // Esc cancels only a running job, so wait until the sample shows as
+    // running before pressing it.
     app.press("id:sample").unwrap();
+    app.wait_until("sampling", Duration::from_secs(30), |s| {
+        s.texts().iter().any(|t| t.starts_with("Sampling"))
+    })
+    .unwrap();
     app.press_key("escape").unwrap();
     app.wait_until("condition", Duration::from_secs(30), |s| {
         !s.texts().iter().any(|t| t.starts_with("Sampling"))
@@ -50,7 +56,10 @@ fn sampling_result_of_an_old_plan_is_dropped() {
     })
     .unwrap();
 
-    // A fresh sample for the current plan lands.
+    // A fresh sample for the current plan lands. The screen catches up with
+    // the finished job on its next revision check.
+    app.wait_for_within("id:sample", Duration::from_secs(10))
+        .unwrap();
     app.press("id:sample").unwrap();
     app.wait_until("condition", Duration::from_secs(60), |s| {
         s.texts().contains(&"Measured")

@@ -55,6 +55,9 @@ pub struct ScanOptions {
     /// Declared query keys (column paths): they always get per-file
     /// intervals on a table modelled from its manifests.
     pub keys: Vec<String>,
+    /// Read a directory with a `_delta_log/` as plain Parquet files, as
+    /// Corecut did before it read Delta logs (`--as-parquet`).
+    pub as_parquet: bool,
 }
 
 impl Default for ScanOptions {
@@ -73,6 +76,7 @@ impl Default for ScanOptions {
             full_footers: false,
             footer_sample: crate::formats::manifest_stats::DEFAULT_FOOTER_SAMPLE,
             keys: Vec::new(),
+            as_parquet: false,
         }
     }
 }
@@ -278,7 +282,7 @@ pub async fn scan_with(
     let calib = WindowCalibrator::new(opts.initial_window);
     let root_key = loc.root_key();
     let tree = if opts.skip_orphans {
-        metadata_listing(loc, reader.as_ref(), &root_key, opts.metadata.is_some(), cx).await?
+        metadata_listing(loc, reader.as_ref(), &root_key, opts, cx).await?
     } else {
         None
     };
@@ -317,6 +321,7 @@ pub async fn scan_with(
         }
         (Format::Lance, None) => formats::lance::scan_dataset(&ctx, &mut b).await?,
         (Format::Iceberg, _) => formats::iceberg::scan_table(&ctx, &mut b).await?,
+        (Format::Delta, _) => formats::delta::scan_table(&ctx, &mut b).await?,
         (Format::Parquet, None) => {
             let files = formats::parquet::select_data_files(&ctx, &mut b);
             formats::parquet::scan_files(&ctx, &mut b, &files).await?;
@@ -328,16 +333,17 @@ pub async fn scan_with(
 /// Why orphan analysis is off under [`ScanOptions::skip_orphans`].
 pub const SKIPPED_ORPHANS: &str = "orphan listing skipped (--no-orphans)";
 
-/// The metadata directories of an Iceberg or Lance table at a directory
+/// The metadata directories of an Iceberg, Delta or Lance table at a directory
 /// location, or `None` when it is neither (or not a directory): the scan
 /// then lists the whole location. A missing directory lists as empty.
 async fn metadata_listing(
     loc: &Location,
     reader: &dyn RangeReader,
     root_key: &str,
-    explicit_iceberg: bool,
+    opts: &ScanOptions,
     cx: &ProbeCx,
 ) -> Result<Option<Vec<ListEntry>>> {
+    let explicit_iceberg = opts.metadata.is_some();
     let dir = match loc {
         Location::S3 { key, .. } if key.is_empty() || key.ends_with('/') => key.clone(),
         Location::S3 { key, .. } => format!("{key}/"),
@@ -370,6 +376,17 @@ async fn metadata_listing(
         .filter_map(rel)
         .any(|r| r.ends_with(".manifest"))
     {
+        // Not Lance: a Delta log, or a plain directory listed whole.
+        if !opts.as_parquet {
+            let log = list("_delta_log").await?;
+            if log
+                .iter()
+                .filter_map(rel)
+                .any(|r| formats::delta::is_delta_log(&r))
+            {
+                return Ok(Some(log));
+            }
+        }
         return Ok(None);
     }
     versions.extend(list("_indices").await?);
@@ -428,6 +445,7 @@ fn detect_format(ctx: &ScanCtx<'_>) -> Format {
     }
     let mut lance = false;
     let mut iceberg = false;
+    let mut delta = false;
     for e in ctx.listing {
         let Some(rel) = ctx.rel(&e.key) else { continue };
         if rel.starts_with("_versions/") && rel.ends_with(".manifest") {
@@ -440,9 +458,16 @@ fn detect_format(ctx: &ScanCtx<'_>) -> Format {
         {
             iceberg = true;
         }
+        if !ctx.opts.as_parquet && formats::delta::is_delta_log(rel) {
+            delta = true;
+        }
     }
+    // A UniForm table keeps Iceberg metadata beside its Delta log: the log
+    // is the source of truth.
     if lance {
         Format::Lance
+    } else if delta {
+        Format::Delta
     } else if iceberg {
         Format::Iceberg
     } else {
@@ -545,6 +570,62 @@ impl ScanCtx<'_> {
     }
 }
 
+/// Decode work in flight on the blocking pool: one per core.
+fn decode_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        Arc::new(tokio::sync::Semaphore::new(n))
+    })
+}
+
+static INLINE_DECODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Decode on the async worker that read the bytes, as before 5.0 (tests
+/// compare the two; results are the same).
+#[doc(hidden)]
+pub fn set_inline_decode(inline: bool) {
+    INLINE_DECODE.store(inline, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[doc(hidden)]
+pub fn inline_decode() -> bool {
+    INLINE_DECODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Run CPU-bound decoding (a Parquet footer, an Avro manifest) on Tokio's
+/// blocking pool, at most one task per core at a time, so the async
+/// workers keep driving I/O: [`ScanCtx::probe_each`]'s pending futures
+/// still bound how many reads are in flight, and only the decode waits for
+/// a slot. Outside a runtime it runs in place.
+pub async fn decode<R, F>(f: F) -> Result<R>
+where
+    R: Send + 'static,
+    F: FnOnce() -> Result<R> + Send + 'static,
+{
+    if inline_decode() {
+        return f();
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return f();
+    };
+    let Ok(permit) = decode_slots().clone().acquire_owned().await else {
+        return f();
+    };
+    match rt
+        .spawn_blocking(move || {
+            let _slot = permit;
+            f()
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // The runtime is shutting down.
+        Err(_) => Err(CoreError::Cancelled),
+    }
+}
+
 /// Rescale decimal sort keys of a field to the largest scale any file uses,
 /// so keys compare by value across files. A bound that overflows `i128` at the
 /// larger scale is dropped (unknown bytes) rather than kept out of order.
@@ -608,6 +689,9 @@ pub struct Builder {
     pub dry_run: Option<DryRunEstimate>,
     /// Decimal scale per (file, field), for aligning keys across files.
     pub decimal_scales: BTreeMap<(u64, i32), i32>,
+    /// Grace period for unreferenced files when the format asks for a
+    /// longer one than the scan's (a Delta table's file retention).
+    pub orphan_grace_hours: Option<u64>,
     failures: BTreeMap<String, u64>,
     /// The format's classification of listed objects ([`Builder::add_listed`]).
     listed: Option<(Classifier, usize)>,
@@ -641,6 +725,7 @@ impl Builder {
             retention_fused: false,
             dry_run: None,
             decimal_scales: BTreeMap::new(),
+            orphan_grace_hours: None,
             failures: BTreeMap::new(),
             listed: None,
             suppressed: None,
@@ -667,13 +752,24 @@ impl Builder {
     pub fn add_listed(&mut self, ctx: &ScanCtx<'_>, classify: Classifier) {
         let start = self.files.len();
         let orphans = self.orphans_enabled();
+        let grace_ms = self.grace_ms(ctx);
         for e in ctx.listing {
             let Some(rel) = ctx.rel(&e.key) else { continue };
-            if let Some(row) = listed_row(&classify, e, rel, orphans, ctx.now_ms, ctx.grace_ms()) {
+            if let Some(row) = listed_row(&classify, e, rel, orphans, ctx.now_ms, grace_ms) {
                 self.add_file(row);
             }
         }
         self.listed = Some((classify, start));
+    }
+
+    /// The grace period applied to unreferenced files.
+    fn grace_hours(&self, ctx: &ScanCtx<'_>) -> u64 {
+        self.orphan_grace_hours
+            .unwrap_or(ctx.opts.orphan_grace_hours)
+    }
+
+    fn grace_ms(&self, ctx: &ScanCtx<'_>) -> i64 {
+        (self.grace_hours(ctx) as i64).saturating_mul(3_600_000)
     }
 
     /// Remember a reason that came after `--no-orphans` disabled analysis.
@@ -734,7 +830,7 @@ impl Builder {
         let has_table_sort = self
             .table_keys
             .iter()
-            .any(|k| k.source == KeySource::SortOrder);
+            .any(|k| matches!(k.source, KeySource::SortOrder | KeySource::Clustering));
         if !has_table_sort {
             for (id, n) in &self.sort_votes {
                 if probed > 0 && (2 * n > probed || (probed == 1 && *n == 1)) {
@@ -772,9 +868,53 @@ impl Builder {
         *self.failures.entry(err.code().to_string()).or_default() += 1;
     }
 
+    /// Made-up field ids are handed out as footers arrive; renumber them
+    /// by the first file (and column position in it) that has each, so a
+    /// directory of files of several schemas gets the same ids however its
+    /// reads and decodes finish. Expects chunks sorted by file.
+    fn renumber_synthetic_fields(&mut self) {
+        let mut first: HashMap<i32, (u64, usize)> = HashMap::new();
+        let (mut file, mut pos) = (None, 0usize);
+        for c in &self.chunks {
+            if file == Some(c.file_id) {
+                pos += 1;
+            } else {
+                (file, pos) = (Some(c.file_id), 0);
+            }
+            if !FieldRegistry::is_explicit(c.field_id) {
+                first.entry(c.field_id).or_insert((c.file_id, pos));
+            }
+        }
+        let map = self.fields.renumber_synthetic(|id| first.get(&id).copied());
+        if map.is_empty() {
+            return;
+        }
+        let re = |id: i32| map.get(&id).copied().unwrap_or(id);
+        for c in &mut self.chunks {
+            c.field_id = re(c.field_id);
+        }
+        self.decimal_scales = std::mem::take(&mut self.decimal_scales)
+            .into_iter()
+            .map(|((f, id), s)| ((f, re(id)), s))
+            .collect();
+        self.sort_votes = std::mem::take(&mut self.sort_votes)
+            .into_iter()
+            .map(|(id, n)| (re(id), n))
+            .collect();
+        for k in &mut self.table_keys {
+            k.field_id = re(k.field_id);
+        }
+        for i in &mut self.indices {
+            for f in &mut i.fields {
+                *f = re(*f);
+            }
+        }
+    }
+
     fn finish(mut self, ctx: &ScanCtx<'_>) -> ScanOutput {
         // Footers arrive in any order: the model does not.
         self.chunks.sort_by_key(|c| c.file_id);
+        self.renumber_synthetic_fields();
         align_decimal_scales(&mut self.chunks, &self.decimal_scales);
         for (code, n) in std::mem::take(&mut self.failures) {
             self.warn(
@@ -808,13 +948,14 @@ impl Builder {
                     listing_start,
                     root_key: ctx.root_key.clone(),
                     now_ms: ctx.now_ms,
-                    grace_ms: ctx.grace_ms(),
+                    grace_ms: self.grace_ms(ctx),
                     suppressed: self.suppressed.take(),
                 })
             }
             _ => None,
         };
         self.finish_table_keys();
+        let orphan_grace_hours = self.grace_hours(ctx);
         let location = ctx.loc.display_safe();
         let mut h = Sha256::new();
         h.update(location.as_bytes());
@@ -831,7 +972,7 @@ impl Builder {
             reader_feature_flags: self.reader_feature_flags,
             writer_feature_flags: self.writer_feature_flags,
             orphan_analysis: self.orphan_analysis,
-            orphan_grace_hours: ctx.opts.orphan_grace_hours,
+            orphan_grace_hours,
             warnings: self.warnings.into_iter().collect(),
             telemetry: ctx.cx.telemetry.snapshot(),
             partial: self.partial,

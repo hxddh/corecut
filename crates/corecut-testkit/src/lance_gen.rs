@@ -44,8 +44,45 @@ pub fn v2_file(
     schema: &[(i32, &str)],
     version: (u16, u16),
 ) -> V2File {
+    v2_file_with_layouts(columns, rows, schema, version, &[])
+}
+
+/// The `Encoding` of a 2.1+ page with structural layout `layout`
+/// (`PageLayout` arm: 1 mini-block, 2 constant, 3 full-zip, 4 blob) wrapped
+/// in a `google.protobuf.Any`.
+pub fn page_layout_encoding(arm: u32) -> Vec<u8> {
+    use corecut_proto::file2::{Any, PageLayout};
+    let some = Some(vec![0x08, 0x01]);
+    let layout = PageLayout {
+        mini_block_layout: (arm == 1).then(|| some.clone()).flatten(),
+        constant_layout: (arm == 2).then(Vec::new),
+        full_zip_layout: (arm == 3).then(|| some.clone()).flatten(),
+        blob_layout: (arm == 4).then(|| some.clone()).flatten(),
+    };
+    let any = Any {
+        type_url: "/lance.encodings21.PageLayout".into(),
+        value: layout.encode_to_vec(),
+    };
+    Encoding {
+        direct: Some(DirectEncoding {
+            encoding: any.encode_to_vec(),
+        }),
+    }
+    .encode_to_vec()
+}
+
+/// [`v2_file`] whose column `i` pages are written with the `PageLayout`
+/// arm `layouts[i]` (see [`page_layout_encoding`]); columns past the end of
+/// `layouts` get an opaque 2.0-style encoding.
+pub fn v2_file_with_layouts(
+    columns: &[Vec<u64>],
+    rows: u64,
+    schema: &[(i32, &str)],
+    version: (u16, u16),
+    layouts: &[u32],
+) -> V2File {
     let mut out = Vec::new();
-    let enc = Encoding {
+    let legacy = Encoding {
         direct: Some(DirectEncoding {
             encoding: vec![0x08, 0x01],
         }),
@@ -54,6 +91,9 @@ pub fn v2_file(
     let mut metas = Vec::new();
     let mut column_bytes = Vec::new();
     for (ci, pages) in columns.iter().enumerate() {
+        let enc = layouts
+            .get(ci)
+            .map_or_else(|| legacy.clone(), |a| page_layout_encoding(*a));
         let mut page_msgs = Vec::new();
         for size in pages {
             let off = out.len() as u64;
@@ -68,7 +108,7 @@ pub fn v2_file(
         }
         column_bytes.push(pages.iter().sum());
         metas.push(ColumnMetadata {
-            encoding: Some(enc.clone()),
+            encoding: Some(legacy.clone()),
             pages: page_msgs,
             buffer_offsets: vec![],
             buffer_sizes: vec![],

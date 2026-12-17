@@ -1,7 +1,7 @@
 # Corecut
 
 A read-only physical inspector for columnar data and lakehouse tables:
-Parquet, Apache Iceberg v1–v3 and Lance. Corecut reads footers and table
+Parquet, Apache Iceberg v1–v3, Delta Lake and Lance. Corecut reads footers and table
 metadata with suffix `Range` requests, never writes to storage, and reduces
 every format to one model of files, row groups (fragments) and column chunks.
 
@@ -11,8 +11,8 @@ every format to one model of files, row groups (fragments) and column chunks.
   table can be sorted by one key, so every other high-cardinality column
   looks out of order. Corecut judges order on query keys only — declared
   (`--key`, the app's Columns page), else the table's own (an Iceberg sort
-  order or identifier fields, Parquet `sorting_columns`, Lance scalar
-  indices), else the column the data is visibly written by. With none
+  order or identifier fields, Delta liquid clustering columns, Parquet
+  `sorting_columns`, Lance scalar indices), else the column the data is visibly written by. With none
   known, it names candidates instead of guessing.
 - **Zone-map overlap.** Every column chunk's `[min, max]` is an interval on
   the column's value axis. The **EBSF** (expected byte scan fraction) is the
@@ -24,13 +24,18 @@ every format to one model of files, row groups (fragments) and column chunks.
 - **Encoding and bytes.** Compressed bytes per column, codecs, dictionary
   pages that fell back to PLAIN, dead (dropped or tombstoned) columns,
   deleted rows, orphan and historical files.
-- **Rules R1–R9.** Dictionary degradation, uncompressed columns, out-of-order
+- **Rules R1–R10.** Dictionary degradation, uncompressed columns (judged on
+  the values' real size when Parquet size statistics record it), out-of-order
   data on a query key (row groups and whole files), small files, index gaps, accumulated deletes, dead columns, snapshot
-  retention and orphans. Each finding links to the SQL that proves it.
+  retention, orphans, and variant columns whose shredding misses the data
+  (R10: bytes left in the residual `value`, `typed_value` columns that stay
+  null). Each finding links to the SQL that proves it.
 - **Relayout simulation.** Projects a rewrite (ORDER BY, Z-order or Hilbert,
   codec, Bloom filters, target file size): stage 1 from statistics alone,
   stage 2 calibrated on sampled row groups. Emits DuckDB, Spark, Iceberg,
-  Trino or Lance maintenance scripts.
+  Trino or Lance maintenance scripts (for Delta: Spark `OPTIMIZE`/`ZORDER BY`
+  or `CLUSTER BY`, `REORG … APPLY (PURGE)`, `VACUUM`; Trino `optimize` and
+  `vacuum`; DuckDB `delta_scan` checks).
 
 - **Scopes.** Any slice of a dataset — the files a finding points at, one
   partition, one writer, recent files — re-assessed in memory. A partition
@@ -104,9 +109,18 @@ corecut rank ./history --top 10 --sort waste --fail-on high          # rank ever
 CORECUT_CATALOG_TOKEN=… corecut scan https://catalog.example.com/api/catalog/v1/wh/namespaces/sales/tables/orders
 ```
 
-`--no-orphans` skips orphan analysis: Iceberg and Lance tables are then
-listed by their metadata directories only, never `data/`, which is much
+`--no-orphans` skips orphan analysis: Iceberg, Delta and Lance tables are
+then listed by their metadata directories only, never `data/`, which is much
 faster on tables with millions of objects.
+
+**Delta Lake.** A directory with a `_delta_log/` is read as a Delta table:
+the last checkpoint (classic, multi-part, or v2 with sidecars) and the
+commits after it are replayed, so removed files no longer count, deletion
+vectors count as deleted rows, and column-mapped files report logical
+column names. Removed files inside `delta.deletedFileRetentionDuration`
+are history, not orphans. A table that requires a reader feature Corecut
+does not know is refused (`E_UNSUPPORTED`) rather than misread.
+`--as-parquet` reads the directory as plain Parquet files, as before.
 
 `corecut report` writes a snapshot's diagnosis as a document to hand on:
 Markdown, or one self-contained HTML page (no scripts, no external
@@ -152,9 +166,12 @@ Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
 0 ok, 1 error, 2 usage, 3 partial (budget reached), 4 cancelled, 5 SQL
 rejected, 6 a finding at or above `--fail-on`.
 
-S3 credentials follow the AWS chain: environment, profile (static keys in
-`~/.aws/credentials` or `~/.aws/config`; SSO, role and `credential_process`
-profiles through `aws configure export-credentials`), ECS, IMDSv2.
+S3 credentials follow the AWS chain: environment, web identity (IRSA:
+`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` through STS), profile (static
+keys in `~/.aws/credentials` or `~/.aws/config`; SSO, role and
+`credential_process` profiles through `aws configure export-credentials`),
+container (ECS, EKS Pod Identity's `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`),
+IMDSv2. Keys a REST catalog vends are fetched again before they expire.
 `--profile`, `--endpoint`, `--region`, `--path-style` and `--no-sign`
 override it.
 
@@ -249,6 +266,24 @@ leave the server.
 `path_style` and `anonymous` for S3; `scan_dataset` also takes
 `skip_orphans` and `keys` (the columns queries filter on). The inspection and simulation tools and `run_evidence_sql`
 take `scope`; `simulate_relayout` takes `rewrite` and `query`.
+
+Every tool has a `title`, `annotations` (read-only, open-world) and an
+`outputSchema` for its `structuredContent`. Each call runs on its own, so
+`ping` is answered and `notifications/cancelled` stops a call (which then
+gets no response) while a scan runs; a call whose `_meta` carries a
+`progressToken` gets `notifications/progress` (requests made so far, at
+most 5 a second) from `scan_dataset` and from sampling in
+`simulate_relayout`. In-session archives (`mem:N`) are kept up to about
+2 GiB, least recently used dropped first.
+
+Protocol revisions 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 and
+2024-11-05 are served. A client that opens with `initialize` keeps the
+negotiated revision (2025-11-25 at most: 2026-07-28 has no handshake). A
+request whose `_meta` names `io.modelcontextprotocol/protocolVersion`
+2026-07-28 (with `io.modelcontextprotocol/clientCapabilities`) is served
+statelessly by that revision: `server/discover`, `resultType` on every
+result, `ttlMs`/`cacheScope` on `tools/list`, no `ping`, and `-32022` for a
+revision the server does not know.
 
 ## Build
 

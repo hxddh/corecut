@@ -3,12 +3,12 @@
 // (`follow`), so a stale request can never overwrite a newer view (the
 // bridge drops it).
 
-import { announce, Clipboard, computed, resource, signal } from "nsh";
+import { announce, Clipboard, computed, signal } from "nsh";
 import { Corecut } from "corecut-native";
 import { Menu } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { saveKeys, savedKeys } from "./prefs";
-import type { ColumnPhysics, ColumnStats, Finding, Forensics, FragmentMatrix, ScanRequest, Scope, SimPlan, State, ViewName } from "./types";
+import type { ColumnPhysics, ColumnStats, DragItem, Finding, Forensics, FragmentMatrix, PartitionHeat, ScanRequest, Scope, SimPlan, State, ViewName } from "./types";
 
 /** The heavy parts last read, by name: kept (the same objects) while their
  *  fingerprint stays, so the views that read only them do no work. */
@@ -28,7 +28,12 @@ function readState(): State {
 }
 
 export const state = signal<State>(readState());
-export const toast = signal<string | null>(null);
+/** What the toast says, and the one thing it offers to do (Show in Finder). */
+export interface Toast {
+  message: string;
+  action?: { label: string; run: () => void };
+}
+export const toast = signal<Toast | null>(null);
 export const drawerOpen = signal(false);
 
 /** The advanced scan options; every scan (URI, folder, menu, drop) uses them. */
@@ -66,9 +71,10 @@ export function scanUri(uri: string, dryRun = false) {
 export const TOAST_MS = 6000;
 let toastTimer: number | undefined;
 
-/** Shows `message` as a toast that dismisses itself after `TOAST_MS`. */
-export function notify(message: string) {
-  toast.set(message);
+/** Shows `message` as a toast that dismisses itself after `TOAST_MS`,
+ *  with `action` as its button when given. */
+export function notify(message: string, action?: Toast["action"]) {
+  toast.set({ message, action });
   // Screen readers hear it too: the toast is not focused.
   try {
     announce(message);
@@ -162,45 +168,53 @@ const scopeKey = computed(() => `${state().snapshot_at_ms ?? ""}|${JSON.stringif
 /** The column picked for zone maps. */
 const columnKey = computed(() => state().column);
 
-/** The selected column's physics: loaded off the UI thread again only when
- *  the column, the dataset, the scope or the bucket count changes. */
-const physicsResource = resource(
-  () => {
+/** The selected column's physics, loaded off the UI thread again only when
+ *  the column, the dataset, the scope or the bucket count changes (what it
+ *  reads before its first `await`): a newer load supersedes a running one,
+ *  and the strip in view stays while the next one loads. */
+const physicsLoad = computed(
+  async () => {
     const d = dataset();
     const column = columnKey();
-    if (!d || !column) return "none";
-    return `${d.dataset.dataset_id}|${scopeKey()}|${column}|${skylineBuckets()}`;
-  },
-  async (key) => {
-    if (key === "none") return null;
+    const buckets = skylineBuckets();
+    scopeKey();
+    if (!d || !column) return null;
     try {
-      return JSON.parse(await Corecut.columnView(skylineBuckets())) as ColumnPhysics;
+      return JSON.parse(await Corecut.columnView(buckets)) as ColumnPhysics;
     } catch {
       return null;
     }
   },
   { initialValue: null as ColumnPhysics | null },
 );
-export const physics = computed<ColumnPhysics | null>(() => (dataset() && columnKey() ? physicsResource() : null));
+export const physics = computed<ColumnPhysics | null>(() => (dataset() && columnKey() ? physicsLoad() : null));
 
 /** The dataset and scope in view, as a key (`"none"` without a dataset). */
-const viewKey = () => (dataset() ? `${dataset()!.dataset.dataset_id}|${scopeKey()}` : "none");
+const viewKey = computed(() => (dataset() ? `${dataset()!.dataset.dataset_id}|${scopeKey()}` : "none"));
+
+/** A report of the scope in view, loaded off the UI thread whenever the
+ *  dataset or the scope changes (`null` without a dataset). */
+function scopeReport<T>(load: () => Promise<string>) {
+  const loaded = computed(
+    async () => {
+      if (viewKey() === "none") return null;
+      try {
+        return JSON.parse(await load()) as T | null;
+      } catch {
+        return null;
+      }
+    },
+    { initialValue: null as T | null },
+  );
+  return computed<T | null>(() => (dataset() ? loaded() : null));
+}
 
 /** Writer cohorts and snapshot anatomy of the scope in view. */
-const forensicsResource = resource(
-  viewKey,
-  async (key) => (key === "none" ? null : (JSON.parse(await Corecut.forensics()) as Forensics)),
-  { initialValue: null as Forensics | null },
-);
-export const forensics = computed<Forensics | null>(() => (dataset() ? forensicsResource() : null));
-
+export const forensics = scopeReport<Forensics>(() => Corecut.forensics());
 /** The fragment matrix of the scope in view. */
-const matrixResource = resource(
-  viewKey,
-  async (key) => (key === "none" ? null : (JSON.parse(await Corecut.matrix()) as FragmentMatrix)),
-  { initialValue: null as FragmentMatrix | null },
-);
-export const matrix = computed<FragmentMatrix | null>(() => (dataset() ? matrixResource() : null));
+export const matrix = scopeReport<FragmentMatrix>(() => Corecut.matrix());
+/** Small files per partition and time bucket in the scope in view. */
+export const heat = scopeReport<PartitionHeat>(() => Corecut.heat());
 
 /** The query keys order is judged on. */
 export function queryKeys(): string[] {
@@ -344,6 +358,49 @@ export function contextMenu(items: { label: string; onSelect: () => void }[]) {
 /** Scans the open dataset again and compares it with how it was. */
 export function rescanAndCompare() {
   void run(Corecut.rescanAndDiff(scanOptionsJson()));
+}
+
+/** Whether the evidence pane's find bar (mod+F) is open. */
+export const findOpen = signal(false);
+
+/** The column the Compare page follows (a column dropped on it), `null` for all. */
+export const diffColumn = signal<string | null>(null);
+
+/** What a drag carries, when it is one of the workbench's own (a column or a partition). */
+export function asDragItem(v: unknown): DragItem | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  if (o.kind === "column" && typeof o.path === "string" && typeof o.field_id === "number") return { kind: "column", path: o.path, field_id: o.field_id };
+  if (o.kind === "partition" && typeof o.value === "string") return { kind: "partition", value: o.value, label: typeof o.label === "string" ? o.label : o.value };
+  return null;
+}
+
+/** A column as a drag carries it. */
+export function columnDrag(c: { path: string; field_id: number }): DragItem {
+  return { kind: "column", path: c.path, field_id: c.field_id };
+}
+
+/** A partition (its JSON) as a drag carries it. */
+export function partitionDrag(value: string, label: string): DragItem {
+  return { kind: "partition", value, label };
+}
+
+/** A drag let go on the Compare page (or its sidebar entry): a column becomes
+ *  the one it follows. */
+export function dropOnDiff(v: unknown): boolean {
+  const item = asDragItem(v);
+  if (item?.kind !== "column") return false;
+  diffColumn.set(item.path);
+  show("diff");
+  return true;
+}
+
+/** A drag let go on the scope: a partition becomes the part in view. */
+export function dropOnScope(v: unknown): boolean {
+  const item = asDragItem(v);
+  if (item?.kind !== "partition") return false;
+  setScope({ kind: "partition", value: item.value });
+  return true;
 }
 
 /** Whether the quick switcher (mod+K) is open. */

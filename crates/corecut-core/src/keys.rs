@@ -27,6 +27,8 @@ pub enum KeySource {
     Identifier,
     /// A Lance scalar index.
     Index,
+    /// A Delta table's liquid clustering columns (`delta.clustering`).
+    Clustering,
     /// The data is visibly written in this column's order.
     Inferred,
 }

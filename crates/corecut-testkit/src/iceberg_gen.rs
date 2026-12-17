@@ -676,3 +676,123 @@ pub fn many_files_table(base: &str, files: usize) -> Vec<GenFile> {
     out.push(GenFile::new("metadata/version-hint.text", b"1".to_vec()).aged(old));
     out
 }
+
+// ---------------------------------------------------------------------------
+// Building blocks for partitioned and v3 tables
+// ---------------------------------------------------------------------------
+
+const MANIFEST_V3_SCHEMA: &str = r#"{"type":"record","name":"manifest_entry","fields":[
+ {"name":"status","type":"int"},
+ {"name":"snapshot_id","type":["null","long"],"default":null},
+ {"name":"sequence_number","type":["null","long"],"default":null},
+ {"name":"file_sequence_number","type":["null","long"],"default":null},
+ {"name":"data_file","type":{"type":"record","name":"r2","fields":[
+   {"name":"content","type":"int"},
+   {"name":"file_path","type":"string"},
+   {"name":"file_format","type":"string"},
+   {"name":"partition","type":{"type":"record","name":"r102","fields":[{"name":"p","type":["null","int"],"default":null}]}},
+   {"name":"record_count","type":"long"},
+   {"name":"file_size_in_bytes","type":"long"},
+   {"name":"referenced_data_file","type":["null","string"],"default":null},
+   {"name":"content_offset","type":["null","long"],"default":null},
+   {"name":"content_size_in_bytes","type":["null","long"],"default":null},
+   {"name":"column_sizes","type":["null",{"type":"array","items":{"type":"record","name":"k117_v118","fields":[{"name":"key","type":"int"},{"name":"value","type":"long"}]}}],"default":null},
+   {"name":"null_value_counts","type":["null",{"type":"array","items":"k117_v118"}],"default":null},
+   {"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k126_v127","fields":[{"name":"key","type":"int"},{"name":"value","type":"bytes"}]}}],"default":null},
+   {"name":"upper_bounds","type":["null",{"type":"array","items":"k126_v127"}],"default":null},
+   {"name":"key_metadata","type":["null","bytes"],"default":null},
+   {"name":"first_row_id","type":["null","long"],"default":null}]}}]}"#;
+
+/// A manifest entry of a table partitioned by one int field `p`, with the
+/// v3 fields Corecut reads.
+#[derive(Debug, Clone, Default)]
+pub struct V3Entry {
+    pub entry: Entry,
+    /// The data sequence number (`None`: inherited from the manifest).
+    pub sequence: Option<i64>,
+    pub partition: Option<i32>,
+    pub key_metadata: bool,
+    pub first_row_id: Option<i64>,
+}
+
+/// A manifest of [`V3Entry`] rows.
+pub fn manifest_v3(entries: &[V3Entry]) -> Vec<u8> {
+    let rows = entries
+        .iter()
+        .map(|v| {
+            let Value::Record(mut top) = entry_row(&v.entry) else {
+                unreachable!("entry rows are records")
+            };
+            top[2].1 = opt_long(v.sequence);
+            if let Value::Record(df) = &mut top[4].1 {
+                df[3].1 = Value::Record(vec![(
+                    "p".into(),
+                    match v.partition {
+                        Some(p) => Value::Union(1, Box::new(Value::Int(p))),
+                        None => Value::Union(0, Box::new(Value::Null)),
+                    },
+                )]);
+                df.push((
+                    "key_metadata".into(),
+                    if v.key_metadata {
+                        Value::Union(1, Box::new(Value::Bytes(vec![1, 2, 3])))
+                    } else {
+                        Value::Union(0, Box::new(Value::Null))
+                    },
+                ));
+                df.push(("first_row_id".into(), opt_long(v.first_row_id)));
+            }
+            Value::Record(top)
+        })
+        .collect();
+    write_avro(MANIFEST_V3_SCHEMA, rows)
+}
+
+/// One row of a manifest list: path, length, content (0 data, 1 deletes),
+/// sequence number, snapshot id, partition spec id.
+#[derive(Debug, Clone)]
+pub struct ListRow {
+    pub path: String,
+    pub len: usize,
+    pub content: i32,
+    pub seq: i64,
+    pub snapshot: i64,
+    pub spec_id: i32,
+}
+
+/// A manifest list of `rows`.
+pub fn manifest_list(rows: &[ListRow]) -> Vec<u8> {
+    write_avro(
+        MANIFEST_LIST_SCHEMA,
+        rows.iter()
+            .map(|r| {
+                let Value::Record(mut f) = list_row(&r.path, r.len, r.content, r.seq, r.snapshot)
+                else {
+                    unreachable!("list rows are records")
+                };
+                f[2].1 = Value::Int(r.spec_id);
+                Value::Record(f)
+            })
+            .collect(),
+    )
+}
+
+/// A snapshot entry of table metadata.
+pub fn snapshot_json(id: i64, parent: Option<i64>, list: &str, op: &str) -> serde_json::Value {
+    snapshot(id, parent, list, op)
+}
+
+/// Table metadata (the reference tables' shape), edited by `patch` (to set
+/// schemas, partition specs, `next-row-id`, `encryption-keys`…).
+pub fn metadata_with(
+    base: &str,
+    version: i64,
+    snaps: Vec<serde_json::Value>,
+    current: i64,
+    patch: impl FnOnce(&mut serde_json::Value),
+) -> Vec<u8> {
+    let mut md: serde_json::Value =
+        serde_json::from_slice(&metadata(base, version, snaps, current, vec![])).expect("json");
+    patch(&mut md);
+    serde_json::to_vec_pretty(&md).expect("json")
+}

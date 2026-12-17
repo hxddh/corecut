@@ -407,7 +407,7 @@ fn concurrent_readers_never_block() {
 
 struct Mcp {
     child: std::process::Child,
-    out: BufReader<std::process::ChildStdout>,
+    lines: std::sync::mpsc::Receiver<String>,
     next: u64,
     transcript: String,
 }
@@ -427,9 +427,18 @@ impl Mcp {
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in out.lines() {
+                let Ok(l) = l else { break };
+                if tx.send(l).is_err() {
+                    break;
+                }
+            }
+        });
         Self {
             child,
-            out,
+            lines,
             next: 0,
             transcript: String::new(),
         }
@@ -441,13 +450,35 @@ impl Mcp {
         stdin.flush().unwrap();
     }
 
+    /// The next line the server writes, response or notification.
+    fn read(&mut self) -> Value {
+        let line = self
+            .lines
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("server answers");
+        self.transcript.push_str(&line);
+        self.transcript.push('\n');
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// Lines until the response to `id`, which comes last.
+    fn until(&mut self, id: &Value) -> Vec<Value> {
+        let mut seen = Vec::new();
+        loop {
+            let v = self.read();
+            let done = v.get("id") == Some(id);
+            seen.push(v);
+            if done {
+                return seen;
+            }
+        }
+    }
+
     fn request(&mut self, method: &str, params: Value) -> Value {
         self.next += 1;
-        self.send(&json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params}));
-        let mut line = String::new();
-        self.out.read_line(&mut line).unwrap();
-        self.transcript.push_str(&line);
-        let v: Value = serde_json::from_str(&line).unwrap();
+        let id = json!(self.next);
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        let v = self.until(&id).pop().unwrap();
         assert_eq!(v["id"], self.next);
         v
     }
@@ -1209,5 +1240,445 @@ fn mcp_refuses_what_an_agent_should_not_do() {
         (sky["x_min"].as_f64(), sky["x_max"].as_f64()),
         (Some(0.0), Some(1.0)),
         "{sky}"
+    );
+}
+
+/// `_meta` of a 2026-07-28 request.
+fn modern_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
+/// A table behind a slow mock store: every request waits `delay_ms`.
+fn slow_store(delay_ms: u64) -> (tokio::runtime::Runtime, corecut_testkit::mock_s3::MockS3) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let s3 = rt.block_on(corecut_testkit::mock_s3::MockS3::start());
+    let t = tempfile::tempdir().unwrap();
+    shuffled(t.path());
+    let files: Vec<GenFile> = std::fs::read_dir(t.path())
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            GenFile::new(
+                e.file_name().to_str().unwrap(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    corecut_testkit::upload(&s3, "bkt", "tbl", &files);
+    use std::sync::atomic::Ordering;
+    s3.modes().delay_ms.store(delay_ms, Ordering::SeqCst);
+    s3.modes().list_delay_ms.store(delay_ms, Ordering::SeqCst);
+    (rt, s3)
+}
+
+fn slow_scan(id: u64, s3: &corecut_testkit::mock_s3::MockS3, meta: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+        "name": "scan_dataset",
+        "arguments": {"uri": "s3://bkt/tbl", "endpoint": s3.endpoint(), "path_style": true, "anonymous": true, "region": "us-east-1"},
+        "_meta": meta
+    }})
+}
+
+#[test]
+fn mcp_answers_ping_and_reports_progress_during_a_scan() {
+    let (_rt, s3) = slow_store(400);
+    let t = tempfile::tempdir().unwrap();
+    let mut m = Mcp::start_with(t.path(), &["--allow-internal-hosts"]);
+    m.request("initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    let started = std::time::Instant::now();
+    m.send(&slow_scan(100, &s3, json!({"progressToken": "scan-1"})));
+    m.send(&json!({"jsonrpc": "2.0", "id": 101, "method": "ping"}));
+    let before_ping = m.until(&json!(101));
+    assert_eq!(before_ping.last().unwrap()["result"], json!({}));
+    assert!(
+        before_ping.iter().all(|v| v.get("id") != Some(&json!(100))),
+        "ping waited for the scan: {before_ping:?}"
+    );
+    let mut seen = before_ping;
+    seen.extend(m.until(&json!(100)));
+    let took = started.elapsed();
+    let scan = seen.last().unwrap();
+    assert_eq!(scan["result"]["isError"], false, "{scan}");
+    let progress: Vec<&Value> = seen
+        .iter()
+        .filter(|v| v["method"] == "notifications/progress")
+        .collect();
+    assert!(progress.len() >= 2, "{seen:?}");
+    let mut last = -1.0;
+    for p in &progress {
+        assert_eq!(p["params"]["progressToken"], "scan-1");
+        assert!(p.get("id").is_none());
+        let v = p["params"]["progress"].as_f64().unwrap();
+        assert!(v > last, "progress must increase: {progress:?}");
+        last = v;
+        assert!(p["params"]["message"].as_str().unwrap().starts_with("scan"));
+    }
+    // At most 5 a second, plus the first.
+    assert!(
+        progress.len() as f64 <= 2.0 + took.as_secs_f64() * 5.0,
+        "{} notifications in {took:?}",
+        progress.len()
+    );
+    // No progress after the response.
+    let pos = seen.iter().position(|v| v.get("id") == Some(&json!(100)));
+    assert_eq!(pos, Some(seen.len() - 1));
+
+    // Cancelled: no response, and the server keeps serving.
+    m.send(&slow_scan(102, &s3, Value::Null));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    m.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 102, "reason": "test"}}));
+    // Long enough for the scan to have finished had it not been cancelled.
+    std::thread::sleep(took + std::time::Duration::from_millis(500));
+    m.send(&json!({"jsonrpc": "2.0", "id": 103, "method": "ping"}));
+    let after = m.until(&json!(103));
+    assert!(
+        after.iter().all(|v| v.get("id") != Some(&json!(102))),
+        "a cancelled request was answered: {after:?}"
+    );
+    // A cancellation for an unknown or finished request is ignored.
+    m.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 100}}));
+    let r = m.request("tools/list", json!({}));
+    assert!(r["result"]["tools"].is_array());
+    drop(m.child.stdin.take());
+    assert!(m.child.wait().unwrap().success());
+}
+
+#[test]
+fn mcp_finishes_calls_in_flight_when_stdin_closes() {
+    let (_rt, s3) = slow_store(200);
+    let t = tempfile::tempdir().unwrap();
+    let mut m = Mcp::start_with(t.path(), &["--allow-internal-hosts"]);
+    m.send(&slow_scan(7, &s3, Value::Null));
+    drop(m.child.stdin.take());
+    let r = m.until(&json!(7)).pop().unwrap();
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert!(m.child.wait().unwrap().success());
+}
+
+#[test]
+fn mcp_serves_2026_07_28_without_initialize() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    shuffled(&data);
+    let mut m = Mcp::start(t.path());
+    let modern = |extra: Value| {
+        let mut p = extra;
+        p["_meta"] = modern_meta();
+        p
+    };
+
+    let d = m.request("server/discover", modern(json!({})));
+    let r = &d["result"];
+    assert_eq!(r["resultType"], "complete", "{d}");
+    assert_eq!(r["supportedVersions"][0], "2026-07-28");
+    assert!(
+        r["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("2025-11-25"))
+    );
+    assert!(r["capabilities"]["tools"].is_object());
+    assert_eq!(
+        r["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "corecut"
+    );
+    assert!(r["ttlMs"].is_u64());
+    assert!(r["cacheScope"] == "public" || r["cacheScope"] == "private");
+    assert!(r["instructions"].is_string());
+
+    let l = m.request("tools/list", modern(json!({})));
+    assert_eq!(l["result"]["resultType"], "complete", "{l}");
+    assert!(l["result"]["ttlMs"].is_u64());
+    assert!(l["result"]["cacheScope"].is_string());
+    assert!(!l["result"]["tools"].as_array().unwrap().is_empty());
+
+    let c = m.request(
+        "tools/call",
+        modern(json!({"name": "scan_dataset", "arguments": {"uri": p(&data)}})),
+    );
+    assert_eq!(c["result"]["resultType"], "complete", "{c}");
+    assert_eq!(c["result"]["isError"], false, "{c}");
+    assert_eq!(
+        c["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "corecut"
+    );
+    // State across requests travels in explicit handles.
+    let handle = c["result"]["structuredContent"]["archive"].clone();
+    let o = m.request(
+        "tools/call",
+        modern(json!({"name": "get_overview_and_findings", "arguments": {"archive": handle}})),
+    );
+    assert_eq!(o["result"]["isError"], false, "{o}");
+
+    // No ping in 2026-07-28.
+    let ping = m.request("ping", modern(json!({})));
+    assert_eq!(ping["error"]["code"], -32601, "{ping}");
+    // Required `_meta` keys.
+    let bad = m.request(
+        "tools/list",
+        json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
+    );
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    let bad = m.request("server/discover", json!({}));
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    // Unknown revision: UnsupportedProtocolVersionError with the list.
+    let bad = m.request(
+        "tools/list",
+        json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "1900-01-01", "io.modelcontextprotocol/clientCapabilities": {}}}),
+    );
+    assert_eq!(bad["error"]["code"], -32022, "{bad}");
+    assert_eq!(bad["error"]["data"]["requested"], "1900-01-01");
+    assert_eq!(bad["error"]["data"]["supported"][0], "2026-07-28");
+
+    // The same process still serves a legacy client, unchanged.
+    let init = m.request("initialize", json!({"protocolVersion": "2026-07-28", "capabilities": {}, "clientInfo": {"name": "old", "version": "0"}}));
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    let l = m.request("tools/list", json!({}));
+    assert!(l["result"].get("resultType").is_none(), "{l}");
+    assert!(l["result"].get("ttlMs").is_none());
+    let ping = m.request("ping", json!({}));
+    assert_eq!(ping["result"], json!({}));
+    drop(m.child.stdin.take());
+    assert!(m.child.wait().unwrap().success());
+}
+
+/// Checks `v` against the JSON Schema subset the tools' output schemas use;
+/// any other keyword fails, so the subset cannot silently grow.
+fn check_schema(schema: &Value, v: &Value, at: &str) {
+    let s = schema.as_object().unwrap_or_else(|| panic!("{at}: schema"));
+    for k in s.keys() {
+        assert!(
+            [
+                "type",
+                "properties",
+                "required",
+                "items",
+                "minimum",
+                "maximum",
+                "description"
+            ]
+            .contains(&k.as_str()),
+            "{at}: unsupported keyword {k}"
+        );
+    }
+    if let Some(t) = s.get("type") {
+        let types: Vec<&str> = match t {
+            Value::String(x) => vec![x.as_str()],
+            Value::Array(xs) => xs.iter().map(|x| x.as_str().unwrap()).collect(),
+            _ => panic!("{at}: type"),
+        };
+        let ok = types.iter().any(|t| match *t {
+            "object" => v.is_object(),
+            "array" => v.is_array(),
+            "string" => v.is_string(),
+            "integer" => v.is_i64() || v.is_u64(),
+            "number" => v.is_number(),
+            "boolean" => v.is_boolean(),
+            "null" => v.is_null(),
+            other => panic!("{at}: type {other}"),
+        });
+        assert!(ok, "{at}: {v} is not {types:?}");
+    }
+    if let Some(n) = v.as_f64() {
+        if let Some(min) = s.get("minimum").and_then(Value::as_f64) {
+            assert!(n >= min, "{at}: {n} < {min}");
+        }
+        if let Some(max) = s.get("maximum").and_then(Value::as_f64) {
+            assert!(n <= max, "{at}: {n} > {max}");
+        }
+    }
+    if let Some(o) = v.as_object() {
+        for r in s
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let r = r.as_str().unwrap();
+            assert!(o.contains_key(r), "{at}: missing {r}");
+        }
+        if let Some(props) = s.get("properties").and_then(Value::as_object) {
+            for (k, sub) in props {
+                if let Some(x) = o.get(k) {
+                    check_schema(sub, x, &format!("{at}.{k}"));
+                }
+            }
+        }
+    }
+    if let (Some(items), Some(a)) = (s.get("items"), v.as_array()) {
+        for (i, x) in a.iter().enumerate() {
+            check_schema(items, x, &format!("{at}[{i}]"));
+        }
+    }
+}
+
+#[test]
+fn mcp_tools_have_metadata_and_outputs_match_their_schemas() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    shuffled(&root.join("data"));
+    let (files, _) = iceberg_gen::reference_table_v2(&url_of(&root.join("ice")));
+    write_dir(&root.join("ice"), &files);
+    std::fs::create_dir_all(root.join("hist")).unwrap();
+    let mut m = Mcp::start(root);
+    m.request("initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    let tools = m.request("tools/list", json!({}))["result"]["tools"].clone();
+    let schema_of = |name: &str| {
+        let t = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("{name}"));
+        t["outputSchema"].clone()
+    };
+    for t in tools.as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{name}");
+        let a = &t["annotations"];
+        assert!(a["readOnlyHint"].is_boolean(), "{name}");
+        assert_eq!(a["destructiveHint"], false, "{name}");
+        assert!(a["openWorldHint"].is_boolean(), "{name}");
+        assert_eq!(t["outputSchema"]["type"], "object", "{name}");
+    }
+    let ann = |name: &str| {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()["annotations"]
+            .clone()
+    };
+    assert_eq!(ann("scan_dataset")["readOnlyHint"], false);
+    assert_eq!(ann("scan_dataset")["openWorldHint"], true);
+    assert_eq!(ann("simulate_relayout")["openWorldHint"], true);
+    assert_eq!(ann("run_evidence_sql")["readOnlyHint"], true);
+    assert_eq!(ann("run_evidence_sql")["idempotentHint"], true);
+    assert_eq!(ann("diff_snapshots")["openWorldHint"], false);
+
+    let call = |m: &mut Mcp, name: &str, args: Value| -> Value {
+        let r = m.tool(name, args.clone());
+        assert_eq!(r["isError"], false, "{name} {args}: {r}");
+        check_schema(&schema_of(name), &r["structuredContent"], name);
+        r["structuredContent"].clone()
+    };
+    let a = call(
+        &mut m,
+        "scan_dataset",
+        json!({"uri": p(&root.join("data")), "output": p(&root.join("hist/a.corecut")), "keys": ["id"]}),
+    )["archive"]
+        .clone();
+    let b = call(&mut m, "scan_dataset", json!({"uri": p(&root.join("ice"))}))["archive"].clone();
+    call(&mut m, "get_overview_and_findings", json!({"archive": a}));
+    call(
+        &mut m,
+        "get_overview_and_findings",
+        json!({"archive": a, "scope": "dirty"}),
+    );
+    call(&mut m, "inspect_forensics", json!({"archive": a}));
+    call(&mut m, "inspect_forensics", json!({"archive": b}));
+    call(
+        &mut m,
+        "inspect_column_physics",
+        json!({"archive": a, "column": "id"}),
+    );
+    call(&mut m, "diff_snapshots", json!({"before": a, "after": b}));
+    call(
+        &mut m,
+        "rank_datasets",
+        json!({"dir": p(&root.join("hist"))}),
+    );
+    let sim = call(
+        &mut m,
+        "simulate_relayout",
+        json!({"archive": a, "order_by": ["id"], "sample_mb": 2, "emit_sql": "duckdb"}),
+    );
+    assert!(sim["sample"].is_object() && sim["script"].is_string());
+    call(
+        &mut m,
+        "simulate_relayout",
+        json!({"archive": b, "order_by": ["id"]}),
+    );
+    call(
+        &mut m,
+        "run_evidence_sql",
+        json!({"archive": a, "evidence_id": "ev.r3"}),
+    );
+    drop(m.child.stdin.take());
+    assert!(m.child.wait().unwrap().success());
+}
+
+/// A directory with a `_delta_log/` is read as Delta (removed files do not
+/// count); `--as-parquet` reads every Parquet file, as before 5.0.
+#[test]
+fn delta_logs_are_replayed_unless_as_parquet() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("tbl");
+    let file = |from: i64| parquet_gen::int_file(&(from..from + 100).collect::<Vec<_>>(), 4, 100);
+    let schema = json!({"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "tag", "type": "string", "nullable": true, "metadata": {}}]})
+    .to_string();
+    let add = |p: &str| json!({"add": {"path": p, "partitionValues": {}, "size": 1, "modificationTime": 0, "dataChange": true}});
+    let lines = |v: &[Value]| {
+        v.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes()
+    };
+    write_dir(
+        &data,
+        &[
+            GenFile::new(
+                "_delta_log/00000000000000000000.json",
+                lines(&[
+                    json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+                    json!({"metaData": {"id": "t", "schemaString": schema, "partitionColumns": [], "configuration": {}}}),
+                    add("a.parquet"),
+                    add("b.parquet"),
+                    add("c.parquet"),
+                ]),
+            ),
+            GenFile::new(
+                "_delta_log/00000000000000000001.json",
+                lines(&[
+                    json!({"remove": {"path": "a.parquet", "deletionTimestamp": 0, "dataChange": true}}),
+                ]),
+            ),
+            GenFile::new("a.parquet", file(0)),
+            GenFile::new("b.parquet", file(100)),
+            GenFile::new("c.parquet", file(200)),
+        ],
+    );
+    let arc = t.path().join("d.corecut");
+    let o = scan_to(&data, &arc, &[]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(json_of(&o)["data"]["totals"]["active_data_files"], 2);
+    let o = scan_to(&data, &arc, &["--as-parquet"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let env = json_of(&o);
+    assert_eq!(env["data"]["totals"]["active_data_files"], 3);
+    assert!(
+        env["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "W_FOREIGN_TABLE_FORMAT")
     );
 }

@@ -3,10 +3,12 @@
 import { locale } from "nsh";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
+import { pickSavePath } from "nsh/desktop";
 import { notify, projection, state } from "./store";
+import { revealLabel } from "./ui";
 import type { SimPlan } from "./types";
 
-const RULES = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"];
+const RULES = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10"];
 const SEVERITIES = ["low", "medium", "high", "critical"];
 
 /** The report's labels in the app's language: those this language has. */
@@ -32,14 +34,30 @@ function planned(p: SimPlan | undefined): boolean {
 
 const DEFAULT_DIALECT: Record<string, string> = { parquet: "duckdb", iceberg: "spark", lance: "lance-maintenance" };
 
+/** After a file is written: says where, and offers to show it in the file
+ *  manager (Finder, File Explorer). */
+export function savedToast(message: string, path: string) {
+  notify(message, {
+    label: revealLabel(),
+    run: () => void Corecut.reveal(path).catch((e: unknown) => notify(String((e as Error)?.message ?? e))),
+  });
+}
+
+/** Asks where with the system's save dialog, `null` when the user cancels. */
+export async function askSavePath(fileName: string, filter: { name: string; ext: string }): Promise<string | null> {
+  return pickSavePath({ fileName, filters: [{ name: filter.name, extensions: [filter.ext] }], buttonLabel: t("file.save") });
+}
+
 /** Asks where, then writes the report: `html` or `md`; `scope` the scope in words. */
 export async function exportReport(format: "html" | "md", scope: string) {
   const s = state();
   const withPlan = planned(projection()?.plan ?? s.plan);
   const dialect = withPlan ? DEFAULT_DIALECT[s.dataset?.dataset.format ?? "parquet"] ?? "duckdb" : "";
   try {
-    const path = await Corecut.exportReport(format, JSON.stringify(labels()), scope, withPlan, dialect, "");
-    if (path) notify(t("toast.reportSaved", { path }));
+    const path = await askSavePath(`corecut-report.${format}`, format === "html" ? { name: "HTML", ext: "html" } : { name: "Markdown", ext: "md" });
+    if (!path) return;
+    const written = await Corecut.writeReport(path, format, JSON.stringify(labels()), scope, withPlan, dialect, "");
+    savedToast(t("toast.reportSaved", { path: written }), written);
   } catch (e) {
     notify(String((e as Error)?.message ?? e));
   }
