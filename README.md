@@ -250,6 +250,24 @@ leave the server.
 `skip_orphans` and `keys` (the columns queries filter on). The inspection and simulation tools and `run_evidence_sql`
 take `scope`; `simulate_relayout` takes `rewrite` and `query`.
 
+Every tool has a `title`, `annotations` (read-only, open-world) and an
+`outputSchema` for its `structuredContent`. Each call runs on its own, so
+`ping` is answered and `notifications/cancelled` stops a call (which then
+gets no response) while a scan runs; a call whose `_meta` carries a
+`progressToken` gets `notifications/progress` (requests made so far, at
+most 5 a second) from `scan_dataset` and from sampling in
+`simulate_relayout`. In-session archives (`mem:N`) are kept up to about
+2 GiB, least recently used dropped first.
+
+Protocol revisions 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 and
+2024-11-05 are served. A client that opens with `initialize` keeps the
+negotiated revision (2025-11-25 at most: 2026-07-28 has no handshake). A
+request whose `_meta` names `io.modelcontextprotocol/protocolVersion`
+2026-07-28 (with `io.modelcontextprotocol/clientCapabilities`) is served
+statelessly by that revision: `server/discover`, `resultType` on every
+result, `ttlMs`/`cacheScope` on `tools/list`, no `ping`, and `-32022` for a
+revision the server does not know.
+
 ## Build
 
 ```sh

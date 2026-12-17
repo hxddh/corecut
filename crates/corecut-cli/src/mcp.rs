@@ -5,36 +5,211 @@
 //!   without any, only remote locations and in-session archives are usable;
 //! - SQL runs in an [`Exposure::Agent`] session: no raw statistic values and
 //!   no partition values; every other view drops display values too.
+//!
+//! Concurrency: the reader answers `initialize`, `ping`, `tools/list` and
+//! `server/discover` itself, in order; each `tools/call` runs in its own task
+//! with its own cancellation token, so `ping` and `notifications/cancelled`
+//! are heard during a long scan. One writer task owns stdout; responses may
+//! arrive out of order.
+//!
+//! Protocol eras: a client that opens with `initialize` gets the negotiated
+//! legacy revision (2025-11-25 and earlier) for the whole process. A request
+//! whose `_meta` names `io.modelcontextprotocol/protocolVersion` 2026-07-28
+//! is served statelessly by that revision: no handshake, `resultType` on
+//! every result, `server/discover`, no `ping`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use corecut_core::archive::{self, Archive, DEFAULT_MEM_BUDGET, Snapshot};
 use corecut_core::error::{CoreError, Result};
 use corecut_core::probe::local::ConfinedLocalReader;
-use corecut_core::probe::{Budget, RangeReader, StoreOptions, reader_for};
+use corecut_core::probe::{Budget, ProbeCx, RangeReader, StoreOptions, Telemetry, reader_for};
 use corecut_core::report;
 use corecut_core::rules::RuleConfig;
-use corecut_core::scan::{ScanOptions, scan, scan_with};
+use corecut_core::scan::{ScanOptions, scan_with};
 use corecut_core::scope::{self, Scope};
 use corecut_core::sim::{self, SimPlan};
 use corecut_core::sql::{Exposure, SandboxOptions, SandboxSession};
 use corecut_core::{Location, redact::Redactor};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const MAX_ARCHIVES: usize = 64;
+/// Every revision served, newest first. The first one has no `initialize`
+/// handshake ([`MODERN`]); the others are negotiated by `initialize`.
+pub const PROTOCOL_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+/// The first revision without an `initialize` handshake: per-request `_meta`.
+const MODERN: &str = "2026-07-28";
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+/// JSON-RPC error codes.
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const PARSE_ERROR: i64 = -32700;
+/// 2026-07-28 `UnsupportedProtocolVersionError`.
+const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+/// How long a 2026-07-28 client may cache `tools/list` and `server/discover`:
+/// both are fixed for the life of the binary.
+const LIST_TTL_MS: u64 = 3_600_000;
+/// Approximate bytes of in-session archives kept before the least recently
+/// used ones are dropped.
+const ARCHIVE_CACHE_BYTES: u64 = 2 << 30;
+/// Minimum spacing of progress notifications (at most 5 per second).
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_SAMPLE_MB: u64 = 512;
 const MAX_LINE_BYTES: usize = 4 << 20;
+const INSTRUCTIONS: &str = "Corecut inspects the physical layout of Parquet, Iceberg and Lance datasets without reading row data. Scan a dataset, then read findings and run evidence SQL by evidence_id.";
+
+fn server_info() -> Value {
+    json!({"name": "corecut", "version": env!("CARGO_PKG_VERSION")})
+}
+
+/// Values kept by approximate byte size, least recently used dropped first.
+/// The newest entry always stays, whatever its size.
+struct ByteLru<T> {
+    budget: u64,
+    used: u64,
+    order: VecDeque<String>,
+    map: HashMap<String, (T, u64)>,
+}
+
+impl<T: Clone> ByteLru<T> {
+    fn new(budget: u64) -> Self {
+        Self {
+            budget,
+            used: 0,
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, key: String, value: T, bytes: u64) {
+        if let Some((_, old)) = self.map.remove(&key) {
+            self.used = self.used.saturating_sub(old);
+            self.order.retain(|k| k != &key);
+        }
+        self.used = self.used.saturating_add(bytes);
+        self.order.push_back(key.clone());
+        self.map.insert(key, (value, bytes));
+        while self.used > self.budget && self.order.len() > 1 {
+            if let Some(old) = self.order.pop_front()
+                && let Some((_, b)) = self.map.remove(&old)
+            {
+                self.used = self.used.saturating_sub(b);
+            }
+        }
+    }
+
+    /// The value, now the most recently used.
+    fn get(&mut self, key: &str) -> Option<T> {
+        let v = self.map.get(key)?.0.clone();
+        if let Some(i) = self.order.iter().position(|k| k == key) {
+            self.order.remove(i);
+        }
+        self.order.push_back(key.to_string());
+        Some(v)
+    }
+}
+
+/// Rough memory an in-session archive holds: its decoded tables plus twice
+/// its file size for the snapshot. Grows with the dataset, which is all the
+/// cache needs.
+fn archive_bytes(a: &Archive) -> u64 {
+    let tables: usize = a.tables.values().map(|b| b.get_array_memory_size()).sum();
+    (tables as u64).saturating_add(a.size.saturating_mul(2))
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lines to stdout, in the order they are queued.
+type Out = mpsc::UnboundedSender<Value>;
+
+/// `notifications/progress` for one request that asked for it.
+struct Progress {
+    token: Value,
+    out: Out,
+    last: Mutex<Option<f64>>,
+}
+
+impl Progress {
+    /// Send `progress` if it moved forward (the spec wants it increasing).
+    fn send(&self, progress: f64, message: String) {
+        let mut last = lock(&self.last);
+        if last.is_some_and(|l| progress <= l) {
+            return;
+        }
+        *last = Some(progress);
+        let _ = self.out.send(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {"progressToken": self.token, "progress": progress, "message": message}
+        }));
+    }
+}
+
+/// What one tool call runs with.
+struct CallCx {
+    cancel: CancellationToken,
+    progress: Option<Progress>,
+}
+
+impl CallCx {
+    fn probe(&self, budget: Budget) -> ProbeCx {
+        ProbeCx::new(budget, self.cancel.clone())
+    }
+
+    /// Run `fut`, reporting the requests `tel` counts at most every
+    /// [`PROGRESS_INTERVAL`] when the caller asked for progress.
+    async fn tracked<F: Future>(&self, what: &str, tel: &Telemetry, fut: F) -> F::Output {
+        let Some(p) = &self.progress else {
+            return fut.await;
+        };
+        let reqs = || {
+            let s = tel.snapshot();
+            (s.get + s.head + s.list, s.wire_bytes)
+        };
+        let report = |(n, bytes): (u64, u64)| {
+            p.send(
+                n as f64,
+                format!(
+                    "{what}: {n} requests, {:.1} MiB",
+                    bytes as f64 / (1u64 << 20) as f64
+                ),
+            )
+        };
+        report(reqs());
+        tokio::pin!(fut);
+        let mut tick = tokio::time::interval(PROGRESS_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                out = &mut fut => return out,
+                _ = tick.tick() => report(reqs()),
+            }
+        }
+    }
+}
 
 struct Server {
     roots: Vec<PathBuf>,
-    archives: BTreeMap<String, Arc<Archive>>,
-    archive_order: VecDeque<String>,
-    next: u64,
+    archives: Mutex<ByteLru<Arc<Archive>>>,
+    next: AtomicU64,
     cancel: CancellationToken,
 }
 
@@ -68,7 +243,7 @@ fn tools() -> Value {
         props
     };
     let scope = json!({"type": "string", "description": "Part of the dataset: all, dirty, partition=k=v[/k=v], writer=<created_by>, recent=24h"});
-    json!([
+    let mut list = json!([
         {
             "name": "scan_dataset",
             "description": "Probe a Parquet/Iceberg/Lance dataset (footers and metadata only, read-only) and return an archive handle with the overview and findings.",
@@ -145,7 +320,322 @@ fn tools() -> Value {
                 "scope": scope
             }, "required": ["archive"]}
         }
-    ])
+    ]);
+    if let Some(list) = list.as_array_mut() {
+        for t in list {
+            let name = t["name"].as_str().unwrap_or_default().to_string();
+            let (title, read_only, open_world) = tool_traits(&name);
+            let mut ann = json!({
+                "title": title,
+                "readOnlyHint": read_only,
+                "destructiveHint": false,
+                "openWorldHint": open_world
+            });
+            // Reading the same thing twice changes nothing; a scan mints a
+            // new handle (and may write `output`) every time.
+            if read_only {
+                ann["idempotentHint"] = json!(true);
+            }
+            t["title"] = json!(title);
+            t["annotations"] = ann;
+            t["outputSchema"] = output_schema(&name);
+        }
+    }
+    list
+}
+
+/// `(title, read-only, open world)` of a tool. Open world: it may read
+/// remote storage (a scan, or a simulation that samples).
+fn tool_traits(name: &str) -> (&'static str, bool, bool) {
+    match name {
+        "scan_dataset" => ("Scan dataset", false, true),
+        "get_overview_and_findings" => ("Overview and findings", true, false),
+        "inspect_forensics" => ("Writer forensics", true, false),
+        "inspect_column_physics" => ("Column physics", true, false),
+        "diff_snapshots" => ("Compare snapshots", true, false),
+        "rank_datasets" => ("Rank datasets", true, false),
+        "simulate_relayout" => ("Simulate relayout", true, true),
+        "run_evidence_sql" => ("Run evidence SQL", true, false),
+        _ => ("", true, false),
+    }
+}
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({"type": "object", "properties": props, "required": required})
+}
+
+fn arr(items: Value) -> Value {
+    json!({"type": "array", "items": items})
+}
+
+/// JSON Schema (2020-12) of a tool's `structuredContent` on success. Open
+/// objects: fields may be added, never removed.
+fn output_schema(name: &str) -> Value {
+    let int = json!({"type": "integer"});
+    let string = json!({"type": "string"});
+    let boolean = json!({"type": "boolean"});
+    let object = json!({"type": "object"});
+    let nullable = |t: &str| json!({"type": [t, "null"]});
+    // Ratios are fixed-point decimal strings.
+    let ratio = json!({"type": "string", "description": "decimal, 6 places"});
+    let warnings = arr(obj(
+        json!({"code": string, "message": string}),
+        &["code", "message"],
+    ));
+    let dataset = obj(
+        json!({
+            "dataset_id": string,
+            "format": string,
+            "format_version": string,
+            "location": string,
+            "current_snapshot_id": nullable("integer"),
+            "snapshots": int,
+            "redaction": string,
+            "partial": boolean
+        }),
+        &["dataset_id", "format", "location", "partial"],
+    );
+    let totals = obj(
+        json!({
+            "active_data_files": int,
+            "active_data_bytes": int,
+            "rows": int,
+            "delete_files": int,
+            "delete_bytes": int,
+            "historical_bytes": int,
+            "orphan_bytes": int,
+            "dead_column_bytes": int,
+            "probe_ratio": ratio
+        }),
+        &["active_data_files", "active_data_bytes", "rows"],
+    );
+    let finding = obj(
+        json!({
+            "rule": string,
+            "title": string,
+            "severity": string,
+            "affected_bytes": int,
+            "base_bytes": int,
+            "ratio": ratio,
+            "reclaimable_bytes": nullable("integer"),
+            "field_ids": arr(int.clone()),
+            "columns": arr(string.clone()),
+            "file_count": int,
+            "sample_file_ids": arr(int.clone())
+        }),
+        &["rule", "title", "severity", "affected_bytes"],
+    );
+    let overview = obj(
+        json!({
+            "dataset": dataset,
+            "health_score": {"type": "integer", "minimum": 0, "maximum": 100},
+            "totals": totals,
+            "findings": arr(finding),
+            "columns": arr(object.clone()),
+            "reclaimable": obj(
+                json!({"orphan_bytes": int, "historical_bytes": int, "dead_column_bytes": int, "total_bytes": int}),
+                &["total_bytes"],
+            ),
+            "cost": {"type": ["object", "null"]},
+            "warnings": warnings,
+            "hotspots": arr(object.clone()),
+            "keys": object,
+            "file_sizes": arr(obj(
+                json!({"lo": int, "hi": int, "files": int, "bytes": int}),
+                &["lo", "hi", "files", "bytes"],
+            )),
+            "scope": object
+        }),
+        &[
+            "dataset",
+            "health_score",
+            "totals",
+            "findings",
+            "columns",
+            "warnings",
+        ],
+    );
+    let scope_summary = obj(
+        json!({
+            "scope": object,
+            "files": int,
+            "bytes": int,
+            "rows": int,
+            "share": ratio,
+            "dirty_files": int,
+            "dirty_bytes": int
+        }),
+        &["scope", "files", "bytes"],
+    );
+    match name {
+        "scan_dataset" => obj(
+            json!({
+                "archive": {"type": "string", "description": "Handle for the other tools (mem:N)"},
+                "written_to": nullable("string"),
+                "partial": boolean,
+                "probe_telemetry": obj(
+                    json!({"get": int, "head": int, "list": int, "wire_bytes": int}),
+                    &["get", "list", "wire_bytes"],
+                ),
+                "overview": overview
+            }),
+            &[
+                "archive",
+                "written_to",
+                "partial",
+                "probe_telemetry",
+                "overview",
+            ],
+        ),
+        "get_overview_and_findings" => overview,
+        "inspect_forensics" => obj(
+            json!({
+                "scope": scope_summary,
+                "forensics": obj(
+                    json!({
+                        "key_column": nullable("string"),
+                        "cohorts": arr(object.clone()),
+                        "commits": {"type": ["object", "null"]},
+                        "timeline": arr(object.clone()),
+                        "timeline_basis": string,
+                        "pinned": arr(object.clone()),
+                        "historical_bytes": int
+                    }),
+                    &["cohorts", "timeline", "pinned"],
+                ),
+                "matrix": obj(
+                    json!({
+                        "fragments": arr(object.clone()),
+                        "fragment_count": int,
+                        "indices": arr(object.clone()),
+                        "deleted_rows": int,
+                        "rows": int,
+                        "tombstoned_bytes": int
+                    }),
+                    &["fragments", "indices"],
+                ),
+                "scopes": obj(
+                    json!({
+                        "dirty": {"type": ["object", "null"]},
+                        "partitions": arr(object.clone()),
+                        "partition_count": int,
+                        "writers": arr(object.clone()),
+                        "recent": arr(object.clone())
+                    }),
+                    &["partitions", "writers", "recent"],
+                )
+            }),
+            &["scope", "forensics", "matrix", "scopes"],
+        ),
+        "inspect_column_physics" => obj(
+            json!({
+                "column": object,
+                "overlap": obj(
+                    json!({
+                        "intervals": int,
+                        "distinct_endpoints": int,
+                        "unknown_bytes": int,
+                        "total_bytes": int
+                    }),
+                    &["intervals", "total_bytes"],
+                ),
+                "skyline": obj(
+                    json!({"buckets": arr(json!({"type": "number"})), "empty": boolean, "degenerate": boolean}),
+                    &["buckets"],
+                ),
+                "chunks": arr(object.clone()),
+                "widest": arr(object.clone()),
+                "page_index_ratio": nullable("string"),
+                "bloom_ratio": nullable("string")
+            }),
+            &["column", "overlap", "skyline", "chunks", "widest"],
+        ),
+        "diff_snapshots" => {
+            let side = obj(
+                json!({"dataset": dataset, "health_score": int, "totals": totals}),
+                &["dataset", "health_score", "totals"],
+            );
+            let rules = arr(string.clone());
+            obj(
+                json!({
+                    "before": side,
+                    "after": side,
+                    "delta": obj(json!({"health_score": int, "active_data_bytes": int, "rows": int}), &["health_score"]),
+                    "columns": arr(object.clone()),
+                    "resolved": rules,
+                    "introduced": rules,
+                    "persisting": rules,
+                    "warnings": warnings
+                }),
+                &[
+                    "before",
+                    "after",
+                    "delta",
+                    "columns",
+                    "resolved",
+                    "introduced",
+                    "persisting",
+                    "warnings",
+                ],
+            )
+        }
+        "rank_datasets" => obj(
+            json!({"datasets": arr(obj(
+                json!({
+                    "dataset_id": string,
+                    "label": string,
+                    "path": string,
+                    "snapshots": int,
+                    "health_score": int,
+                    "reclaimable_bytes": int
+                }),
+                &["dataset_id", "path", "health_score"],
+            ))}),
+            &["datasets"],
+        ),
+        "simulate_relayout" => obj(
+            json!({
+                "projection": obj(
+                    json!({
+                        "plan": object,
+                        "basis": string,
+                        "before": object,
+                        "after": object,
+                        "freed": object,
+                        "columns": arr(object.clone()),
+                        "rewrite_bytes": int,
+                        "notes": arr(string.clone())
+                    }),
+                    &["plan", "basis", "before", "after", "columns", "rewrite_bytes"],
+                ),
+                "sample": {"type": ["object", "null"], "properties": {
+                    "sampled_files": int,
+                    "sampled_row_groups": int,
+                    "sample_rows": int,
+                    "sample_wire_bytes": int
+                }},
+                "script": nullable("string")
+            }),
+            &["projection", "sample", "script"],
+        ),
+        "run_evidence_sql" => obj(
+            json!({
+                "sql": obj(
+                    json!({
+                        "columns": arr(string.clone()),
+                        "types": arr(string.clone()),
+                        "rows": arr(json!({"type": "array"})),
+                        "truncated": boolean,
+                        "elapsed_ms": int
+                    }),
+                    &["columns", "types", "rows", "truncated"],
+                ),
+                "scope": string
+            }),
+            &["sql", "scope"],
+        ),
+        _ => object,
+    }
 }
 
 /// S3 connection options from a tool call.
@@ -275,25 +765,25 @@ impl Server {
         }
     }
 
-    fn remember_archive(&mut self, handle: String, archive: Arc<Archive>) {
-        while self.archive_order.len() >= MAX_ARCHIVES {
-            if let Some(old) = self.archive_order.pop_front() {
-                self.archives.remove(&old);
-            }
-        }
-        self.archive_order.push_back(handle.clone());
-        self.archives.insert(handle, archive);
+    fn remember_archive(&self, handle: String, archive: Arc<Archive>) {
+        let bytes = archive_bytes(&archive);
+        lock(&self.archives).insert(handle, archive, bytes);
     }
 
     fn archive(&self, handle: &str) -> Result<Arc<Archive>> {
-        if let Some(a) = self.archives.get(handle) {
-            return Ok(Arc::clone(a));
+        if let Some(a) = lock(&self.archives).get(handle) {
+            return Ok(a);
+        }
+        if handle.starts_with("mem:") {
+            return Err(CoreError::InvalidArgument(format!(
+                "archive `{handle}` is not in this session (evicted or never created); scan again or pass a .corecut path"
+            )));
         }
         let p = self.allowed(Path::new(handle))?;
         Ok(Arc::new(archive::open(&p, DEFAULT_MEM_BUDGET)?))
     }
 
-    async fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
+    async fn call(&self, name: &str, args: &Value, cx: &CallCx) -> Result<Value> {
         match name {
             "scan_dataset" => {
                 let uri = need(args, "uri")?;
@@ -345,18 +835,14 @@ impl Server {
                     keys: str_list(args, "keys"),
                     ..ScanOptions::default()
                 };
-                let out = match &loc {
-                    Location::Local(_) => {
-                        let reader: Arc<dyn RangeReader> =
-                            Arc::new(ConfinedLocalReader::new(&self.roots));
-                        let cx = corecut_core::probe::ProbeCx::new(
-                            Budget::new(opts.max_requests, opts.max_transfer_bytes),
-                            self.cancel.child_token(),
-                        );
-                        scan_with(&loc, reader, &opts, &cx).await?
-                    }
-                    _ => scan(&loc, &opts, self.cancel.child_token()).await?,
+                let reader: Arc<dyn RangeReader> = match &loc {
+                    Location::Local(_) => Arc::new(ConfinedLocalReader::new(&self.roots)),
+                    _ => reader_for(&loc, &opts.store)?,
                 };
+                let pcx = cx.probe(Budget::new(opts.max_requests, opts.max_transfer_bytes));
+                let out = cx
+                    .tracked("scan", &pcx.telemetry, scan_with(&loc, reader, &opts, &pcx))
+                    .await?;
                 let redactor = if args.get("redact").and_then(Value::as_bool) == Some(true) {
                     Some(Redactor::new(&Redactor::random_salt()?))
                 } else {
@@ -366,14 +852,22 @@ impl Server {
                     keys: str_list(args, "keys"),
                     ..RuleConfig::default()
                 };
-                let snap = report::snapshot(out.dataset, &cfg, redactor.as_ref());
-                let bytes = archive::write(&snap, redactor.as_ref().map(Redactor::fingerprint))?;
-                if let Some(p) = &output {
-                    archive::write_file(p, &bytes)?;
-                }
-                let a = Arc::new(archive::read(bytes::Bytes::from(bytes))?);
-                self.next += 1;
-                let handle = format!("mem:{}", self.next);
+                // Assessing and encoding is CPU work: off the async workers.
+                let dataset = out.dataset;
+                let out_path = output.clone();
+                let a = tokio::task::spawn_blocking(move || -> Result<Archive> {
+                    let snap = report::snapshot(dataset, &cfg, redactor.as_ref());
+                    let bytes =
+                        archive::write(&snap, redactor.as_ref().map(Redactor::fingerprint))?;
+                    if let Some(p) = &out_path {
+                        archive::write_file(p, &bytes)?;
+                    }
+                    archive::read(bytes::Bytes::from(bytes))
+                })
+                .await
+                .map_err(|e| CoreError::Io(e.to_string()))??;
+                let a = Arc::new(a);
+                let handle = format!("mem:{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
                 self.remember_archive(handle.clone(), Arc::clone(&a));
                 Ok(json!({
                     "archive": handle,
@@ -476,19 +970,18 @@ impl Server {
                             Some(2048),
                             Some(mb.saturating_add(64).saturating_mul(1 << 20)),
                         );
-                        let cx =
-                            corecut_core::probe::ProbeCx::new(budget, self.cancel.child_token());
-                        let (p, r) = sim::sample::run(
-                            &snap,
-                            &plan,
-                            &sim::sample::SampleOptions {
-                                sample_mb: mb,
-                                source: None,
-                            },
-                            reader.as_ref(),
-                            &cx,
-                        )
-                        .await?;
+                        let pcx = cx.probe(budget);
+                        let opts = sim::sample::SampleOptions {
+                            sample_mb: mb,
+                            source: None,
+                        };
+                        let (p, r) = cx
+                            .tracked(
+                                "sample",
+                                &pcx.telemetry,
+                                sim::sample::run(&snap, &plan, &opts, reader.as_ref(), &pcx),
+                            )
+                            .await?;
                         (p, Some(r))
                     }
                 };
@@ -555,66 +1048,265 @@ impl Server {
             ))),
         }
     }
+}
 
-    async fn handle(&mut self, msg: Value) -> Option<Value> {
-        let id = msg.get("id").cloned();
+/// Which revision a request is served by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Era {
+    /// The `initialize` session (or a client that never said).
+    Legacy,
+    /// 2026-07-28: stateless, per-request `_meta`.
+    Modern,
+}
+
+fn ok(id: &Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn err(id: &Value, code: i64, message: impl Into<String>, data: Option<Value>) -> Value {
+    let mut e = json!({"code": code, "message": message.into()});
+    if let Some(d) = data {
+        e["data"] = d;
+    }
+    json!({"jsonrpc": "2.0", "id": id, "error": e})
+}
+
+/// The era of a request other than `initialize`, from its `_meta`; an error
+/// response when that `_meta` names a revision this server does not serve
+/// or misses what 2026-07-28 requires.
+fn era_of(method: &str, params: &Value) -> std::result::Result<Era, (i64, String, Option<Value>)> {
+    let meta = params.get("_meta");
+    let version = meta.and_then(|m| m.get(META_PROTOCOL_VERSION));
+    let discover = method == "server/discover";
+    let Some(version) = version else {
+        if discover {
+            return Err((
+                INVALID_PARAMS,
+                format!(
+                    "request _meta is missing or has malformed required fields: {META_PROTOCOL_VERSION}"
+                ),
+                None,
+            ));
+        }
+        return Ok(Era::Legacy);
+    };
+    let Some(v) = version.as_str() else {
+        return Err((
+            INVALID_PARAMS,
+            format!(
+                "request _meta is missing or has malformed required fields: {META_PROTOCOL_VERSION}"
+            ),
+            None,
+        ));
+    };
+    if !PROTOCOL_VERSIONS.contains(&v) {
+        return Err((
+            UNSUPPORTED_PROTOCOL_VERSION,
+            "Unsupported protocol version".into(),
+            Some(json!({"supported": PROTOCOL_VERSIONS, "requested": v})),
+        ));
+    }
+    // ISO dates order lexically.
+    if v < MODERN && !discover {
+        return Ok(Era::Legacy);
+    }
+    if !meta
+        .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
+        .is_some_and(Value::is_object)
+    {
+        return Err((
+            INVALID_PARAMS,
+            format!(
+                "request _meta is missing or has malformed required fields: {META_CLIENT_CAPABILITIES}"
+            ),
+            None,
+        ));
+    }
+    Ok(Era::Modern)
+}
+
+/// A result in the shape of its era: 2026-07-28 wants `resultType` on every
+/// result and the server's identity in `_meta`.
+fn shaped(era: Era, mut result: Value) -> Value {
+    if era == Era::Modern
+        && let Some(o) = result.as_object_mut()
+    {
+        o.insert("resultType".into(), json!("complete"));
+        let meta = o.entry("_meta").or_insert_with(|| json!({}));
+        if let Some(m) = meta.as_object_mut() {
+            m.insert(META_SERVER_INFO.into(), server_info());
+        }
+    }
+    result
+}
+
+/// The `initialize` result. 2026-07-28 has no handshake, so a client asking
+/// for it (or anything unknown) gets the newest revision that has one.
+fn initialize(params: &Value) -> Value {
+    let asked = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let newest_legacy = PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|v| *v < MODERN)
+        .unwrap_or("2025-11-25");
+    let version = if asked < MODERN && PROTOCOL_VERSIONS.contains(&asked) {
+        asked
+    } else {
+        newest_legacy
+    };
+    json!({
+        "protocolVersion": version,
+        "capabilities": {"tools": {"listChanged": false}},
+        "serverInfo": server_info(),
+        "instructions": INSTRUCTIONS
+    })
+}
+
+fn discover() -> Value {
+    json!({
+        "supportedVersions": PROTOCOL_VERSIONS,
+        "capabilities": {"tools": {}},
+        "instructions": INSTRUCTIONS,
+        "ttlMs": LIST_TTL_MS,
+        "cacheScope": "public"
+    })
+}
+
+fn tool_result(r: Result<Value>) -> Value {
+    match r {
+        Ok(v) => json!({
+            "content": [{"type": "text", "text": serde_json::to_string(&v).unwrap_or_default()}],
+            "structuredContent": v,
+            "isError": false
+        }),
+        Err(e) => json!({
+            "content": [{"type": "text", "text": format!("{} ({})", e, e.code())}],
+            "structuredContent": {"error": e.to_info()},
+            "isError": true
+        }),
+    }
+}
+
+/// Requests in flight by their id (as JSON text, so `1` and `"1"` differ).
+type Inflight = Arc<Mutex<HashMap<String, CancellationToken>>>;
+
+/// Routes each message: answers the quick methods at once, starts a task
+/// per tool call.
+struct Dispatcher {
+    server: Arc<Server>,
+    out: Out,
+    inflight: Inflight,
+    tasks: tokio::task::JoinSet<()>,
+}
+
+impl Dispatcher {
+    fn send(&self, v: Value) {
+        let _ = self.out.send(v);
+    }
+
+    fn dispatch(&mut self, msg: Value) {
         let method = msg
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        // Notifications get no response.
-        let id = id?;
-        let result: std::result::Result<Value, (i64, String)> = match method.as_str() {
-            "initialize" => {
-                let asked = params
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or(PROTOCOL_VERSIONS[0]);
-                let version = if PROTOCOL_VERSIONS.contains(&asked) {
-                    asked
-                } else {
-                    PROTOCOL_VERSIONS[0]
-                };
-                Ok(json!({
-                    "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "corecut", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Corecut inspects the physical layout of Parquet, Iceberg and Lance datasets without reading row data. Scan a dataset, then read findings and run evidence SQL by evidence_id."
-                }))
+        let Some(id) = msg.get("id").cloned() else {
+            // A notification: no response, whatever it is.
+            if method == "notifications/cancelled"
+                && let Some(rid) = params.get("requestId")
+                && let Some(t) = lock(&self.inflight).get(&rid.to_string())
+            {
+                t.cancel();
             }
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
-            "tools/call" => {
-                let name = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(match self.call(&name, &args).await {
-                    Ok(v) => json!({
-                        "content": [{"type": "text", "text": serde_json::to_string(&v).unwrap_or_default()}],
-                        "structuredContent": v,
-                        "isError": false
-                    }),
-                    Err(e) => json!({
-                        "content": [{"type": "text", "text": format!("{} ({})", e, e.code())}],
-                        "structuredContent": {"error": e.to_info()},
-                        "isError": true
-                    }),
-                })
-            }
-            m if m.starts_with("notifications/") => return None,
-            _ => Err((-32601, format!("method not found: {method}"))),
+            return;
         };
-        Some(match result {
-            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-            Err((code, message)) => {
-                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+        if method == "initialize" {
+            // Answered before the next line is read: a session's later
+            // requests always find it done.
+            self.send(ok(&id, initialize(&params)));
+            return;
+        }
+        let era = match era_of(&method, &params) {
+            Ok(e) => e,
+            Err((code, message, data)) => return self.send(err(&id, code, message, data)),
+        };
+        match method.as_str() {
+            "ping" if era == Era::Legacy => self.send(ok(&id, json!({}))),
+            "server/discover" => self.send(ok(&id, shaped(era, discover()))),
+            "tools/list" => {
+                let mut r = json!({ "tools": tools() });
+                if era == Era::Modern {
+                    r["ttlMs"] = json!(LIST_TTL_MS);
+                    r["cacheScope"] = json!("public");
+                }
+                self.send(ok(&id, shaped(era, r)));
             }
-        })
+            "tools/call" => self.spawn_call(id, era, params),
+            _ => self.send(err(
+                &id,
+                METHOD_NOT_FOUND,
+                format!("method not found: {method}"),
+                None,
+            )),
+        }
+    }
+
+    fn spawn_call(&mut self, id: Value, era: Era, params: Value) {
+        let key = id.to_string();
+        let cancel = self.server.cancel.child_token();
+        {
+            let mut inflight = lock(&self.inflight);
+            if inflight.contains_key(&key) {
+                drop(inflight);
+                return self.send(err(
+                    &id,
+                    INVALID_REQUEST,
+                    format!("request id {key} is already in progress"),
+                    None,
+                ));
+            }
+            inflight.insert(key.clone(), cancel.clone());
+        }
+        let progress = params
+            .get("_meta")
+            .and_then(|m| m.get("progressToken"))
+            .filter(|t| t.is_string() || t.is_i64() || t.is_u64())
+            .map(|t| Progress {
+                token: t.clone(),
+                out: self.out.clone(),
+                last: Mutex::new(None),
+            });
+        let cx = CallCx {
+            cancel: cancel.clone(),
+            progress,
+        };
+        let server = Arc::clone(&self.server);
+        let out = self.out.clone();
+        let inflight = Arc::clone(&self.inflight);
+        self.tasks.spawn(async move {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let r = tokio::select! {
+                r = server.call(name, &args, &cx) => Some(r),
+                _ = cancel.cancelled() => None,
+            };
+            lock(&inflight).remove(&key);
+            // A cancelled request gets no response (and none after shutdown).
+            if let Some(r) = r
+                && !cancel.is_cancelled()
+            {
+                let _ = out.send(ok(&id, shaped(era, tool_result(r))));
+            }
+        });
+        // Reap finished calls so the set does not grow with the session.
+        while self.tasks.try_join_next().is_some() {}
     }
 }
 
@@ -663,46 +1355,164 @@ pub async fn serve(
             )));
         }
     }
-    let mut server = Server {
+    let server = Arc::new(Server {
         roots,
-        archives: BTreeMap::new(),
-        archive_order: VecDeque::new(),
-        next: 0,
+        archives: Mutex::new(ByteLru::new(ARCHIVE_CACHE_BYTES)),
+        next: AtomicU64::new(0),
         cancel: cancel.clone(),
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    // The writer: the only owner of stdout, one JSON value per line. A
+    // failed write ends the session.
+    let broken = CancellationToken::new();
+    let writer = {
+        let broken = broken.clone();
+        tokio::spawn(async move {
+            let mut out = tokio::io::stdout();
+            while let Some(v) = rx.recv().await {
+                let mut s = serde_json::to_string(&v).unwrap_or_default();
+                s.push('\n');
+                let r = async {
+                    out.write_all(s.as_bytes()).await?;
+                    out.flush().await
+                }
+                .await;
+                if let Err(e) = r {
+                    broken.cancel();
+                    return Err(CoreError::Io(e.to_string()));
+                }
+            }
+            Ok(())
+        })
+    };
+    let mut d = Dispatcher {
+        server,
+        out: tx,
+        inflight: Arc::default(),
+        tasks: tokio::task::JoinSet::new(),
     };
     let mut reader = BufReader::new(tokio::io::stdin());
-    let mut out = tokio::io::stdout();
     loop {
         let next = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
+            _ = broken.cancelled() => break,
             l = read_bounded_line(&mut reader, MAX_LINE_BYTES) => l.map_err(|e| CoreError::Io(e.to_string()))?,
         };
-        let Some(next) = next else { return Ok(()) };
-        let reply = match next {
-            Err(limit) => Some(
-                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": format!("request exceeds {limit} byte limit")}}),
-            ),
+        let Some(next) = next else { break };
+        match next {
+            Err(limit) => d.send(err(
+                &Value::Null,
+                INVALID_REQUEST,
+                format!("request exceeds {limit} byte limit"),
+                None,
+            )),
             Ok(line) => {
                 if line.trim().is_empty() {
                     continue;
                 }
                 match serde_json::from_str::<Value>(&line) {
-                    Ok(msg) => server.handle(msg).await,
-                    Err(e) => Some(
-                        json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}}),
-                    ),
+                    Ok(msg) => d.dispatch(msg),
+                    Err(e) => d.send(err(
+                        &Value::Null,
+                        PARSE_ERROR,
+                        format!("parse error: {e}"),
+                        None,
+                    )),
                 }
             }
-        };
-        if let Some(r) = reply {
-            let mut s = serde_json::to_string(&r).unwrap_or_default();
-            s.push('\n');
-            out.write_all(s.as_bytes())
-                .await
-                .map_err(|e| CoreError::Io(e.to_string()))?;
-            out.flush()
-                .await
-                .map_err(|e| CoreError::Io(e.to_string()))?;
+        }
+    }
+    // stdin closed: finish the calls in flight, then the queued lines.
+    let Dispatcher { out, mut tasks, .. } = d;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            n = tasks.join_next() => if n.is_none() { break },
+        }
+    }
+    drop(out);
+    writer.await.map_err(|e| CoreError::Io(e.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_drops_least_recently_used_by_bytes() {
+        let mut c = ByteLru::new(100);
+        c.insert("a".into(), 1, 40);
+        c.insert("b".into(), 2, 40);
+        // `a` used again: `b` is now the oldest.
+        assert_eq!(c.get("a"), Some(1));
+        c.insert("c".into(), 3, 40);
+        assert_eq!(c.get("b"), None);
+        assert_eq!(c.get("a"), Some(1));
+        assert_eq!(c.get("c"), Some(3));
+        assert_eq!(c.used, 80);
+        // Many small entries fit where a count cap of 64 would not.
+        let mut c = ByteLru::new(1000);
+        for i in 0..200 {
+            c.insert(format!("m{i}"), i, 1);
+        }
+        assert_eq!(c.map.len(), 200);
+        // One entry larger than the budget still stays: it is the newest.
+        c.insert("big".into(), 0, 5000);
+        assert_eq!(c.map.len(), 1);
+        assert_eq!(c.get("big"), Some(0));
+    }
+
+    #[test]
+    fn initialize_never_names_the_handshake_free_revision() {
+        let v =
+            |asked: &str| initialize(&json!({"protocolVersion": asked}))["protocolVersion"].clone();
+        assert_eq!(v("2025-06-18"), "2025-06-18");
+        assert_eq!(v(MODERN), "2025-11-25");
+        assert_eq!(v("1999-01-01"), "2025-11-25");
+        assert_eq!(PROTOCOL_VERSIONS[0], MODERN);
+    }
+
+    #[test]
+    fn era_follows_request_meta() {
+        let caps = json!({META_PROTOCOL_VERSION: MODERN, META_CLIENT_CAPABILITIES: {}});
+        assert_eq!(era_of("tools/list", &json!({})), Ok(Era::Legacy));
+        assert_eq!(
+            era_of("tools/list", &json!({"_meta": caps})),
+            Ok(Era::Modern)
+        );
+        assert_eq!(
+            era_of(
+                "tools/list",
+                &json!({"_meta": {META_PROTOCOL_VERSION: "2025-06-18"}})
+            ),
+            Ok(Era::Legacy)
+        );
+        let e = era_of(
+            "tools/list",
+            &json!({"_meta": {META_PROTOCOL_VERSION: MODERN}}),
+        )
+        .unwrap_err();
+        assert_eq!(e.0, INVALID_PARAMS);
+        let e = era_of(
+            "tools/list",
+            &json!({"_meta": {META_PROTOCOL_VERSION: "2030-01-01"}}),
+        )
+        .unwrap_err();
+        assert_eq!(e.0, UNSUPPORTED_PROTOCOL_VERSION);
+        assert_eq!(e.2.unwrap()["requested"], "2030-01-01");
+        assert_eq!(
+            era_of("server/discover", &json!({})).unwrap_err().0,
+            INVALID_PARAMS
+        );
+    }
+
+    #[test]
+    fn every_tool_has_metadata() {
+        for t in tools().as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            assert!(!t["title"].as_str().unwrap().is_empty(), "{name}");
+            assert_eq!(t["annotations"]["destructiveHint"], false, "{name}");
+            assert_eq!(t["outputSchema"]["type"], "object", "{name}");
         }
     }
 }

@@ -65,7 +65,7 @@
 | R3 低基数豁免 | 「端点去重数 ≤ 16」只有在端点重复时才说明基数低；改为：有 `distinct_count` 用它，否则要求端点数 ≤ 16 且少于列块数 |
 | R4 行组分支 | 加与文件分支相同的体量门槛（列块总字节 ≥ 2 × target），小表不误报 |
 | R1–R9 证据 | 每条发现的证据 SQL 在沙盒中执行，其结果与 Rust 计算的受影响字节逐条一致（测试断言） |
-| MCP | 手写 stdio JSON-RPC（换行分隔），支持协议版本 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05。`simulate_relayout` 随 M3 加入 |
+| MCP | 手写 stdio JSON-RPC（换行分隔），支持协议版本 2026-07-28 / 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05：`initialize` 开场按协商的旧版本；`_meta` 带 2026-07-28 的请求无状态地按新版本处理（`server/discover`、`resultType`、无 `ping`）。读循环与处理解耦，每个工具调用一个任务与取消令牌，支持 `notifications/cancelled` 与 `notifications/progress`；会话内存档按估算字节（2 GiB）LRU 淘汰。`simulate_relayout` 随 M3 加入 |
 | 构建 | `libduckdb-sys` 在 dev/test profile 关闭调试信息（否则每份构建约 5 GB）；CI 与本地统一用 `--workspace` 构建，避免 feature 组合不同导致 DuckDB 重复编译 |
 
 ### 0.5 M3 实现中的修订（2026-12-02）
