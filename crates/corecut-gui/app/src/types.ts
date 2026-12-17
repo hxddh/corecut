@@ -395,3 +395,21 @@ export interface PredictionCheck {
   key?: string;
   within: boolean;
 }
+
+/** Small files per partition per time bucket (`PartitionHeat` in Rust). */
+export interface PartitionHeat {
+  /** A file under this size is small. */
+  small_bytes: number;
+  /** Each bucket's start (ms); each is `bucket_ms` long. */
+  buckets: number[];
+  bucket_ms: number;
+  /** The partitions shown, most small files first. */
+  partitions: { partition: string; label: string; files: number }[];
+  /** Partitions holding a small file, shown or not. */
+  partition_count: number;
+  /** The non-empty cells: partition and bucket indices. */
+  cells: { p: number; b: number; files: number; bytes: number }[];
+}
+
+/** What a drag carries between the pages (`dragValue`). */
+export type DragItem = { kind: "column"; path: string; field_id: number } | { kind: "partition"; value: string; label: string };

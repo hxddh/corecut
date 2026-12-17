@@ -11,7 +11,7 @@ import { act, dataset, physics, sortable, state } from "../store";
 import type { ChunkView } from "../types";
 import { Card, EmptyState, Icon, PageHeader, Picker, Segmented, Stat, FOCUS_RING } from "../ui";
 import { Matrix } from "./Matrix";
-import { ChartTip, MOTION } from "../charts";
+import { ACCENT, ChartTip, MOTION } from "../charts";
 import { datasetLine } from "./Overview";
 
 const STRIP_ROWS = 120;
@@ -173,7 +173,7 @@ function ZoneMaps() {
               xScale={{ type: "linear", domain: [0, 1] }}
               motion={MOTION}
               appearGeneration={p()!.column.path}
-              colorScale={{ type: "ordinal", domain: ["ok", "wide", "hit", "picked"], range: ["var(--chart-1)", "var(--high)", "var(--chart-4)", "var(--foreground)"] }}
+              colorScale={{ type: "ordinal", domain: ["ok", "wide", "hit", "picked"], range: [ACCENT(), "var(--high)", "var(--chart-4)", "var(--foreground)"] }}
               accessibilityLabel={t("chart.strip", { n: stripRows().length, column: p()!.column.path })}
               accessibilityValue={hovered() ? { text: t("sky.spanLabel", { file: hovered()!.file_id, unit: hovered()!.unit_ordinal }) } : null}
               onHoverChange={(e) => hoverRow.set(e.index)}

@@ -129,6 +129,21 @@ fn copy_export_plans_history_and_rules() {
     app.press("id:history-compare").unwrap();
     app.wait_for("id:d-health").unwrap();
 
+    // A kept snapshot goes to the trash (where it can be put back), once
+    // the user confirms.
+    app.on_dialog(|_| nsh_testing::DialogAnswer::Press("Move to Trash".into()));
+    app.press("id:nav-history").unwrap();
+    app.wait_for("id:history-table").unwrap();
+    app.press(&format!("text:{}", rows[0])).unwrap();
+    app.press("id:history-trash").unwrap();
+    app.wait_until("snapshot trashed", Duration::from_secs(10), |s| {
+        s.file_requests().iter().any(|r| {
+            matches!(r, nsh_core::file_dialog::FileRequest::MoveToTrash(p)
+                if p.starts_with(&hist) && p.extension().is_some_and(|e| e == "corecut"))
+        })
+    })
+    .unwrap();
+
     // Help › Rule Reference, a window of its own.
     app.press("text:Help").unwrap();
     app.press("text:Rule Reference").unwrap();

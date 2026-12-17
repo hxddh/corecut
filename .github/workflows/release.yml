@@ -81,7 +81,7 @@ jobs:
           - { os: windows-latest, target: windows, args: '' }
     steps:
       - uses: actions/checkout@v4
-      # The macOS image ships SDKs this job never uses; Native Shell 0.9 builds its release
+      # The macOS image ships SDKs this job never uses; Native Shell 0.10 builds its release
       # runner from source and needs the room (3.2.0 lost the runner twice without it).
       - name: Make room on the macOS runner
         if: runner.os == 'macOS'
@@ -99,12 +99,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       # The nsh CLI from crates.io, at the line the app is built against.
       # (The GUI tests run in CI on every push; this job only packages.)
-      - run: cargo install nsh-cli --version '~0.9' --locked
+      - run: cargo install nsh-cli --version '~0.10' --locked
       - name: Package
         working-directory: crates/corecut-gui
         shell: bash
         run: nsh package --target ${{ matrix.target }} ${{ matrix.args }} --out ../../build
-      # Native Shell 0.9 builds its macOS release runner from source; the build trees
+      # Native Shell 0.10 builds its macOS release runner from source; the build trees
       # leave too little room on the runner for the dmg. The .app is already in build/.
       - name: Free disk for the dmg
         if: runner.os == 'macOS'

@@ -6,9 +6,9 @@ import { DataTable, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, fixed, num, share } from "../format";
 import * as I from "../icons";
-import { contextMenu, copyText, dataset, inspectChunks, openColumn, queryKeys, sortable, sortBy, state, toggleKey } from "../store";
+import { columnDrag, contextMenu, copyText, dataset, inspectChunks, openColumn, queryKeys, sortable, sortBy, state, toggleKey } from "../store";
 import type { ColumnStats } from "../types";
-import { Btn, INPUT, PageHeader, TABLE_CLASSES, Keyed } from "../ui";
+import { Btn, DragChip, INPUT, PageHeader, TABLE_CLASSES, Keyed, stableRows } from "../ui";
 import { datasetLine } from "./Overview";
 
 type Key = "path" | "key" | "kind" | "bytes" | "share" | "ratio" | "encoding" | "ebsf" | "intra";
@@ -88,8 +88,11 @@ export function ColumnsPage() {
     }
     return cs;
   });
+  // The same row objects while a column's cells read the same: the table
+  // lays out again only the rows that changed.
+  const keep = stableRows<Record<string, string>>();
   const data = computed(() =>
-    rows().map((c) => ({
+    keep(rows().map((c) => [c.path, {
       path: c.path,
       key: keyLabel(c) || "–",
       kind: c.key_kind,
@@ -100,7 +103,7 @@ export function ColumnsPage() {
       // What a lookup reads matters on query keys only (as the CLI shows).
       ebsf: keyLabel(c) ? share(c.overlap.ebsf) : "–",
       intra: keyLabel(c) && c.intra ? share(c.intra.ebsf) : "–",
-    })),
+    }] as const)),
   );
   // High overlap and degraded encodings stand out.
   const cellClasses = computed(() => {
@@ -141,7 +144,13 @@ export function ColumnsPage() {
         }
       />
       <View class="flex-row items-center gap-2 px-6 pb-2">
-        <Text class="flex-1 text-[12px] text-muted-foreground line-clamp-2">{t("cols.hint")}</Text>
+        <If when={picked()} else={<Text class="flex-1 text-[12px] text-muted-foreground line-clamp-2">{t("cols.hint")}</Text>}>
+          {(c) => (
+            <View class="flex-1 flex-row items-center gap-2">
+              <DragChip testID="col-drag" label={c().path} value={columnDrag(c())} hint={t("drag.columnHint")} />
+            </View>
+          )}
+        </If>
         <Btn label={t("ctx.openZones")} icon={I.ChartNoAxesGantt} size="sm" testID="col-open" disabled={!canSort()} onPress={() => picked() && openColumn(picked()!.path)} />
         <Btn label={t("cols.chunks")} icon={I.SquareTerminal} size="sm" testID="col-chunks" disabled={!picked()} onPress={() => picked() && inspectChunks(picked()!)} />
         <Btn

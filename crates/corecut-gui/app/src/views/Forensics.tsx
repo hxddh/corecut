@@ -6,11 +6,12 @@ import { DataTable } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, count, fixed, num, share, when } from "../format";
 import * as I from "../icons";
-import { forensics, sameScope, setScope, simulateScope, state, contextMenu, copyText } from "../store";
+import { forensics, heat, sameScope, setScope, simulateScope, state, contextMenu, copyText } from "../store";
 import type { WriterCohort } from "../types";
-import { Btn, Card, EmptyState, PageHeader, Stat, TABLE_CLASSES, Keyed, tip } from "../ui";
+import { Btn, Card, EmptyState, PageHeader, Stat, TABLE_CLASSES, Keyed, stableRows, tip, TYPE } from "../ui";
 import { datasetLine } from "./Overview";
-import { OpsTimeline, WriterBubbles } from "../charts";
+import { OpsTimeline, PartitionHeatmap, WriterBubbles } from "../charts";
+import { Scroll } from "nsh";
 
 
 function span(ms: number | null): string {
@@ -31,8 +32,9 @@ export function Forensics() {
   const f = () => forensics();
   const picked = signal<string | null>(null);
   const cohorts = () => f()?.cohorts ?? [];
+  const keep = stableRows<Record<string, string>>();
   const data = computed(() =>
-    cohorts().map((c) => ({
+    keep(cohorts().map((c) => [c.writer, {
       writer: c.writer,
       files: count(c.files),
       bytes: bytes(c.bytes),
@@ -43,7 +45,7 @@ export function Forensics() {
       ebsf: fixed(c.ebsf),
       dirty: c.dirty_bytes > 0 ? bytes(c.dirty_bytes) : "–",
       span: when(c.last_mtime_ms),
-    })),
+    }] as const)),
   );
   const cellClasses = computed(() => {
     const out: { row: number; column: number; class: string }[] = [];
@@ -62,6 +64,7 @@ export function Forensics() {
     <View testID="forensics" class="flex-1">
       <PageHeader title={t("nav.forensics")} subtitle={datasetLine()} />
       <If when={f()} else={<EmptyState icon={I.History} title={t("fx.none")} />}>
+        <Scroll class="flex-1">
         <View class="flex-1 gap-4 px-6 pb-4">
           <View class="gap-2">
             <View class="flex-row items-center gap-2">
@@ -158,7 +161,20 @@ export function Forensics() {
               </If>
             </Card>
           </View>
+          <If when={heat()}>
+            {(h) => (
+              <Card title={t("fx.heat")} testID="fx-heat">
+                <Text class={`${TYPE.caption} text-muted-foreground`}>
+                  {h().partition_count > h().partitions.length
+                    ? t("fx.heatHintTop", { shown: count(h().partitions.length), total: count(h().partition_count), size: bytes(h().small_bytes) })
+                    : t("fx.heatHint", { size: bytes(h().small_bytes) })}
+                </Text>
+                <PartitionHeatmap heat={h()} when={when} onPick={(partition) => setScope({ kind: "partition", value: partition })} />
+              </Card>
+            )}
+          </If>
         </View>
+        </Scroll>
       </If>
     </View>
   );

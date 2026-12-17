@@ -5,9 +5,9 @@ import { DataTable, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, count } from "../format";
 import * as I from "../icons";
-import { choices, sameScope, setScope, simulateScope, state } from "../store";
+import { choices, partitionDrag, sameScope, setScope, simulateScope, state } from "../store";
 import type { ScopeChoice } from "../types";
-import { Btn, INPUT, PageHeader, TABLE_CLASSES, Keyed } from "../ui";
+import { Btn, DragChip, INPUT, PageHeader, TABLE_CLASSES, Keyed, stableRows } from "../ui";
 import { datasetLine } from "./Overview";
 import { scopeMenu } from "./ScopeMenu";
 import { PartitionTreemap } from "../charts";
@@ -48,14 +48,15 @@ export function Partitions() {
     }
     return ps;
   });
+  const keep = stableRows<Record<string, string>>();
   const data = computed(() =>
-    rows().map((p) => ({
+    keep(rows().map((p) => [p.label, {
       label: p.label,
       files: count(p.files),
       bytes: bytes(p.bytes),
       dirty: p.dirty_bytes > 0 ? bytes(p.dirty_bytes) : "–",
       rules: (p.rules ?? []).map((r) => t(`ruleShort.${r}` as "ruleShort.R1")).join(", ") || "–",
-    })),
+    }] as const)),
   );
   const cellClasses = computed(() => {
     const out: { row: number; column: number; class: string }[] = [];
@@ -76,7 +77,13 @@ export function Partitions() {
         actions={<Input testID="partition-filter" placeholder={t("scope.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} class={`w-[220px] ${INPUT} h-7 text-[12px]`} />}
       />
       <View class="flex-row items-center gap-2 px-6 pb-2">
-        <Text class="flex-1 text-[12px] text-muted-foreground line-clamp-2">{t("parts.hint")}</Text>
+        <If when={current()} else={<Text class="flex-1 text-[12px] text-muted-foreground line-clamp-2">{t("parts.hint")}</Text>}>
+          {(p) => (
+            <View class="flex-1 flex-row items-center gap-2">
+              <DragChip testID="part-drag" label={p().label} value={p().scope.kind === "partition" ? partitionDrag((p().scope as { value: string }).value, p().label) : null} hint={t("drag.partitionHint")} />
+            </View>
+          )}
+        </If>
         <Btn label={t("parts.scope")} icon={I.ListFilter} size="sm" testID="part-scope" disabled={!current()} onPress={() => current() && setScope(current()!.scope)} />
         <Btn label={t("parts.plan")} icon={I.Wrench} size="sm" testID="part-plan" disabled={!current()} onPress={() => current() && simulateScope(current()!.scope)} />
       </View>

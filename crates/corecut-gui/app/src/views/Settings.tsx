@@ -7,11 +7,12 @@ import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { plural } from "../i18n";
 import * as I from "../icons";
-import { prefs, type Appearance, type Language } from "../prefs";
+import { prefs, setTextScale, TEXT_SCALES, type Appearance, type Language } from "../prefs";
+import { ACTIONS, shortcutLabel, type ActionName } from "../keys";
 import { saltPath, scanOptions, settingsTab, type SettingsTab } from "../store";
 import { openWindow } from "../windows";
 import type { ScanRequest } from "../types";
-import { Btn, Field, Icon, INPUT, Picker, Segmented, SwitchRow } from "../ui";
+import { Btn, Field, Icon, INPUT, Picker, Segmented, SwitchRow, TYPE } from "../ui";
 import { chooseHistoryFolder } from "./History";
 
 function set<K extends keyof ScanRequest>(key: K, value: ScanRequest[K]) {
@@ -84,8 +85,58 @@ function General(props: { appearance: () => Appearance; setAppearance: (a: Appea
           onChange={(l) => props.setLanguage(l as Language)}
         />
       </Field>
-      <Text class="text-[12px] text-muted-foreground">{plural("settings.recent", prefs().recent.length)}</Text>
+      <Field label={t("settings.textSize")} hint={t("settings.textSizeHint")}>
+        <Segmented
+          testID="text-size"
+          items={[
+            { value: "system", label: t("textSize.system"), testID: "text-size-system" },
+            ...TEXT_SCALES.filter((x) => x !== 1).map((x) => ({ value: String(x), label: `${Math.round(x * 100)}%`, testID: `text-size-${Math.round(x * 100)}` })),
+          ]}
+          value={String(prefs().textScale ?? "system")}
+          onChange={(v) => setTextScale(v === "system" ? "system" : Number(v))}
+        />
+      </Field>
+      <Shortcuts />
+      <Text class={`${TYPE.caption} text-muted-foreground`}>{plural("settings.recent", prefs().recent.length)}</Text>
     </View>
+  );
+}
+
+/** What each shortcut does and its key, read from the keymap (what runs). */
+const SHORTCUTS: [ActionName, string][] = [
+  ["corecut::Open", "menu.open"],
+  ["corecut::OpenLocation", "menu.openLocation"],
+  ["corecut::ScanFolder", "menu.scanFolder"],
+  ["corecut::Compare", "menu.compare"],
+  ["corecut::Rescan", "menu.rescan"],
+  ["corecut::RescanCompare", "menu.rescanCompare"],
+  ["corecut::ToggleSidebar", "bar.sidebar"],
+  ["corecut::ToggleEvidence", "menu.drawer"],
+  ["corecut::RunQuery", "drawer.run"],
+  ["corecut::Find", "find.title"],
+  ["corecut::Close", "menu.close"],
+  ["corecut::Settings", "menu.settings"],
+];
+
+function Shortcuts() {
+  const tt = t as unknown as (k: string) => string;
+  return (
+    <Field label={t("settings.shortcuts")}>
+      <View testID="shortcuts" class="gap-0.5 rounded-lg border border-border px-3 py-1.5">
+        <Each of={SHORTCUTS.filter(([a]) => a in ACTIONS)}>
+          {(row) => (
+            <View testID={`shortcut-${row()[0].slice("corecut::".length)}`} class="h-6 flex-row items-center gap-3">
+              <Text class={`flex-1 ${TYPE.caption} text-foreground line-clamp-1`}>{tt(row()[1]).replace(/…$/, "")}</Text>
+              <Text class={`${TYPE.caption} tabular-nums text-muted-foreground`}>{shortcutLabel(row()[0]) || "–"}</Text>
+            </View>
+          )}
+        </Each>
+        <View class="h-6 flex-row items-center gap-3">
+          <Text class={`flex-1 ${TYPE.caption} text-foreground`}>{t("settings.pagesShortcut")}</Text>
+          <Text class={`${TYPE.caption} tabular-nums text-muted-foreground`}>{`${shortcutLabel("corecut::Page1")} – ${shortcutLabel("corecut::Page9")}`}</Text>
+        </View>
+      </View>
+    </Field>
   );
 }
 

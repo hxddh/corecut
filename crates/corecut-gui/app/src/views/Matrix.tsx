@@ -4,14 +4,27 @@
 import { List, Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { bytes, count, num, pct } from "../format";
-import { contextMenu, copyText, matrix, setScope, simulateScope } from "../store";
+import { contextMenu, copyText, matrix, partitionDrag, setScope, simulateScope } from "../store";
 import type { FragmentCell } from "../types";
-import { Bar, Card, EmptyState, Stat, FOCUS_RING, tip } from "../ui";
+import { Bar, Card, DragPill, EmptyState, Stat, FOCUS_RING, tip } from "../ui";
 import * as I from "../icons";
 
 
+/** Partition labels made so far, by JSON: a list row's label is made
+ *  before it scrolls in (`onPrefetch`), not while it binds. */
+const labels = new Map<string, string>();
+
 /** `k=v/…` for a partition's JSON. */
 export function partitionLabel(json: string): string {
+  const known = labels.get(json);
+  if (known !== undefined) return known;
+  const made = makeLabel(json);
+  if (labels.size > 20_000) labels.clear();
+  labels.set(json, made);
+  return made;
+}
+
+function makeLabel(json: string): string {
   try {
     const o = JSON.parse(json) as Record<string, unknown>;
     const parts = Object.entries(o).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`);
@@ -51,6 +64,8 @@ function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
             testID={`fragment-partition-${f.fragment_id}`}
             accessibilityLabel={t("mx.scopeTo", { partition: partitionLabel(p()) })}
             onPress={() => setScope({ kind: "partition", value: p() })}
+            dragValue={partitionDrag(p(), partitionLabel(p()))}
+            dragPreview={<DragPill label={partitionLabel(p())} />}
             onContextMenu={() =>
               contextMenu([
                 { label: t("ctx.scopeTo"), onSelect: () => setScope({ kind: "partition", value: p() }) },
@@ -104,7 +119,19 @@ export function Matrix() {
               <Text class="w-[40px] text-right text-[11px] text-muted-foreground">{t("mx.version")}</Text>
               <View class="size-2" />
             </View>
-            <List each={m()!.fragments} keyExtractor={(f) => String(f.fragment_id)} estimatedItemSize={18} class="flex-1">
+            <List
+              each={m()!.fragments}
+              keyExtractor={(f) => String(f.fragment_id)}
+              estimatedItemSize={18}
+              onPrefetch={(e: { first: number; last: number }) => {
+                const fs = m()?.fragments ?? [];
+                for (let i = e.first; i <= e.last && i < fs.length; i++) {
+                  const p = fs[i].partition;
+                  if (p) partitionLabel(p);
+                }
+              }}
+              class="flex-1"
+            >
               {(f) => <FragmentRow f={f()} maxBytes={maxBytes()} />}
             </List>
             <If when={m()!.fragment_count > m()!.fragments.length}>
