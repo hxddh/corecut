@@ -736,7 +736,8 @@ impl RangeReader for HttpReader {
         }
     }
 
-    /// Lists `/`-delimited levels first (up to [`MAX_LIST_DEPTH`], while
+    /// A prefix whose first page is not truncated is that one page.
+    /// Otherwise lists `/`-delimited levels first (up to [`MAX_LIST_DEPTH`], while
     /// at least two but fewer prefixes than the concurrency limit are
     /// known), then lists the
     /// prefixes found in parallel. Without child prefixes this is one
@@ -746,6 +747,20 @@ impl RangeReader for HttpReader {
             return Err(CoreError::Unsupported(
                 "listing is not available over plain HTTPS".into(),
             ));
+        }
+        // One plain page first: a prefix that fits in it (most tables'
+        // metadata, small tables) costs a single request.
+        let q = vec![
+            ("list-type".to_string(), "2".to_string()),
+            ("prefix".to_string(), prefix.to_string()),
+            ("encoding-type".to_string(), "url".to_string()),
+        ];
+        let first = self.list_page(&q, prefix, cx).await?;
+        if !first.truncated {
+            let mut out = first.entries;
+            out.sort_by(|a, b| a.key.cmp(&b.key));
+            out.dedup_by(|a, b| a.key == b.key);
+            return Ok(out);
         }
         let width = cx.limiter.limit().max(1);
         let (mut out, mut frontier) = self.list_stream(prefix, true, cx).await?;

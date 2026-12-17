@@ -217,7 +217,8 @@ async fn a_listing_page_that_breaks_off_is_asked_again() {
         .map(|e| e.key)
         .collect();
     assert_eq!(keys.len(), 7);
-    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 4);
+    // The broken first page again, then the delimited stream of three pages.
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 5);
 }
 
 const ODD_KEYS: [&str; 7] = [
@@ -316,5 +317,20 @@ async fn a_flat_prefix_is_one_paginated_stream() {
     let r = HttpReader::s3("bkt", &s3_opts(&s3.endpoint()).store).unwrap();
     let got = r.list_prefix("flat/", &quick_cx()).await.unwrap();
     assert_eq!(got.len(), 20);
-    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 3);
+    // One plain page that turns out truncated, then the delimited stream.
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn a_prefix_that_fits_in_one_page_is_one_request() {
+    let s3 = MockS3::start().await;
+    for d in 0..4 {
+        for i in 0..3 {
+            s3.put("bkt", &format!("p/dt={d}/f{i}"), vec![0u8; 1]);
+        }
+    }
+    let r = HttpReader::s3("bkt", &s3_opts(&s3.endpoint()).store).unwrap();
+    let got = r.list_prefix("p/", &quick_cx()).await.unwrap();
+    assert_eq!(got.len(), 12);
+    assert_eq!(s3.counters().list.load(Ordering::SeqCst), 1);
 }
