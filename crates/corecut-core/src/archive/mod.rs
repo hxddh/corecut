@@ -216,6 +216,15 @@ pub fn write(snapshot: &Snapshot, salt_fingerprint: Option<String>) -> Result<Ve
         entries.push((format!("tables/{}.parquet", spec.name), bytes));
     }
     drop(ranks);
+    // Optional: an archive of a dataset without page statistics is the
+    // same bytes as before 6.0.
+    if !ds.pages.is_empty() {
+        let spec = tables::CHUNK_PAGES;
+        entries.push((
+            format!("tables/{}.parquet", spec.name),
+            parquet_bytes(&tables::table_batch(ds, &spec, None)?)?,
+        ));
+    }
     entries.push((
         "findings.json".into(),
         serde_json::to_vec_pretty(&snapshot.assessment)
@@ -509,6 +518,19 @@ fn read_with_budget(bytes: Bytes, mem_budget: u64) -> Result<Archive> {
             .cloned()
             .ok_or_else(|| CoreError::ArchiveCorrupt(format!("missing {path}")))?;
         read_parquet(b, &spec, &path, mem_budget, &mut decoded_mem, &mut rows)?;
+    }
+    let pages = format!("tables/{}.parquet", tables::CHUNK_PAGES.name);
+    if verified.contains(pages.as_str())
+        && let Some(b) = files.get(&pages).cloned()
+    {
+        read_parquet(
+            b,
+            &tables::CHUNK_PAGES,
+            &pages,
+            mem_budget,
+            &mut decoded_mem,
+            &mut rows,
+        )?;
     }
     let mut dataset = rows.finish()?;
     let mut assessment: Assessment = serde_json::from_slice(

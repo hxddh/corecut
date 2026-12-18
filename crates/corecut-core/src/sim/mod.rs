@@ -275,7 +275,7 @@ pub struct Projection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assumption {
     /// `codec`, `sort`, `dictionary`, `bloom_fpp`, `lance_page_rows`,
-    /// `row_spread`, `independence`.
+    /// `page_index`, `row_spread`, `independence`.
     pub key: String,
     /// What is assumed, in words and numbers.
     pub value: String,
@@ -362,6 +362,13 @@ fn assumptions(s: &Snapshot, p: &Projection, measured: Option<&Measured>) -> Vec
             out.push(a(
                 "bloom_fpp",
                 "Bloom filters: 1% false positives".into(),
+                false,
+            ));
+        }
+        if f.stages.iter().any(|st| st.stage == "pages") {
+            out.push(a(
+                "page_index",
+                "inside a row group a lookup reads only the pages whose bounds hold its value, and the other columns' pages at those rows (their offset indexes locate them)".into(),
                 false,
             ));
         }

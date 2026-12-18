@@ -77,6 +77,31 @@ pub fn two_int_file(id: &[i64], uid: &[i64], rows_per_group: usize) -> Vec<u8> {
     )
 }
 
+/// [`two_int_file`] with data pages of `rows_per_page` rows (and their
+/// page index).
+pub fn paged_file(id: &[i64], uid: &[i64], rows_per_group: usize, rows_per_page: usize) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("uid", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(id.to_vec())),
+            Arc::new(Int64Array::from(uid.to_vec())),
+        ],
+    )
+    .expect("batch");
+    write(
+        &batch,
+        base_props()
+            .set_max_row_group_row_count(Some(rows_per_group))
+            .set_data_page_row_count_limit(rows_per_page)
+            .set_write_batch_size(rows_per_page)
+            .build(),
+    )
+}
+
 /// Iceberg-style columns with field ids: `id` (1), `tag` (2) and `old` (3),
 /// a column the table's current schema no longer has.
 pub fn int_file_with_dropped(values: &[i64]) -> Vec<u8> {

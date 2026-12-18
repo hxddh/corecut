@@ -183,6 +183,7 @@ pub mod warn {
     pub const MIXED_FILE_VERSIONS: &str = "W_MIXED_FILE_VERSIONS";
     pub const DELTA_CHECKPOINT_FALLBACK: &str = "W_DELTA_CHECKPOINT_FALLBACK";
     pub const DELTA_RECOGNIZED_ONLY: &str = "W_DELTA_RECOGNIZED_ONLY";
+    pub const DELTA_STATS_LIMITED: &str = "W_DELTA_STATS_LIMITED";
     pub const ENCRYPTED: &str = "W_ENCRYPTED";
     pub const ROW_LINEAGE: &str = "W_ROW_LINEAGE";
 }

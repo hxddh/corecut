@@ -792,6 +792,371 @@ pub async fn read_page_index(
 }
 
 // ---------------------------------------------------------------------------
+// Page statistics of query-key columns (6.0)
+// ---------------------------------------------------------------------------
+
+/// The columns whose page indexes a scan reads: the query keys known
+/// before the footers are (declared ones, the table's own), and each
+/// file's own first sorting column. Every other column's page index is
+/// left unread.
+#[derive(Debug, Clone, Default)]
+pub struct PageKeys {
+    /// Column paths as the files spell them (dotted; compared ignoring
+    /// ASCII case).
+    pub paths: Vec<String>,
+    /// Parquet field ids (Iceberg; Delta with column mapping).
+    pub ids: Vec<i32>,
+}
+
+impl PageKeys {
+    pub fn new(
+        paths: impl IntoIterator<Item = String>,
+        ids: impl IntoIterator<Item = i32>,
+    ) -> Self {
+        let mut paths: Vec<String> = paths.into_iter().collect();
+        paths.sort();
+        paths.dedup();
+        let mut ids: Vec<i32> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Self { paths, ids }
+    }
+
+    /// Leaf columns of `md` that are query keys with an order. Cheap on a
+    /// wide file: only the declared paths are compared, without building
+    /// any column's path.
+    pub fn columns(&self, md: &ParquetMetaData) -> Vec<usize> {
+        let sorting = md
+            .row_groups()
+            .first()
+            .and_then(|rg| rg.sorting_columns())
+            .and_then(|s| s.first())
+            .map(|s| s.column_idx as usize);
+        let schema = md.file_metadata().schema_descr();
+        let ordered = |i: usize| {
+            schema
+                .columns()
+                .get(i)
+                .is_some_and(|d| !matches!(key_kind(d), KeyKind::Unsupported | KeyKind::Bool))
+        };
+        let mut out: Vec<usize> = sorting.into_iter().collect();
+        if !self.paths.is_empty() || !self.ids.is_empty() {
+            for (i, d) in schema.columns().iter().enumerate() {
+                let info = d.self_type().get_basic_info();
+                let hit = (info.has_id() && self.ids.binary_search(&info.id()).is_ok())
+                    || self.paths.iter().any(|p| {
+                        let parts = d.path().parts();
+                        p.split('.').count() == parts.len()
+                            && p.split('.')
+                                .zip(parts)
+                                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                    });
+                if hit {
+                    out.push(i);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|i| ordered(*i));
+        out
+    }
+}
+
+/// The page statistics of one key column chunk of a file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyPages {
+    pub row_group: usize,
+    pub column: usize,
+    pub pages: u32,
+    pub point_share: f64,
+}
+
+/// Page index bytes read beyond the footer, at most, per file.
+const MAX_PAGE_INDEX_READ: u64 = 16 << 20;
+/// Page index ranges closer than this are read as one.
+const PAGE_INDEX_GAP: u64 = 64 << 10;
+
+/// What one key column chunk's page statistics are computed from.
+struct PageJob {
+    row_group: usize,
+    column: usize,
+    rows: u64,
+    ci: Range<u64>,
+    oi: Range<u64>,
+    descr: parquet::schema::types::ColumnDescPtr,
+}
+
+/// The page statistics of the key columns `cols` of a file: their
+/// ColumnIndex and OffsetIndex come from the tail already read when they
+/// lie in it, else from as few range reads as cover them (ranges closer
+/// than 64 KiB merged). Chunks without both indexes get none.
+pub async fn key_pages(
+    reader: &dyn RangeReader,
+    key: &str,
+    tail: &Tail,
+    md: &ParquetMetaData,
+    cols: &[usize],
+    cx: &ProbeCx,
+) -> Result<Vec<KeyPages>> {
+    let mut jobs = Vec::new();
+    for (rg_i, rg) in md.row_groups().iter().enumerate() {
+        for &ci in cols {
+            let Some(c) = rg.columns().get(ci) else {
+                continue;
+            };
+            if let (Some(cir), Some(oir)) = (c.column_index_range(), c.offset_index_range()) {
+                jobs.push(PageJob {
+                    row_group: rg_i,
+                    column: ci,
+                    rows: rg.num_rows().max(0) as u64,
+                    ci: cir,
+                    oi: oir,
+                    descr: c.column_descr_ptr(),
+                });
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The ranges outside the tail, merged.
+    let mut want: Vec<Range<u64>> = jobs
+        .iter()
+        .flat_map(|j| [j.ci.clone(), j.oi.clone()])
+        .filter(|r| tail.at(r.start, r.end - r.start).is_none())
+        .collect();
+    want.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range<u64>> = Vec::new();
+    for r in want {
+        match merged.last_mut() {
+            Some(m) if r.start <= m.end.saturating_add(PAGE_INDEX_GAP) => m.end = m.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    let total: u64 = merged.iter().map(|r| r.end - r.start).sum();
+    if total > MAX_PAGE_INDEX_READ || merged.iter().any(|r| r.end > tail.total_size) {
+        return Ok(Vec::new());
+    }
+    let mut got: Vec<(u64, Bytes)> = Vec::with_capacity(merged.len());
+    for r in merged {
+        let b = reader
+            .get_range(key, r.clone(), tail.etag.as_deref(), cx)
+            .await?;
+        got.push((r.start, b));
+    }
+    let tail = tail.clone();
+    crate::scan::decode(move || {
+        let bytes_of = |r: &Range<u64>| -> Option<&[u8]> {
+            let len = r.end - r.start;
+            tail.at(r.start, len).or_else(|| {
+                got.iter().find_map(|(start, b)| {
+                    let rel = usize::try_from(r.start.checked_sub(*start)?).ok()?;
+                    b.get(rel..rel.checked_add(usize::try_from(len).ok()?)?)
+                })
+            })
+        };
+        Ok(jobs
+            .iter()
+            .filter_map(|j| {
+                let (pages, point_share) =
+                    page_summary(bytes_of(&j.ci)?, bytes_of(&j.oi)?, &j.descr, j.rows)?;
+                Some(KeyPages {
+                    row_group: j.row_group,
+                    column: j.column,
+                    pages,
+                    point_share,
+                })
+            })
+            .collect())
+    })
+    .await
+}
+
+/// One page's bounds as the chunk's would be encoded.
+fn page_bounds(
+    ci: &parquet::file::page_index::column_index::ColumnIndexMetaData,
+    i: usize,
+    d: &ColumnDescriptor,
+    kind: KeyKind,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    use parquet::data_type::{ByteArray, FixedLenByteArray};
+    use parquet::file::page_index::column_index::ColumnIndexMetaData as C;
+    let st = match ci {
+        C::INT32(x) => Statistics::int32(
+            Some(*x.min_value(i)?),
+            Some(*x.max_value(i)?),
+            None,
+            None,
+            false,
+        ),
+        C::INT64(x) => Statistics::int64(
+            Some(*x.min_value(i)?),
+            Some(*x.max_value(i)?),
+            None,
+            None,
+            false,
+        ),
+        C::FLOAT(x) => Statistics::float(
+            Some(*x.min_value(i)?),
+            Some(*x.max_value(i)?),
+            None,
+            None,
+            false,
+        ),
+        C::DOUBLE(x) => Statistics::double(
+            Some(*x.min_value(i)?),
+            Some(*x.max_value(i)?),
+            None,
+            None,
+            false,
+        ),
+        C::BYTE_ARRAY(x) => Statistics::byte_array(
+            Some(ByteArray::from(x.min_value(i)?.to_vec())),
+            Some(ByteArray::from(x.max_value(i)?.to_vec())),
+            None,
+            None,
+            false,
+        ),
+        C::FIXED_LEN_BYTE_ARRAY(x) => Statistics::fixed_len_byte_array(
+            Some(FixedLenByteArray::from(x.min_value(i)?.to_vec())),
+            Some(FixedLenByteArray::from(x.max_value(i)?.to_vec())),
+            None,
+            None,
+            false,
+        ),
+        C::BOOLEAN(_) | C::INT96(_) => return None,
+    };
+    let (lo, shown_lo) = bound_key(&st, d, kind, false)?;
+    let (hi, shown_hi) = bound_key(&st, d, kind, true)?;
+    // A NaN bound orders nothing (as for chunks).
+    if shown_lo.contains("NaN") || shown_hi.contains("NaN") {
+        return None;
+    }
+    Some((lo, hi))
+}
+
+/// `(pages, point share)` of one column chunk from its ColumnIndex and
+/// OffsetIndex bytes (see [`crate::model::ChunkPages`]): a lookup value
+/// is drawn from the chunk's rows (uniform within each page's bounds) and
+/// reads every page whose bounds hold it; a page with rows but no usable
+/// bounds is always read, a null-only page never.
+fn page_summary(ci: &[u8], oi: &[u8], d: &ColumnDescriptor, rows: u64) -> Option<(u32, f64)> {
+    use parquet::file::page_index::index_reader::{decode_column_index, decode_offset_index};
+    let kind = key_kind(d);
+    if matches!(kind, KeyKind::Unsupported | KeyKind::Bool) {
+        return None;
+    }
+    let oi = decode_offset_index(oi).ok()?;
+    let locs = oi.page_locations();
+    let n = locs.len();
+    if n == 0 {
+        return None;
+    }
+    if n == 1 {
+        return Some((1, 1.0));
+    }
+    let ci = decode_column_index(ci, d.physical_type()).ok()?;
+    if ci.num_pages() as usize != n {
+        return None;
+    }
+    let mut keyed: Vec<ChunkRow> = Vec::with_capacity(n);
+    let (mut total, mut unknown) = (0u64, 0u64);
+    for (i, loc) in locs.iter().enumerate() {
+        let bytes = loc.compressed_page_size.max(0) as u64;
+        let first = loc.first_row_index.max(0) as u64;
+        let next = locs
+            .get(i + 1)
+            .map_or(rows, |l| l.first_row_index.max(0) as u64);
+        total += bytes;
+        if ci.is_null_page(i) {
+            continue;
+        }
+        match page_bounds(&ci, i, d, kind) {
+            Some((lo, hi)) => keyed.push(page_row(lo, hi, bytes, next.saturating_sub(first))),
+            None => unknown += bytes,
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let refs: Vec<&ChunkRow> = keyed.iter().collect();
+    let keyed_bytes: u64 = keyed.iter().map(|c| c.compressed_bytes).sum();
+    let hit = crate::metrics::range_fraction(&refs, 0.0).unwrap_or(1.0);
+    let share = ((hit * keyed_bytes as f64 + unknown as f64) / total as f64).clamp(0.0, 1.0);
+    Some((n as u32, (share * 1e6).round() / 1e6))
+}
+
+/// A page as a chunk row, for the interval metrics.
+fn page_row(lo: Vec<u8>, hi: Vec<u8>, bytes: u64, rows: u64) -> ChunkRow {
+    ChunkRow {
+        file_id: 0,
+        unit_ordinal: 0,
+        field_id: 0,
+        row_count: rows,
+        compressed_bytes: bytes,
+        uncompressed_bytes: OptU64::NONE,
+        unencoded_bytes: OptU64::NONE,
+        codec: None,
+        encodings: EncList::default(),
+        data_page_plain_ratio: None,
+        dict_present: false,
+        null_count: OptU64::NONE,
+        distinct_count: OptU64::NONE,
+        min_sort_key: Some(KeyBytes::new(&lo)),
+        max_sort_key: Some(KeyBytes::new(&hi)),
+        min_display: None,
+        max_display: None,
+        has_bloom: false,
+        has_page_index: false,
+        min_rank: OptU64::NONE,
+        max_rank: OptU64::NONE,
+    }
+}
+
+/// A footer and its key columns' page statistics, read from the end of a
+/// data file: `None` for a zero-byte object.
+pub async fn read_footer(
+    ctx: &ScanCtx<'_>,
+    key: &str,
+    size: u64,
+    dec: Option<Arc<FooterDecoder>>,
+    keys: &PageKeys,
+) -> Result<Option<(u64, ParquetFooter, Vec<KeyPages>)>> {
+    let tail = fetch_tail(
+        ctx.reader,
+        key,
+        FetchOpts {
+            known_size: (size > 0).then_some(size),
+            meta_hint: None,
+            max_gaps: 1,
+        },
+        ctx.calib,
+        ctx.cx,
+        need,
+    )
+    .await?;
+    let Some(t) = tail else { return Ok(None) };
+    let size = t.total_size;
+    let keep = t.clone();
+    let k = key.to_string();
+    let footer = crate::scan::decode(move || parse_footer_with(&t, &k, dec.as_deref())).await?;
+    let mut pages = Vec::new();
+    if let Some(md) = &footer.metadata {
+        let cols = keys.columns(md);
+        if !cols.is_empty() {
+            // A page index that cannot be read leaves the footer as it is.
+            match key_pages(ctx.reader, key, &keep, md, &cols, ctx.cx).await {
+                Ok(p) => pages = p,
+                Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(Some((size, footer, pages)))
+}
+
+// ---------------------------------------------------------------------------
 // Dataset-level scanning (plain Parquet files and directories)
 // ---------------------------------------------------------------------------
 
@@ -906,43 +1271,18 @@ pub async fn scan_files(ctx: &ScanCtx<'_>, b: &mut Builder, files: &[ListEntry])
     }
     let mut versions = BTreeMap::<String, u64>::new();
     let dec = footer_decoder();
+    let keys = PageKeys::new(ctx.opts.keys.iter().cloned(), []);
+    let keys = &keys;
     ctx.probe_each(
         ids,
         |(_, e)| {
             let dec = dec.clone();
-            async move {
-                let known = (e.size > 0).then_some(e.size);
-                let tail = fetch_tail(
-                    ctx.reader,
-                    &e.key,
-                    FetchOpts {
-                        known_size: known,
-                        meta_hint: None,
-                        max_gaps: 1,
-                    },
-                    ctx.calib,
-                    ctx.cx,
-                    need,
-                )
-                .await?;
-                match tail {
-                    None => Ok(None),
-                    Some(t) => {
-                        let key = e.key.clone();
-                        let size = t.total_size;
-                        let footer = crate::scan::decode(move || {
-                            parse_footer_with(&t, &key, dec.as_deref())
-                        })
-                        .await?;
-                        Ok(Some((size, footer)))
-                    }
-                }
-            }
+            async move { read_footer(ctx, &e.key, e.size, dec, keys).await }
         },
         |(id, _), r| match r {
             Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
-            Ok(Some((size, footer))) => {
-                let added = add_footer(b, id, size, footer);
+            Ok(Some((size, footer, pages))) => {
+                let added = add_footer(b, id, size, footer, pages);
                 *versions.entry(added).or_default() += 1;
             }
             Err(e) => b.record_failure(id, &e),
@@ -955,9 +1295,16 @@ pub async fn scan_files(ctx: &ScanCtx<'_>, b: &mut Builder, files: &[ListEntry])
     Ok(())
 }
 
-/// Fill the rows of one probed file. Returns its format version.
-pub fn add_footer(b: &mut Builder, file_id: u64, size: u64, footer: ParquetFooter) -> String {
-    add_footer_with(b, file_id, size, footer, &|md, reg| {
+/// Fill the rows of one probed file, with its key columns' page
+/// statistics. Returns its format version.
+pub fn add_footer(
+    b: &mut Builder,
+    file_id: u64,
+    size: u64,
+    footer: ParquetFooter,
+    pages: Vec<KeyPages>,
+) -> String {
+    add_footer_with(b, file_id, size, footer, pages, &|md, reg| {
         register_fields(md, reg, &|_| None)
     })
 }
@@ -969,6 +1316,7 @@ pub fn add_footer_with(
     file_id: u64,
     size: u64,
     footer: ParquetFooter,
+    pages: Vec<KeyPages>,
     register: &dyn Fn(&ParquetMetaData, &mut FieldRegistry) -> Vec<i32>,
 ) -> String {
     let f = &mut b.files[file_id as usize];
@@ -1028,6 +1376,17 @@ pub fn add_footer_with(
         );
     }
     b.chunks.extend(chunk_rows(&md, file_id, &ids));
+    for p in pages {
+        if let Some(&field_id) = ids.get(p.column) {
+            b.pages.push(crate::model::ChunkPages {
+                file_id,
+                unit_ordinal: p.row_group as u32,
+                field_id,
+                pages: p.pages,
+                point_share: p.point_share,
+            });
+        }
+    }
     facts.format_version
 }
 

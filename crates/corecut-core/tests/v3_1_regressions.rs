@@ -290,6 +290,7 @@ fn r3_does_not_false_positive_on_skewed_disjoint_files() {
         files,
         chunks,
         indices: Vec::new(),
+        pages: Vec::new(),
     };
     let a = rules::assess(
         &ds,

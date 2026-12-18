@@ -429,7 +429,17 @@ fn partition_dataset(src: &Dataset, rows: &PartRows, src_mod: u64) -> Dataset {
         files: rows.files.iter().map(|&i| src.files[i].clone()).collect(),
         chunks: rows.chunks.iter().map(|&i| src.chunks[i].clone()).collect(),
         indices: src.indices.clone(),
+        pages: Vec::new(),
     };
+    if !src.pages.is_empty() {
+        let ids: BTreeSet<u64> = d.files.iter().map(|f| f.file_id).collect();
+        d.pages = src
+            .pages
+            .iter()
+            .filter(|p| ids.contains(&p.file_id))
+            .cloned()
+            .collect();
+    }
     scale_extra_bytes(&mut d.fields, src_mod, &d.files);
     d
 }
@@ -734,6 +744,12 @@ fn subset_with(s: &Snapshot, keep: &BTreeSet<u64>, cfg: &rules::RuleConfig) -> S
             .cloned()
             .collect(),
         indices: src.indices.clone(),
+        pages: src
+            .pages
+            .iter()
+            .filter(|p| keep.contains(&p.file_id))
+            .cloned()
+            .collect(),
     };
     // Probe counters belong to the whole scan.
     ds.meta.telemetry = Default::default();

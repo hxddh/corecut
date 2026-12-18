@@ -46,6 +46,7 @@ test in `corecut-core` (`error::tests::codes_are_documented`).
 | `W_MIXED_FILE_VERSIONS` | a Lance dataset's data files are of several file format versions |
 | `W_DELTA_CHECKPOINT_FALLBACK` | a Delta checkpoint named by `_last_checkpoint` is missing or unreadable; an older checkpoint or a replay from commit 0 was used |
 | `W_DELTA_RECOGNIZED_ONLY` | a Delta table uses a feature Corecut recognises but does not analyse (variant columns) |
+| `W_DELTA_STATS_LIMITED` | a large Delta table modelled from its log statistics has a query key the statistics cannot order (not among the columns with statistics, `delta.dataSkippingNumIndexedCols` / `delta.dataSkippingStatsColumns`, or a string cut too short by `delta.dataSkippingStringPrefixLength`): that key is judged from the sampled footers |
 | `W_MIXED_DELETES` | an Iceberg v3 table still holds v2 position delete files beside deletion vectors |
 | `W_ENCRYPTED` | an Iceberg table is encrypted (`encryption-keys`, file `key_metadata`): byte statistics are of ciphertext; nothing is decrypted |
 | `W_ROW_LINEAGE` | an Iceberg v3 table tracks row lineage (`next-row-id`, `first_row_id`): script plans note whether a rewrite keeps row ids |
@@ -55,4 +56,4 @@ test in `corecut-core` (`error::tests::codes_are_documented`).
 | `W_DIFF_UNMATCHED_IDENTIFIERS` | redaction salts differ; columns not compared |
 | `W_DIFF_FORMAT_CHANGED` | the two snapshots have different table formats |
 | `W_DIFF_KEYS_ALIGNED` | `diff` judged the after snapshot on the before snapshot's query keys (they differed) |
-| `W_FOOTER_SAMPLE` | a large Iceberg table was modelled from its manifests, with footers read for a sample of data files; pass `--full-footers` to read all |
+| `W_FOOTER_SAMPLE` | a large Iceberg table was modelled from its manifests, or a large Delta table from its log's file statistics, with footers read for a sample of data files; pass `--full-footers` to read all |

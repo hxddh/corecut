@@ -170,6 +170,21 @@ pub const TABLE_INDICES: TableSpec = TableSpec {
     ],
 };
 
+/// Page statistics of query-key column chunks (6.0+). Optional: written
+/// only when the dataset has any, and an archive without it reads as a
+/// dataset without page statistics. Readers before 6.0 verify its
+/// checksum and ignore it.
+pub const CHUNK_PAGES: TableSpec = TableSpec {
+    name: "chunk_pages",
+    cols: &[
+        ("file_id", U64),
+        ("unit_ordinal", U32),
+        ("field_id", I32),
+        ("pages", U32),
+        ("point_share", F64),
+    ],
+};
+
 /// All tables in archive order.
 pub const ALL: [TableSpec; 7] = [
     DATASET_META,
@@ -455,6 +470,7 @@ pub fn table_batch(ds: &Dataset, spec: &TableSpec, ranks: Option<&Ranks>) -> Res
         "files" => to_batch(spec, &ds.files),
         "chunks" => super::chunk_table::to_batch(&ds.chunks, ranks.map(Vec::as_slice)),
         "table_indices" => to_batch(spec, &ds.indices),
+        "chunk_pages" => to_batch(spec, &ds.pages),
         other => Err(CoreError::ArchiveCorrupt(format!("unknown table {other}"))),
     }
 }
@@ -509,6 +525,7 @@ pub struct DatasetBuilder {
     files: Vec<crate::model::FileRow>,
     chunks: Vec<crate::model::ChunkRow>,
     indices: Vec<crate::model::TableIndexRow>,
+    pages: Vec<crate::model::ChunkPages>,
     seen: std::collections::BTreeSet<&'static str>,
 }
 
@@ -524,6 +541,7 @@ impl DatasetBuilder {
             "files" => self.files.extend(from_batch(spec, batch)?),
             "chunks" => super::chunk_table::from_batch(batch, &mut self.chunks)?,
             "table_indices" => self.indices.extend(from_batch(spec, batch)?),
+            "chunk_pages" => self.pages.extend(from_batch(spec, batch)?),
             other => return Err(CoreError::ArchiveCorrupt(format!("unknown table {other}"))),
         }
         Ok(())
@@ -559,6 +577,7 @@ impl DatasetBuilder {
             files: self.files,
             chunks: self.chunks,
             indices: self.indices,
+            pages: self.pages,
         })
     }
 }

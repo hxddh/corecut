@@ -1333,43 +1333,34 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         })),
     );
 
-    // Probe active Parquet data files, folding each footer in as it comes.
+    // Probe active Parquet data files, folding each footer in as it comes;
+    // the page indexes of the query keys known now come with them.
     let dec = super::parquet::footer_decoder();
+    let page_keys = super::parquet::PageKeys::new(
+        ctx.opts.keys.iter().cloned(),
+        b.table_keys
+            .iter()
+            .map(|k| k.field_id)
+            .chain(
+                ctx.opts
+                    .keys
+                    .iter()
+                    .filter_map(|k| b.fields.id_for_path(k))
+                    .filter(|id| FieldRegistry::is_explicit(*id)),
+            )
+            .collect::<Vec<_>>(),
+    );
+    let page_keys = &page_keys;
     ctx.probe_each(
         probes,
         |(_, key, size)| {
             let dec = dec.clone();
-            async move {
-                let tail = fetch_tail(
-                    ctx.reader,
-                    &key,
-                    FetchOpts {
-                        known_size: (size > 0).then_some(size),
-                        meta_hint: None,
-                        max_gaps: 1,
-                    },
-                    ctx.calib,
-                    ctx.cx,
-                    super::parquet::need,
-                )
-                .await?;
-                match tail {
-                    None => Ok(None),
-                    Some(t) => {
-                        let size = t.total_size;
-                        let footer = crate::scan::decode(move || {
-                            super::parquet::parse_footer_with(&t, &key, dec.as_deref())
-                        })
-                        .await?;
-                        Ok(Some((size, footer)))
-                    }
-                }
-            }
+            async move { super::parquet::read_footer(ctx, &key, size, dec, page_keys).await }
         },
         |(id, _, _), r| match r {
             Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
-            Ok(Some((size, footer))) => {
-                super::parquet::add_footer(b, id, size, footer);
+            Ok(Some((size, footer, pages))) => {
+                super::parquet::add_footer(b, id, size, footer, pages);
             }
             Err(e) => b.record_failure(id, &e),
         },
@@ -1443,10 +1434,7 @@ fn bound_truncation(props: Option<&serde_json::Map<String, Json>>, path: &str) -
     )
 }
 
-/// String bounds shorter than this cannot place sorted keys that share a
-/// prefix (paths, URLs, tenant ids) apart: such a column is judged from
-/// the footers read instead.
-const MIN_USEFUL_TRUNCATION: usize = 64;
+use manifest_stats::MIN_USEFUL_TRUNCATION;
 
 fn ordered_columns(
     b: &Builder,

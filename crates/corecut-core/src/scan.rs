@@ -712,6 +712,8 @@ pub struct Builder {
     pub files: Vec<FileRow>,
     pub chunks: Vec<ChunkRow>,
     pub indices: Vec<TableIndexRow>,
+    /// Page statistics of query-key column chunks.
+    pub pages: Vec<crate::model::ChunkPages>,
     /// Query keys the table declares about itself.
     pub table_keys: Vec<crate::keys::TableKey>,
     /// Data files whose footer declares each field as its first sorting
@@ -753,6 +755,7 @@ impl Builder {
             files: Vec::new(),
             chunks: Vec::new(),
             indices: Vec::new(),
+            pages: Vec::new(),
             table_keys: Vec::new(),
             sort_votes: BTreeMap::new(),
             partial: false,
@@ -927,6 +930,9 @@ impl Builder {
         for c in &mut self.chunks {
             c.field_id = re(c.field_id);
         }
+        for p in &mut self.pages {
+            p.field_id = re(p.field_id);
+        }
         self.decimal_scales = std::mem::take(&mut self.decimal_scales)
             .into_iter()
             .map(|((f, id), s)| ((f, re(id)), s))
@@ -949,6 +955,8 @@ impl Builder {
         // Footers arrive in any order: the model does not.
         sort_by_file(&mut self.chunks);
         self.renumber_synthetic_fields();
+        self.pages
+            .sort_by_key(|p| (p.file_id, p.unit_ordinal, p.field_id));
         align_decimal_scales(&mut self.chunks, &self.decimal_scales);
         for (code, n) in std::mem::take(&mut self.failures) {
             self.warn(
@@ -1022,6 +1030,7 @@ impl Builder {
                 files: self.files,
                 chunks: self.chunks,
                 indices: self.indices,
+                pages: self.pages,
             },
             telemetry: ctx.cx.telemetry.snapshot(),
             partial: self.partial,

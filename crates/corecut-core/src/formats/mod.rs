@@ -6,6 +6,7 @@ use crate::keycodec::KeyKind;
 use crate::model::FieldRow;
 
 pub mod delta;
+mod delta_stats;
 pub mod iceberg;
 pub mod lance;
 pub mod manifest_stats;
