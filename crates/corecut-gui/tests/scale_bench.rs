@@ -135,6 +135,10 @@ fn launch_and_open(
         app.settle();
     });
     r.row("open the snapshot (to the Summary page)", d, Some(open));
+    // What comes due a little later by design (a tooltip shows after
+    // 600 ms) is let through first; a faster opening left it to the idle
+    // spell, which is there to catch what keeps running.
+    app.idle(Duration::from_secs(1)).unwrap();
     // Idle: nothing runs, so the app does no work at all (no polling).
     let (_, idle) = measure(&mut app, |_| {
         std::thread::sleep(Duration::from_millis(1500))
