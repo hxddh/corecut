@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::compact::{EncList, KeyBytes, OptU64, SmallStr, Sym};
 use crate::error::Warning;
 use crate::keycodec::KeyKind;
 
@@ -250,33 +251,38 @@ pub struct ChunkRow {
     pub field_id: i32,
     pub row_count: u64,
     pub compressed_bytes: u64,
-    pub uncompressed_bytes: Option<u64>,
+    pub uncompressed_bytes: OptU64,
     /// Bytes of the values before any encoding or compression, from
     /// Parquet `SizeStatistics` (`BYTE_ARRAY` columns; no lengths or
     /// levels): what R2 judges compression by when every chunk of a
     /// column has it.
     #[serde(default)]
-    pub unencoded_bytes: Option<u64>,
-    pub codec: Option<String>,
-    pub encodings: Vec<String>,
+    pub unencoded_bytes: OptU64,
+    /// Interned: reads as `&str`.
+    pub codec: Option<Sym>,
+    /// Interned: reads as `[Sym]`.
+    pub encodings: EncList,
     /// Share of data pages that are PLAIN; `None` without `encoding_stats`.
     pub data_page_plain_ratio: Option<f64>,
     pub dict_present: bool,
-    pub null_count: Option<u64>,
-    pub distinct_count: Option<u64>,
+    pub null_count: OptU64,
+    pub distinct_count: OptU64,
+    /// Inline up to 14 bytes: reads as `[u8]`.
     #[serde(with = "opt_hex")]
-    pub min_sort_key: Option<Vec<u8>>,
+    pub min_sort_key: Option<KeyBytes>,
     #[serde(with = "opt_hex")]
-    pub max_sort_key: Option<Vec<u8>>,
-    pub min_display: Option<String>,
-    pub max_display: Option<String>,
+    pub max_sort_key: Option<KeyBytes>,
+    /// Inline up to 14 bytes: reads as `&str`. Not derivable from the sort
+    /// key alone (a geometry's box shows a y the key does not hold).
+    pub min_display: Option<SmallStr>,
+    pub max_display: Option<SmallStr>,
     pub has_bloom: bool,
     pub has_page_index: bool,
     /// Dense rank of `min_sort_key` among all keys of the field (filled when archived).
     #[serde(default)]
-    pub min_rank: Option<u64>,
+    pub min_rank: OptU64,
     #[serde(default)]
-    pub max_rank: Option<u64>,
+    pub max_rank: OptU64,
 }
 
 /// `table_indices`.
@@ -304,6 +310,31 @@ pub struct Dataset {
 }
 
 impl Dataset {
+    /// Rough bytes the dataset holds in memory: its rows and their strings
+    /// (a chunk's sort keys and texts are inline, as most are).
+    pub fn approx_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        let strs = |v: &[Option<&String>]| v.iter().flatten().map(|s| s.capacity()).sum::<usize>();
+        let files: usize = self
+            .files
+            .iter()
+            .map(|f| {
+                size_of::<FileRow>()
+                    + f.path.capacity()
+                    + strs(&[f.writer.as_ref(), f.format_version.as_ref()])
+            })
+            .sum();
+        let fields: usize = self
+            .fields
+            .iter()
+            .map(|f| size_of::<FieldRow>() + f.name.capacity() + f.path.capacity())
+            .sum();
+        let other = self.snapshots.len() * size_of::<SnapshotRow>()
+            + self.fragments.len() * size_of::<FragmentRow>()
+            + self.indices.len() * size_of::<TableIndexRow>();
+        (self.chunks.capacity() * size_of::<ChunkRow>() + files + fields + other) as u64
+    }
+
     pub fn file(&self, id: u64) -> Option<&FileRow> {
         self.files.iter().find(|f| f.file_id == id)
     }
@@ -323,16 +354,22 @@ impl Dataset {
 mod opt_hex {
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S: Serializer>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+    use super::KeyBytes;
+
+    pub fn serialize<S: Serializer>(v: &Option<KeyBytes>, s: S) -> Result<S::Ok, S::Error> {
         match v {
             Some(b) => s.serialize_some(&hex::encode(b)),
             None => s.serialize_none(),
         }
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
-        let o: Option<String> = Option::deserialize(d)?;
-        o.map(|s| hex::decode(s).map_err(serde::de::Error::custom))
-            .transpose()
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<KeyBytes>, D::Error> {
+        let o: Option<std::borrow::Cow<'de, str>> = Option::deserialize(d)?;
+        o.map(|s| {
+            hex::decode(s.as_bytes())
+                .map(KeyBytes::from)
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
     }
 }

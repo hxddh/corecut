@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod catalog;
+pub mod compact;
 pub mod document;
 pub mod error;
 pub mod forensics;

@@ -639,6 +639,7 @@ pub mod fixed6 {
 mod tests {
     use super::*;
     use crate::keycodec::{KeyKind, int_key};
+    use crate::model::{EncList, OptU64};
 
     #[test]
     fn range_fraction_is_the_ebsf_at_zero_width_and_grows_with_it() {
@@ -665,22 +666,22 @@ mod tests {
             field_id: 1,
             row_count: rows,
             compressed_bytes: bytes,
-            uncompressed_bytes: None,
-            unencoded_bytes: None,
+            uncompressed_bytes: OptU64::NONE,
+            unencoded_bytes: OptU64::NONE,
             codec: None,
-            encodings: vec![],
+            encodings: EncList::default(),
             data_page_plain_ratio: None,
             dict_present: false,
-            null_count: None,
-            distinct_count: None,
-            min_sort_key: Some(int_key(KeyKind::Int, lo)),
-            max_sort_key: Some(int_key(KeyKind::Int, hi)),
+            null_count: OptU64::NONE,
+            distinct_count: OptU64::NONE,
+            min_sort_key: Some(int_key(KeyKind::Int, lo).into()),
+            max_sort_key: Some(int_key(KeyKind::Int, hi).into()),
             min_display: None,
             max_display: None,
             has_bloom: false,
             has_page_index: false,
-            min_rank: None,
-            max_rank: None,
+            min_rank: OptU64::NONE,
+            max_rank: OptU64::NONE,
         }
     }
 
@@ -793,8 +794,8 @@ mod tests {
             let mut c = chunk(0, 0, 10, 10);
             let lo = format!("{prefix}{:04}", i * 10);
             let hi = format!("{prefix}{:04}", i * 10 + 9);
-            c.min_sort_key = Some(crate::keycodec::bytes_key(lo.as_bytes(), false));
-            c.max_sort_key = Some(crate::keycodec::bytes_key(hi.as_bytes(), true));
+            c.min_sort_key = Some(crate::keycodec::bytes_key(lo.as_bytes(), false).into());
+            c.max_sort_key = Some(crate::keycodec::bytes_key(hi.as_bytes(), true).into());
             cs.push(c);
         }
         let o = column_overlap(&refs(&cs));

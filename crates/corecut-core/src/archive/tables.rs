@@ -440,41 +440,125 @@ pub fn from_batch<T: DeserializeOwned>(spec: &TableSpec, batch: &RecordBatch) ->
     Ok(out)
 }
 
-/// All seven tables of a dataset, in [`ALL`] order.
+/// Dense ranks of every chunk's sort keys (`chunks.min_rank` /
+/// `max_rank`), as archiving fills them.
+pub type Ranks = Vec<(Option<u64>, Option<u64>)>;
+
+/// One table of a dataset. `ranks`, when given, replace the chunks' own
+/// ranks.
+pub fn table_batch(ds: &Dataset, spec: &TableSpec, ranks: Option<&Ranks>) -> Result<RecordBatch> {
+    match spec.name {
+        "dataset_meta" => to_batch(spec, std::slice::from_ref(&ds.meta)),
+        "snapshots" => to_batch(spec, &ds.snapshots),
+        "fields" => to_batch(spec, &ds.fields),
+        "fragments" => to_batch(spec, &ds.fragments),
+        "files" => to_batch(spec, &ds.files),
+        "chunks" => super::chunk_table::to_batch(&ds.chunks, ranks.map(Vec::as_slice)),
+        "table_indices" => to_batch(spec, &ds.indices),
+        other => Err(CoreError::ArchiveCorrupt(format!("unknown table {other}"))),
+    }
+}
+
+/// Rows `range` of the `chunks` table, with `ranks` (one pair per chunk of
+/// the dataset).
+pub fn chunk_slice(
+    ds: &Dataset,
+    range: std::ops::Range<usize>,
+    ranks: &Ranks,
+) -> Result<RecordBatch> {
+    super::chunk_table::to_batch(&ds.chunks[range.clone()], Some(&ranks[range]))
+}
+
+/// All seven tables of a dataset, in [`ALL`] order, with the chunks' ranks
+/// as they are.
 pub fn dataset_batches(ds: &Dataset) -> Result<Vec<(TableSpec, RecordBatch)>> {
-    Ok(vec![
-        (
-            DATASET_META,
-            to_batch(&DATASET_META, std::slice::from_ref(&ds.meta))?,
-        ),
-        (SNAPSHOTS, to_batch(&SNAPSHOTS, &ds.snapshots)?),
-        (FIELDS, to_batch(&FIELDS, &ds.fields)?),
-        (FRAGMENTS, to_batch(&FRAGMENTS, &ds.fragments)?),
-        (FILES, to_batch(&FILES, &ds.files)?),
-        (CHUNKS, to_batch(&CHUNKS, &ds.chunks)?),
-        (TABLE_INDICES, to_batch(&TABLE_INDICES, &ds.indices)?),
-    ])
+    ALL.iter()
+        .map(|spec| Ok((*spec, table_batch(ds, spec, None)?)))
+        .collect()
+}
+
+/// All seven tables of a dataset as an archive holds them: the chunks'
+/// ranks filled ([`crate::archive::fill_ranks`]) without copying the
+/// dataset.
+pub fn archive_batches(ds: &Dataset) -> Result<Vec<(TableSpec, RecordBatch)>> {
+    let ranks = crate::rules::chunk_ranks(ds);
+    ALL.iter()
+        .map(|spec| Ok((*spec, table_batch(ds, spec, Some(&ranks))?)))
+        .collect()
 }
 
 /// Rebuild a dataset from its tables.
 pub fn dataset_from_batches(get: impl Fn(&str) -> Option<RecordBatch>) -> Result<Dataset> {
-    let need = |s: &TableSpec| {
-        get(s.name).ok_or_else(|| CoreError::ArchiveCorrupt(format!("missing table {}", s.name)))
-    };
-    let mut meta: Vec<crate::model::DatasetMeta> =
-        from_batch(&DATASET_META, &need(&DATASET_META)?)?;
-    if meta.len() != 1 {
-        return Err(CoreError::ArchiveCorrupt(
-            "dataset_meta must have one row".into(),
-        ));
+    let mut b = DatasetBuilder::default();
+    for spec in ALL {
+        let batch = get(spec.name)
+            .ok_or_else(|| CoreError::ArchiveCorrupt(format!("missing table {}", spec.name)))?;
+        b.push(&spec, &batch)?;
     }
-    Ok(Dataset {
-        meta: meta.remove(0),
-        snapshots: from_batch(&SNAPSHOTS, &need(&SNAPSHOTS)?)?,
-        fields: from_batch(&FIELDS, &need(&FIELDS)?)?,
-        fragments: from_batch(&FRAGMENTS, &need(&FRAGMENTS)?)?,
-        files: from_batch(&FILES, &need(&FILES)?)?,
-        chunks: from_batch(&CHUNKS, &need(&CHUNKS)?)?,
-        indices: from_batch(&TABLE_INDICES, &need(&TABLE_INDICES)?)?,
-    })
+    b.finish()
+}
+
+/// A dataset rebuilt from its tables, batch by batch (a table may come in
+/// several batches; none is kept once its rows are read).
+#[derive(Debug, Default)]
+pub struct DatasetBuilder {
+    meta: Vec<crate::model::DatasetMeta>,
+    snapshots: Vec<crate::model::SnapshotRow>,
+    fields: Vec<crate::model::FieldRow>,
+    fragments: Vec<crate::model::FragmentRow>,
+    files: Vec<crate::model::FileRow>,
+    chunks: Vec<crate::model::ChunkRow>,
+    indices: Vec<crate::model::TableIndexRow>,
+    seen: std::collections::BTreeSet<&'static str>,
+}
+
+impl DatasetBuilder {
+    /// The rows of one batch of `spec`'s table.
+    pub fn push(&mut self, spec: &TableSpec, batch: &RecordBatch) -> Result<()> {
+        self.seen.insert(spec.name);
+        match spec.name {
+            "dataset_meta" => self.meta.extend(from_batch(spec, batch)?),
+            "snapshots" => self.snapshots.extend(from_batch(spec, batch)?),
+            "fields" => self.fields.extend(from_batch(spec, batch)?),
+            "fragments" => self.fragments.extend(from_batch(spec, batch)?),
+            "files" => self.files.extend(from_batch(spec, batch)?),
+            "chunks" => super::chunk_table::from_batch(batch, &mut self.chunks)?,
+            "table_indices" => self.indices.extend(from_batch(spec, batch)?),
+            other => return Err(CoreError::ArchiveCorrupt(format!("unknown table {other}"))),
+        }
+        Ok(())
+    }
+
+    /// Room for `n` more rows of `spec`'s table.
+    pub fn reserve(&mut self, spec: &TableSpec, n: usize) {
+        if spec.name == "chunks" {
+            self.chunks.reserve_exact(n);
+        }
+    }
+
+    /// The dataset, once every table has been pushed.
+    pub fn finish(mut self) -> Result<Dataset> {
+        for spec in ALL {
+            if !self.seen.contains(spec.name) {
+                return Err(CoreError::ArchiveCorrupt(format!(
+                    "missing table {}",
+                    spec.name
+                )));
+            }
+        }
+        if self.meta.len() != 1 {
+            return Err(CoreError::ArchiveCorrupt(
+                "dataset_meta must have one row".into(),
+            ));
+        }
+        Ok(Dataset {
+            meta: self.meta.remove(0),
+            snapshots: self.snapshots,
+            fields: self.fields,
+            fragments: self.fragments,
+            files: self.files,
+            chunks: self.chunks,
+            indices: self.indices,
+        })
+    }
 }

@@ -351,7 +351,7 @@ pub fn column_physics(
     let files: BTreeMap<u64, &FileRow> = ds.files.iter().map(|f| (f.file_id, f)).collect();
     let span = (sky.x_max - sky.x_min).max(f64::MIN_POSITIVE);
     let axis = metrics::Axis::of(&chunks);
-    let pos = |k: &Option<Vec<u8>>| {
+    let pos = |k: &Option<crate::model::KeyBytes>| {
         k.as_ref().map(|k| {
             if sky.degenerate {
                 0.5
@@ -381,17 +381,17 @@ pub fn column_physics(
                 unit_ordinal: c.unit_ordinal,
                 row_count: c.row_count,
                 compressed_bytes: c.compressed_bytes,
-                min_rank: c.min_rank.or(lo),
-                max_rank: c.max_rank.or(hi),
+                min_rank: c.min_rank.get().or(lo),
+                max_rank: c.max_rank.get().or(hi),
                 x0: pos(&c.min_sort_key),
                 x1: pos(&c.max_sort_key),
                 min_display: if with_values {
-                    c.min_display.clone()
+                    c.min_display.as_deref().map(str::to_string)
                 } else {
                     None
                 },
                 max_display: if with_values {
-                    c.max_display.clone()
+                    c.max_display.as_deref().map(str::to_string)
                 } else {
                     None
                 },

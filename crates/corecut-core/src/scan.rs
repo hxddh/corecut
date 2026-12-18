@@ -655,9 +655,43 @@ pub fn align_decimal_scales(chunks: &mut [ChunkRow], scales: &BTreeMap<(u64, i32
             .as_deref()
             .and_then(|k| keycodec::rescale_decimal_key(k, s, hi));
         (c.min_sort_key, c.max_sort_key) = match (min, max) {
-            (Some(a), Some(b)) => (Some(a), Some(b)),
+            (Some(a), Some(b)) => (Some(a.into()), Some(b.into())),
             _ => (None, None),
         };
+    }
+}
+
+/// Chunks in file order, each file's in the order they came: what a
+/// stable sort by file gives, without its buffer of half the chunks (1.7 GB
+/// for 20 million): a stable sort of their indices, applied in place.
+fn sort_by_file(chunks: &mut [ChunkRow]) {
+    if chunks.is_sorted_by_key(|c| c.file_id) {
+        return;
+    }
+    let Ok(n) = u32::try_from(chunks.len()) else {
+        chunks.sort_by_key(|c| c.file_id);
+        return;
+    };
+    // `order[k]`: the index of the chunk that goes to place `k`.
+    let mut order: Vec<u32> = (0..n).collect();
+    order.sort_by_key(|&i| chunks[i as usize].file_id);
+    let mut placed = vec![false; chunks.len()];
+    for start in 0..chunks.len() {
+        if placed[start] {
+            continue;
+        }
+        // Follow the cycle through `start`: each swap brings a chunk to
+        // its place and carries the one from `start` along.
+        let mut k = start;
+        loop {
+            placed[k] = true;
+            let src = order[k] as usize;
+            if src == start {
+                break;
+            }
+            chunks.swap(k, src);
+            k = src;
+        }
     }
 }
 
@@ -913,7 +947,7 @@ impl Builder {
 
     fn finish(mut self, ctx: &ScanCtx<'_>) -> ScanOutput {
         // Footers arrive in any order: the model does not.
-        self.chunks.sort_by_key(|c| c.file_id);
+        sort_by_file(&mut self.chunks);
         self.renumber_synthetic_fields();
         align_decimal_scales(&mut self.chunks, &self.decimal_scales);
         for (code, n) in std::mem::take(&mut self.failures) {
@@ -1000,6 +1034,41 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunks_sort_by_file_stably_in_place() {
+        let row = |file_id: u64, unit_ordinal: u32| ChunkRow {
+            file_id,
+            unit_ordinal,
+            field_id: 0,
+            row_count: 0,
+            compressed_bytes: 0,
+            uncompressed_bytes: crate::model::OptU64::NONE,
+            unencoded_bytes: crate::model::OptU64::NONE,
+            codec: None,
+            encodings: crate::model::EncList::default(),
+            data_page_plain_ratio: None,
+            dict_present: false,
+            null_count: crate::model::OptU64::NONE,
+            distinct_count: crate::model::OptU64::NONE,
+            min_sort_key: None,
+            max_sort_key: None,
+            min_display: None,
+            max_display: None,
+            has_bloom: false,
+            has_page_index: false,
+            min_rank: crate::model::OptU64::NONE,
+            max_rank: crate::model::OptU64::NONE,
+        };
+        let mut rng = fastrand::Rng::with_seed(7);
+        for n in [0usize, 1, 2, 5, 64, 1000] {
+            let mut v: Vec<ChunkRow> = (0..n).map(|i| row(rng.u64(0..8), i as u32)).collect();
+            let mut want = v.clone();
+            want.sort_by_key(|c| c.file_id);
+            sort_by_file(&mut v);
+            assert_eq!(v, want, "{n} chunks");
+        }
+    }
 
     #[test]
     fn an_unreferenced_file_of_unknown_age_is_never_an_orphan() {

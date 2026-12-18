@@ -22,7 +22,7 @@ use super::{FieldRegistry, field_row};
 use crate::error::warn;
 use crate::error::{CoreError, Result};
 use crate::keycodec::{self, KeyKind};
-use crate::model::{ChunkRow, Encryption};
+use crate::model::{ChunkRow, EncList, Encryption, KeyBytes, OptU64, SmallStr, Sym};
 use crate::model::{FileKind, FileRow, FragmentRow, ProbeStatus, Reachability};
 use crate::probe::ListEntry;
 use crate::probe::tail::Tail;
@@ -615,6 +615,16 @@ fn geo_zone(c: &ColumnChunkMetaData) -> Option<(Bound, Bound)> {
 /// One chunk row per (row group, leaf column).
 pub fn chunk_rows(md: &ParquetMetaData, file_id: u64, field_ids: &[i32]) -> Vec<ChunkRow> {
     let mut out = Vec::new();
+    // A file's chunks share a handful of encoding lists: interned once.
+    let mut lists: Vec<(Vec<Encoding>, EncList)> = Vec::new();
+    let mut enc_list = |e: &[Encoding]| {
+        if let Some((_, l)) = lists.iter().find(|(k, _)| k.as_slice() == e) {
+            return *l;
+        }
+        let l = EncList::new(e.iter().map(|x| format!("{x:?}")));
+        lists.push((e.to_vec(), l));
+        l
+    };
     let kept = stats_kept(md.file_metadata().schema_descr());
     for (rg_i, rg) in md.row_groups().iter().enumerate() {
         for (ci, c) in rg.columns().iter().enumerate() {
@@ -660,26 +670,27 @@ pub fn chunk_rows(md: &ParquetMetaData, file_id: u64, field_ids: &[i32]) -> Vec<
                 field_id: field_ids.get(ci).copied().unwrap_or(-1),
                 row_count: rg.num_rows().max(0) as u64,
                 compressed_bytes: c.compressed_size().max(0) as u64,
-                uncompressed_bytes: Some(c.uncompressed_size().max(0) as u64),
-                unencoded_bytes: unencoded_bytes(c),
-                codec: Some(codec_name(c.compression())),
-                encodings: encodings.iter().map(|e| format!("{e:?}")).collect(),
+                uncompressed_bytes: OptU64::some(c.uncompressed_size().max(0) as u64),
+                unencoded_bytes: unencoded_bytes(c).into(),
+                codec: Some(Sym::new(&codec_name(c.compression()))),
+                encodings: enc_list(&encodings),
                 data_page_plain_ratio: data_page_plain_ratio(c),
                 dict_present: c.dictionary_page_offset().is_some()
                     || encodings.iter().any(|e| is_dict_encoding(*e)),
                 null_count: stats
                     .and_then(|s| s.null_count_opt())
-                    .or_else(|| histogram_nulls(c)),
-                distinct_count: stats.and_then(|s| s.distinct_count_opt()),
-                min_sort_key: min.as_ref().map(|(k, _)| k.clone()),
-                max_sort_key: max.as_ref().map(|(k, _)| k.clone()),
-                min_display: min.map(|(_, s)| s),
-                max_display: max.map(|(_, s)| s),
+                    .or_else(|| histogram_nulls(c))
+                    .into(),
+                distinct_count: stats.and_then(|s| s.distinct_count_opt()).into(),
+                min_sort_key: min.as_ref().map(|(k, _)| KeyBytes::new(k)),
+                max_sort_key: max.as_ref().map(|(k, _)| KeyBytes::new(k)),
+                min_display: min.map(|(_, s)| SmallStr::from(s)),
+                max_display: max.map(|(_, s)| SmallStr::from(s)),
                 has_bloom: c.bloom_filter_offset().is_some(),
                 has_page_index: c.column_index_offset().is_some()
                     && c.offset_index_offset().is_some(),
-                min_rank: None,
-                max_rank: None,
+                min_rank: OptU64::NONE,
+                max_rank: OptU64::NONE,
             });
         }
     }
@@ -1071,8 +1082,14 @@ mod tests {
     #[test]
     fn a_geometry_bounding_box_is_the_chunks_zone() {
         let rows = chunk_rows(&geometry_metadata(Some((1.0, 5.0, -2.0, 3.0))), 0, &[7]);
-        assert_eq!(rows[0].min_sort_key, keycodec::float_key(1.0));
-        assert_eq!(rows[0].max_sort_key, keycodec::float_key(5.0));
+        assert_eq!(
+            rows[0].min_sort_key.as_deref(),
+            keycodec::float_key(1.0).as_deref()
+        );
+        assert_eq!(
+            rows[0].max_sort_key.as_deref(),
+            keycodec::float_key(5.0).as_deref()
+        );
         assert_eq!(rows[0].min_display.as_deref(), Some("POINT(1 -2)"));
         assert_eq!(rows[0].max_display.as_deref(), Some("POINT(5 3)"));
         // A box across the antimeridian is no interval on x.

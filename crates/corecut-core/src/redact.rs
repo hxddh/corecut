@@ -246,10 +246,10 @@ impl Redactor {
         use crate::keycodec::uint_key;
         let ranks = crate::rules::chunk_ranks(ds);
         for (c, (lo, hi)) in ds.chunks.iter_mut().zip(ranks) {
-            c.min_sort_key = lo.map(uint_key);
-            c.max_sort_key = hi.map(uint_key);
-            c.min_rank = lo;
-            c.max_rank = hi;
+            c.min_sort_key = lo.map(|v| uint_key(v).into());
+            c.max_sort_key = hi.map(|v| uint_key(v).into());
+            c.min_rank = lo.into();
+            c.max_rank = hi.into();
             c.min_display = None;
             c.max_display = None;
         }
