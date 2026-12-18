@@ -8,13 +8,21 @@
 //! empty key, a long unicode display). Reading it and writing it again
 //! gives the same tables, byte for byte; its rows serialize to the same
 //! `corecut.report/v1` JSON 5.0.1 produced.
+//!
+//! One thing depends on the build, not on Corecut: whether `serde_json`
+//! keeps object keys in insertion order (a feature another crate of the
+//! workspace may turn on) or sorts them. It decides the key order of JSON
+//! objects held as values: the report envelope's `data`, and the JSON
+//! columns of `dataset_meta` (warnings, telemetry, table keys). The
+//! fixture was written with insertion order; those are compared as JSON
+//! values, everything else byte for byte.
 
 use std::io::Read;
 use std::path::PathBuf;
 
 use bytes::Bytes;
 use corecut_core::archive::{self, tables};
-use corecut_core::model::ChunkRow;
+use corecut_core::model::{ChunkRow, DatasetMeta};
 use corecut_core::report;
 
 fn fixture(name: &str) -> PathBuf {
@@ -36,6 +44,36 @@ fn entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+/// The rows of a `dataset_meta` table file.
+fn meta_rows(parquet: &[u8]) -> Vec<DatasetMeta> {
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        Bytes::from(parquet.to_vec()),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    reader
+        .flat_map(|b| {
+            tables::from_batch::<DatasetMeta>(&tables::DATASET_META, &b.unwrap()).unwrap()
+        })
+        .collect()
+}
+
+/// The keys of the first JSON object in `text` that starts at `file_id`,
+/// through `max_rank`, in order.
+fn row_keys(text: &str) -> Vec<String> {
+    let start = text.find("\"file_id\"").unwrap();
+    let re = regex::Regex::new(r#""([a-z_]+)":"#).unwrap();
+    let mut keys = Vec::new();
+    for c in re.captures_iter(&text[start..]) {
+        keys.push(c[1].to_string());
+        if &c[1] == "max_rank" {
+            break;
+        }
+    }
+    keys
+}
+
 fn golden() -> (Vec<u8>, archive::Archive) {
     let bytes = std::fs::read(fixture("mixed.corecut")).unwrap();
     let a = archive::read(Bytes::from(bytes.clone())).unwrap();
@@ -52,7 +90,9 @@ fn a_5_0_archive_is_written_again_byte_for_byte() {
     for ((name, o), (_, n)) in old.iter().zip(&new) {
         // The tables are the rows; the manifest names the version that
         // wrote it, the findings the rules of this version.
-        if name.starts_with("tables/") {
+        if name == "tables/dataset_meta.parquet" {
+            assert_eq!(meta_rows(o), meta_rows(n));
+        } else if name.starts_with("tables/") {
             assert!(o == n, "{name} differs");
         }
     }
@@ -62,17 +102,29 @@ fn a_5_0_archive_is_written_again_byte_for_byte() {
 #[test]
 fn rows_serialize_as_5_0_did() {
     let (_, a) = golden();
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
     let want = std::fs::read_to_string(fixture("mixed.dataset.json")).unwrap();
     let got = serde_json::to_string_pretty(&report::Envelope::ok("dataset", &a.snapshot.dataset))
         .unwrap();
-    assert!(got == want, "dataset JSON differs from 5.0.1's");
+    assert!(
+        json(&got) == json(&want),
+        "dataset JSON differs from 5.0.1's"
+    );
+    // A row serialized on its own has 5.0.1's fields in 5.0.1's order.
+    let row = serde_json::to_string(&a.snapshot.dataset.chunks[0]).unwrap();
+    let chunks = want.find("\"chunks\"").unwrap();
+    assert_eq!(row_keys(&row), row_keys(&want[chunks..]));
+    assert_eq!(row_keys(&row).len(), 21);
     let want = std::fs::read_to_string(fixture("mixed.inspect.json")).unwrap();
     let got = serde_json::to_string_pretty(&report::Envelope::ok(
         "inspect",
         report::file_detail(&a.snapshot, 0, true).unwrap(),
     ))
     .unwrap();
-    assert!(got == want, "inspect JSON differs from 5.0.1's");
+    assert!(
+        json(&got) == json(&want),
+        "inspect JSON differs from 5.0.1's"
+    );
     // And read back from that JSON, the same rows.
     let v: serde_json::Value = serde_json::from_str(&want).unwrap();
     let back: Vec<ChunkRow> = serde_json::from_value(v["data"]["chunks"].clone()).unwrap();
@@ -129,6 +181,13 @@ fn the_sql_tables_are_the_archive_tables() {
         .unwrap();
         let parts: Vec<_> = reader.map(Result::unwrap).collect();
         let on_disk = arrow_select::concat::concat_batches(&batch.schema(), &parts).unwrap();
-        assert_eq!(on_disk, batch, "{path}");
+        if spec.name == tables::DATASET_META.name {
+            assert_eq!(
+                meta_rows(b),
+                meta_rows(&archive::parquet_bytes(&batch).unwrap())
+            );
+        } else {
+            assert_eq!(on_disk, batch, "{path}");
+        }
     }
 }
