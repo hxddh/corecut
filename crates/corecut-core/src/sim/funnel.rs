@@ -353,6 +353,17 @@ const MATERIAL_DELETES: f64 = 0.05;
 /// multiply: the columns are assumed independent, since nothing in the
 /// metadata says how they correlate (the notes say so).
 pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel> {
+    funnel_with(s, proj, plan, None)
+}
+
+/// [`funnel`], with the key columns' chunks already gathered (`prep` is
+/// of `s`).
+pub(crate) fn funnel_with(
+    s: &Snapshot,
+    proj: &Projection,
+    plan: &SimPlan,
+    prep: Option<&super::Prepared<'_>>,
+) -> Option<Funnel> {
     let ds = &s.dataset;
     let cols = &s.assessment.columns;
     let q = &plan.query;
@@ -410,13 +421,19 @@ pub fn funnel(s: &Snapshot, proj: &Projection, plan: &SimPlan) -> Option<Funnel>
             QueryOp::Range => f64::from(pct.min(100)) / 100.0,
         };
         // Zone maps on the column, inside the partition when filtered.
-        let key_chunks: Vec<&ChunkRow> = crate::rules::units_of(
-            &ds.chunks
-                .iter()
-                .filter(|c| c.field_id == key.field_id)
-                .collect::<Vec<_>>(),
-            &modelled,
-        );
+        let gathered;
+        let all: &[&ChunkRow] = match prep.and_then(|p| p.chunks_of(key.field_id)) {
+            Some(v) => v,
+            None => {
+                gathered = ds
+                    .chunks
+                    .iter()
+                    .filter(|c| c.field_id == key.field_id)
+                    .collect::<Vec<_>>();
+                &gathered
+            }
+        };
+        let key_chunks: Vec<&ChunkRow> = crate::rules::units_of(all, &modelled);
         let z_before = if use_parts {
             let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
             for c in &key_chunks {

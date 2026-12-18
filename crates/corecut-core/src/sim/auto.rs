@@ -193,6 +193,29 @@ fn candidate(plan: SimPlan, p: &Projection) -> Option<Candidate> {
     })
 }
 
+/// The share of active data bytes in files a finding points at (a lower
+/// bound of a surgical selection, which takes whole partitions).
+fn pointed_share(s: &Snapshot) -> f64 {
+    let ids: std::collections::BTreeSet<u64> = s
+        .assessment
+        .findings
+        .iter()
+        .flat_map(|f| f.file_ids.iter().copied())
+        .collect();
+    let (mut pointed, mut total) = (0u64, 0u64);
+    for f in s.dataset.files.iter().filter(|f| f.is_live_data()) {
+        total += f.size_bytes;
+        if ids.contains(&f.file_id) {
+            pointed += f.size_bytes;
+        }
+    }
+    if total == 0 {
+        1.0
+    } else {
+        pointed as f64 / total as f64
+    }
+}
+
 /// A column a rewrite can sort by.
 fn sortable(c: &ColumnStats) -> bool {
     !c.is_dead
@@ -327,12 +350,18 @@ pub fn auto_plan(
             }
         }
     }
-    let codecs = super::by_codec(&s.dataset);
+    // Every candidate reads the same chunks: gathered once.
+    let fields: Vec<i32> = query
+        .predicates
+        .iter()
+        .filter_map(|p| super::find(cols, &p.column).map(|c| c.field_id))
+        .collect();
+    let prep = super::Prepared::new(s, &fields);
     let mut evaluated = 0usize;
     let mut eval = |plan: SimPlan| -> Option<(Candidate, Projection)> {
         evaluated += 1;
         // `project` validates: a plan it refuses is never a candidate.
-        let p = super::project_with(s, &plan, None, Some(&codecs)).ok()?;
+        let p = super::project_with(s, &plan, None, Some(&prep)).ok()?;
         Some((candidate(plan, &p)?, p))
     };
     let mk = |order_by: &[String], curve: Curve, bloom: &[String], rewrite: Rewrite| SimPlan {
@@ -367,6 +396,11 @@ pub fn auto_plan(
             ..c.plan.clone()
         })
         .filter(|p| {
+            // The files findings point at first (no chunk read), then the
+            // selection itself.
+            if pointed_share(s) >= SURGICAL_MAX_SHARE {
+                return false;
+            }
             let sg = super::surgical::surgical(s, p);
             !sg.file_ids.is_empty() && sg.share < SURGICAL_MAX_SHARE
         })

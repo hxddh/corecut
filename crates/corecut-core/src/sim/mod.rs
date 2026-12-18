@@ -13,7 +13,7 @@ use crate::archive::Snapshot;
 use crate::error::{CoreError, Result};
 use crate::keycodec::KeyKind;
 use crate::metrics::fixed6;
-use crate::model::Format;
+use crate::model::{ChunkRow, Format};
 use crate::rules::ColumnStats;
 pub use auto::{AutoPlan, Candidate, auto_plan};
 pub use funnel::{DeleteReads, Funnel, Predicate, PredicatePruning, QueryOp, QueryShape};
@@ -468,27 +468,68 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
     project_with(s, plan, measured, None)
 }
 
-/// Each column's bytes by codec, where footers say (what [`project`]
-/// reads every chunk for; computed once when many plans are projected on
-/// one snapshot).
+/// Bytes by codec of the columns written with more than one codec (where
+/// footers say); a column of one codec needs no count.
 pub(crate) type ByCodec<'a> = BTreeMap<i32, BTreeMap<&'a str, u64>>;
 
-pub(crate) fn by_codec(ds: &crate::model::Dataset) -> ByCodec<'_> {
+fn by_codec<'a>(
+    s: &'a Snapshot,
+    wanted: &[i32],
+) -> (ByCodec<'a>, BTreeMap<i32, Vec<&'a ChunkRow>>) {
+    let mixed: BTreeSet<i32> = s
+        .assessment
+        .columns
+        .iter()
+        .filter(|c| c.codecs.len() > 1)
+        .map(|c| c.field_id)
+        .collect();
     let mut by: ByCodec<'_> = BTreeMap::new();
-    for c in &ds.chunks {
-        if let Some(codec) = c.codec.as_deref() {
+    let mut chunks: BTreeMap<i32, Vec<&ChunkRow>> =
+        wanted.iter().map(|f| (*f, Vec::new())).collect();
+    if mixed.is_empty() && wanted.is_empty() {
+        return (by, chunks);
+    }
+    for c in &s.dataset.chunks {
+        if let Some(v) = chunks.get_mut(&c.field_id) {
+            v.push(c);
+        }
+        if mixed.contains(&c.field_id)
+            && let Some(codec) = c.codec.as_deref()
+        {
             *by.entry(c.field_id).or_default().entry(codec).or_default() += c.compressed_bytes;
         }
     }
-    by
+    (by, chunks)
 }
 
-/// [`project`], with the snapshot's codec bytes already counted.
+/// What projecting many plans on one snapshot reads from every chunk,
+/// read once: the codec bytes of mixed-codec columns, and the chunks of
+/// the columns a query filters on.
+pub(crate) struct Prepared<'a> {
+    codecs: ByCodec<'a>,
+    chunks: BTreeMap<i32, Vec<&'a ChunkRow>>,
+}
+
+impl<'a> Prepared<'a> {
+    /// For `s`, keeping the chunks of `fields`.
+    pub(crate) fn new(s: &'a Snapshot, fields: &[i32]) -> Self {
+        let (codecs, chunks) = by_codec(s, fields);
+        Self { codecs, chunks }
+    }
+
+    /// The chunks of `field`, when kept.
+    pub(crate) fn chunks_of(&self, field: i32) -> Option<&[&'a ChunkRow]> {
+        self.chunks.get(&field).map(Vec::as_slice)
+    }
+}
+
+/// [`project`], with the chunks it reads already gathered (`prep` is of
+/// `s`).
 pub(crate) fn project_with(
     s: &Snapshot,
     plan: &SimPlan,
     measured: Option<&Measured>,
-    codecs: Option<&ByCodec<'_>>,
+    prep: Option<&Prepared<'_>>,
 ) -> Result<Projection> {
     validate(s, plan)?;
     let original = plan;
@@ -506,7 +547,7 @@ pub(crate) fn project_with(
         }
         None => plan,
     };
-    let mut p = project_plan(s, plan, measured, codecs)?;
+    let mut p = project_plan(s, plan, measured, prep)?;
     if let Some(k) = default_order(s, original) {
         p.notes.push(format!(
             "no --order-by: sorted by the query key `{k}`, so the rewrite keeps the order queries filter on"
@@ -533,12 +574,12 @@ fn project_plan(
     s: &Snapshot,
     plan: &SimPlan,
     measured: Option<&Measured>,
-    codecs: Option<&ByCodec<'_>>,
+    prep: Option<&Prepared<'_>>,
 ) -> Result<Projection> {
     match plan.rewrite {
         Rewrite::Full => {
-            let mut p = project_layout(s, plan, measured, codecs)?;
-            p.funnel = funnel::funnel(s, &p, plan);
+            let mut p = project_layout(s, plan, measured, prep.map(|x| &x.codecs))?;
+            p.funnel = funnel::funnel_with(s, &p, plan, prep);
             p.assumptions = assumptions(s, &p, measured);
             Ok(p)
         }
@@ -554,7 +595,7 @@ fn project_plan(
             let part = crate::scope::subset(s, &sg.file_ids);
             let rewritten = project_layout(&part, plan, measured, None)?;
             sg.files_after = rewritten.after.files;
-            let mut p = compose(s, &part, rewritten, plan, measured, codecs)?;
+            let mut p = compose(s, &part, rewritten, plan, measured, prep.map(|x| &x.codecs))?;
             if let Some(c) = sg.auto_order_by.first() {
                 p.notes.push(format!(
                     "no --order-by: the selected partitions are sorted by `{c}`, the column most out of order in them"
@@ -592,7 +633,7 @@ fn project_plan(
                 }
             ));
             p.surgical = Some(sg);
-            p.funnel = funnel::funnel(s, &p, plan);
+            p.funnel = funnel::funnel_with(s, &p, plan, prep);
             p.assumptions = assumptions(s, &p, measured);
             Ok(p)
         }
@@ -825,7 +866,7 @@ fn project_layout(
     let by_codec = match codecs {
         Some(c) => c,
         None => {
-            counted = by_codec(ds);
+            counted = by_codec(s, &[]).0;
             &counted
         }
     };
