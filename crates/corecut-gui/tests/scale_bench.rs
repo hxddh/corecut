@@ -315,8 +315,9 @@ const WIDE_FILES: usize = 2_000;
 const WIDE_COLS: usize = 10_000;
 
 // Budgets of the wide benchmark. 6.0 on a 4-core Linux box, 2,000 files:
-// the app opened the snapshot in 15 s at a 4.4 GiB peak, the snapshot alone
-// in 4 s at 3.2 GiB, the scan peaked at 5.1 GiB. 5.0.1 needed 12 s and
+// the app opened the snapshot in 15-18 s and peaked at 4.4-5.2 GiB (with
+// the pages after it), the snapshot alone took 4-5 s and 3.2 GiB, the scan
+// peaked at 5.1-5.5 GiB. 5.0.1 needed 12 s and
 // 1.9 GiB for a tenth of it (200 files), and could not open all of it on a
 // 16 GB machine. Peaks are checked on Linux, where they are measured;
 // times leave room for slower runners.
