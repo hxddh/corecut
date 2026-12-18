@@ -513,7 +513,14 @@ pub(crate) fn funnel_with(
             .copied()
             .filter(|c| pages.contains_key(&(c.file_id, c.unit_ordinal)))
             .collect();
-        let paged = !paged_chunks.is_empty();
+        // Chunks of one page each prune nothing and say nothing of the
+        // writer's page size: the stage needs a chunk of several pages.
+        let split: Vec<&crate::model::ChunkPages> = paged_chunks
+            .iter()
+            .filter_map(|c| pages.get(&(c.file_id, c.unit_ordinal)).copied())
+            .filter(|p| p.pages >= 2)
+            .collect();
+        let paged = !split.is_empty();
         let key_bytes: u64 = key_chunks.iter().map(|c| c.compressed_bytes).sum();
         let paged_bytes: u64 = paged_chunks.iter().map(|c| c.compressed_bytes).sum();
         let (zp_before, zp_after, mean_pages) = if paged {
@@ -548,20 +555,30 @@ pub(crate) fn funnel_with(
                 .filter_map(|c| pages.get(&(c.file_id, c.unit_ordinal)))
                 .map(|p| f64::from(p.pages))
                 .sum();
-            let paged_rows: f64 = paged_chunks.iter().map(|c| c.row_count as f64).sum();
             let mean_pages = (n_pages / paged_chunks.len() as f64).max(1.0);
             // After a rewrite that sorts by the column, pages are sorted
-            // too: a lookup reads its page out of the row groups' pages
-            // (as many rows a page as now). Files written as now keep page
-            // indexes on the same share of the bytes.
+            // too: a lookup reads its page out of the row groups' pages.
+            // The writer's page size is read off the chunks it split into
+            // several pages (their rows a page); files written as now keep
+            // page indexes on the same share of the bytes.
+            let split_pages: f64 = split.iter().map(|p| f64::from(p.pages)).sum();
+            let split_rows: f64 = paged_chunks
+                .iter()
+                .filter(|c| {
+                    pages
+                        .get(&(c.file_id, c.unit_ordinal))
+                        .is_some_and(|p| p.pages >= 2)
+                })
+                .map(|c| c.row_count as f64)
+                .sum();
             let cover = if key_bytes > 0 {
                 paged_bytes as f64 / key_bytes as f64
             } else {
                 0.0
             };
             let zp_after = match (sorted, point_after) {
-                (Some(pos), Some(p)) if n_pages > 0.0 => {
-                    let rows_per_page = (paged_rows / n_pages).max(1.0);
+                (Some(pos), Some(p)) => {
+                    let rows_per_page = (split_rows / split_pages).max(1.0);
                     let rows_per_unit =
                         s.assessment.totals.rows as f64 / proj.after.units.max(1) as f64;
                     let pages_after = (rows_per_unit / rows_per_page).max(1.0);
@@ -756,7 +773,7 @@ pub(crate) fn funnel_with(
             (a.0 + p.key_bytes, a.1 + p.paged_bytes)
         });
         notes.push(format!(
-            "page indexes prune inside the row groups left: a lookup reads the pages whose bounds hold its value (each chunk's measured share of its pages), a range also the pages its width covers, and the other columns' pages at those rows. {:.0}% of the {whose} bytes have page statistics; the rest is read by whole row groups. After the plan, pages follow the sort order with as many rows a page as now",
+            "page indexes prune inside the row groups left: a lookup reads the pages whose bounds hold its value (each chunk's measured share of its pages), a range also the pages its width covers, and the other columns' pages at those rows. {:.0}% of the {whose} bytes have page statistics; the rest is read by whole row groups. After the plan, pages follow the sort order, as many rows a page as the chunks the writer split into pages",
             if all > 0 { with as f64 / all as f64 * 100.0 } else { 0.0 }
         ));
     } else if with_index > 0 && probed > 0 {

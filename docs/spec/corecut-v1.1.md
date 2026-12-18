@@ -230,7 +230,7 @@
 | 严重度 | 按影响 `w × x` 定级后，再按受影响字节封顶：< 1 GiB 最高 Low，< 10 GiB 最高 Medium，< 100 GiB 最高 High；R4 按合并能减少的文件（或行组）数封顶：< 1000 Low，< 10000 Medium，< 100000 High |
 | R4 | 不再有整表规模保护（`r4_min_total_targets` 默认 0）；文件数 ≥ 4 × 理想文件数（每个分区 ⌈字节 / target⌉ 之和）才触发；小行组按文件内理想行组数判断。需重写的小文件只取能按 4:1 合并的分区中的文件 |
 | 旧快照 | `Assessment.rules_version`（3）。打开或 peek 2.x 归档时按 3.0 规则重新评估（沿用其阈值）。归档表新增列（`dataset_meta.table_keys`、`fields.extra_bytes`）在旧归档中缺失时取默认值 |
-| 大表 | 数据文件超过 1000 个的 Iceberg 表（按 manifest list 的文件计数）默认由 manifest 建模：对查询键与至多 6 个时间、整数列，按 manifest 的 `lower_bounds`/`upper_bounds`/`column_sizes`/`null_value_counts` 每个文件建一个列块（与 footer 同样的键编码，时间统一为微秒）；其他列的字节累计到 `fields.extra_bytes`；footer 只读按路径 FNV 哈希抽出的约 200 个文件（`--full-footers` 全读），文件 `probe` 记为 `skipped:manifest`，警告 `W_FOOTER_SAMPLE`。R1、R2 与小行组在有 footer 的文件上测量后按字节外推；写入方分组只含有 footer 的文件（`Forensics.writers_sampled`）。footer 改为流式处理（`ScanCtx::probe_each`），fragment 查找用索引。规模门禁：100 万文件 × 50 列、仅元数据，扫描加评估加归档 < 5 分钟、峰值 RSS < 4 GB |
+| 大表 | 数据文件超过 1000 个的 Iceberg 表（按 manifest list 的文件计数）默认由 manifest 建模：对查询键与至多 6 个时间、整数列，按 manifest 的 `lower_bounds`/`upper_bounds`/`column_sizes`/`null_value_counts` 每个文件建一个列块（与 footer 同样的键编码，时间统一为微秒）；其他列的字节累计到 `fields.extra_bytes`；footer 只读按路径 FNV 哈希抽出的约 200 个文件（`--full-footers` 全读），文件 `probe` 记为 `skipped:manifest`，警告 `W_FOOTER_SAMPLE`。R1、R2 与小行组在有 footer 的文件上测量后按字节外推；写入方分组只含有 footer 的文件（`Forensics.writers_sampled`）。footer 改为流式处理（`ScanCtx::probe_each`），fragment 查找用索引。规模门禁：100 万文件 × 50 列、仅元数据，扫描加评估加归档 < 5 分钟、峰值 RSS < 4 GB。Delta（6.0）：活跃数据文件超过 1000 个时同样只读约 200 个抽样文件的 footer，其余文件由 `add.stats`（或检查点的 `stats_parsed`）建模：`numRecords` 为行数，查询键与至多 6 个时间、整数、小数列取 `minValues`/`maxValues`/`nullCount`（按列映射的物理名查找）；日志不记列大小，按抽样 footer 中各列占文件字节的比例分摊，其余列累计到 `fields.extra_bytes`。截断的字符串最大值按前缀加 `0xFF` 作上界，毫秒精度的时间戳最大值扩到该毫秒末；字符串前缀短于 64 个字符（`delta.dataSkippingStringPrefixLength`，默认 32）的列与日志里没有统计的查询键（`delta.dataSkippingNumIndexedCols`，默认前 32 列，或 `delta.dataSkippingStatsColumns`）退回抽样 footer 判断，警告 `W_DELTA_STATS_LIMITED` |
 | 投射 | 编解码器系数按每种 codec 实际持有的字节加权；只有排序首列的读取比例（分区表取分区内）降到原来的 90% 以下才给出回本次数，否则说明不会减少读取；只合并文件的方案说明全表扫描打开的文件数变化 |
 | 预测与实际 | `sim::check(projection, after)`：文件数、数据量、排序首列读取比例的预测值与实际值及误差，均在 ±25%（读取比例另允许 5 个百分点）内为 `within`。CLI `sim … --check after.corecut`；App 的“重新扫描并对比”在有计划时于对比页显示 |
 | 减法 | CLI 列表只对查询键显示读取比例与文件比例，并附图例；`scan` 末尾给出下一步命令；修复计划输出改为“按 X 查找读取 A → B”，不适用的漏斗阶段不显示。App 修复计划默认只显示排序列、codec 与目标文件大小，其余收进“更多选项”；结果首格为读取比例 |
@@ -519,7 +519,7 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 
 ---
 
-## 4. 统一物理模型（7 张表）
+## 4. 统一物理模型（7 张表，6.0 起另有可选的 `chunk_pages`）
 
 每张表都带 `dataset_id`。以下 `*_bytes` 一律为 `u64`。
 
@@ -532,6 +532,7 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 | `files` | (dataset_id, file_id) | fragment_id, path(脱敏), kind(`data`/`position_delete`/`equality_delete`/`deletion_vector`/`lance_deletion`/`manifest`/`metadata`/`index`/`other`), reachability(`active`/`historical_only`/`unreferenced_orphan`/`unreferenced_recent`/`unknown`), size_bytes, meta_bytes, row_count, mtime, writer(created_by), encryption, tombstoned_bytes |
 | `chunks` | (dataset_id, file_id, unit_ordinal, field_id) | unit = 行组 / Lance 列页组；compressed_bytes, uncompressed_bytes, codec, encodings, data_page_plain_ratio(可空), dict_present, null_count, distinct_count(可空), min_sort_key, max_sort_key, min_display, max_display, has_bloom, has_page_index |
 | `table_indices` | (dataset_id, index_id) | name, kind, fields, covered_fragments, uncovered_fragments, size_bytes |
+| `chunk_pages`（6.0，可选） | (dataset_id, file_id, unit_ordinal, field_id) | 只给扫描时已知的查询键列块（声明的键、表自己的键、文件的首个 `sorting_columns`），且只在读了 footer 的文件上：pages（数据页数）、point_share（点查选中该行组后要读的该列块字节比例，见 §7.5）。没有页统计时不写这张表，旧版本 Corecut 校验其摘要后忽略它，新版本读旧归档时视为空 |
 
 ### 4.1 keycodec
 
@@ -707,7 +708,8 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
 1. 全表活跃字节。
 2. 分区裁剪：带分区过滤时为 $\sum_p \frac{r_p}{R}\frac{b_p}{B}$；否则为 1。
 3. Zone Map：重写前为 §5.7 的比例（带分区过滤时按分区计算后按行加权）；重写后对排序首列取投射的 EBSF（带分区过滤时除以第 2 级比例），范围查询再加 $w$（曲线为 $w^{1/k}$），且不超过重写前。
-4. Bloom 与索引（仅点查）：存活单元 $S = U \cdot f_2 \cdot f_3$，Bloom 保留 $\min(1, (1 + 0.01(S-1))/S)$；Lance 标量索引按页计，存活页 $P = \lceil R \cdot f_2 \cdot f_3 / 8192 \rceil$，保留 $1/P$。两者各按覆盖率加权后取较小者。重写后标量索引覆盖率为 1（压缩后 `optimize_indices`，排序重写后脚本重建）。带分区过滤时，重写后的 Zone Map 比例优先取投射的分区内 EBSF。页索引只报告覆盖率。
+3b. 页索引（6.0，仅当某个谓词列有跨多页的页统计时出现，`stage = "pages"`）：扫描时对查询键列读取 ColumnIndex 与 OffsetIndex（在已读的文件尾部时不另读，否则合并成尽量少的范围读取，间隔 64 KiB 以内合并，单文件上限 16 MiB），每个列块记页数和 point_share：查找值从该列块的行中抽取（页内均匀），读包含它的每一页（按页字节加权；全空页不读，没有可用界的页总读）。有序的页约为 1/页数，每页都覆盖整个列块时为 1。Zone Map 选中的每个列块再乘 $\min(1, s_c + w_c)$，$s_c$ 为其 point_share，$w_c$ 为范围宽度除以该列块自身跨度（点查为 0）；没有页统计的列块按整行组读。其他列按同样的行读取（由各自的 OffsetIndex 定位）。重写后：按该列排序时页也有序，点查读其行组中的一页，$f'_{3b} = \min(f'_3, \text{spread} + e'/P')$，$P'$ = 重写后每个单元的行数 ÷ 现在多页列块的每页行数（写入方的页大小只能从被分成多页的列块读出；全是单页列块时不出现这一级），按有页统计的字节占比加权；不按该列排序时保持重写前的页裁剪比例。`funnel.predicates` 的 `pages_before`/`pages_after` 给出每列的结果，`assumptions` 写入 `page_index`。
+4. Bloom 与索引（仅点查）：存活单元 $S = U \cdot f_2 \cdot f_3$，Bloom 保留 $\min(1, (1 + 0.01(S-1))/S)$；Lance 标量索引按页计，存活页 $P = \lceil R \cdot f_2 \cdot f_3 / 8192 \rceil$，保留 $1/P$。两者各按覆盖率加权后取较小者。重写后标量索引覆盖率为 1（压缩后 `optimize_indices`，排序重写后脚本重建）。带分区过滤时，重写后的 Zone Map 比例优先取投射的分区内 EBSF。Bloom 作用在 Zone Map 留下的单元上，页裁剪在留下的单元之内，两者相乘。有页索引但扫描时没有读到页统计的列（不是当时已知的查询键）只报告覆盖率。
 
 **多列谓词（6.0）**：`--query point:user_id,range:ts:5[+partition]` 对具名列做 AND 查询；旧写法 `point`、`range:5` 仍指键列，序列化不变（`predicates` 为空时省略）。每列按上面第 3、4 级各算一次：Zone Map 比例 $f_{3,i}$ 连乘（**独立性假设**：元数据里没有列间相关性，漏斗说明与 `assumptions` 中的 `independence` 都写明），且不低于一个单元 $1/(U f_2)$；Bloom 只作用于点查列，存活单元中持有该值的一个单元保留，其余单元以 $\prod_i (1 - 0.99\,b_i)$ 通过（$b_i$ 为该列 Bloom 覆盖率）。`funnel.predicates` 给出每列单独的 Zone Map 比例。
 

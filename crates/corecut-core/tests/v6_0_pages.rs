@@ -128,6 +128,25 @@ async fn the_funnel_prunes_pages_inside_row_groups() {
         u.stages[3].before as f64 >= 0.9 * u.stages[2].before as f64,
         "{u:?}"
     );
+    // Sorted by it, its pages are too: a lookup reads its page of the
+    // row group (pages of today's rows).
+    let sorted = project(
+        &s,
+        &SimPlan {
+            order_by: vec!["uid".into()],
+            query: "point:uid".parse().unwrap(),
+            ..SimPlan::default()
+        },
+        None,
+    )
+    .unwrap()
+    .funnel
+    .unwrap();
+    assert!(
+        sorted.stages[3].after * 20 < sorted.stages[2].after,
+        "{sorted:?}"
+    );
+    assert!(sorted.read_after() < u.read_after());
     // Per predicate, additively.
     let m = run("point:id,point:uid");
     assert!(m.predicates.iter().all(|p| p.pages_before.is_some()));

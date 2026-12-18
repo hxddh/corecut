@@ -387,3 +387,107 @@ async fn twenty_thousand_files_read_a_sample_of_footers() {
     let s = report::snapshot(out.dataset, &RuleConfig::default(), None);
     assert_eq!(s.assessment.totals.rows, (N * ROWS) as u64);
 }
+
+fn peak_rss_mib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|st| {
+            st.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+        / 1024
+}
+
+/// Reading every footer against the log's statistics, on
+/// `CORECUT_DELTA_BENCH_FILES` (20,000) files of 50 columns: requests, time
+/// and peak memory of each (Linux). A benchmark:
+/// `cargo test --release -p corecut-core --test v6_0_delta_stats -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a benchmark"]
+async fn delta_stats_first_bench() {
+    let n: i64 = std::env::var("CORECUT_DELTA_BENCH_FILES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20_000);
+    let d = tempfile::tempdir().unwrap();
+    let cols = 50;
+    let schema = json!({"type": "struct", "fields": (0..cols).map(|c| json!(
+        {"name": format!("c{c:02}"), "type": "long", "nullable": true, "metadata": {}}))
+        .collect::<Vec<_>>()})
+    .to_string();
+    let mut log = vec![
+        json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}).to_string(),
+        json!({"metaData": {"id": "bench", "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema, "partitionColumns": [], "configuration": {},
+            "createdTime": 0}})
+        .to_string(),
+    ];
+    let names: Vec<String> = (0..cols).map(|c| format!("c{c:02}")).collect();
+    let arrays: Vec<arrow_array::ArrayRef> = (0..cols)
+        .map(|c| {
+            Arc::new(arrow_array::Int64Array::from(
+                (0..1000i64).map(|r| r * (c + 1)).collect::<Vec<_>>(),
+            )) as arrow_array::ArrayRef
+        })
+        .collect();
+    let batch = arrow_array::RecordBatch::try_from_iter(names.iter().cloned().zip(arrays)).unwrap();
+    let mut bytes = Vec::new();
+    let mut w = parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+    std::fs::create_dir_all(d.path().join("_delta_log")).unwrap();
+    for i in 0..n {
+        let name = format!("part-{i:06}.parquet");
+        std::fs::write(d.path().join(&name), &bytes).unwrap();
+        let min: serde_json::Map<String, Json> =
+            names.iter().map(|c| (c.clone(), json!(i * 1000))).collect();
+        let max: serde_json::Map<String, Json> = names
+            .iter()
+            .map(|c| (c.clone(), json!(i * 1000 + 999)))
+            .collect();
+        let nulls: serde_json::Map<String, Json> =
+            names.iter().map(|c| (c.clone(), json!(0))).collect();
+        log.push(
+            add(
+                &name,
+                bytes.len(),
+                json!({"numRecords": 1000, "minValues": min, "maxValues": max, "nullCount": nulls}),
+            )
+            .to_string(),
+        );
+    }
+    std::fs::write(
+        d.path().join("_delta_log/00000000000000000000.json"),
+        log.join("\n"),
+    )
+    .unwrap();
+    for (name, full) in [("every footer", true), ("log statistics", false)] {
+        let _ = std::fs::write("/proc/self/clear_refs", "5");
+        let reader = Arc::new(Counting {
+            inner: LocalReader,
+            data_reads: AtomicU64::new(0),
+        });
+        let t = std::time::Instant::now();
+        let out = scan_with(
+            &Location::Local(d.path().to_path_buf()),
+            reader.clone(),
+            &ScanOptions {
+                full_footers: full,
+                ..ScanOptions::default()
+            },
+            &ProbeCx::unlimited(),
+        )
+        .await
+        .unwrap();
+        let s = report::snapshot(out.dataset, &RuleConfig::default(), None);
+        println!(
+            "{n} files × {cols} columns, {name}: {} data file reads, {:?}, peak {} MiB, {} chunks",
+            reader.data_reads.load(Ordering::SeqCst),
+            t.elapsed(),
+            peak_rss_mib(),
+            s.dataset.chunks.len()
+        );
+    }
+}

@@ -47,8 +47,8 @@ every format to one model of files, row groups (fragments) and column chunks.
   pinning old snapshots, and a fragment × index matrix.
 - **Surgical rewrites and the pruning funnel.** Rewrite only the partitions
   worth it, ranked by return, with scripts that name them; follow a point or
-  range query through partition, zone-map and Bloom/index pruning. Every
-  projection lists the assumptions it rests on.
+  range query through partition, zone-map, page-index and Bloom/index
+  pruning. Every projection lists the assumptions it rests on.
 
 Severity weighs size: a finding about less than 1 GiB is at most Low (10 GiB
 Medium, 100 GiB High), small files by how many compaction would remove. A
@@ -57,7 +57,8 @@ scan says what a lookup on the key reads — "41% → 3%" — rather than an ind
 **Large tables.** An Iceberg table of more than 1,000 data files is modelled
 from its manifests: per-file bounds and column sizes, with the footers of a
 200-file sample for encodings and row groups (`--full-footers` reads them
-all). A million files of fifty columns scan in minutes within 4 GB.
+all). A Delta table of more than 1,000 files is modelled from its log's file
+statistics the same way, column sizes estimated from the sample. A million files of fifty columns scan in minutes within 4 GB.
 
 Snapshots are `.corecut` archives: deterministic, optionally redacted with
 a salt, comparable with `corecut diff` or in the app.
