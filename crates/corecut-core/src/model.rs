@@ -285,6 +285,27 @@ pub struct ChunkRow {
     pub max_rank: OptU64,
 }
 
+/// `chunk_pages`: how one query-key column chunk's pages prune, from its
+/// Parquet page index (ColumnIndex and OffsetIndex). Kept beside the
+/// chunks, not in them: only key columns have one, and only for files
+/// whose footer was read.
+///
+/// `point_share` is the share of the chunk's bytes a point lookup reads
+/// once the row group is chosen: the value drawn from the chunk's rows
+/// (uniform within each page's bounds), every page whose bounds hold it
+/// read. Sorted pages give about `1 / pages`; pages that each span the
+/// chunk give 1. Null-only pages are never read by a lookup.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChunkPages {
+    pub file_id: u64,
+    pub unit_ordinal: u32,
+    pub field_id: i32,
+    /// Data pages of the chunk.
+    pub pages: u32,
+    /// Rounded to six decimals when measured.
+    pub point_share: f64,
+}
+
 /// `table_indices`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableIndexRow {
@@ -307,6 +328,10 @@ pub struct Dataset {
     pub files: Vec<FileRow>,
     pub chunks: Vec<ChunkRow>,
     pub indices: Vec<TableIndexRow>,
+    /// Page statistics of query-key column chunks (6.0+; empty in older
+    /// archives and for files whose page index was not read).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<ChunkPages>,
 }
 
 impl Dataset {
@@ -331,7 +356,8 @@ impl Dataset {
             .sum();
         let other = self.snapshots.len() * size_of::<SnapshotRow>()
             + self.fragments.len() * size_of::<FragmentRow>()
-            + self.indices.len() * size_of::<TableIndexRow>();
+            + self.indices.len() * size_of::<TableIndexRow>()
+            + self.pages.len() * size_of::<ChunkPages>();
         (self.chunks.capacity() * size_of::<ChunkRow>() + files + fields + other) as u64
     }
 

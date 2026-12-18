@@ -670,6 +670,7 @@
   "sim.sortByHint": "Press columns in the order to sort by.",
   "sim.sortShort": "Sort",
   "sim.stage.indexes": "4 · After Bloom filters and indexes",
+  "sim.stage.pages": "3b · After page-index pruning",
   "sim.stage.partitions": "2 · After partition pruning",
   "sim.stage.table": "1 · Active bytes",
   "sim.stage.zone_maps": "3 · After zone-map pruning",

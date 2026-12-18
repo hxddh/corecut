@@ -1,11 +1,12 @@
 //! The pruning funnel (spec §7.5): for one query shape, the bytes left
 //! after each pruning stage — the table, partition pruning, zone-map
-//! pruning, then Bloom filters and indexes — before and after the planned
+//! pruning, page-index pruning (when the key columns' page indexes were
+//! read), then Bloom filters and indexes — before and after the planned
 //! rewrite. Every factor comes from the scan's statistics under the
 //! model's assumptions (rows uniform within a chunk's bounds, lookup values
 //! drawn from the rows); none is a price or a benchmark.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -192,7 +193,8 @@ impl std::str::FromStr for QueryShape {
 /// Bytes left after one stage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunnelStage {
-    /// `table`, `partitions`, `zone_maps` or `indexes`.
+    /// `table`, `partitions`, `zone_maps`, `pages` (only when a predicate
+    /// column has page statistics) or `indexes`.
     pub stage: String,
     pub before: u64,
     pub after: u64,
@@ -210,6 +212,12 @@ pub struct PredicatePruning {
     pub zone_maps_before: f64,
     #[serde(with = "fixed6")]
     pub zone_maps_after: f64,
+    /// The same once the column's page indexes prune inside the row
+    /// groups left, when it has page statistics.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fixed6::opt")]
+    pub pages_before: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "fixed6::opt")]
+    pub pages_after: Option<f64>,
 }
 
 /// Delete files a query reads beside the data files it keeps: position
@@ -337,6 +345,17 @@ struct Pruned {
     /// Probed key bytes, and those with a page index.
     probed_bytes: u64,
     page_index_bytes: u64,
+    /// The zone-map factors with page-level pruning inside the row
+    /// groups left (equal to them without page statistics).
+    zp_before: f64,
+    zp_after: f64,
+    /// The column has page statistics.
+    paged: bool,
+    /// Mean pages per key chunk with page statistics (1 without).
+    mean_pages: f64,
+    /// Key bytes, and those with page statistics.
+    key_bytes: u64,
+    paged_bytes: u64,
 }
 
 /// Bloom filter false-positive rate the model assumes.
@@ -480,6 +499,105 @@ pub(crate) fn funnel_with(
             }
             _ => z_before,
         };
+        // Page indexes: inside a row group the zone maps keep, a lookup
+        // reads the pages whose bounds hold its value (the chunk's measured
+        // point share), a range those its width covers besides.
+        let pages: HashMap<(u64, u32), &crate::model::ChunkPages> = ds
+            .pages
+            .iter()
+            .filter(|p| p.field_id == key.field_id)
+            .map(|p| ((p.file_id, p.unit_ordinal), p))
+            .collect();
+        let paged_chunks: Vec<&ChunkRow> = key_chunks
+            .iter()
+            .copied()
+            .filter(|c| pages.contains_key(&(c.file_id, c.unit_ordinal)))
+            .collect();
+        // Chunks of one page each prune nothing and say nothing of the
+        // writer's page size: the stage needs a chunk of several pages.
+        let split: Vec<&crate::model::ChunkPages> = paged_chunks
+            .iter()
+            .filter_map(|c| pages.get(&(c.file_id, c.unit_ordinal)).copied())
+            .filter(|p| p.pages >= 2)
+            .collect();
+        let paged = !split.is_empty();
+        let key_bytes: u64 = key_chunks.iter().map(|c| c.compressed_bytes).sum();
+        let paged_bytes: u64 = paged_chunks.iter().map(|c| c.compressed_bytes).sum();
+        let (zp_before, zp_after, mean_pages) = if paged {
+            let inner = |c: &ChunkRow, rel: f64| -> f64 {
+                pages
+                    .get(&(c.file_id, c.unit_ordinal))
+                    .map_or(1.0, |p| (p.point_share + rel).min(1.0))
+            };
+            let zp_before = if use_parts {
+                let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
+                for c in &key_chunks {
+                    groups
+                        .entry(parts.get(&c.file_id).map_or("", String::as_str))
+                        .or_default()
+                        .push(c);
+                }
+                let (mut acc, mut wsum) = (0.0, 0.0);
+                for (p, g) in &groups {
+                    let r = by_part.get(p).map_or(0.0, |v| v.0);
+                    if let Some(x) = metrics::range_fraction_with(g, w, &inner) {
+                        acc += r * x;
+                        wsum += r;
+                    }
+                }
+                if wsum > 0.0 { acc / wsum } else { 1.0 }
+            } else {
+                metrics::range_fraction_with(&key_chunks, w, &inner).unwrap_or(1.0)
+            }
+            .min(z_before);
+            let n_pages: f64 = paged_chunks
+                .iter()
+                .filter_map(|c| pages.get(&(c.file_id, c.unit_ordinal)))
+                .map(|p| f64::from(p.pages))
+                .sum();
+            let mean_pages = (n_pages / paged_chunks.len() as f64).max(1.0);
+            // After a rewrite that sorts by the column, pages are sorted
+            // too: a lookup reads its page out of the row groups' pages.
+            // The writer's page size is read off the chunks it split into
+            // several pages (their rows a page); files written as now keep
+            // page indexes on the same share of the bytes.
+            let split_pages: f64 = split.iter().map(|p| f64::from(p.pages)).sum();
+            let split_rows: f64 = paged_chunks
+                .iter()
+                .filter(|c| {
+                    pages
+                        .get(&(c.file_id, c.unit_ordinal))
+                        .is_some_and(|p| p.pages >= 2)
+                })
+                .map(|c| c.row_count as f64)
+                .sum();
+            let cover = if key_bytes > 0 {
+                paged_bytes as f64 / key_bytes as f64
+            } else {
+                0.0
+            };
+            let zp_after = match (sorted, point_after) {
+                (Some(pos), Some(p)) => {
+                    let rows_per_page = (split_rows / split_pages).max(1.0);
+                    let rows_per_unit =
+                        s.assessment.totals.rows as f64 / proj.after.units.max(1) as f64;
+                    let pages_after = (rows_per_unit / rows_per_page).max(1.0);
+                    let spread = match (op, plan.curve) {
+                        (QueryOp::Point, _) => 0.0,
+                        (QueryOp::Range, Curve::None) if pos == 0 => w,
+                        (QueryOp::Range, Curve::None) => 1.0,
+                        (QueryOp::Range, _) => w,
+                    };
+                    let sorted_pages = (spread + p / pages_after).min(z_after);
+                    cover * sorted_pages + (1.0 - cover) * z_after
+                }
+                _ if z_before > 0.0 => z_after * (zp_before / z_before),
+                _ => z_after,
+            };
+            (zp_before, zp_after.min(z_after), mean_pages)
+        } else {
+            (z_before, z_after, 1.0)
+        };
         let probed: Vec<&ChunkRow> = key_chunks
             .iter()
             .copied()
@@ -549,6 +667,12 @@ pub(crate) fn funnel_with(
             cover_after,
             probed_bytes,
             page_index_bytes,
+            zp_before,
+            zp_after,
+            paged,
+            mean_pages,
+            key_bytes,
+            paged_bytes,
         }
     };
     let pruned: Vec<Pruned> = targets
@@ -571,6 +695,11 @@ pub(crate) fn funnel_with(
     };
     let z_before = combine(&|p| p.z_before, units_before);
     let z_after = combine(&|p| p.z_after, units_after);
+    // With page indexes, down to one page a query reads at least.
+    let paged = pruned.iter().any(|p| p.paged);
+    let mean_pages = pruned.iter().map(|p| p.mean_pages).fold(1.0, f64::max);
+    let zp_before = combine(&|p| p.zp_before, units_before * mean_pages).min(z_before);
+    let zp_after = combine(&|p| p.zp_after, units_after * mean_pages).min(z_after);
 
     // Bloom filters and scalar indexes: point predicates only.
     let any_point = pruned.iter().any(|p| p.op == QueryOp::Point);
@@ -631,18 +760,26 @@ pub(crate) fn funnel_with(
             pruned.len()
         ));
     }
-    let (probed, paged) = pruned.iter().fold((0u64, 0u64), |a, p| {
+    let (probed, with_index) = pruned.iter().fold((0u64, 0u64), |a, p| {
         (a.0 + p.probed_bytes, a.1 + p.page_index_bytes)
     });
-    if paged > 0 && probed > 0 {
+    let whose = if pruned.len() > 1 {
+        "predicate columns'"
+    } else {
+        "key column's"
+    };
+    if paged {
+        let (all, with) = pruned.iter().fold((0u64, 0u64), |a, p| {
+            (a.0 + p.key_bytes, a.1 + p.paged_bytes)
+        });
         notes.push(format!(
-            "page indexes cover {:.0}% of the {} bytes; page-level pruning is not modelled",
-            paged as f64 / probed as f64 * 100.0,
-            if pruned.len() > 1 {
-                "predicate columns'"
-            } else {
-                "key column's"
-            }
+            "page indexes prune inside the row groups left: a lookup reads the pages whose bounds hold its value (each chunk's measured share of its pages), a range also the pages its width covers, and the other columns' pages at those rows. {:.0}% of the {whose} bytes have page statistics; the rest is read by whole row groups. After the plan, pages follow the sort order, as many rows a page as the chunks the writer split into pages",
+            if all > 0 { with as f64 / all as f64 * 100.0 } else { 0.0 }
+        ));
+    } else if with_index > 0 && probed > 0 {
+        notes.push(format!(
+            "page indexes cover {:.0}% of the {whose} bytes but were not read (a scan reads them for query keys it knows: declared, the table's own, a file's sorting column); page-level pruning is not modelled",
+            with_index as f64 / probed as f64 * 100.0,
         ));
     }
 
@@ -653,13 +790,16 @@ pub(crate) fn funnel_with(
         before: (b0 * fb).round() as u64,
         after: (a0 * fa).round() as u64,
     };
-    let (keep_before, keep_after) = (f_part * z_before * i_before, f_part * z_after * i_after);
-    let stages = vec![
+    let (keep_before, keep_after) = (f_part * zp_before * i_before, f_part * zp_after * i_after);
+    let mut stages = vec![
         stage("table", 1.0, 1.0),
         stage("partitions", f_part, f_part),
         stage("zone_maps", f_part * z_before, f_part * z_after),
-        stage("indexes", keep_before, keep_after),
     ];
+    if paged {
+        stages.push(stage("pages", f_part * zp_before, f_part * zp_after));
+    }
+    stages.push(stage("indexes", keep_before, keep_after));
     let deletes = delete_reads(
         s,
         proj,
@@ -694,6 +834,8 @@ pub(crate) fn funnel_with(
                     range_pct: *pct,
                     zone_maps_before: p.z_before,
                     zone_maps_after: p.z_after,
+                    pages_before: p.paged.then_some(p.zp_before),
+                    pages_after: p.paged.then_some(p.zp_after),
                 })
                 .collect()
         },

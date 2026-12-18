@@ -47,11 +47,20 @@ pub fn sorted(dir: &Path) {
 pub fn archive_of(dir: &Path, out: &Path) -> PathBuf {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let cx = ProbeCx::unlimited();
+    // `CORECUT_BENCH_KEYS` (comma separated) declares query keys to the
+    // scan, as `--key` does: the benchmarks measure reading their page
+    // indexes.
+    let keys = std::env::var("CORECUT_BENCH_KEYS")
+        .map(|k| k.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
     let o = rt
         .block_on(scan_with(
             &Location::Local(dir.to_path_buf()),
             Arc::new(LocalReader),
-            &ScanOptions::default(),
+            &ScanOptions {
+                keys,
+                ..ScanOptions::default()
+            },
             &cx,
         ))
         .unwrap();

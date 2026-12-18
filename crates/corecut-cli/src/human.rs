@@ -648,10 +648,10 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
             }
         );
         // Stages that do nothing for this table (no partition filter, no
-        // index) are left out.
+        // page index, no index) are left out.
         for (i, st) in f.stages.iter().enumerate() {
             let prev = i.checked_sub(1).and_then(|j| f.stages.get(j));
-            if matches!(st.stage.as_str(), "partitions" | "indexes")
+            if matches!(st.stage.as_str(), "partitions" | "pages" | "indexes")
                 && prev.is_some_and(|p| p.before == st.before && p.after == st.after)
             {
                 continue;
