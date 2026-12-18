@@ -415,7 +415,10 @@ fn read_parquet(
     for b in reader {
         let batch = b.map_err(|e| corrupt(&e))?;
         let held = if chunks {
-            (batch.num_rows() as u64).saturating_mul(row_bytes)
+            // The rows, plus what their long keys and labels allocate.
+            (batch.num_rows() as u64)
+                .saturating_mul(row_bytes)
+                .saturating_add(chunk_table::spilled_bytes(&batch)?)
         } else {
             batch.get_array_memory_size() as u64
         };

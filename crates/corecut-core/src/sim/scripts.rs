@@ -1019,8 +1019,10 @@ fn delta_spark(
     };
     let clustering = delta_clustering(s);
     if !clustering.is_empty() {
-        // Clustered tables take no partition predicate or ZORDER BY.
-        if plan.order_by.iter().any(|c| !clustering.contains(c)) {
+        // Clustered tables take no partition predicate or ZORDER BY. Any
+        // other order (a subset or reordering of the clustering included)
+        // is a new clustering: OPTIMIZE alone keeps the old one.
+        if !plan.order_by.is_empty() && plan.order_by != clustering {
             out.push_str(&format!(
                 "ALTER TABLE {tq} CLUSTER BY ({});\n",
                 cols(&plan.order_by)

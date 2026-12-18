@@ -358,7 +358,25 @@ impl Dataset {
             + self.fragments.len() * size_of::<FragmentRow>()
             + self.indices.len() * size_of::<TableIndexRow>()
             + self.pages.len() * size_of::<ChunkPages>();
-        (self.chunks.capacity() * size_of::<ChunkRow>() + files + fields + other) as u64
+        let spilled: u64 = self
+            .chunks
+            .iter()
+            .map(|c| {
+                let key = |k: &Option<crate::compact::KeyBytes>| {
+                    k.as_deref()
+                        .map_or(0, |v| crate::compact::spilled_bytes(v.len()))
+                };
+                let text = |t: &Option<crate::compact::SmallStr>| {
+                    t.as_deref()
+                        .map_or(0, |v| crate::compact::spilled_bytes(v.len()))
+                };
+                key(&c.min_sort_key)
+                    + key(&c.max_sort_key)
+                    + text(&c.min_display)
+                    + text(&c.max_display)
+            })
+            .sum();
+        (self.chunks.capacity() * size_of::<ChunkRow>() + files + fields + other) as u64 + spilled
     }
 
     pub fn file(&self, id: u64) -> Option<&FileRow> {
