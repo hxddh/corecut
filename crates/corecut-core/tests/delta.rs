@@ -897,6 +897,21 @@ async fn clustering_columns_are_query_keys_and_shape_scripts() {
     assert!(!spark.contains("CLUSTER BY"), "{spark}");
     assert!(spark.contains("VACUUM delta.`"), "{spark}");
     assert!(spark.contains("RETAIN 336 HOURS;"), "{spark}");
+    // Part of a multi-column clustering is a new clustering too.
+    {
+        let mut ds = s.dataset.clone();
+        let mut tag = ds.meta.table_keys[0].clone();
+        tag.field_id = ds.field_by_name("tag").unwrap().field_id;
+        ds.meta.table_keys.push(tag);
+        let s2 = snapshot(ds);
+        let plan = SimPlan {
+            order_by: vec!["id".into()],
+            ..SimPlan::default()
+        };
+        let p = project(&s2, &plan, None).unwrap();
+        let spark = emit(Dialect::Spark, &s2, &plan, &p, &ScriptOptions::default()).unwrap();
+        assert!(spark.contains("CLUSTER BY (`id`);"), "{spark}");
+    }
     // Another key: re-cluster.
     let plan = SimPlan {
         order_by: vec!["tag".into()],

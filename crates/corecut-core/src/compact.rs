@@ -284,6 +284,16 @@ impl<'de> Deserialize<'de> for EncList {
 /// Bytes kept inline (no allocation) up to this length.
 const INLINE: usize = 14;
 
+/// Heap bytes a [`KeyBytes`] or [`SmallStr`] of `len` bytes holds beyond its
+/// inline 16: none up to 14 bytes, else the value plus its two boxes.
+pub fn spilled_bytes(len: usize) -> u64 {
+    if len <= INLINE {
+        0
+    } else {
+        (len + std::mem::size_of::<Spilled>() + 16) as u64
+    }
+}
+
 /// Longer bytes, behind a thin pointer (so the enum stays 16 bytes).
 #[derive(Clone)]
 struct Spilled(Box<[u8]>);
@@ -599,6 +609,14 @@ mod tests {
         assert_eq!(std::mem::size_of::<OptU64>(), 8);
         // 296 bytes and 6-8 allocations a chunk in 5.0.
         assert_eq!(std::mem::size_of::<crate::model::ChunkRow>(), 168);
+    }
+
+    #[test]
+    fn only_long_values_spill() {
+        assert_eq!(spilled_bytes(0), 0);
+        assert_eq!(spilled_bytes(INLINE), 0);
+        assert!(spilled_bytes(INLINE + 1) > (INLINE + 1) as u64);
+        assert!(spilled_bytes(1000) >= 1000);
     }
 
     #[test]

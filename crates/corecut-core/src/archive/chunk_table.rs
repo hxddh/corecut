@@ -142,6 +142,31 @@ fn opt<A: Array + 'static, T>(a: Option<&A>, i: usize, get: impl Fn(&A, usize) -
     a.filter(|a| !a.is_null(i)).map(|a| get(a, i))
 }
 
+/// Heap bytes the batch's sort keys and display strings will hold once
+/// read into rows, beyond the rows themselves (values over 14 bytes spill).
+pub fn spilled_bytes(b: &RecordBatch) -> Result<u64> {
+    let mut total = 0u64;
+    for name in ["min_sort_key", "max_sort_key"] {
+        if let Some(a) = column::<BinaryArray>(b, name, true)? {
+            total += a
+                .iter()
+                .flatten()
+                .map(|v| crate::compact::spilled_bytes(v.len()))
+                .sum::<u64>();
+        }
+    }
+    for name in ["min_display", "max_display"] {
+        if let Some(a) = column::<StringArray>(b, name, true)? {
+            total += a
+                .iter()
+                .flatten()
+                .map(|v| crate::compact::spilled_bytes(v.len()))
+                .sum::<u64>();
+        }
+    }
+    Ok(total)
+}
+
 /// The `chunks` batch → rows, appended to `out`.
 pub fn from_batch(b: &RecordBatch, out: &mut Vec<ChunkRow>) -> Result<()> {
     let file_id = column::<UInt64Array>(b, "file_id", false)?;

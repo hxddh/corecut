@@ -589,7 +589,27 @@ pub(crate) fn funnel_with(
                         (QueryOp::Range, _) => w,
                     };
                     let sorted_pages = (spread + p / pages_after).min(z_after);
-                    cover * sorted_pages + (1.0 - cover) * z_after
+                    let resorted = cover * sorted_pages + (1.0 - cover) * z_after;
+                    // Only rewritten files get sorted pages; a surgical
+                    // rewrite leaves the rest with the pages they have.
+                    let kept = if z_before > 0.0 {
+                        z_after * (zp_before / z_before)
+                    } else {
+                        z_after
+                    };
+                    let share = match (&proj.plan.rewrite, &proj.surgical) {
+                        (super::Rewrite::Full, _) => 1.0,
+                        (super::Rewrite::Dirty, Some(g)) if key_bytes > 0 => {
+                            key_chunks
+                                .iter()
+                                .filter(|c| g.file_ids.contains(&c.file_id))
+                                .map(|c| c.compressed_bytes)
+                                .sum::<u64>() as f64
+                                / key_bytes as f64
+                        }
+                        (super::Rewrite::Dirty, _) => 0.0,
+                    };
+                    share * resorted + (1.0 - share) * kept
                 }
                 _ if z_before > 0.0 => z_after * (zp_before / z_before),
                 _ => z_after,
