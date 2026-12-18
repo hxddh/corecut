@@ -700,7 +700,7 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
 - 选中有脏文件且收益 > 0 的组，按收益降序。投射以整个快照报告：之前为整表；之后为未动文件加上选中切片的投射（文件、单元、字节逐项相加），重写字节与回收字节只算选中切片。分区内 EBSF 合成为 $I' = I + r\,(e'_{sel} - e_{sel})$（$r$ 为选中行占比），全局 EBSF 按 $I'/I$ 等比缩放。方案没有排序列而选中部分有乱序时（Parquet / Iceberg），自动按键列首列排序。报告选中组、字节占比、消除的多余扫描占比与物化的删除行占比。
 - 脚本：Hive 目录分区与 Iceberg 恒等分区（分区字段名即列名）生成 `WHERE (k = v AND …) OR …`；Iceberg 日期按天数转为 `DATE '…'`。时间戳或其他变换分区、未分区表的脏文件无法用谓词精确表达，脚本注明后回退为全表语句。作用域为单个分区时，全表方案同样限定在该分区。
 
-### 7.5 四级裁剪漏斗（`--query point|range:<pct>[+partition]`）
+### 7.5 四级裁剪漏斗（`--query point|range:<pct>|point:<col>,range:<col>:<pct>[+partition]`）
 
 对键列（首个排序列，否则最大的可排序列）上的查询，四级比例连乘到活跃字节（重写前）与目标数据字节（重写后）：
 
@@ -708,6 +708,12 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
 2. 分区裁剪：带分区过滤时为 $\sum_p \frac{r_p}{R}\frac{b_p}{B}$；否则为 1。
 3. Zone Map：重写前为 §5.7 的比例（带分区过滤时按分区计算后按行加权）；重写后对排序首列取投射的 EBSF（带分区过滤时除以第 2 级比例），范围查询再加 $w$（曲线为 $w^{1/k}$），且不超过重写前。
 4. Bloom 与索引（仅点查）：存活单元 $S = U \cdot f_2 \cdot f_3$，Bloom 保留 $\min(1, (1 + 0.01(S-1))/S)$；Lance 标量索引按页计，存活页 $P = \lceil R \cdot f_2 \cdot f_3 / 8192 \rceil$，保留 $1/P$。两者各按覆盖率加权后取较小者。重写后标量索引覆盖率为 1（压缩后 `optimize_indices`，排序重写后脚本重建）。带分区过滤时，重写后的 Zone Map 比例优先取投射的分区内 EBSF。页索引只报告覆盖率。
+
+**多列谓词（6.0）**：`--query point:user_id,range:ts:5[+partition]` 对具名列做 AND 查询；旧写法 `point`、`range:5` 仍指键列，序列化不变（`predicates` 为空时省略）。每列按上面第 3、4 级各算一次：Zone Map 比例 $f_{3,i}$ 连乘（**独立性假设**：元数据里没有列间相关性，漏斗说明与 `assumptions` 中的 `independence` 都写明），且不低于一个单元 $1/(U f_2)$；Bloom 只作用于点查列，存活单元中持有该值的一个单元保留，其余单元以 $\prod_i (1 - 0.99\,b_i)$ 通过（$b_i$ 为该列 Bloom 覆盖率）。`funnel.predicates` 给出每列单独的 Zone Map 比例。
+
+**删除文件读放大（6.0）**：`funnel.deletes` 统计活跃删除文件（位置删除、删除向量、等值删除、Lance 删除文件；悬空和仅被分支引用的不算）随数据一起读的字节：只属于一个数据文件的（含拆散在多个数据文件上的删除向量文件）按查询保留比例 $f_2 f_3 f_4$ 计；等值删除和不属于单个数据文件的位置删除按整个分区计（带分区过滤时为 $f_2$，否则为 1）。全表重写后为 0，微创重写只去掉被重写文件的删除文件。查询读取字节 = 第 4 级 + 删除文件字节；删除文件超过第 4 级的 5% 时漏斗说明会写出。
+
+**自动方案（6.0，`sim --auto`，MCP `simulate_relayout` 的 `auto: true`）**：候选 = 查询键（查询里的列优先，再取 §5.6 的查询键，至多 3 个）各自排序，以及两两组合在脚本引擎支持的曲线上（Iceberg：Z-order；Delta：Z-order，液态聚簇表为 Hilbert；Parquet、Lance 不用曲线）× 点查列（多值）加不加 Bloom（仅 Spark Parquet 与 Iceberg 脚本能写）× 全表重写；按回本排序后前 3 个再试微创重写。只在 R1 或 R2 已触发时加 ZSTD(3)。键列查询先固定到第一个查询键，所有候选按同一个查询评估。每个候选只跑第一阶段投射（不抽样），读取字节取上述漏斗的“查询读取字节”，回本查询数 = 重写字节 ÷ 每次查询少读的字节。节省不到 1% 的不算；节省达到最好方案一半的候选按回本查询数排序，其余排在后面；同分取改动小的。输出所选方案、前 3 名对比、所选方案的投射与维护脚本，以及查询形状、键来源、排序规则等假设；没有候选能少读时不给方案并说明原因。
 
 ---
 
@@ -756,8 +762,8 @@ corecut inspect <in.corecut> [--column <name>] [--file-id <id>] [--skyline-bucke
                 [--scope <scope>] [--forensics | --matrix | --scopes] [--json]
 corecut sim <in.corecut> [--order-by c1,c2] [--curve zorder|hilbert] [--codec zstd:3]
             [--bloom c1,c2] [--target-file-mb N] [--scope <scope>] [--rewrite full|dirty]
-            [--query point|range:<pct>[+partition]] [--sample-mb M] [--source <uri>]
-            [--emit-sql <dialect>] [--json]
+            [--query point|range:<pct>|point:<col>,range:<col>:<pct>[+partition]]
+            [--auto] [--sample-mb M] [--source <uri>] [--emit-sql <dialect>] [--json]
 corecut diff <before.corecut> <after.corecut> [--json]
 corecut sql <in.corecut> "<readonly_sql>" [--json] [--timeout 10s]
 corecut mcp [--allow-root <path|uri>]...

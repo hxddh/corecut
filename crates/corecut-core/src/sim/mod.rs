@@ -15,9 +15,11 @@ use crate::keycodec::KeyKind;
 use crate::metrics::fixed6;
 use crate::model::Format;
 use crate::rules::ColumnStats;
-pub use funnel::{Funnel, QueryOp, QueryShape};
+pub use auto::{AutoPlan, Candidate, auto_plan};
+pub use funnel::{DeleteReads, Funnel, Predicate, PredicatePruning, QueryOp, QueryShape};
 pub use surgical::Surgical;
 
+pub mod auto;
 pub mod curve;
 pub mod funnel;
 pub mod sample;
@@ -273,7 +275,7 @@ pub struct Projection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assumption {
     /// `codec`, `sort`, `dictionary`, `bloom_fpp`, `lance_page_rows`,
-    /// `row_spread`.
+    /// `row_spread`, `independence`.
     pub key: String,
     /// What is assumed, in words and numbers.
     pub value: String,
@@ -346,6 +348,16 @@ fn assumptions(s: &Snapshot, p: &Projection, measured: Option<&Measured>) -> Vec
             "rows are spread evenly between a chunk's bounds; lookups hit values that exist".into(),
             false,
         ));
+        if f.predicates.len() > 1 {
+            out.push(a(
+                "independence",
+                format!(
+                    "the query's {} columns are independent: their pruning multiplies",
+                    f.predicates.len()
+                ),
+                false,
+            ));
+        }
         if f.notes.iter().any(|n| n.contains("1% false-positive")) {
             out.push(a(
                 "bloom_fpp",
@@ -388,6 +400,14 @@ pub fn validate(s: &Snapshot, plan: &SimPlan) -> Result<()> {
         if plan.order_by.contains(c) && matches!(col.key_kind, KeyKind::Unsupported) {
             return Err(CoreError::InvalidArgument(format!(
                 "column `{c}` has no sortable type"
+            )));
+        }
+    }
+    for p in &plan.query.predicates {
+        if find(&s.assessment.columns, &p.column).is_none() {
+            return Err(CoreError::InvalidArgument(format!(
+                "unknown column `{}` in the query",
+                p.column
             )));
         }
     }
@@ -445,6 +465,31 @@ pub fn project_sampled_ebsf(m: &SampleEbsf, leading: bool, k: u32, units: u64, b
 /// Stage 1 (or stage 1 with measured coefficients). A surgical plan is
 /// projected on the partitions (or files) it selects.
 pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Result<Projection> {
+    project_with(s, plan, measured, None)
+}
+
+/// Each column's bytes by codec, where footers say (what [`project`]
+/// reads every chunk for; computed once when many plans are projected on
+/// one snapshot).
+pub(crate) type ByCodec<'a> = BTreeMap<i32, BTreeMap<&'a str, u64>>;
+
+pub(crate) fn by_codec(ds: &crate::model::Dataset) -> ByCodec<'_> {
+    let mut by: ByCodec<'_> = BTreeMap::new();
+    for c in &ds.chunks {
+        if let Some(codec) = c.codec.as_deref() {
+            *by.entry(c.field_id).or_default().entry(codec).or_default() += c.compressed_bytes;
+        }
+    }
+    by
+}
+
+/// [`project`], with the snapshot's codec bytes already counted.
+pub(crate) fn project_with(
+    s: &Snapshot,
+    plan: &SimPlan,
+    measured: Option<&Measured>,
+    codecs: Option<&ByCodec<'_>>,
+) -> Result<Projection> {
     validate(s, plan)?;
     let original = plan;
     // A rewrite without a sort column writes rows in whatever order the
@@ -461,7 +506,7 @@ pub fn project(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Res
         }
         None => plan,
     };
-    let mut p = project_plan(s, plan, measured)?;
+    let mut p = project_plan(s, plan, measured, codecs)?;
     if let Some(k) = default_order(s, original) {
         p.notes.push(format!(
             "no --order-by: sorted by the query key `{k}`, so the rewrite keeps the order queries filter on"
@@ -484,10 +529,15 @@ pub fn default_order(s: &Snapshot, plan: &SimPlan) -> Option<String> {
         .then(|| k.path.clone())
 }
 
-fn project_plan(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Result<Projection> {
+fn project_plan(
+    s: &Snapshot,
+    plan: &SimPlan,
+    measured: Option<&Measured>,
+    codecs: Option<&ByCodec<'_>>,
+) -> Result<Projection> {
     match plan.rewrite {
         Rewrite::Full => {
-            let mut p = project_layout(s, plan, measured)?;
+            let mut p = project_layout(s, plan, measured, codecs)?;
             p.funnel = funnel::funnel(s, &p, plan);
             p.assumptions = assumptions(s, &p, measured);
             Ok(p)
@@ -502,9 +552,9 @@ fn project_plan(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Re
             }
             let plan = &effective_plan(plan, Some(&sg));
             let part = crate::scope::subset(s, &sg.file_ids);
-            let rewritten = project_layout(&part, plan, measured)?;
+            let rewritten = project_layout(&part, plan, measured, None)?;
             sg.files_after = rewritten.after.files;
-            let mut p = compose(s, &part, rewritten, plan, measured)?;
+            let mut p = compose(s, &part, rewritten, plan, measured, codecs)?;
             if let Some(c) = sg.auto_order_by.first() {
                 p.notes.push(format!(
                     "no --order-by: the selected partitions are sorted by `{c}`, the column most out of order in them"
@@ -541,8 +591,8 @@ fn project_plan(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Re
                     format!(" remove {}", gains.join(" and "))
                 }
             ));
-            p.funnel = funnel::funnel(s, &p, plan);
             p.surgical = Some(sg);
+            p.funnel = funnel::funnel(s, &p, plan);
             p.assumptions = assumptions(s, &p, measured);
             Ok(p)
         }
@@ -586,8 +636,9 @@ fn compose(
     rewritten: Projection,
     plan: &SimPlan,
     measured: Option<&Measured>,
+    codecs: Option<&ByCodec<'_>>,
 ) -> Result<Projection> {
-    let whole = project_layout(s, plan, measured)?;
+    let whole = project_layout(s, plan, measured, codecs)?;
     let (b, pb, pa) = (&whole.before, &rewritten.before, &rewritten.after);
     let keep = |w: u64, x: u64, y: u64| w.saturating_sub(x) + y;
     let after = Layout {
@@ -724,7 +775,12 @@ fn compose(
     })
 }
 
-fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> Result<Projection> {
+fn project_layout(
+    s: &Snapshot,
+    plan: &SimPlan,
+    measured: Option<&Measured>,
+    codecs: Option<&ByCodec<'_>>,
+) -> Result<Projection> {
     let ds = &s.dataset;
     let t = &s.assessment.totals;
     let target = plan.target_file_mb.max(1) * MIB;
@@ -765,16 +821,14 @@ fn project_layout(s: &Snapshot, plan: &SimPlan, measured: Option<&Measured>) -> 
         .collect();
     // Each column's bytes by codec (where footers say), so a rewrite to
     // ZSTD shrinks only what is uncompressed today.
-    let mut by_codec: BTreeMap<i32, BTreeMap<&str, u64>> = BTreeMap::new();
-    for c in &ds.chunks {
-        if let Some(codec) = c.codec.as_deref() {
-            *by_codec
-                .entry(c.field_id)
-                .or_default()
-                .entry(codec)
-                .or_default() += c.compressed_bytes;
+    let counted;
+    let by_codec = match codecs {
+        Some(c) => c,
+        None => {
+            counted = by_codec(ds);
+            &counted
         }
-    }
+    };
     let mut cols = Vec::new();
     let mut after_bytes_total = 0f64;
     let extra_total: u64 = ds.fields.iter().map(|f| f.extra_bytes).sum();
