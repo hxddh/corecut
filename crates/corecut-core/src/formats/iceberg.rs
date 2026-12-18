@@ -1366,6 +1366,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         },
     )
     .await?;
+    super::parquet::finish_pages(ctx, b).await?;
     // Footers name their writer; the others take their commit's engine.
     for (id, engine) in engine_of {
         let f = &mut b.files[id as usize];

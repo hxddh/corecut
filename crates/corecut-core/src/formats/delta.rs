@@ -1605,6 +1605,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         },
     )
     .await?;
+    super::parquet::finish_pages(ctx, b).await?;
     if let Some(p) = &stats_plan {
         super::delta_stats::finish(b, p, modelled);
     }

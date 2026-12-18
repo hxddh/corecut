@@ -463,7 +463,12 @@ async fn delta_stats_first_bench() {
         log.join("\n"),
     )
     .unwrap();
+    // `CORECUT_DELTA_BENCH_MODE` = `full` or `stats` runs one (a clean peak).
+    let mode = std::env::var("CORECUT_DELTA_BENCH_MODE").unwrap_or_default();
     for (name, full) in [("every footer", true), ("log statistics", false)] {
+        if (mode == "full" && !full) || (mode == "stats" && full) {
+            continue;
+        }
         let _ = std::fs::write("/proc/self/clear_refs", "5");
         let reader = Arc::new(Counting {
             inner: LocalReader,

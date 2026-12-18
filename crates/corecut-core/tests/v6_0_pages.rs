@@ -207,3 +207,24 @@ async fn page_statistics_round_trip_as_an_optional_table() {
     assert!(!sub.dataset.pages.is_empty());
     assert!(sub.dataset.pages.iter().all(|p| one.contains(&p.file_id)));
 }
+
+/// A wide file: only the key column's page index is read, in at most two
+/// more reads a file (its ColumnIndex and OffsetIndex lie apart, past the
+/// footer's tail), and the rows kept are the key's only.
+#[tokio::test]
+async fn a_wide_file_reads_its_key_page_index_only() {
+    let d = tempfile::tempdir().unwrap();
+    let wide = parquet_gen::wide_file(3_000, 2);
+    let files: Vec<GenFile> = (0..10)
+        .map(|i| GenFile::new(&format!("part-{i}.parquet"), wide.clone()))
+        .collect();
+    write_dir(d.path(), &files);
+    let key = "a_rather_long_column_name_number_00007";
+    let (ds, gets) = scan(d.path(), &[key]).await;
+    let (_, plain) = scan(d.path(), &[]).await;
+    println!("wide: {gets} reads with the key, {plain} without");
+    assert!(gets <= plain + 2 * 10, "{gets} vs {plain}");
+    let id = field(&ds, key);
+    assert_eq!(ds.pages.len(), 10);
+    assert!(ds.pages.iter().all(|p| p.field_id == id && p.pages == 1));
+}

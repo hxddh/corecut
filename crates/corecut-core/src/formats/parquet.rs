@@ -878,27 +878,39 @@ const MAX_PAGE_INDEX_READ: u64 = 16 << 20;
 const PAGE_INDEX_GAP: u64 = 64 << 10;
 
 /// What one key column chunk's page statistics are computed from.
-struct PageJob {
+#[derive(Debug, Clone)]
+pub struct PageJob {
     row_group: usize,
     column: usize,
+    /// Set once the footer's columns have field ids.
+    field_id: i32,
     rows: u64,
     ci: Range<u64>,
     oi: Range<u64>,
     descr: parquet::schema::types::ColumnDescPtr,
 }
 
-/// The page statistics of the key columns `cols` of a file: their
-/// ColumnIndex and OffsetIndex come from the tail already read when they
-/// lie in it, else from as few range reads as cover them (ranges closer
-/// than 64 KiB merged). Chunks without both indexes get none.
-pub async fn key_pages(
-    reader: &dyn RangeReader,
-    key: &str,
-    tail: &Tail,
-    md: &ParquetMetaData,
-    cols: &[usize],
-    cx: &ProbeCx,
-) -> Result<Vec<KeyPages>> {
+/// The key column page indexes of a file that lie outside the tail read
+/// with its footer: read once every footer is in ([`finish_pages`]), so
+/// no decoded footer waits on another read.
+#[derive(Debug, Clone)]
+pub struct PendingPages {
+    key: String,
+    etag: Option<String>,
+    size: u64,
+    jobs: Vec<PageJob>,
+}
+
+/// What a footer read brings of its key columns' pages: the statistics of
+/// those whose indexes were in the tail, and the reads the others need.
+#[derive(Debug, Default)]
+pub struct FooterPages {
+    pub done: Vec<KeyPages>,
+    pub pending: Option<PendingPages>,
+}
+
+/// The chunks of `cols` that have both a ColumnIndex and an OffsetIndex.
+fn page_jobs(md: &ParquetMetaData, cols: &[usize]) -> Vec<PageJob> {
     let mut jobs = Vec::new();
     for (rg_i, rg) in md.row_groups().iter().enumerate() {
         for &ci in cols {
@@ -909,6 +921,7 @@ pub async fn key_pages(
                 jobs.push(PageJob {
                     row_group: rg_i,
                     column: ci,
+                    field_id: -1,
                     rows: rg.num_rows().max(0) as u64,
                     ci: cir,
                     oi: oir,
@@ -917,14 +930,61 @@ pub async fn key_pages(
             }
         }
     }
-    if jobs.is_empty() {
-        return Ok(Vec::new());
+    jobs
+}
+
+fn summarize<'a>(
+    jobs: &[PageJob],
+    bytes_of: impl Fn(&Range<u64>) -> Option<&'a [u8]>,
+) -> Vec<KeyPages> {
+    jobs.iter()
+        .filter_map(|j| {
+            let (pages, point_share) =
+                page_summary(bytes_of(&j.ci)?, bytes_of(&j.oi)?, &j.descr, j.rows)?;
+            Some(KeyPages {
+                row_group: j.row_group,
+                column: j.column,
+                pages,
+                point_share,
+            })
+        })
+        .collect()
+}
+
+/// The page statistics of key columns whose indexes lie in `tail`, and
+/// what remains to read for the others.
+fn pages_in_tail(tail: &Tail, key: &str, md: &ParquetMetaData, keys: &PageKeys) -> FooterPages {
+    let cols = keys.columns(md);
+    if cols.is_empty() {
+        return FooterPages::default();
     }
-    // The ranges outside the tail, merged.
-    let mut want: Vec<Range<u64>> = jobs
+    let inside = |r: &Range<u64>| tail.at(r.start, r.end - r.start).is_some();
+    let (here, rest): (Vec<PageJob>, Vec<PageJob>) = page_jobs(md, &cols)
+        .into_iter()
+        .partition(|j| inside(&j.ci) && inside(&j.oi));
+    FooterPages {
+        done: summarize(&here, |r| tail.at(r.start, r.end - r.start)),
+        pending: (!rest.is_empty()).then(|| PendingPages {
+            key: key.to_string(),
+            etag: tail.etag.clone(),
+            size: tail.total_size,
+            jobs: rest,
+        }),
+    }
+}
+
+/// Read the page indexes a file still needs, in as few range reads as
+/// cover them (ranges closer than 64 KiB merged, at most 16 MiB a file):
+/// `(field id, row group, pages, point share)` of each chunk.
+async fn read_pending(
+    reader: &dyn RangeReader,
+    p: PendingPages,
+    cx: &ProbeCx,
+) -> Result<Vec<(i32, u32, u32, f64)>> {
+    let mut want: Vec<Range<u64>> = p
+        .jobs
         .iter()
         .flat_map(|j| [j.ci.clone(), j.oi.clone()])
-        .filter(|r| tail.at(r.start, r.end - r.start).is_none())
         .collect();
     want.sort_by_key(|r| r.start);
     let mut merged: Vec<Range<u64>> = Vec::new();
@@ -935,41 +995,65 @@ pub async fn key_pages(
         }
     }
     let total: u64 = merged.iter().map(|r| r.end - r.start).sum();
-    if total > MAX_PAGE_INDEX_READ || merged.iter().any(|r| r.end > tail.total_size) {
+    if total > MAX_PAGE_INDEX_READ || merged.iter().any(|r| r.end > p.size) {
         return Ok(Vec::new());
     }
     let mut got: Vec<(u64, Bytes)> = Vec::with_capacity(merged.len());
     for r in merged {
         let b = reader
-            .get_range(key, r.clone(), tail.etag.as_deref(), cx)
+            .get_range(&p.key, r.clone(), p.etag.as_deref(), cx)
             .await?;
         got.push((r.start, b));
     }
-    let tail = tail.clone();
     crate::scan::decode(move || {
         let bytes_of = |r: &Range<u64>| -> Option<&[u8]> {
-            let len = r.end - r.start;
-            tail.at(r.start, len).or_else(|| {
-                got.iter().find_map(|(start, b)| {
-                    let rel = usize::try_from(r.start.checked_sub(*start)?).ok()?;
-                    b.get(rel..rel.checked_add(usize::try_from(len).ok()?)?)
-                })
+            let len = usize::try_from(r.end - r.start).ok()?;
+            got.iter().find_map(|(start, b)| {
+                let rel = usize::try_from(r.start.checked_sub(*start)?).ok()?;
+                b.get(rel..rel.checked_add(len)?)
             })
         };
-        Ok(jobs
+        let field_of: HashMap<(usize, usize), i32> = p
+            .jobs
             .iter()
-            .filter_map(|j| {
-                let (pages, point_share) =
-                    page_summary(bytes_of(&j.ci)?, bytes_of(&j.oi)?, &j.descr, j.rows)?;
-                Some(KeyPages {
-                    row_group: j.row_group,
-                    column: j.column,
-                    pages,
-                    point_share,
-                })
+            .map(|j| ((j.row_group, j.column), j.field_id))
+            .collect();
+        Ok(summarize(&p.jobs, bytes_of)
+            .into_iter()
+            .filter_map(|k| {
+                let f = *field_of.get(&(k.row_group, k.column))?;
+                Some((f, k.row_group as u32, k.pages, k.point_share))
             })
             .collect())
     })
+    .await
+}
+
+/// Read the page indexes the footers left for later ([`PendingPages`]),
+/// as many files at a time as footers were read. A file whose page index
+/// cannot be read keeps its footer's detail without page statistics.
+pub async fn finish_pages(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
+    let pending = std::mem::take(&mut b.pending_pages);
+    if pending.is_empty() {
+        return Ok(());
+    }
+    ctx.probe_each(
+        pending,
+        |(_, p)| read_pending(ctx.reader, p, ctx.cx),
+        |(file_id, _), r| {
+            if let Ok(v) = r {
+                for (field_id, unit_ordinal, pages, point_share) in v {
+                    b.pages.push(crate::model::ChunkPages {
+                        file_id,
+                        unit_ordinal,
+                        field_id,
+                        pages,
+                        point_share,
+                    });
+                }
+            }
+        },
+    )
     .await
 }
 
@@ -1115,14 +1199,15 @@ fn page_row(lo: Vec<u8>, hi: Vec<u8>, bytes: u64, rows: u64) -> ChunkRow {
 }
 
 /// A footer and its key columns' page statistics, read from the end of a
-/// data file: `None` for a zero-byte object.
+/// data file: `None` for a zero-byte object. Page indexes outside the tail
+/// are left for [`finish_pages`].
 pub async fn read_footer(
     ctx: &ScanCtx<'_>,
     key: &str,
     size: u64,
     dec: Option<Arc<FooterDecoder>>,
     keys: &PageKeys,
-) -> Result<Option<(u64, ParquetFooter, Vec<KeyPages>)>> {
+) -> Result<Option<(u64, ParquetFooter, FooterPages)>> {
     let tail = fetch_tail(
         ctx.reader,
         key,
@@ -1138,21 +1223,18 @@ pub async fn read_footer(
     .await?;
     let Some(t) = tail else { return Ok(None) };
     let size = t.total_size;
-    let keep = t.clone();
     let k = key.to_string();
-    let footer = crate::scan::decode(move || parse_footer_with(&t, &k, dec.as_deref())).await?;
-    let mut pages = Vec::new();
-    if let Some(md) = &footer.metadata {
-        let cols = keys.columns(md);
-        if !cols.is_empty() {
-            // A page index that cannot be read leaves the footer as it is.
-            match key_pages(ctx.reader, key, &keep, md, &cols, ctx.cx).await {
-                Ok(p) => pages = p,
-                Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-                Err(_) => {}
-            }
-        }
-    }
+    let keys = keys.clone();
+    let (footer, pages) = crate::scan::decode(move || {
+        let footer = parse_footer_with(&t, &k, dec.as_deref())?;
+        let pages = footer
+            .metadata
+            .as_ref()
+            .map(|md| pages_in_tail(&t, &k, md, &keys))
+            .unwrap_or_default();
+        Ok((footer, pages))
+    })
+    .await?;
     Ok(Some((size, footer, pages)))
 }
 
@@ -1289,6 +1371,7 @@ pub async fn scan_files(ctx: &ScanCtx<'_>, b: &mut Builder, files: &[ListEntry])
         },
     )
     .await?;
+    finish_pages(ctx, b).await?;
     if let Some((v, _)) = versions.into_iter().max_by_key(|(_, n)| *n) {
         b.format_version = v;
     }
@@ -1302,7 +1385,7 @@ pub fn add_footer(
     file_id: u64,
     size: u64,
     footer: ParquetFooter,
-    pages: Vec<KeyPages>,
+    pages: FooterPages,
 ) -> String {
     add_footer_with(b, file_id, size, footer, pages, &|md, reg| {
         register_fields(md, reg, &|_| None)
@@ -1316,7 +1399,7 @@ pub fn add_footer_with(
     file_id: u64,
     size: u64,
     footer: ParquetFooter,
-    pages: Vec<KeyPages>,
+    pages: FooterPages,
     register: &dyn Fn(&ParquetMetaData, &mut FieldRegistry) -> Vec<i32>,
 ) -> String {
     let f = &mut b.files[file_id as usize];
@@ -1376,7 +1459,16 @@ pub fn add_footer_with(
         );
     }
     b.chunks.extend(chunk_rows(&md, file_id, &ids));
-    for p in pages {
+    if let Some(mut p) = pages.pending {
+        for j in &mut p.jobs {
+            j.field_id = ids.get(j.column).copied().unwrap_or(-1);
+        }
+        p.jobs.retain(|j| j.field_id != -1);
+        if !p.jobs.is_empty() {
+            b.pending_pages.push((file_id, p));
+        }
+    }
+    for p in pages.done {
         if let Some(&field_id) = ids.get(p.column) {
             b.pages.push(crate::model::ChunkPages {
                 file_id,

@@ -714,6 +714,8 @@ pub struct Builder {
     pub indices: Vec<TableIndexRow>,
     /// Page statistics of query-key column chunks.
     pub pages: Vec<crate::model::ChunkPages>,
+    /// Page indexes of key columns left to read after the footers.
+    pub pending_pages: Vec<(u64, crate::formats::parquet::PendingPages)>,
     /// Query keys the table declares about itself.
     pub table_keys: Vec<crate::keys::TableKey>,
     /// Data files whose footer declares each field as its first sorting
@@ -756,6 +758,7 @@ impl Builder {
             chunks: Vec::new(),
             indices: Vec::new(),
             pages: Vec::new(),
+            pending_pages: Vec::new(),
             table_keys: Vec::new(),
             sort_votes: BTreeMap::new(),
             partial: false,
