@@ -30,12 +30,15 @@ use crate::error::{CoreError, Result};
 use crate::model::Dataset;
 use crate::rules::{Assessment, EvidenceQuery};
 
+mod chunk_table;
 pub mod tables;
 
 pub const ARCHIVE_SCHEMA: &str = "corecut.archive/v1";
 pub const ALIGNMENT: u16 = 64;
-/// Default memory budget for opening an archive (2 GiB).
-pub const DEFAULT_MEM_BUDGET: u64 = 2 << 30;
+/// Default memory budget for opening an archive (6 GiB): what its rows
+/// take in memory (a column chunk about 170 bytes: 35 million chunks, e.g.
+/// 3,500 files of 10,000 columns), plus the archive file itself.
+pub const DEFAULT_MEM_BUDGET: u64 = 6 << 30;
 
 /// One archive entry in the manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,13 +96,13 @@ impl Snapshot {
     }
 }
 
-/// An opened archive.
+/// An opened archive: its manifest and the snapshot it holds. The tables
+/// are not kept (the snapshot is their rows); the SQL sandbox builds them
+/// again from the snapshot, cell for cell what the archive stores.
 #[derive(Debug, Clone)]
 pub struct Archive {
     pub manifest: ArchiveManifest,
     pub snapshot: Snapshot,
-    /// Decoded tables by name, ready for the SQL sandbox.
-    pub tables: BTreeMap<String, RecordBatch>,
     /// Size of the archive file in bytes.
     pub size: u64,
 }
@@ -116,19 +119,60 @@ fn options() -> SimpleFileOptions {
         .with_alignment(ALIGNMENT)
 }
 
-/// Encode a batch as a ZSTD(3) Parquet file.
-pub fn parquet_bytes(batch: &RecordBatch) -> Result<Vec<u8>> {
-    let props = WriterProperties::builder()
+fn writer_props() -> Result<WriterProperties> {
+    Ok(WriterProperties::builder()
         .set_compression(Compression::ZSTD(
             ZstdLevel::try_new(3).map_err(|e| CoreError::Io(e.to_string()))?,
         ))
         .set_created_by("corecut".into())
         .set_statistics_enabled(EnabledStatistics::Chunk)
-        .build();
+        .build())
+}
+
+/// Encode a batch as a ZSTD(3) Parquet file.
+pub fn parquet_bytes(batch: &RecordBatch) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    let mut w = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props))
+    let mut w = ArrowWriter::try_new(&mut buf, batch.schema(), Some(writer_props()?))
         .map_err(|e| CoreError::Io(e.to_string()))?;
     w.write(batch).map_err(|e| CoreError::Io(e.to_string()))?;
+    w.close().map_err(|e| CoreError::Io(e.to_string()))?;
+    Ok(buf)
+}
+
+/// The `chunks` table as a ZSTD(3) Parquet file, built a row group at a
+/// time: the same bytes as [`parquet_bytes`] of the whole batch, without
+/// the whole batch in memory.
+fn chunks_parquet_bytes(ds: &Dataset, ranks: &tables::Ranks) -> Result<Vec<u8>> {
+    write_sliced(writer_props()?, &tables::CHUNKS, ds.chunks.len(), |r| {
+        chunk_table::to_batch(&ds.chunks[r.clone()], Some(&ranks[r]))
+    })
+}
+
+/// `n` rows of `spec`'s table written as Parquet, `batch` building the
+/// rows of each range. The ranges are the writer's row groups, so each
+/// group sees the same values in the same order as from one batch of all
+/// rows: the bytes are the same.
+fn write_sliced(
+    props: WriterProperties,
+    spec: &tables::TableSpec,
+    n: usize,
+    batch: impl Fn(std::ops::Range<usize>) -> Result<RecordBatch>,
+) -> Result<Vec<u8>> {
+    // Unlimited: one batch of every row.
+    let group: usize = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
+    let mut buf = Vec::new();
+    let mut w = ArrowWriter::try_new(&mut buf, tables::schema(spec), Some(props))
+        .map_err(|e| CoreError::Io(e.to_string()))?;
+    let mut start: usize = 0;
+    loop {
+        let end = start.saturating_add(group).min(n);
+        w.write(&batch(start..end)?)
+            .map_err(|e| CoreError::Io(e.to_string()))?;
+        if end >= n {
+            break;
+        }
+        start = end;
+    }
     w.close().map_err(|e| CoreError::Io(e.to_string()))?;
     Ok(buf)
 }
@@ -152,22 +196,26 @@ pub fn evidence_sql(ev: &[EvidenceQuery]) -> String {
 pub fn fill_ranks(ds: &mut Dataset) {
     let ranks = crate::rules::chunk_ranks(ds);
     for (c, (lo, hi)) in ds.chunks.iter_mut().zip(ranks) {
-        c.min_rank = lo;
-        c.max_rank = hi;
+        c.min_rank = lo.into();
+        c.max_rank = hi.into();
     }
 }
 
 /// Serialize a snapshot. `salt_fingerprint` is set for redacted snapshots.
 pub fn write(snapshot: &Snapshot, salt_fingerprint: Option<String>) -> Result<Vec<u8>> {
-    let mut ds = snapshot.dataset.clone();
-    fill_ranks(&mut ds);
+    let ds = &snapshot.dataset;
+    // The ranks archiving fills, kept beside the dataset (not a copy of it).
+    let ranks = crate::rules::chunk_ranks(ds);
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    for (spec, batch) in tables::dataset_batches(&ds)? {
-        entries.push((
-            format!("tables/{}.parquet", spec.name),
-            parquet_bytes(&batch)?,
-        ));
+    for spec in tables::ALL {
+        let bytes = if spec.name == tables::CHUNKS.name {
+            chunks_parquet_bytes(ds, &ranks)?
+        } else {
+            parquet_bytes(&tables::table_batch(ds, &spec, Some(&ranks))?)?
+        };
+        entries.push((format!("tables/{}.parquet", spec.name), bytes));
     }
+    drop(ranks);
     entries.push((
         "findings.json".into(),
         serde_json::to_vec_pretty(&snapshot.assessment)
@@ -324,25 +372,60 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_parquet(bytes: Bytes, name: &str, budget: u64, used: &mut u64) -> Result<RecordBatch> {
-    let corrupt = |e: &dyn std::fmt::Display| CoreError::ArchiveCorrupt(format!("{name}: {e}"));
+/// Decode one table into `into`, batch by batch (one batch is held at a
+/// time, never the table). `used` counts what stays in memory against
+/// `budget`: the rows of `chunks`, the decoded batches of the small tables.
+fn read_parquet(
+    bytes: Bytes,
+    spec: &tables::TableSpec,
+    path: &str,
+    budget: u64,
+    used: &mut u64,
+    into: &mut tables::DatasetBuilder,
+) -> Result<()> {
+    let corrupt = |e: &dyn std::fmt::Display| CoreError::ArchiveCorrupt(format!("{path}: {e}"));
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(|e| corrupt(&e))?;
     let schema = builder.schema().clone();
-    let reader = builder.build().map_err(|e| corrupt(&e))?;
-    let mut batches = Vec::new();
+    let chunks = spec.name == tables::CHUNKS.name;
+    let row_bytes = std::mem::size_of::<crate::model::ChunkRow>() as u64;
+    let too_large = |needed: u64| CoreError::ArchiveTooLarge { needed, budget };
+    if chunks {
+        // Room for the rows the file says it holds, once (when they fit).
+        let declared = u64::try_from(builder.metadata().file_metadata().num_rows()).unwrap_or(0);
+        let needed = used.saturating_add(declared.saturating_mul(row_bytes));
+        if needed > budget {
+            return Err(too_large(needed));
+        }
+        into.reserve(spec, usize::try_from(declared).unwrap_or(0));
+    }
+    let reader = builder
+        .with_batch_size(READ_BATCH_ROWS)
+        .build()
+        .map_err(|e| corrupt(&e))?;
+    let mut any = false;
     for b in reader {
         let batch = b.map_err(|e| corrupt(&e))?;
-        *used = used.saturating_add(batch.get_array_memory_size() as u64);
+        let held = if chunks {
+            (batch.num_rows() as u64).saturating_mul(row_bytes)
+        } else {
+            batch.get_array_memory_size() as u64
+        };
+        *used = used.saturating_add(held);
         if *used > budget {
-            return Err(CoreError::ArchiveTooLarge {
-                needed: *used,
-                budget,
-            });
+            return Err(too_large(*used));
         }
-        batches.push(batch);
+        into.push(spec, &batch)?;
+        any = true;
     }
-    arrow_select::concat::concat_batches(&schema, &batches).map_err(|e| corrupt(&e))
+    if !any {
+        // No rows: the table is there all the same.
+        into.push(spec, &RecordBatch::new_empty(schema))?;
+    }
+    Ok(())
 }
+
+/// Rows decoded at a time when an archive is read.
+const READ_BATCH_ROWS: usize = 64 * 1024;
 
 /// Parse archive bytes, verifying every entry against the manifest.
 pub fn read(bytes: Bytes) -> Result<Archive> {
@@ -414,7 +497,7 @@ fn read_with_budget(bytes: Bytes, mem_budget: u64) -> Result<Archive> {
             "manifest omits findings.json".into(),
         ));
     }
-    let mut tables_map = BTreeMap::new();
+    let mut rows = tables::DatasetBuilder::default();
     let mut decoded_mem = size;
     for spec in tables::ALL {
         let path = format!("tables/{}.parquet", spec.name);
@@ -425,12 +508,9 @@ fn read_with_budget(bytes: Bytes, mem_budget: u64) -> Result<Archive> {
             .get(&path)
             .cloned()
             .ok_or_else(|| CoreError::ArchiveCorrupt(format!("missing {path}")))?;
-        tables_map.insert(
-            spec.name.to_string(),
-            read_parquet(b, &path, mem_budget, &mut decoded_mem)?,
-        );
+        read_parquet(b, &spec, &path, mem_budget, &mut decoded_mem, &mut rows)?;
     }
-    let mut dataset = tables::dataset_from_batches(|n| tables_map.get(n).cloned())?;
+    let mut dataset = rows.finish()?;
     let mut assessment: Assessment = serde_json::from_slice(
         files
             .get("findings.json")
@@ -460,7 +540,6 @@ fn read_with_budget(bytes: Bytes, mem_budget: u64) -> Result<Archive> {
             dataset,
             assessment,
         },
-        tables: tables_map,
         size,
     })
 }
@@ -799,5 +878,42 @@ mod history_names {
             name.starts_with("events-") && name.ends_with("-aaaa1111.corecut"),
             "{name}"
         );
+    }
+}
+
+#[cfg(test)]
+mod sliced {
+    use super::*;
+
+    /// Written a row group at a time, the chunks table is the same file as
+    /// written from one batch of every row.
+    #[test]
+    fn row_group_slices_write_the_same_bytes() {
+        let bytes = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/archive_v1/mixed.corecut"),
+        )
+        .unwrap();
+        let ds = read(Bytes::from(bytes)).unwrap().snapshot.dataset;
+        let ranks = crate::rules::chunk_ranks(&ds);
+        for group in [1, 7, 1024] {
+            let props = || {
+                WriterProperties::builder()
+                    .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
+                    .set_statistics_enabled(EnabledStatistics::Chunk)
+                    .set_max_row_group_row_count(Some(group))
+                    .build()
+            };
+            let whole = tables::table_batch(&ds, &tables::CHUNKS, Some(&ranks)).unwrap();
+            let mut one = Vec::new();
+            let mut w = ArrowWriter::try_new(&mut one, whole.schema(), Some(props())).unwrap();
+            w.write(&whole).unwrap();
+            w.close().unwrap();
+            let sliced = write_sliced(props(), &tables::CHUNKS, ds.chunks.len(), |r| {
+                tables::chunk_slice(&ds, r, &ranks)
+            })
+            .unwrap();
+            assert!(one == sliced, "row groups of {group}");
+        }
+        assert!(chunks_parquet_bytes(&ds, &ranks).is_ok());
     }
 }

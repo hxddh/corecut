@@ -14,7 +14,8 @@ use crate::error::{CoreError, Result, warn};
 use crate::keycodec::KeyKind;
 use crate::location::{normalize_key, normalize_uri};
 use crate::model::{
-    ChunkRow, Encryption, FileKind, FileRow, FragmentRow, ProbeStatus, Reachability, SnapshotRow,
+    ChunkRow, EncList, Encryption, FileKind, FileRow, FragmentRow, KeyBytes, OptU64, ProbeStatus,
+    Reachability, SnapshotRow,
 };
 use crate::probe::tail::{FetchOpts, fetch_tail};
 use crate::redact::scrub;
@@ -1518,22 +1519,22 @@ fn add_manifest_chunks(b: &mut Builder, id: u64, e: &ManifestEntry) {
             field_id: c.field_id,
             row_count: e.record_count,
             compressed_bytes: c.bytes,
-            uncompressed_bytes: None,
-            unencoded_bytes: None,
+            uncompressed_bytes: OptU64::NONE,
+            unencoded_bytes: OptU64::NONE,
             codec: None,
-            encodings: Vec::new(),
+            encodings: EncList::default(),
             data_page_plain_ratio: None,
             dict_present: false,
-            null_count: c.nulls,
-            distinct_count: None,
-            min_sort_key: c.lo.clone(),
-            max_sort_key: c.hi.clone(),
+            null_count: c.nulls.into(),
+            distinct_count: OptU64::NONE,
+            min_sort_key: c.lo.as_deref().map(KeyBytes::new),
+            max_sort_key: c.hi.as_deref().map(KeyBytes::new),
             min_display: None,
             max_display: None,
             has_bloom: false,
             has_page_index: false,
-            min_rank: None,
-            max_rank: None,
+            min_rank: OptU64::NONE,
+            max_rank: OptU64::NONE,
         });
     }
 }

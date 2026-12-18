@@ -251,17 +251,24 @@ pub fn forensics(s: &Snapshot) -> Forensics {
                 share: share(bytes, cohort_total).unwrap_or(0.0),
                 rows: files.iter().map(|f| f.row_count.unwrap_or(0)).sum(),
                 median_unit_bytes: median_u64(units.into_values().collect()),
+                // Interned names: the sets are built without a string
+                // per chunk (in name order, as the names' own sets were).
                 codecs: chunks
                     .iter()
-                    .filter_map(|c| c.codec.clone())
+                    .filter_map(|c| c.codec)
                     .collect::<BTreeSet<_>>()
                     .into_iter()
+                    .map(String::from)
                     .collect(),
                 encodings: chunks
                     .iter()
-                    .flat_map(|c| c.encodings.iter().cloned())
+                    .map(|c| c.encodings)
+                    .collect::<std::collections::HashSet<_>>()
+                    .into_iter()
+                    .flat_map(|l| l.as_slice().iter().copied())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
+                    .map(String::from)
                     .collect(),
                 plain_ratio: (pd > 0.0).then(|| pn / pd),
                 page_index_ratio: parquet

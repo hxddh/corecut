@@ -124,12 +124,11 @@ impl<T: Clone> ByteLru<T> {
     }
 }
 
-/// Rough memory an in-session archive holds: its decoded tables plus twice
-/// its file size for the snapshot. Grows with the dataset, which is all the
+/// Rough memory an in-session archive holds: its dataset's rows plus its
+/// file size for the assessment. Grows with the dataset, which is all the
 /// cache needs.
 fn archive_bytes(a: &Archive) -> u64 {
-    let tables: usize = a.tables.values().map(|b| b.get_array_memory_size()).sum();
-    (tables as u64).saturating_add(a.size.saturating_mul(2))
+    a.snapshot.dataset.approx_bytes().saturating_add(a.size)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

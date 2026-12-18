@@ -358,7 +358,7 @@ pub fn file(f: &FileDetail) -> String {
             c.unit_ordinal,
             c.field_id,
             bytes(c.compressed_bytes),
-            c.codec.clone().unwrap_or_default(),
+            c.codec.as_deref().unwrap_or_default(),
             c.encodings.join(",")
         );
     }

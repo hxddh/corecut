@@ -115,8 +115,8 @@ fn ranges(out: &corecut_core::scan::ScanOutput) -> Vec<(Vec<u8>, Vec<u8>)> {
         .filter(|c| c.field_id == id)
         .map(|c| {
             (
-                c.min_sort_key.clone().unwrap(),
-                c.max_sort_key.clone().unwrap(),
+                c.min_sort_key.as_ref().unwrap().to_vec(),
+                c.max_sort_key.as_ref().unwrap().to_vec(),
             )
         })
         .collect();
@@ -354,7 +354,7 @@ async fn truncated_string_maxima_still_bound_their_values() {
     );
     let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
     let c = &out.dataset.chunks[0];
-    let max = c.max_sort_key.clone().expect("a max");
+    let max = c.max_sort_key.as_ref().expect("a max").to_vec();
     let real = corecut_core::keycodec::bytes_key(values.last().unwrap().as_bytes(), true);
     assert!(max >= real, "{max:?} < {real:?}");
     assert_eq!(*max.last().unwrap(), 0xff);

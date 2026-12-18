@@ -453,8 +453,8 @@ async fn auto_plan_is_interactive_at_scale() {
                 ChunkRow {
                     file_id: f,
                     field_id: c,
-                    min_sort_key: Some(int_key(kind, lo)),
-                    max_sort_key: Some(int_key(kind, lo + 500)),
+                    min_sort_key: Some(int_key(kind, lo).into()),
+                    max_sort_key: Some(int_key(kind, lo + 500).into()),
                     ..chunk.clone()
                 }
             })

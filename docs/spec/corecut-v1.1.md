@@ -727,8 +727,8 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
   - `findings.json`
   - `sql/evidence.sql`：每个 `evidence_sql_id` 对应一条查询
   - `tables/{name}.parquet`：ZSTD(3) 压缩
-- **打开**：mmap 整个文件 → 用中央目录定位条目 → 对 `tables/*.parquet` 的切片（`Bytes` 零拷贝视图）用 parquet-rs 解码 → `Appender::append_record_batch` 写入**进程私有的内存 DuckDB**。
-- **内存预算**：预计解码体积超过 `--mem-budget`（默认 2 GiB）时返回 `E_ARCHIVE_TOO_LARGE`。不做临时目录回退（见 §0.4）。
+- **打开**：读入整个文件 → 用中央目录定位条目 → 对 `tables/*.parquet` 的切片（`Bytes` 零拷贝视图）用 parquet-rs 逐批解码成数据集的行，不保留解码后的表（6.0 起）。SQL 沙盒打开时从数据集重建各表，分批 `Appender::append_record_batch` 写入**进程私有的内存 DuckDB**，与归档中存的表逐格相同。
+- **内存预算**：常驻的行（列块约 170 字节一行）加归档文件大小超过预算（默认 6 GiB，6.0 前为按解码体积计的 2 GiB）时返回 `E_ARCHIVE_TOO_LARGE`。不做临时目录回退（见 §0.4）。
 - 原归档文件只以只读方式打开，任意数量的 GUI / CLI / MCP 进程可以并发使用而不会互相加锁。
 
 ### 8.2 SQL 沙盒（`sql`、MCP、GUI 证据抽屉共用 `SandboxSession`）
