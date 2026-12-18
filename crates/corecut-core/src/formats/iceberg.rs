@@ -14,7 +14,8 @@ use crate::error::{CoreError, Result, warn};
 use crate::keycodec::KeyKind;
 use crate::location::{normalize_key, normalize_uri};
 use crate::model::{
-    ChunkRow, Encryption, FileKind, FileRow, FragmentRow, ProbeStatus, Reachability, SnapshotRow,
+    ChunkRow, EncList, Encryption, FileKind, FileRow, FragmentRow, KeyBytes, OptU64, ProbeStatus,
+    Reachability, SnapshotRow,
 };
 use crate::probe::tail::{FetchOpts, fetch_tail};
 use crate::redact::scrub;
@@ -576,6 +577,9 @@ pub struct ManifestRef {
     pub sequence_number: Option<i64>,
     /// The partition spec its entries were written with.
     pub spec_id: Option<i32>,
+    /// The snapshot that wrote it: what its added entries without a
+    /// snapshot id inherit.
+    pub added_snapshot_id: Option<i64>,
 }
 
 /// One live or deleted entry of a manifest.
@@ -609,6 +613,9 @@ pub struct ManifestEntry {
     pub first_row_id: Option<i64>,
     /// The file is encrypted (`key_metadata` is set).
     pub encrypted: bool,
+    /// The snapshot that added the file (inherited from its manifest when
+    /// the entry has none).
+    pub snapshot_id: Option<i64>,
 }
 
 /// A manifest entry's identity: its file, and for deletion vectors the data
@@ -650,6 +657,7 @@ pub fn parse_manifest_list(rows: &[Avro]) -> Vec<ManifestRef> {
                 },
                 sequence_number: as_i64(rec(r, "sequence_number")),
                 spec_id: as_i64(rec(r, "partition_spec_id")).map(|v| v as i32),
+                added_snapshot_id: as_i64(rec(r, "added_snapshot_id")),
             })
         })
         .collect()
@@ -712,6 +720,7 @@ pub fn parse_manifest_with(
                     Some(Avro::Bytes(b) | Avro::Fixed(_, b)) => !b.is_empty(),
                     _ => false,
                 },
+                snapshot_id: as_i64(rec(r, "snapshot_id")),
             })
         })
         .collect()
@@ -728,6 +737,8 @@ struct Snap {
     seq: Option<i64>,
     ts: Option<i64>,
     op: Option<String>,
+    /// `engine-name engine-version` from the summary, when recorded.
+    engine: Option<String>,
     manifest_list: Option<String>,
     inline_manifests: Vec<String>,
 }
@@ -748,6 +759,13 @@ fn parse_snapshots(md: &Json) -> Vec<Snap> {
                     .and_then(|x| x.get("operation"))
                     .and_then(Json::as_str)
                     .map(str::to_string),
+                engine: s.get("summary").and_then(|x| {
+                    let name = x.get("engine-name").and_then(Json::as_str)?;
+                    Some(match x.get("engine-version").and_then(Json::as_str) {
+                        Some(v) => format!("{name} {v}"),
+                        None => name.to_string(),
+                    })
+                }),
                 manifest_list: s
                     .get("manifest-list")
                     .and_then(Json::as_str)
@@ -900,6 +918,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     files: None,
                     sequence_number: None,
                     spec_id: None,
+                    added_snapshot_id: None,
                 })
                 .collect(),
         }
@@ -1017,6 +1036,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     let mut manifest_flags: HashMap<String, (bool, bool)> = HashMap::new();
     let mut manifest_seq: HashMap<String, i64> = HashMap::new();
     let mut manifest_spec: HashMap<String, i32> = HashMap::new();
+    let mut manifest_snap: HashMap<String, i64> = HashMap::new();
     for s in &snaps {
         let is_head = heads.contains(&s.id);
         let is_cur = active_table_snaps.contains(&s.id);
@@ -1037,6 +1057,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             if let Some(spec) = m.spec_id {
                 manifest_spec.insert(m.path.clone(), spec);
             }
+            if let Some(id) = m.added_snapshot_id {
+                manifest_snap.insert(m.path.clone(), id);
+            }
             let f = manifest_flags.entry(m.path).or_default();
             f.0 |= is_head;
             f.1 |= is_cur;
@@ -1051,12 +1074,16 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         };
         let inherited = manifest_seq.get(&path).copied();
         let spec = manifest_spec.get(&path).copied();
+        let added_by = manifest_snap.get(&path).copied();
         for mut e in list {
             if e.status == 2 {
                 continue;
             }
             if e.sequence_number.is_none() {
                 e.sequence_number = inherited;
+            }
+            if e.snapshot_id.is_none() {
+                e.snapshot_id = added_by;
             }
             e.spec_id = spec;
             // Only the current table's files become chunks: statistics of
@@ -1122,6 +1149,13 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         }
     }
     let mut file_of: HashMap<Cow<'_, str>, u64> = HashMap::new();
+    // The engine each snapshot's summary records: the writer of the files
+    // it added whose footers are not read.
+    let engine_of_snap: HashMap<i64, &str> = snaps
+        .iter()
+        .filter_map(|s| s.engine.as_deref().map(|e| (s.id, e)))
+        .collect();
+    let mut engine_of: Vec<(u64, String)> = Vec::new();
     for &(_, e) in &ordered {
         // Entries of one file are adjacent (sorted by content, then path).
         if last_path == Some(e.path.as_str()) {
@@ -1179,6 +1213,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             lineage_bytes: 0,
             probe: ProbeStatus::NotProbed,
         });
+        if let Some(e) = e.snapshot_id.and_then(|s| engine_of_snap.get(&s)) {
+            engine_of.push((id, (*e).to_string()));
+        }
         if kind == FileKind::Data {
             if in_current {
                 fragment_of.insert(normalize_uri(&e.path), id);
@@ -1296,48 +1333,47 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         })),
     );
 
-    // Probe active Parquet data files, folding each footer in as it comes.
+    // Probe active Parquet data files, folding each footer in as it comes;
+    // the page indexes of the query keys known now come with them.
     let dec = super::parquet::footer_decoder();
+    let page_keys = super::parquet::PageKeys::new(
+        ctx.opts.keys.iter().cloned(),
+        b.table_keys
+            .iter()
+            .map(|k| k.field_id)
+            .chain(
+                ctx.opts
+                    .keys
+                    .iter()
+                    .filter_map(|k| b.fields.id_for_path(k))
+                    .filter(|id| FieldRegistry::is_explicit(*id)),
+            )
+            .collect::<Vec<_>>(),
+    );
+    let page_keys = &page_keys;
     ctx.probe_each(
         probes,
         |(_, key, size)| {
             let dec = dec.clone();
-            async move {
-                let tail = fetch_tail(
-                    ctx.reader,
-                    &key,
-                    FetchOpts {
-                        known_size: (size > 0).then_some(size),
-                        meta_hint: None,
-                        max_gaps: 1,
-                    },
-                    ctx.calib,
-                    ctx.cx,
-                    super::parquet::need,
-                )
-                .await?;
-                match tail {
-                    None => Ok(None),
-                    Some(t) => {
-                        let size = t.total_size;
-                        let footer = crate::scan::decode(move || {
-                            super::parquet::parse_footer_with(&t, &key, dec.as_deref())
-                        })
-                        .await?;
-                        Ok(Some((size, footer)))
-                    }
-                }
-            }
+            async move { super::parquet::read_footer(ctx, &key, size, dec, page_keys).await }
         },
         |(id, _, _), r| match r {
             Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
-            Ok(Some((size, footer))) => {
-                super::parquet::add_footer(b, id, size, footer);
+            Ok(Some((size, footer, pages))) => {
+                super::parquet::add_footer(b, id, size, footer, pages);
             }
             Err(e) => b.record_failure(id, &e),
         },
     )
     .await?;
+    super::parquet::finish_pages(ctx, b).await?;
+    // Footers name their writer; the others take their commit's engine.
+    for (id, engine) in engine_of {
+        let f = &mut b.files[id as usize];
+        if f.writer.is_none() {
+            f.writer = Some(engine);
+        }
+    }
     mark_dropped_columns(b, &schema_ids);
     if let Some(plan) = &plan {
         for (k, bytes) in extra_bytes {
@@ -1399,10 +1435,7 @@ fn bound_truncation(props: Option<&serde_json::Map<String, Json>>, path: &str) -
     )
 }
 
-/// String bounds shorter than this cannot place sorted keys that share a
-/// prefix (paths, URLs, tenant ids) apart: such a column is judged from
-/// the footers read instead.
-const MIN_USEFUL_TRUNCATION: usize = 64;
+use manifest_stats::MIN_USEFUL_TRUNCATION;
 
 fn ordered_columns(
     b: &Builder,
@@ -1475,22 +1508,22 @@ fn add_manifest_chunks(b: &mut Builder, id: u64, e: &ManifestEntry) {
             field_id: c.field_id,
             row_count: e.record_count,
             compressed_bytes: c.bytes,
-            uncompressed_bytes: None,
-            unencoded_bytes: None,
+            uncompressed_bytes: OptU64::NONE,
+            unencoded_bytes: OptU64::NONE,
             codec: None,
-            encodings: Vec::new(),
+            encodings: EncList::default(),
             data_page_plain_ratio: None,
             dict_present: false,
-            null_count: c.nulls,
-            distinct_count: None,
-            min_sort_key: c.lo.clone(),
-            max_sort_key: c.hi.clone(),
+            null_count: c.nulls.into(),
+            distinct_count: OptU64::NONE,
+            min_sort_key: c.lo.as_deref().map(KeyBytes::new),
+            max_sort_key: c.hi.as_deref().map(KeyBytes::new),
             min_display: None,
             max_display: None,
             has_bloom: false,
             has_page_index: false,
-            min_rank: None,
-            max_rank: None,
+            min_rank: OptU64::NONE,
+            max_rank: OptU64::NONE,
         });
     }
 }

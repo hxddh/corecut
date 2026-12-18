@@ -232,6 +232,23 @@ fn fail(command: &str, json: bool, e: &CoreError) -> u8 {
     exit_code_for(e)
 }
 
+/// The `sim` data of an automatic plan: the chosen plan's projection and
+/// script where a manual plan has them, and the choice under `auto`.
+pub fn auto_data(a: &corecut_core::sim::AutoPlan) -> serde_json::Value {
+    let mut choice = serde_json::to_value(a).unwrap_or_default();
+    if let Some(m) = choice.as_object_mut() {
+        m.remove("projection");
+        m.remove("script");
+    }
+    serde_json::json!({
+        "projection": a.projection,
+        "sample": null,
+        "script": a.script,
+        "check": null,
+        "auto": choice,
+    })
+}
+
 fn ok<T: Serialize>(command: &str, data: &T) -> Envelope {
     Envelope::ok(command, data)
 }
@@ -394,7 +411,19 @@ pub async fn run(cli: Cli) -> u8 {
                     emit(json, &ok("inspect", &c), || human::scopes(&c));
                 } else if forensics {
                     let f = corecut_core::forensics::forensics(s);
-                    emit(json, &ok("inspect", &f), || human::forensics(&f));
+                    let heat = corecut_core::forensics::partition_heat(s);
+                    // The forensics object, with the partition × time heat
+                    // map of small files added (`null` without one).
+                    let mut data = serde_json::to_value(&f).unwrap_or_default();
+                    if let Some(m) = data.as_object_mut() {
+                        m.insert(
+                            "heat".into(),
+                            serde_json::to_value(&heat).unwrap_or_default(),
+                        );
+                    }
+                    emit(json, &ok("inspect", &data), || {
+                        human::forensics(&f) + &human::heat(heat.as_ref())
+                    });
                 } else if matrix {
                     let m = corecut_core::forensics::fragment_matrix(s);
                     emit(json, &ok("inspect", &m), || human::matrix(&m));
@@ -500,6 +529,7 @@ pub async fn run(cli: Cli) -> u8 {
             scope,
             rewrite,
             query,
+            auto,
             sample_mb,
             source,
             emit_sql,
@@ -524,6 +554,32 @@ pub async fn run(cli: Cli) -> u8 {
                     query: query.parse()?,
                 };
                 let dialect: Option<Dialect> = emit_sql.as_deref().map(str::parse).transpose()?;
+                let script_opts = ScriptOptions {
+                    table: table.clone(),
+                    retention_hours: Some(retention_hours),
+                    repro: Some(std::env::args().collect::<Vec<_>>().join(" ")),
+                    partitions: match &sc {
+                        Scope::Partition(p) => vec![p.clone()],
+                        _ => Vec::new(),
+                    },
+                };
+                if auto {
+                    let a = sim::auto_plan(&a.snapshot, &plan, dialect, &script_opts)?;
+                    let data = auto_data(&a);
+                    emit(json, &ok("sim", &data), || {
+                        let mut t = human::auto_plan(&a);
+                        if let Some(p) = &a.projection {
+                            t.push('\n');
+                            t.push_str(&human::projection(p, None));
+                        }
+                        if let Some(sc) = &a.script {
+                            t.push('\n');
+                            t.push_str(sc);
+                        }
+                        t
+                    });
+                    return Ok(exit::OK);
+                }
                 let (projection, sample) = match sample_mb {
                     None => (sim::project(&a.snapshot, &plan, None)?, None),
                     Some(mb) => {
@@ -552,15 +608,7 @@ pub async fn run(cli: Cli) -> u8 {
                             &a.snapshot,
                             &plan,
                             &projection,
-                            &ScriptOptions {
-                                table,
-                                retention_hours: Some(retention_hours),
-                                repro: Some(std::env::args().collect::<Vec<_>>().join(" ")),
-                                partitions: match &sc {
-                                    Scope::Partition(p) => vec![p.clone()],
-                                    _ => Vec::new(),
-                                },
-                            },
+                            &script_opts,
                         )
                     })
                     .transpose()?;
@@ -591,15 +639,26 @@ pub async fn run(cli: Cli) -> u8 {
         Command::Diff {
             before,
             after,
+            annotations,
             json,
         } => {
             let r: Result<u8> = (|| {
+                let (_, gh) = validate_gate(None, annotations.as_deref())?;
                 let b = archive::open(&before, DEFAULT_MEM_BUDGET)?;
                 let a = archive::open(&after, DEFAULT_MEM_BUDGET)?;
                 let d = report::diff(&b, &a);
                 let mut env = ok("diff", &d);
                 env.warnings = d.warnings.clone();
                 emit(json, &env, || human::diff(&d));
+                if gh && let Some(at) = &d.attribution {
+                    for c in &at.causes {
+                        let title = gh_escape_prop(&format!(
+                            "Corecut diff: {} got worse",
+                            c.metric.label()
+                        ));
+                        eprintln!("::warning title={title}::{}", gh_escape_data(&c.sentence()));
+                    }
+                }
                 Ok(exit::OK)
             })();
             r.unwrap_or_else(|e| fail("diff", json, &e))

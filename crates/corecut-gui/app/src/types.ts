@@ -99,7 +99,16 @@ export interface QueryKeys {
   candidates?: string[];
 }
 
-export interface QueryShape { op: "point" | "range"; range_pct: number; partition_filter: boolean }
+/** One predicate of a query on named columns. */
+export interface Predicate { column: string; op: "point" | "range"; range_pct: number }
+
+export interface QueryShape {
+  op: "point" | "range";
+  range_pct: number;
+  partition_filter: boolean;
+  /** Predicates on named columns, combined with AND (none: one on the key column). */
+  predicates?: Predicate[];
+}
 
 export interface SimPlan {
   order_by: string[];
@@ -128,7 +137,42 @@ export interface Surgical {
   files_after?: number;
 }
 
-export interface Funnel { column: string; query: QueryShape; stages: { stage: string; before: number; after: number }[]; notes: string[] }
+export interface Funnel {
+  column: string;
+  query: QueryShape;
+  stages: { stage: string; before: number; after: number }[];
+  notes: string[];
+  /** Each named column's own pruning: the share of the data its zone maps leave. */
+  predicates?: { column: string; op: "point" | "range"; range_pct: number; zone_maps_before: Ratio; zone_maps_after: Ratio }[];
+  /** Delete files read beside the data kept (bytes before and after the plan). */
+  deletes?: { files: number; bytes: number; before: number; after: number };
+}
+
+/** One plan the recommendation weighed (Rust `Candidate`). */
+export interface AutoCandidate {
+  plan: SimPlan;
+  /** The plan in a few words: `ORDER BY ts · Bloom(user_id) · surgical`. */
+  summary: string;
+  read_before: number;
+  read_after: number;
+  rewrite_bytes: number;
+  payback_queries: number | null;
+}
+
+/** The recommended plan and how it was chosen (Rust `AutoPlan`, without its projection and script). */
+export interface AutoPlan {
+  query: QueryShape;
+  keys: { column: string; source: KeySource | null }[];
+  dialect: string;
+  plan: SimPlan | null;
+  /** The best candidates, the chosen one first (at most three). */
+  top: AutoCandidate[];
+  evaluated: number;
+  script_note?: string;
+  /** Why there is no plan. */
+  reason?: string;
+  assumptions: string[];
+}
 
 export interface Layout { files: number; units: number; data_bytes: number; metadata_bytes: number; footer_requests: number }
 
@@ -189,7 +233,41 @@ export interface DiffReport {
   introduced: string[];
   persisting: string[];
   warnings: Warning[];
+  /** Who made it worse: the writers and partitions of the files added. */
+  attribution?: Attribution | null;
 }
+
+/** A writer's or partition's part in a cause. */
+export interface Share { name: string; files: number; bytes: number; share: Ratio }
+
+export interface Cause {
+  metric: "small_files" | "key_overlap" | "delete_ratio" | "wasted_bytes";
+  column?: string;
+  before: Ratio;
+  after: Ratio;
+  files: number;
+  bytes: number;
+  writers: Share[];
+  partitions: Share[];
+}
+
+export interface Attribution {
+  added_files: number;
+  added_bytes: number;
+  removed_files: number;
+  removed_bytes: number;
+  added_delete_files: number;
+  added_delete_bytes: number;
+  causes: Cause[];
+  sampled?: boolean;
+  note?: string;
+}
+
+/** One writer or partition across a history (Rust `Trend`). */
+export interface Trend { name: string; small_files: (number | null)[]; bytes: (number | null)[]; growing: boolean }
+
+/** Writers and partitions over a history of snapshots (Rust `HistoryTrend`). */
+export interface HistoryTrend { snapshots: number; summarized: number; writers: Trend[]; partitions: Trend[]; growing_writers: string[] }
 
 export interface Busy { kind: string; phase: string | null; generation: number; label: string; elapsed_ms: number; requests: number; wire_bytes: number }
 
@@ -267,6 +345,8 @@ export interface State {
   column: string | null;
   sortable_columns: string[];
   plan: SimPlan;
+  /** The plan's query as the CLI spells it. */
+  query_text: string;
   projection: Projection | null;
   sample: SampleReport | null;
   diff: DiffReport | null;
@@ -316,6 +396,10 @@ export interface ScanRequest {
   history_dir?: string | null;
   /** Query keys (column paths); empty: the table's own, else its layout. */
   keys?: string[];
+  /** Read a directory with a `_delta_log/` as plain Parquet files. */
+  as_parquet?: boolean;
+  /** Read every data file's footer, however large the table. */
+  full_footers?: boolean;
 }
 
 /** One snapshot of a history folder (Rust `HistoryEntry`). */

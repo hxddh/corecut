@@ -312,25 +312,17 @@ fn statement_count(sql: &str) -> usize {
 }
 
 impl SandboxSession {
-    /// Load the archive's tables and seal the session.
+    /// Load the archive's tables and seal the session. The tables are
+    /// built from the opened snapshot: the same cells the archive stores
+    /// (an archive is not kept decoded beside its snapshot).
     pub fn open(archive: &Archive, opts: SandboxOptions) -> Result<Self> {
-        let mut batches = Vec::new();
-        for spec in tables::ALL {
-            let batch = archive
-                .tables
-                .get(spec.name)
-                .ok_or_else(|| CoreError::ArchiveCorrupt(format!("missing table {}", spec.name)))?;
-            batches.push((spec, batch.clone()));
-        }
-        Self::load(batches, opts)
+        Self::from_snapshot(&archive.snapshot, opts)
     }
 
     /// Load a snapshot's dataset — a scope's slice — with the same limits
     /// and redaction as [`open`](Self::open).
     pub fn from_snapshot(snap: &Snapshot, opts: SandboxOptions) -> Result<Self> {
-        let mut ds = snap.dataset.clone();
-        crate::archive::fill_ranks(&mut ds);
-        Self::load(tables::dataset_batches(&ds)?, opts)
+        Self::load(&snap.dataset, opts)
     }
 
     /// The archive's tables restricted to `scope` (the whole archive for
@@ -342,11 +334,19 @@ impl SandboxSession {
         Self::from_snapshot(&crate::scope::slice(&archive.snapshot, scope)?, opts)
     }
 
-    fn load(batches: Vec<(TableSpec, RecordBatch)>, opts: SandboxOptions) -> Result<Self> {
+    /// The dataset's tables as an archive holds them (ranks filled), a
+    /// slice of rows at a time: a table is never held whole as Arrow.
+    fn load(ds: &crate::model::Dataset, opts: SandboxOptions) -> Result<Self> {
+        const SLICE: usize = 64 * 1024;
         let conn = Connection::open_in_memory().map_err(sql_err)?;
-        for (spec, batch) in &batches {
-            let batch = expose(spec, batch, opts.exposure)?;
-            let cols = batch
+        let ranks = crate::rules::chunk_ranks(ds);
+        for spec in tables::ALL {
+            let empty = expose(
+                &spec,
+                &RecordBatch::new_empty(tables::schema(&spec)),
+                opts.exposure,
+            )?;
+            let cols = empty
                 .schema()
                 .fields()
                 .iter()
@@ -358,11 +358,23 @@ impl SandboxSession {
                 cols.join(", ")
             ))
             .map_err(sql_err)?;
-            if batch.num_rows() > 0 {
-                let mut app = conn.appender(spec.name).map_err(sql_err)?;
-                app.append_record_batch(batch).map_err(sql_err)?;
-                app.flush().map_err(sql_err)?;
+            let mut app = conn.appender(spec.name).map_err(sql_err)?;
+            let mut append = |batch: RecordBatch| -> Result<()> {
+                if batch.num_rows() > 0 {
+                    app.append_record_batch(expose(&spec, &batch, opts.exposure)?)
+                        .map_err(sql_err)?;
+                }
+                Ok(())
+            };
+            if spec.name == tables::CHUNKS.name {
+                for start in (0..ds.chunks.len()).step_by(SLICE) {
+                    let end = (start + SLICE).min(ds.chunks.len());
+                    append(tables::chunk_slice(ds, start..end, &ranks)?)?;
+                }
+            } else {
+                append(tables::table_batch(ds, &spec, Some(&ranks))?)?;
             }
+            app.flush().map_err(sql_err)?;
         }
         conn.execute_batch(&format!(
             "SET autoinstall_known_extensions = false;\n\

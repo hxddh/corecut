@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::keycodec::KeyKind;
 use crate::metrics::{self, ColumnOverlap, PartitionOverlap, fixed6};
 use crate::model::{
-    ChunkRow, Dataset, FileKind, FileRow, Format, OrphanAnalysis, ProbeStatus, Reachability,
+    ChunkRow, Dataset, FileKind, FileRow, Format, OptU64, OrphanAnalysis, ProbeStatus, Reachability,
 };
 
 const MIB: u64 = 1 << 20;
@@ -501,7 +501,7 @@ pub fn column_stats<'a>(ds: &'a Dataset) -> Vec<ColumnStats> {
             let mut uncomp_comp_sum = 0u64;
             let mut has_uncomp = false;
             for c in &cs {
-                if let Some(u) = c.uncompressed_bytes {
+                if let Some(u) = c.uncompressed_bytes.get() {
                     uncomp_sum += u;
                     uncomp_comp_sum += c.compressed_bytes;
                     has_uncomp = true;
@@ -515,7 +515,7 @@ pub fn column_stats<'a>(ds: &'a Dataset) -> Vec<ColumnStats> {
                     pd += c.compressed_bytes as f64;
                 }
             }
-            let codecs: BTreeSet<String> = cs.iter().filter_map(|c| c.codec.clone()).collect();
+            let codecs: BTreeSet<crate::model::Sym> = cs.iter().filter_map(|c| c.codec).collect();
             let sortable = !matches!(kind, KeyKind::Unsupported);
             ColumnStats {
                 field_id: fid,
@@ -532,7 +532,7 @@ pub fn column_stats<'a>(ds: &'a Dataset) -> Vec<ColumnStats> {
                     .map(|u| u as f64 / uncomp_comp_sum as f64),
                 plain_ratio: (pd > 0.0).then(|| pn / pd),
                 dict_present: cs.iter().any(|c| c.dict_present),
-                codecs: codecs.into_iter().collect(),
+                codecs: codecs.into_iter().map(String::from).collect(),
                 is_dead: f.is_some_and(|f| f.is_tombstoned),
                 is_system_lineage: f.is_some_and(|f| f.is_system_lineage),
                 overlap: if sortable {
@@ -617,7 +617,7 @@ fn file_overlap(
             compressed_bytes: file_bytes.get(&c.file_id).copied().unwrap_or(0),
             min_sort_key: Some(lo.clone()),
             max_sort_key: Some(hi.clone()),
-            distinct_count: None,
+            distinct_count: OptU64::NONE,
             ..(*c).clone()
         });
         e.row_count += c.row_count;
@@ -836,7 +836,11 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             continue;
         }
         let comp: u64 = cs.iter().map(|x| x.compressed_bytes).sum();
-        let Some(unc) = cs.iter().map(|x| x.uncompressed_bytes).sum::<Option<u64>>() else {
+        let Some(unc) = cs
+            .iter()
+            .map(|x| x.uncompressed_bytes.get())
+            .sum::<Option<u64>>()
+        else {
             continue;
         };
         // The column's size in the whole table (measured on the files
@@ -853,7 +857,7 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         // and encoding (a dictionary) are judged together on it. Without
         // them the encoded size is all there is, and a dictionary-only
         // column is given the benefit of the doubt.
-        let real: Option<u64> = cs.iter().map(|x| x.unencoded_bytes).sum();
+        let real: Option<u64> = cs.iter().map(|x| x.unencoded_bytes.get()).sum();
         let weak = match real {
             Some(r) => (r as f64) < cfg.r2_min_compression_ratio * comp as f64,
             None => (unc as f64) < cfg.r2_min_compression_ratio * comp as f64 && !dict_only,
@@ -915,7 +919,7 @@ pub fn r3_local(cfg: &RuleConfig, chunks: &[&ChunkRow]) -> Option<f64> {
     }
     let max_distinct = chunks
         .iter()
-        .map(|x| x.distinct_count)
+        .map(|x| x.distinct_count.get())
         .collect::<Option<Vec<u64>>>()
         .and_then(|v| v.into_iter().max());
     if max_distinct.is_some_and(|d| d <= cfg.r3_low_cardinality) {
@@ -956,7 +960,7 @@ fn r3(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             c.ds.chunks
                 .iter()
                 .filter(|x| x.field_id == col.field_id)
-                .map(|x| x.distinct_count)
+                .map(|x| x.distinct_count.get())
                 .collect::<Option<Vec<u64>>>()
                 .and_then(|v| v.into_iter().max());
         if repeated_few || max_distinct.is_some_and(|d| d <= cfg.r3_low_cardinality) {
@@ -1549,7 +1553,7 @@ fn r10(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             let e = parts.entry(x.field_id).or_insert((part, 0, 0, Some(0)));
             e.1 += x.compressed_bytes;
             e.2 += x.row_count;
-            e.3 = e.3.zip(x.null_count).map(|(a, b)| a + b);
+            e.3 = e.3.zip(x.null_count.get()).map(|(a, b)| a + b);
             group_files.insert(x.file_id);
         }
         let sum = |want: VariantPart| -> u64 {
@@ -1707,38 +1711,38 @@ pub fn assess_with(
 /// Dense rank of each sort key within its field: `(min_rank, max_rank)` per
 /// chunk, in chunk order. Ranks preserve ordering without revealing values.
 pub fn chunk_ranks(ds: &Dataset) -> Vec<(Option<u64>, Option<u64>)> {
-    let mut keys: BTreeMap<i32, BTreeSet<&[u8]>> = BTreeMap::new();
-    for c in &ds.chunks {
-        let e = keys.entry(c.field_id).or_default();
-        if let Some(k) = &c.min_sort_key {
-            e.insert(k);
-        }
-        if let Some(k) = &c.max_sort_key {
-            e.insert(k);
+    // One field at a time: its distinct keys sorted, a key's rank its
+    // place among them (what a sorted set of every key would number).
+    let mut by_field: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+    for (i, c) in ds.chunks.iter().enumerate() {
+        if c.min_sort_key.is_some() || c.max_sort_key.is_some() {
+            by_field.entry(c.field_id).or_default().push(i);
         }
     }
-    let index: BTreeMap<i32, BTreeMap<&[u8], u64>> = keys
-        .into_iter()
-        .map(|(f, set)| {
-            (
-                f,
-                set.into_iter()
-                    .enumerate()
-                    .map(|(i, k)| (k, i as u64))
-                    .collect(),
-            )
-        })
-        .collect();
-    ds.chunks
-        .iter()
-        .map(|c| {
-            let m = &index[&c.field_id];
-            (
-                c.min_sort_key.as_deref().and_then(|k| m.get(k).copied()),
-                c.max_sort_key.as_deref().and_then(|k| m.get(k).copied()),
-            )
-        })
-        .collect()
+    let mut out = vec![(None, None); ds.chunks.len()];
+    let mut keys: Vec<&[u8]> = Vec::new();
+    for idx in by_field.values() {
+        keys.clear();
+        for &i in idx {
+            let c = &ds.chunks[i];
+            keys.extend(c.min_sort_key.as_deref());
+            keys.extend(c.max_sort_key.as_deref());
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let rank = |k: Option<&[u8]>| {
+            k.and_then(|k| keys.binary_search(&k).ok())
+                .map(|r| r as u64)
+        };
+        for &i in idx {
+            let c = &ds.chunks[i];
+            out[i] = (
+                rank(c.min_sort_key.as_deref()),
+                rank(c.max_sort_key.as_deref()),
+            );
+        }
+    }
+    out
 }
 
 #[cfg(test)]

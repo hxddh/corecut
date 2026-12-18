@@ -124,12 +124,11 @@ impl<T: Clone> ByteLru<T> {
     }
 }
 
-/// Rough memory an in-session archive holds: its decoded tables plus twice
-/// its file size for the snapshot. Grows with the dataset, which is all the
+/// Rough memory an in-session archive holds: its dataset's rows plus its
+/// file size for the assessment. Grows with the dataset, which is all the
 /// cache needs.
 fn archive_bytes(a: &Archive) -> u64 {
-    let tables: usize = a.tables.values().map(|b| b.get_array_memory_size()).sum();
-    (tables as u64).saturating_add(a.size.saturating_mul(2))
+    a.snapshot.dataset.approx_bytes().saturating_add(a.size)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -255,6 +254,8 @@ fn tools() -> Value {
                 "max_transfer_mb": {"type": "integer", "minimum": 1},
                 "skip_orphans": {"type": "boolean", "description": "Skip orphan analysis; Iceberg and Lance tables are listed by their metadata directories only (much faster on large tables)"},
                 "keys": {"type": "array", "items": {"type": "string"}, "description": "Columns queries filter on: order is judged on these only (default: the table's sort order, else the column it is visibly written by)"},
+                "as_parquet": {"type": "boolean", "description": "Read a directory with a _delta_log/ as plain Parquet files (every file, removed ones included), as before Delta support"},
+                "full_footers": {"type": "boolean", "description": "Read every data file's footer; by default a large table is modelled from its metadata with the footers of a sample"},
                 "redact": {"type": "boolean"}
             })), "required": ["uri"]}
         },
@@ -280,7 +281,7 @@ fn tools() -> Value {
         },
         {
             "name": "diff_snapshots",
-            "description": "Compare two archives; every delta is after minus before.",
+            "description": "Compare two archives; every delta is after minus before. When small files, a query key's overlap, the delete ratio or wasted bytes got worse, `attribution` blames the files the after snapshot added (matched by path) and names the responsible writers and partitions with their share.",
             "inputSchema": {"type": "object", "properties": {"before": archive, "after": archive}, "required": ["before", "after"]}
         },
         {
@@ -294,7 +295,7 @@ fn tools() -> Value {
         },
         {
             "name": "simulate_relayout",
-            "description": "Project the effect of a rewrite (sort/curve, codec, Bloom filters, file size, cleanup). Stage 1 reads nothing; pass sample_mb to calibrate on sampled row groups (Parquet/Iceberg). Optionally emit a maintenance script.",
+            "description": "Project the effect of a rewrite (sort/curve, codec, Bloom filters, file size, cleanup). Stage 1 reads nothing; pass sample_mb to calibrate on sampled row groups (Parquet/Iceberg). Optionally emit a maintenance script. With auto: true the plan is chosen instead: the query keys sorted alone or on a curve, a Bloom filter or not, a full or surgical rewrite, ranked by the queries the rewrite takes to pay back for `query`; the result adds `auto` (the top three plans, the keys, the assumptions) and the chosen plan's projection and script.",
             "inputSchema": {"type": "object", "properties": with_s3(json!({
                 "archive": archive,
                 "order_by": {"type": "array", "items": {"type": "string"}},
@@ -304,7 +305,8 @@ fn tools() -> Value {
                 "target_file_mb": {"type": "integer", "minimum": 1},
                 "scope": scope,
                 "rewrite": {"type": "string", "enum": ["full", "dirty"], "description": "dirty: rewrite only the partitions (files) a finding points at, best return first"},
-                "query": {"type": "string", "description": "Query shape for the pruning funnel: point, range:<percent>, optionally +partition"},
+                "query": {"type": "string", "description": "Query shape for the pruning funnel: point or range:<percent> on the key column, or predicates on named columns combined with AND (point:user_id,range:ts:5); optionally +partition"},
+                "auto": {"type": "boolean", "description": "Choose the plan for `query` (with target_file_mb, scope, emit_sql, table); not with order_by, curve, codec, bloom, rewrite or sample_mb"},
                 "sample_mb": {"type": "integer", "minimum": 1, "maximum": MAX_SAMPLE_MB},
                 "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "trino", "lance-maintenance"]},
                 "table": {"type": "string", "description": "catalog.namespace.table for iceberg/trino scripts"}
@@ -514,6 +516,18 @@ fn output_schema(name: &str) -> Value {
                     }),
                     &["fragments", "indices"],
                 ),
+                "heat": {
+                    "type": ["object", "null"],
+                    "description": "Small files per partition per time bucket (partitions with the most small files); null with fewer than two such partitions",
+                    "properties": {
+                        "small_bytes": int,
+                        "buckets": arr(int.clone()),
+                        "bucket_ms": int,
+                        "partitions": arr(object.clone()),
+                        "partition_count": int,
+                        "cells": arr(object.clone())
+                    }
+                },
                 "scopes": obj(
                     json!({
                         "dirty": {"type": ["object", "null"]},
@@ -556,6 +570,53 @@ fn output_schema(name: &str) -> Value {
                 &["dataset", "health_score", "totals"],
             );
             let rules = arr(string.clone());
+            let share = arr(obj(
+                json!({"name": string, "files": int, "bytes": int, "share": ratio}),
+                &["name", "files", "bytes", "share"],
+            ));
+            let cause = obj(
+                json!({
+                    "metric": {"type": "string", "description": "small_files, key_overlap, delete_ratio or wasted_bytes"},
+                    "column": string,
+                    "before": ratio,
+                    "after": ratio,
+                    "files": int,
+                    "bytes": int,
+                    "writers": share,
+                    "partitions": share
+                }),
+                &[
+                    "metric",
+                    "before",
+                    "after",
+                    "files",
+                    "bytes",
+                    "writers",
+                    "partitions",
+                ],
+            );
+            let attribution = obj(
+                json!({
+                    "added_files": int,
+                    "added_bytes": int,
+                    "removed_files": int,
+                    "removed_bytes": int,
+                    "added_delete_files": int,
+                    "added_delete_bytes": int,
+                    "causes": arr(cause),
+                    "sampled": boolean,
+                    "note": string
+                }),
+                &[
+                    "added_files",
+                    "added_bytes",
+                    "removed_files",
+                    "removed_bytes",
+                    "added_delete_files",
+                    "added_delete_bytes",
+                    "causes",
+                ],
+            );
             obj(
                 json!({
                     "before": side,
@@ -565,7 +626,8 @@ fn output_schema(name: &str) -> Value {
                     "resolved": rules,
                     "introduced": rules,
                     "persisting": rules,
-                    "warnings": warnings
+                    "warnings": warnings,
+                    "attribution": attribution
                 }),
                 &[
                     "before",
@@ -593,9 +655,10 @@ fn output_schema(name: &str) -> Value {
             ))}),
             &["datasets"],
         ),
-        "simulate_relayout" => obj(
-            json!({
-                "projection": obj(
+        "simulate_relayout" => {
+            // Null only for an automatic plan that found nothing to do.
+            let projection = {
+                let mut p = obj(
                     json!({
                         "plan": object,
                         "basis": string,
@@ -606,18 +669,55 @@ fn output_schema(name: &str) -> Value {
                         "rewrite_bytes": int,
                         "notes": arr(string.clone())
                     }),
-                    &["plan", "basis", "before", "after", "columns", "rewrite_bytes"],
-                ),
-                "sample": {"type": ["object", "null"], "properties": {
-                    "sampled_files": int,
-                    "sampled_row_groups": int,
-                    "sample_rows": int,
-                    "sample_wire_bytes": int
-                }},
-                "script": nullable("string")
-            }),
-            &["projection", "sample", "script"],
-        ),
+                    &[
+                        "plan",
+                        "basis",
+                        "before",
+                        "after",
+                        "columns",
+                        "rewrite_bytes",
+                    ],
+                );
+                p["type"] = json!(["object", "null"]);
+                p
+            };
+            obj(
+                json!({
+                    "auto": obj(
+                        json!({
+                            "query": object,
+                            "keys": arr(object.clone()),
+                            "dialect": string,
+                            "plan": {"type": ["object", "null"]},
+                            "top": arr(obj(
+                                json!({
+                                    "plan": object,
+                                    "summary": string,
+                                    "read_before": int,
+                                    "read_after": int,
+                                    "rewrite_bytes": int,
+                                    "payback_queries": nullable("integer")
+                                }),
+                                &["plan", "summary", "read_before", "read_after", "rewrite_bytes"],
+                            )),
+                            "evaluated": int,
+                            "reason": string,
+                            "assumptions": arr(string.clone())
+                        }),
+                        &["query", "keys", "plan", "top", "assumptions"],
+                    ),
+                    "projection": projection,
+                    "sample": {"type": ["object", "null"], "properties": {
+                        "sampled_files": int,
+                        "sampled_row_groups": int,
+                        "sample_rows": int,
+                        "sample_wire_bytes": int
+                    }},
+                    "script": nullable("string")
+                }),
+                &["projection", "sample", "script"],
+            )
+        }
         "run_evidence_sql" => obj(
             json!({
                 "sql": obj(
@@ -833,6 +933,8 @@ impl Server {
                     store: store_opts(args)?,
                     skip_orphans: args.get("skip_orphans").and_then(Value::as_bool) == Some(true),
                     keys: str_list(args, "keys"),
+                    as_parquet: args.get("as_parquet").and_then(Value::as_bool) == Some(true),
+                    full_footers: args.get("full_footers").and_then(Value::as_bool) == Some(true),
                     ..ScanOptions::default()
                 };
                 let reader: Arc<dyn RangeReader> = match &loc {
@@ -894,6 +996,7 @@ impl Server {
                     "scope": scope::summary(&a.snapshot, &sc)?,
                     "forensics": corecut_core::forensics::forensics(&s),
                     "matrix": corecut_core::forensics::fragment_matrix(&s),
+                    "heat": corecut_core::forensics::partition_heat(&s),
                     "scopes": scope::choices(&a.snapshot),
                 }))
             }
@@ -947,6 +1050,42 @@ impl Server {
                     rewrite: str_arg(args, "rewrite").unwrap_or("full").parse()?,
                     query: str_arg(args, "query").unwrap_or("point").parse()?,
                 };
+                if args.get("auto").and_then(Value::as_bool) == Some(true) {
+                    if let Some(k) = [
+                        "order_by",
+                        "curve",
+                        "codec",
+                        "bloom",
+                        "rewrite",
+                        "sample_mb",
+                    ]
+                    .into_iter()
+                    .find(|k| args.get(*k).is_some_and(|v| !v.is_null()))
+                    {
+                        return Err(CoreError::InvalidArgument(format!(
+                            "`{k}` is chosen by `auto`: leave it out"
+                        )));
+                    }
+                    let dialect = str_arg(args, "emit_sql").map(str::parse).transpose()?;
+                    let a = sim::auto_plan(
+                        &snap,
+                        &plan,
+                        dialect,
+                        &sim::scripts::ScriptOptions {
+                            table: str_arg(args, "table").map(str::to_string),
+                            partitions: match &sc {
+                                Scope::Partition(p) => vec![p.clone()],
+                                _ => Vec::new(),
+                            },
+                            ..Default::default()
+                        },
+                    )?;
+                    let mut data = crate::commands::auto_data(&a);
+                    if let Some(m) = data.as_object_mut() {
+                        m.remove("check");
+                    }
+                    return Ok(data);
+                }
                 let (projection, sample) = match args.get("sample_mb").and_then(Value::as_u64) {
                     None => (sim::project(&snap, &plan, None)?, None),
                     Some(mb) => {

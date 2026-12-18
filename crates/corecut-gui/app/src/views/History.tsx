@@ -9,14 +9,54 @@ import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { bytes, count, when, whenExact } from "../format";
 import * as I from "../icons";
-import { contextMenu, notify, openSettings, run, scanOptions, state } from "../store";
-import type { HistoryEntry, RankedDataset } from "../types";
-import { Btn, Card, EmptyState, Icon, Keyed, PageHeader, Segmented, spin, stableRows, TABLE_CLASSES, tip, TYPE } from "../ui";
+import { contextMenu, notify, openSettings, run, scanOptions, setScope, state } from "../store";
+import type { HistoryEntry, HistoryTrend, RankedDataset, Trend } from "../types";
+import { Btn, Card, EmptyState, FOCUS_RING, Icon, Keyed, PageHeader, Segmented, spin, stableRows, TABLE_CLASSES, tip, TYPE } from "../ui";
 import { healthTone } from "./Overview";
 import { HistoryChart } from "../charts";
 
 
 type HistMode = "this" | "all";
+
+/** A trend's small files over the snapshots that know it: `2 → 4 → 6`. */
+function series(tr: Trend): string {
+  return tr.small_files.filter((v): v is number => v !== null).map((v) => count(v)).join(" → ");
+}
+
+/** The writers whose small files keep growing, snapshot after snapshot;
+ *  pressed, the dataset in view is scoped to one. */
+function GrowingWriters(props: { trend: HistoryTrend }) {
+  const growing = () => props.trend.writers.filter((w) => w.growing);
+  const scopeOf = (name: string) => state().scope_choices?.writers.find((c) => c.label === name)?.scope ?? null;
+  return (
+    <If when={growing().length > 0}>
+      <Card title={t("hist.growingTitle")} testID="history-growing">
+        <Text class="text-[12px] text-muted-foreground">{t("hist.growingHint", { n: props.trend.summarized })}</Text>
+        <Each of={growing()}>
+          {(w) => (
+            <View
+              role="button"
+              focusable
+              focusVisibleStyle={FOCUS_RING()}
+              testID={`growing-${w().name}`}
+              accessibilityLabel={w().name}
+              tooltip={tip(t("diff.attrScope", { name: w().name }))}
+              onPress={() => {
+                const sc = scopeOf(w().name);
+                if (sc) setScope(sc);
+              }}
+              class="h-8 flex-row items-center gap-2 rounded-md px-2 hover:bg-accent"
+            >
+              <Icon icon={I.CircleAlert} size={13} class="text-high" />
+              <Text class="flex-1 text-[12px] font-medium text-foreground line-clamp-1">{w().name}</Text>
+              <Text class="text-[12px] tabular-nums text-muted-foreground">{t("hist.growingSeries", { series: series(w()) })}</Text>
+            </View>
+          )}
+        </Each>
+      </Card>
+    </If>
+  );
+}
 
 /** Asks for a folder and keeps a snapshot of every scan there. */
 export function chooseHistoryFolder() {
@@ -82,6 +122,19 @@ function HistoryPage() {
       }
     },
     { initialValue: [] as HistoryEntry[] },
+  );
+  const trend = computed(
+    async () => {
+      histKey();
+      const d = dir();
+      if (!d || effectiveMode() !== "this") return null;
+      try {
+        return JSON.parse(await Corecut.historyTrend(d)) as HistoryTrend;
+      } catch {
+        return null;
+      }
+    },
+    { initialValue: null as HistoryTrend | null },
   );
   const ranked = computed(
     async () => {
@@ -216,6 +269,7 @@ function HistoryPage() {
                 <HistoryChart entries={entries()} picked={validPicked()} onPick={togglePick} when={when} />
                 <Text class="text-[12px] text-muted-foreground">{t("hist.chartHint")}</Text>
               </Card>
+              <If when={trend()}>{(tr) => <GrowingWriters trend={tr()} />}</If>
               <View class="flex-row items-center gap-2">
                 <Text class={`flex-1 ${TYPE.caption} text-muted-foreground`}>{t("hist.pickTwo")}</Text>
                 <Btn label={t("hist.trash")} icon={I.Trash2} size="sm" variant="ghost" testID="history-trash" disabled={validPicked().length !== 1} tooltip={t("hist.trashHint")} onPress={trashPicked} />

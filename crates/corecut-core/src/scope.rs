@@ -239,7 +239,7 @@ pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<Dirty
             mark(c.file_id, DirtyReason::PlainFallback);
         }
         if r2.contains(&c.field_id) {
-            let low_ratio = c.uncompressed_bytes.is_some_and(|u| {
+            let low_ratio = c.uncompressed_bytes.get().is_some_and(|u| {
                 (u as f64) < c.compressed_bytes as f64 * cfg.r2_min_compression_ratio
             });
             if c.codec.as_deref() == Some("UNCOMPRESSED") || low_ratio {
@@ -284,7 +284,13 @@ pub fn dirty_files(ds: &Dataset, a: &Assessment) -> BTreeMap<u64, BTreeSet<Dirty
     // partition — in every partition when the rule fired on the table, and in
     // a partition whose own disorder fires it otherwise.
     let table_r3 = field_set(RuleId::R3);
-    let groups = partition_groups(ds, a);
+    // Only the fields R3 marks are grouped (a wide table has thousands).
+    let marked: BTreeSet<i32> = table_r3
+        .iter()
+        .copied()
+        .chain(local_r3.iter().map(|(_, id)| *id))
+        .collect();
+    let groups = partition_groups_of(ds, a, Some(&marked));
     for (fid, by_part) in &groups {
         for (p, g) in by_part {
             if table_r3.contains(fid) || local_r3.contains(&(*p, *fid)) {
@@ -423,7 +429,17 @@ fn partition_dataset(src: &Dataset, rows: &PartRows, src_mod: u64) -> Dataset {
         files: rows.files.iter().map(|&i| src.files[i].clone()).collect(),
         chunks: rows.chunks.iter().map(|&i| src.chunks[i].clone()).collect(),
         indices: src.indices.clone(),
+        pages: Vec::new(),
     };
+    if !src.pages.is_empty() {
+        let ids: BTreeSet<u64> = d.files.iter().map(|f| f.file_id).collect();
+        d.pages = src
+            .pages
+            .iter()
+            .filter(|p| ids.contains(&p.file_id))
+            .cloned()
+            .collect();
+    }
     scale_extra_bytes(&mut d.fields, src_mod, &d.files);
     d
 }
@@ -440,6 +456,16 @@ pub struct LocalOverlap<'a> {
 
 /// The active chunks of each R3-eligible column, by partition.
 fn partition_groups<'a>(ds: &'a Dataset, a: &Assessment) -> Groups<'a> {
+    partition_groups_of(ds, a, None)
+}
+
+/// [`partition_groups`] of the fields in `only` (every eligible one for
+/// `None`).
+fn partition_groups_of<'a>(
+    ds: &'a Dataset,
+    a: &Assessment,
+    only: Option<&BTreeSet<i32>>,
+) -> Groups<'a> {
     let frag: BTreeMap<u64, &'a str> = ds
         .fragments
         .iter()
@@ -456,7 +482,11 @@ fn partition_groups<'a>(ds: &'a Dataset, a: &Assessment) -> Groups<'a> {
         .iter()
         .filter(|c| rules::r3_eligible(c))
         .map(|c| c.field_id)
+        .filter(|id| only.is_none_or(|o| o.contains(id)))
         .collect();
+    if eligible.is_empty() {
+        return BTreeMap::new();
+    }
     let mut out: Groups<'a> = BTreeMap::new();
     for c in &ds.chunks {
         if let Some(p) = parts.get(&c.file_id)
@@ -714,6 +744,12 @@ fn subset_with(s: &Snapshot, keep: &BTreeSet<u64>, cfg: &rules::RuleConfig) -> S
             .cloned()
             .collect(),
         indices: src.indices.clone(),
+        pages: src
+            .pages
+            .iter()
+            .filter(|p| keep.contains(&p.file_id))
+            .cloned()
+            .collect(),
     };
     // Probe counters belong to the whole scan.
     ds.meta.telemetry = Default::default();
@@ -785,8 +821,19 @@ pub fn partition_label(json: &str) -> String {
 
 /// Summary of a scope over the whole snapshot `s`.
 pub fn summary(s: &Snapshot, scope: &Scope) -> Result<ScopeSummary> {
-    let ids = file_ids(s, scope)?;
-    let dirty = dirty_files(&s.dataset, &s.assessment);
+    summary_with(s, scope, &dirty_files(&s.dataset, &s.assessment))
+}
+
+/// [`summary`] with the snapshot's dirty files already known.
+fn summary_with(
+    s: &Snapshot,
+    scope: &Scope,
+    dirty: &BTreeMap<u64, BTreeSet<DirtyReason>>,
+) -> Result<ScopeSummary> {
+    let ids = match scope {
+        Scope::Dirty => dirty.keys().copied().collect(),
+        _ => file_ids(s, scope)?,
+    };
     let total: u64 = active_data(&s.dataset).map(|f| f.size_bytes).sum();
     let (mut bytes, mut rows, mut dirty_files, mut dirty_bytes) = (0, 0, 0, 0);
     for f in active_data(&s.dataset).filter(|f| ids.contains(&f.file_id)) {
@@ -886,7 +933,7 @@ pub fn choices(s: &Snapshot) -> ScopeChoices {
     let mut recent = Vec::new();
     if active_data(ds).any(|f| f.mtime_ms.is_some()) {
         for h in [24, 168] {
-            if let Ok(sum) = summary(s, &Scope::RecentHours(h))
+            if let Ok(sum) = summary_with(s, &Scope::RecentHours(h), &dirty)
                 && sum.files > 0
             {
                 recent.push(ScopeChoice {

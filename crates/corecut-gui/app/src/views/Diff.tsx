@@ -6,10 +6,11 @@ import { DeltaBars } from "../charts";
 import { DataTable } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
-import { baseName, bytes, count, fixed, num, pct, signed, signedBytes } from "../format";
+import { baseName, bytes, count, fixed, num, pct, share, signed, signedBytes } from "../format";
+import type { Attribution, Cause, Scope, Share } from "../types";
 import * as I from "../icons";
-import { act, asDragItem, dataset, diffColumn, diffReport, dropOnDiff, rescanAndCompare, run, state } from "../store";
-import { Badge, Btn, Card, Icon, PageHeader, TABLE_CLASSES, Keyed, stableRows, tip, TYPE } from "../ui";
+import { act, asDragItem, dataset, diffColumn, diffReport, dropOnDiff, rescanAndCompare, run, setScope, state } from "../store";
+import { Badge, Btn, Card, FOCUS_RING, Icon, PageHeader, TABLE_CLASSES, Keyed, stableRows, tip, TYPE } from "../ui";
 
 /** The plan in view, held against the rescan: predicted and actual. */
 function PredictionCard() {
@@ -45,6 +46,80 @@ function Delta(props: { label: string; value: string; good: boolean | null; test
       <Text class={`text-[18px] font-semibold tabular-nums ${props.good === null ? "text-foreground" : props.good ? "text-good" : "text-high"}`}>{props.value}</Text>
       {props.sub ? <Text class="text-[12px] tabular-nums text-muted-foreground">{props.sub}</Text> : null}
     </View>
+  );
+}
+
+/** A cause's metric on one side, as it is counted. */
+function causeValue(c: Cause, v: string): string {
+  switch (c.metric) {
+    case "small_files":
+      return count(num(v) ?? 0);
+    case "wasted_bytes":
+      return bytes(num(v) ?? 0);
+    default:
+      return pct(v);
+  }
+}
+
+/** The scope a blamed writer or partition opens in the dataset in view, when it has one. */
+function scopeOf(kind: "writer" | "partition", name: string): Scope | null {
+  const c = state().scope_choices;
+  const list = kind === "writer" ? c?.writers : c?.partitions;
+  return list?.find((x) => x.label === name)?.scope ?? null;
+}
+
+/** A writer's or partition's share of a cause; pressed, the dataset in view is scoped to it. */
+function ShareChip(props: { kind: "writer" | "partition"; s: Share; testID: string }) {
+  const scope = () => scopeOf(props.kind, props.s.name);
+  const label = () => `${props.s.name} · ${share(props.s.share)} · ${t("diff.attrFiles", { n: count(props.s.files) })}`;
+  return (
+    <If when={scope()} else={<View testID={props.testID} class="rounded-md bg-muted px-2 py-0.5"><Text class="text-[12px] text-foreground line-clamp-1">{label()}</Text></View>}>
+      {(sc) => (
+        <View role="button" focusable focusVisibleStyle={FOCUS_RING()} testID={props.testID} accessibilityLabel={label()} tooltip={tip(t("diff.attrScope", { name: props.s.name }))} onPress={() => setScope(sc())} class="rounded-md bg-muted px-2 py-0.5 hover:bg-accent">
+          <Text class="text-[12px] text-foreground underline line-clamp-1">{label()}</Text>
+        </View>
+      )}
+    </If>
+  );
+}
+
+/** Who made it worse: each worse metric with the writers and partitions of the files blamed. */
+function AttributionCard(props: { a: Attribution }) {
+  const metric = (c: Cause) => (c.column ? t("diff.metricOf", { metric: t(`diff.metric.${c.metric}` as "diff.metric.small_files"), column: c.column }) : t(`diff.metric.${c.metric}` as "diff.metric.small_files"));
+  return (
+    <Card title={t("diff.attrTitle")} testID="attribution">
+      <Text testID="attr-added" class="text-[12px] tabular-nums text-muted-foreground">
+        {t("diff.attrAdded", { added: count(props.a.added_files), addedBytes: bytes(props.a.added_bytes), removed: count(props.a.removed_files), removedBytes: bytes(props.a.removed_bytes) })}
+      </Text>
+      <If when={props.a.causes.length > 0} else={<Text testID="attr-none" class="text-[13px] text-good">{t("diff.attrNone")}</Text>}>
+        <View class="gap-3">
+          <Each of={props.a.causes}>
+            {(c) => (
+              <View testID={`cause-${c().metric}`} class="gap-1">
+                <Text class="text-[13px] font-medium text-foreground">
+                  {t("diff.cause", { metric: metric(c()), before: causeValue(c(), c().before), after: causeValue(c(), c().after), files: count(c().files), bytes: bytes(c().bytes) })}
+                </Text>
+                <If when={c().writers.length > 0}>
+                  <View class="flex-row flex-wrap items-center gap-1.5">
+                    <Text class="w-[72px] text-[12px] text-muted-foreground">{t("diff.attrWriters")}</Text>
+                    <Each of={c().writers.slice(0, 3)}>{(w, i) => <ShareChip kind="writer" s={w()} testID={`cause-${c().metric}-writer-${i()}`} />}</Each>
+                  </View>
+                </If>
+                <If when={c().partitions.length > 0}>
+                  <View class="flex-row flex-wrap items-center gap-1.5">
+                    <Text class="w-[72px] text-[12px] text-muted-foreground">{t("diff.attrPartitions")}</Text>
+                    <Each of={c().partitions.slice(0, 3)}>{(p, i) => <ShareChip kind="partition" s={p()} testID={`cause-${c().metric}-partition-${i()}`} />}</Each>
+                  </View>
+                </If>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+      <If when={props.a.sampled || props.a.note}>
+        <Text class="text-[11px] text-muted-foreground">{props.a.note ?? t("diff.attrSampled")}</Text>
+      </If>
+    </Card>
   );
 }
 
@@ -198,6 +273,7 @@ export function Diff() {
                   <Findings testID="persisting" title={t("diff.persistingTitle")} list={r().persisting} tone="text-muted-foreground" icon={I.Clock} />
                 </View>
               </Card>
+              <If when={r().attribution}>{(a) => <AttributionCard a={a()} />}</If>
               <Each of={r().warnings}>
                 {(w) => (
                   <View class="flex-row items-center gap-2">

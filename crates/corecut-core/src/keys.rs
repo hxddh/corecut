@@ -82,7 +82,7 @@ fn orderable(c: &ColumnStats, cfg: &RuleConfig) -> bool {
         && !low_cardinality(c, cfg)
 }
 
-fn low_cardinality(c: &ColumnStats, cfg: &RuleConfig) -> bool {
+pub(crate) fn low_cardinality(c: &ColumnStats, cfg: &RuleConfig) -> bool {
     match &c.intra {
         Some(p) => p.max_distinct_endpoints as u64 <= cfg.r3_low_cardinality && p.endpoints_repeat,
         None => {

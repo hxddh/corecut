@@ -18,6 +18,10 @@ use std::time::Instant;
 use corecut_core::archive::{self, Archive, DEFAULT_MEM_BUDGET, Snapshot};
 use corecut_core::error::{CoreError, ErrorInfo, Result};
 use corecut_core::forensics::{self, Forensics, FragmentMatrix};
+/// The partition × time heat map lives in core (CLI and MCP show it too).
+pub use corecut_core::forensics::{
+    HEAT_BUCKETS, HEAT_PARTITIONS, HeatCell, HeatPartition, PartitionHeat, partition_heat,
+};
 use corecut_core::probe::{Budget, ProbeCx, ProbeTelemetry, StoreOptions, reader_for};
 use corecut_core::redact::Redactor;
 use corecut_core::report::{self, ColumnPhysics};
@@ -26,7 +30,7 @@ use corecut_core::scan::{DryRunEstimate, ScanOptions, reconcile, scan_with};
 use corecut_core::scope::{self, Scope, ScopeChoices, ScopeSummary};
 use corecut_core::sim::sample::{SampleOptions, SampleReport};
 use corecut_core::sim::scripts::{Dialect, ScriptOptions};
-use corecut_core::sim::{self, Projection, SimPlan};
+use corecut_core::sim::{self, AutoPlan, Projection, SimPlan};
 use corecut_core::sql::{QueryResult, SandboxOptions, SandboxSession};
 use corecut_core::{Location, keycodec::KeyKind};
 use futures::channel::oneshot;
@@ -138,6 +142,12 @@ pub struct ScanRequest {
     /// The columns queries filter on (the Columns page's query keys); empty:
     /// the table's own sort order, else its layout.
     pub keys: Vec<String>,
+    /// Read a directory with a `_delta_log/` as plain Parquet files
+    /// (`--as-parquet`).
+    pub as_parquet: bool,
+    /// Read every data file's footer, however large the table
+    /// (`--full-footers`).
+    pub full_footers: bool,
 }
 
 fn non_blank(v: &Option<String>) -> Option<String> {
@@ -197,6 +207,8 @@ impl ScanRequest {
             rewrite_prefixes,
             skip_orphans: self.skip_orphans,
             keys: self.keys.clone(),
+            as_parquet: self.as_parquet,
+            full_footers: self.full_footers,
             ..defaults
         })
     }
@@ -236,6 +248,8 @@ pub struct StateView {
     pub column: Option<String>,
     pub sortable_columns: Vec<String>,
     pub plan: SimPlan,
+    /// The plan's query as the CLI spells it (`point:user_id,range:ts:5`).
+    pub query_text: String,
     pub projection: Option<Projection>,
     pub sample: Option<SampleReport>,
     pub diff: Option<report::DiffReport>,
@@ -328,115 +342,13 @@ struct Derived {
     forensics: Forensics,
     matrix: FragmentMatrix,
     heat: Option<PartitionHeat>,
+    /// The recommended plan, computed on first request for the query it
+    /// was asked for (the plan's query and file size).
+    auto: Mutex<Option<(AutoBase, Arc<AutoPlan>)>>,
 }
 
-/// Small files written per partition per time bucket: the partition × time
-/// heat map (the Writers & History page). Partitions are those with the most
-/// small files, at most [`HEAT_PARTITIONS`]; the time buckets span the small
-/// files' modification times.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PartitionHeat {
-    /// A file under this size counts as small (a quarter of the rules'
-    /// target file size, as R4 counts them).
-    pub small_bytes: u64,
-    /// The start of each bucket (ms); every bucket is `bucket_ms` long.
-    pub buckets: Vec<i64>,
-    pub bucket_ms: i64,
-    /// The partitions shown, most small files first: their JSON and label.
-    pub partitions: Vec<HeatPartition>,
-    /// Partitions holding a small file, shown or not.
-    pub partition_count: usize,
-    /// The non-empty cells.
-    pub cells: Vec<HeatCell>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct HeatPartition {
-    pub partition: String,
-    pub label: String,
-    pub files: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct HeatCell {
-    /// Index in [`PartitionHeat::partitions`].
-    pub p: usize,
-    /// Index in [`PartitionHeat::buckets`].
-    pub b: usize,
-    pub files: u64,
-    pub bytes: u64,
-}
-
-/// Most partitions the heat map shows (as the treemaps' tiles).
-pub const HEAT_PARTITIONS: usize = 120;
-/// Time buckets of the heat map.
-pub const HEAT_BUCKETS: usize = 24;
-
-/// The partition × time heat map of `snap`, `None` with fewer than two
-/// partitions holding small files or without modification times.
-pub fn partition_heat(snap: &Snapshot) -> Option<PartitionHeat> {
-    let ds = &snap.dataset;
-    let small_bytes = (snap.assessment.config.r4_target_file_bytes / 4).max(1);
-    let part_of: BTreeMap<u64, &str> = ds
-        .fragments
-        .iter()
-        .filter_map(|f| f.partition.as_deref().map(|p| (f.fragment_id, p)))
-        .collect();
-    let small: Vec<(&str, i64, u64)> = ds
-        .files
-        .iter()
-        .filter(|f| f.is_live_data() && f.size_bytes < small_bytes)
-        .filter_map(|f| {
-            let p = f.fragment_id.and_then(|i| part_of.get(&i)).copied()?;
-            Some((p, f.mtime_ms?, f.size_bytes))
-        })
-        .collect();
-    let mut per_part: BTreeMap<&str, u64> = BTreeMap::new();
-    for (p, _, _) in &small {
-        *per_part.entry(p).or_insert(0) += 1;
-    }
-    if per_part.len() < 2 {
-        return None;
-    }
-    let mut ranked: Vec<(&str, u64)> = per_part.iter().map(|(p, n)| (*p, *n)).collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-    ranked.truncate(HEAT_PARTITIONS);
-    let index: BTreeMap<&str, usize> = ranked
-        .iter()
-        .enumerate()
-        .map(|(i, (p, _))| (*p, i))
-        .collect();
-    let lo = small.iter().map(|x| x.1).min()?;
-    let hi = small.iter().map(|x| x.1).max()?;
-    let bucket_ms = ((hi - lo) / HEAT_BUCKETS as i64 + 1).max(60_000);
-    let n = (((hi - lo) / bucket_ms) as usize + 1).min(HEAT_BUCKETS);
-    let mut grid: BTreeMap<(usize, usize), (u64, u64)> = BTreeMap::new();
-    for (p, at, size) in &small {
-        let Some(&pi) = index.get(p) else { continue };
-        let b = (((at - lo) / bucket_ms) as usize).min(n - 1);
-        let c = grid.entry((pi, b)).or_insert((0, 0));
-        c.0 += 1;
-        c.1 += size;
-    }
-    Some(PartitionHeat {
-        small_bytes,
-        buckets: (0..n).map(|i| lo + i as i64 * bucket_ms).collect(),
-        bucket_ms,
-        partitions: ranked
-            .iter()
-            .map(|(p, files)| HeatPartition {
-                partition: (*p).to_string(),
-                label: scope::partition_label(p),
-                files: *files,
-            })
-            .collect(),
-        partition_count: per_part.len(),
-        cells: grid
-            .into_iter()
-            .map(|((p, b), (files, bytes))| HeatCell { p, b, files, bytes })
-            .collect(),
-    })
-}
+/// What a recommendation depends on besides the snapshot.
+type AutoBase = (sim::QueryShape, u64);
 
 /// Reports derived per (archive, scope), most recent first: going back to
 /// a scope seen before (a partition, then another, then the first again)
@@ -524,6 +436,7 @@ fn derive(current: &Archive, sc: &Scope, snap: &Snapshot) -> Derived {
         forensics: fx,
         matrix: forensics::fragment_matrix(snap),
         heat: partition_heat(snap),
+        auto: Mutex::new(None),
     }
 }
 
@@ -1331,19 +1244,28 @@ impl AppBridge {
             cmd.push_str(" --rewrite dirty");
         }
         if p.query != sim::QueryShape::default() {
-            let q = match p.query.op {
-                sim::QueryOp::Point => "point".to_string(),
-                sim::QueryOp::Range => format!("range:{}", p.query.range_pct),
-            };
-            let part = if p.query.partition_filter {
-                "+partition"
-            } else {
-                ""
-            };
-            cmd.push_str(&format!(" --query {q}{part}"));
+            // The CLI spelling round-trips every query, named columns too.
+            cmd.push_str(&format!(" --query {}", sh_quote(&p.query.to_string())));
         }
         if s.scope != Scope::All {
             cmd.push_str(&format!(" --scope {}", sh_quote(&s.scope.to_string())));
+        }
+        // Query keys chosen in the app judge the snapshot as they do here.
+        let declared = s
+            .current
+            .as_ref()
+            .map(|a| a.snapshot.assessment.config.keys.clone())
+            .unwrap_or_default();
+        for k in &declared {
+            cmd.push_str(&format!(" --key {}", sh_quote(k)));
+        }
+        // A scan option that changes what the snapshot holds: the snapshot
+        // to simulate on is made the same way.
+        if let (Some(uri), true) = (&s.scan_uri, s.scan_options.as_parquet) {
+            cmd = format!(
+                "corecut scan {} --as-parquet -o {archive} && {cmd}",
+                sh_quote(uri)
+            );
         }
         corecut_core::redact::scrub(&cmd)
     }
@@ -1639,6 +1561,7 @@ impl AppBridge {
             column: s.column.clone(),
             sortable_columns: s.snapshot().map(|x| sortable_of(&x)).unwrap_or_default(),
             plan: s.plan.clone(),
+            query_text: s.plan.query.to_string(),
             projection: s.projection.clone(),
             sample: s.sample.clone(),
             diff: s.diff.clone(),
@@ -1771,6 +1694,68 @@ impl AppBridge {
             .derived
             .as_ref()
             .and_then(|d| d.heat.clone())
+    }
+
+    /// The recommended plan for the snapshot in view, judged by the plan's
+    /// query (and target file size): computed on first request, off the
+    /// UI thread, and kept with the scope's other reports.
+    pub fn auto_plan(&self) -> Result<Option<Arc<AutoPlan>>> {
+        let (snap, derived, base, sc) = {
+            let s = lock(&self.state);
+            (
+                s.snapshot(),
+                s.derived.clone(),
+                (s.plan.query.clone(), s.plan.target_file_mb),
+                s.scope.clone(),
+            )
+        };
+        let (Some(snap), Some(d)) = (snap, derived) else {
+            return Ok(None);
+        };
+        if let Some((b, a)) = d.auto.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && *b == base
+        {
+            return Ok(Some(Arc::clone(a)));
+        }
+        let plan = SimPlan {
+            query: base.0.clone(),
+            target_file_mb: base.1,
+            ..SimPlan::default()
+        };
+        let a = Arc::new(sim::auto_plan(
+            &snap,
+            &plan,
+            None,
+            &ScriptOptions {
+                partitions: match sc {
+                    Scope::Partition(p) => vec![p],
+                    _ => Vec::new(),
+                },
+                ..ScriptOptions::default()
+            },
+        )?);
+        *d.auto.lock().unwrap_or_else(|e| e.into_inner()) = Some((base, Arc::clone(&a)));
+        Ok(Some(a))
+    }
+
+    /// A query as the CLI spells it, checked against the snapshot in view
+    /// (every column it names exists) with the rest of the plan in view.
+    pub fn parse_query(&self, text: &str) -> Result<sim::QueryShape> {
+        let q: sim::QueryShape = text.parse()?;
+        let (snap, plan) = {
+            let s = lock(&self.state);
+            (s.snapshot(), s.plan.clone())
+        };
+        if let Some(snap) = snap {
+            sim::validate(
+                &snap,
+                &SimPlan {
+                    query: q.clone(),
+                    ..plan
+                },
+            )?;
+        }
+        Ok(q)
     }
 
     pub fn state_json(&self) -> String {

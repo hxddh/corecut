@@ -230,7 +230,7 @@
 | 严重度 | 按影响 `w × x` 定级后，再按受影响字节封顶：< 1 GiB 最高 Low，< 10 GiB 最高 Medium，< 100 GiB 最高 High；R4 按合并能减少的文件（或行组）数封顶：< 1000 Low，< 10000 Medium，< 100000 High |
 | R4 | 不再有整表规模保护（`r4_min_total_targets` 默认 0）；文件数 ≥ 4 × 理想文件数（每个分区 ⌈字节 / target⌉ 之和）才触发；小行组按文件内理想行组数判断。需重写的小文件只取能按 4:1 合并的分区中的文件 |
 | 旧快照 | `Assessment.rules_version`（3）。打开或 peek 2.x 归档时按 3.0 规则重新评估（沿用其阈值）。归档表新增列（`dataset_meta.table_keys`、`fields.extra_bytes`）在旧归档中缺失时取默认值 |
-| 大表 | 数据文件超过 1000 个的 Iceberg 表（按 manifest list 的文件计数）默认由 manifest 建模：对查询键与至多 6 个时间、整数列，按 manifest 的 `lower_bounds`/`upper_bounds`/`column_sizes`/`null_value_counts` 每个文件建一个列块（与 footer 同样的键编码，时间统一为微秒）；其他列的字节累计到 `fields.extra_bytes`；footer 只读按路径 FNV 哈希抽出的约 200 个文件（`--full-footers` 全读），文件 `probe` 记为 `skipped:manifest`，警告 `W_FOOTER_SAMPLE`。R1、R2 与小行组在有 footer 的文件上测量后按字节外推；写入方分组只含有 footer 的文件（`Forensics.writers_sampled`）。footer 改为流式处理（`ScanCtx::probe_each`），fragment 查找用索引。规模门禁：100 万文件 × 50 列、仅元数据，扫描加评估加归档 < 5 分钟、峰值 RSS < 4 GB |
+| 大表 | 数据文件超过 1000 个的 Iceberg 表（按 manifest list 的文件计数）默认由 manifest 建模：对查询键与至多 6 个时间、整数列，按 manifest 的 `lower_bounds`/`upper_bounds`/`column_sizes`/`null_value_counts` 每个文件建一个列块（与 footer 同样的键编码，时间统一为微秒）；其他列的字节累计到 `fields.extra_bytes`；footer 只读按路径 FNV 哈希抽出的约 200 个文件（`--full-footers` 全读），文件 `probe` 记为 `skipped:manifest`，警告 `W_FOOTER_SAMPLE`。R1、R2 与小行组在有 footer 的文件上测量后按字节外推；写入方分组只含有 footer 的文件（`Forensics.writers_sampled`）。footer 改为流式处理（`ScanCtx::probe_each`），fragment 查找用索引。规模门禁：100 万文件 × 50 列、仅元数据，扫描加评估加归档 < 5 分钟、峰值 RSS < 4 GB。Delta（6.0）：活跃数据文件超过 1000 个时同样只读约 200 个抽样文件的 footer，其余文件由 `add.stats`（或检查点的 `stats_parsed`）建模：`numRecords` 为行数，查询键与至多 6 个时间、整数、小数列取 `minValues`/`maxValues`/`nullCount`（按列映射的物理名查找）；日志不记列大小，按抽样 footer 中各列占文件字节的比例分摊，其余列累计到 `fields.extra_bytes`。截断的字符串最大值按前缀加 `0xFF` 作上界，毫秒精度的时间戳最大值扩到该毫秒末；字符串前缀短于 64 个字符（`delta.dataSkippingStringPrefixLength`，默认 32）的列与日志里没有统计的查询键（`delta.dataSkippingNumIndexedCols`，默认前 32 列，或 `delta.dataSkippingStatsColumns`）退回抽样 footer 判断，警告 `W_DELTA_STATS_LIMITED` |
 | 投射 | 编解码器系数按每种 codec 实际持有的字节加权；只有排序首列的读取比例（分区表取分区内）降到原来的 90% 以下才给出回本次数，否则说明不会减少读取；只合并文件的方案说明全表扫描打开的文件数变化 |
 | 预测与实际 | `sim::check(projection, after)`：文件数、数据量、排序首列读取比例的预测值与实际值及误差，均在 ±25%（读取比例另允许 5 个百分点）内为 `within`。CLI `sim … --check after.corecut`；App 的“重新扫描并对比”在有计划时于对比页显示 |
 | 减法 | CLI 列表只对查询键显示读取比例与文件比例，并附图例；`scan` 末尾给出下一步命令；修复计划输出改为“按 X 查找读取 A → B”，不适用的漏斗阶段不显示。App 修复计划默认只显示排序列、codec 与目标文件大小，其余收进“更多选项”；结果首格为读取比例 |
@@ -519,7 +519,7 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 
 ---
 
-## 4. 统一物理模型（7 张表）
+## 4. 统一物理模型（7 张表，6.0 起另有可选的 `chunk_pages`）
 
 每张表都带 `dataset_id`。以下 `*_bytes` 一律为 `u64`。
 
@@ -532,6 +532,7 @@ Lance 文件已知 `file_metadata_size_bytes` 时不使用 $W$，见 §3.3.3。
 | `files` | (dataset_id, file_id) | fragment_id, path(脱敏), kind(`data`/`position_delete`/`equality_delete`/`deletion_vector`/`lance_deletion`/`manifest`/`metadata`/`index`/`other`), reachability(`active`/`historical_only`/`unreferenced_orphan`/`unreferenced_recent`/`unknown`), size_bytes, meta_bytes, row_count, mtime, writer(created_by), encryption, tombstoned_bytes |
 | `chunks` | (dataset_id, file_id, unit_ordinal, field_id) | unit = 行组 / Lance 列页组；compressed_bytes, uncompressed_bytes, codec, encodings, data_page_plain_ratio(可空), dict_present, null_count, distinct_count(可空), min_sort_key, max_sort_key, min_display, max_display, has_bloom, has_page_index |
 | `table_indices` | (dataset_id, index_id) | name, kind, fields, covered_fragments, uncovered_fragments, size_bytes |
+| `chunk_pages`（6.0，可选） | (dataset_id, file_id, unit_ordinal, field_id) | 只给扫描时已知的查询键列块（声明的键、表自己的键、文件的首个 `sorting_columns`），且只在读了 footer 的文件上：pages（数据页数）、point_share（点查选中该行组后要读的该列块字节比例，见 §7.5）。没有页统计时不写这张表，旧版本 Corecut 校验其摘要后忽略它，新版本读旧归档时视为空 |
 
 ### 4.1 keycodec
 
@@ -700,14 +701,21 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
 - 选中有脏文件且收益 > 0 的组，按收益降序。投射以整个快照报告：之前为整表；之后为未动文件加上选中切片的投射（文件、单元、字节逐项相加），重写字节与回收字节只算选中切片。分区内 EBSF 合成为 $I' = I + r\,(e'_{sel} - e_{sel})$（$r$ 为选中行占比），全局 EBSF 按 $I'/I$ 等比缩放。方案没有排序列而选中部分有乱序时（Parquet / Iceberg），自动按键列首列排序。报告选中组、字节占比、消除的多余扫描占比与物化的删除行占比。
 - 脚本：Hive 目录分区与 Iceberg 恒等分区（分区字段名即列名）生成 `WHERE (k = v AND …) OR …`；Iceberg 日期按天数转为 `DATE '…'`。时间戳或其他变换分区、未分区表的脏文件无法用谓词精确表达，脚本注明后回退为全表语句。作用域为单个分区时，全表方案同样限定在该分区。
 
-### 7.5 四级裁剪漏斗（`--query point|range:<pct>[+partition]`）
+### 7.5 四级裁剪漏斗（`--query point|range:<pct>|point:<col>,range:<col>:<pct>[+partition]`）
 
 对键列（首个排序列，否则最大的可排序列）上的查询，四级比例连乘到活跃字节（重写前）与目标数据字节（重写后）：
 
 1. 全表活跃字节。
 2. 分区裁剪：带分区过滤时为 $\sum_p \frac{r_p}{R}\frac{b_p}{B}$；否则为 1。
 3. Zone Map：重写前为 §5.7 的比例（带分区过滤时按分区计算后按行加权）；重写后对排序首列取投射的 EBSF（带分区过滤时除以第 2 级比例），范围查询再加 $w$（曲线为 $w^{1/k}$），且不超过重写前。
-4. Bloom 与索引（仅点查）：存活单元 $S = U \cdot f_2 \cdot f_3$，Bloom 保留 $\min(1, (1 + 0.01(S-1))/S)$；Lance 标量索引按页计，存活页 $P = \lceil R \cdot f_2 \cdot f_3 / 8192 \rceil$，保留 $1/P$。两者各按覆盖率加权后取较小者。重写后标量索引覆盖率为 1（压缩后 `optimize_indices`，排序重写后脚本重建）。带分区过滤时，重写后的 Zone Map 比例优先取投射的分区内 EBSF。页索引只报告覆盖率。
+3b. 页索引（6.0，仅当某个谓词列有跨多页的页统计时出现，`stage = "pages"`）：扫描时对查询键列读取 ColumnIndex 与 OffsetIndex（在已读的文件尾部时不另读，否则合并成尽量少的范围读取，间隔 64 KiB 以内合并，单文件上限 16 MiB），每个列块记页数和 point_share：查找值从该列块的行中抽取（页内均匀），读包含它的每一页（按页字节加权；全空页不读，没有可用界的页总读）。有序的页约为 1/页数，每页都覆盖整个列块时为 1。Zone Map 选中的每个列块再乘 $\min(1, s_c + w_c)$，$s_c$ 为其 point_share，$w_c$ 为范围宽度除以该列块自身跨度（点查为 0）；没有页统计的列块按整行组读。其他列按同样的行读取（由各自的 OffsetIndex 定位）。重写后：按该列排序时页也有序，点查读其行组中的一页，$f'_{3b} = \min(f'_3, \text{spread} + e'/P')$，$P'$ = 重写后每个单元的行数 ÷ 现在多页列块的每页行数（写入方的页大小只能从被分成多页的列块读出；全是单页列块时不出现这一级），按有页统计的字节占比加权；不按该列排序时保持重写前的页裁剪比例。`funnel.predicates` 的 `pages_before`/`pages_after` 给出每列的结果，`assumptions` 写入 `page_index`。
+4. Bloom 与索引（仅点查）：存活单元 $S = U \cdot f_2 \cdot f_3$，Bloom 保留 $\min(1, (1 + 0.01(S-1))/S)$；Lance 标量索引按页计，存活页 $P = \lceil R \cdot f_2 \cdot f_3 / 8192 \rceil$，保留 $1/P$。两者各按覆盖率加权后取较小者。重写后标量索引覆盖率为 1（压缩后 `optimize_indices`，排序重写后脚本重建）。带分区过滤时，重写后的 Zone Map 比例优先取投射的分区内 EBSF。Bloom 作用在 Zone Map 留下的单元上，页裁剪在留下的单元之内，两者相乘。有页索引但扫描时没有读到页统计的列（不是当时已知的查询键）只报告覆盖率。
+
+**多列谓词（6.0）**：`--query point:user_id,range:ts:5[+partition]` 对具名列做 AND 查询；旧写法 `point`、`range:5` 仍指键列，序列化不变（`predicates` 为空时省略）。每列按上面第 3、4 级各算一次：Zone Map 比例 $f_{3,i}$ 连乘（**独立性假设**：元数据里没有列间相关性，漏斗说明与 `assumptions` 中的 `independence` 都写明），且不低于一个单元 $1/(U f_2)$；Bloom 只作用于点查列，存活单元中持有该值的一个单元保留，其余单元以 $\prod_i (1 - 0.99\,b_i)$ 通过（$b_i$ 为该列 Bloom 覆盖率）。`funnel.predicates` 给出每列单独的 Zone Map 比例。
+
+**删除文件读放大（6.0）**：`funnel.deletes` 统计活跃删除文件（位置删除、删除向量、等值删除、Lance 删除文件；悬空和仅被分支引用的不算）随数据一起读的字节：只属于一个数据文件的（含拆散在多个数据文件上的删除向量文件）按查询保留比例 $f_2 f_3 f_4$ 计；等值删除和不属于单个数据文件的位置删除按整个分区计（带分区过滤时为 $f_2$，否则为 1）。全表重写后为 0，微创重写只去掉被重写文件的删除文件。查询读取字节 = 第 4 级 + 删除文件字节；删除文件超过第 4 级的 5% 时漏斗说明会写出。
+
+**自动方案（6.0，`sim --auto`，MCP `simulate_relayout` 的 `auto: true`）**：候选 = 查询键（查询里的列优先，再取 §5.6 的查询键，至多 3 个）各自排序，以及两两组合在脚本引擎支持的曲线上（Iceberg：Z-order；Delta：Z-order，液态聚簇表为 Hilbert；Parquet、Lance 不用曲线）× 点查列（多值）加不加 Bloom（仅 Spark Parquet 与 Iceberg 脚本能写）× 全表重写；回本最快的一个再试微创重写（发现所指文件和选中部分都不到 90% 字节时才试：微创投射要对选中部分重新评估）。只在 R1 或 R2 已触发时加 ZSTD(3)。键列查询先固定到第一个查询键，所有候选按同一个查询评估。每个候选只跑第一阶段投射（不抽样；键列的列块与混合编码列的字节只读一遍，所有候选共用），读取字节取上述漏斗的“查询读取字节”，回本查询数 = 重写字节 ÷ 每次查询少读的字节。节省不到 1% 的不算；节省达到最好方案一半的候选按回本查询数排序，其余排在后面；同分取改动小的。输出所选方案、前 3 名对比、所选方案的投射与维护脚本，以及查询形状、键来源、排序规则等假设；没有候选能少读时不给方案并说明原因。
 
 ---
 
@@ -721,8 +729,8 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
   - `findings.json`
   - `sql/evidence.sql`：每个 `evidence_sql_id` 对应一条查询
   - `tables/{name}.parquet`：ZSTD(3) 压缩
-- **打开**：mmap 整个文件 → 用中央目录定位条目 → 对 `tables/*.parquet` 的切片（`Bytes` 零拷贝视图）用 parquet-rs 解码 → `Appender::append_record_batch` 写入**进程私有的内存 DuckDB**。
-- **内存预算**：预计解码体积超过 `--mem-budget`（默认 2 GiB）时返回 `E_ARCHIVE_TOO_LARGE`。不做临时目录回退（见 §0.4）。
+- **打开**：读入整个文件 → 用中央目录定位条目 → 对 `tables/*.parquet` 的切片（`Bytes` 零拷贝视图）用 parquet-rs 逐批解码成数据集的行，不保留解码后的表（6.0 起）。SQL 沙盒打开时从数据集重建各表，分批 `Appender::append_record_batch` 写入**进程私有的内存 DuckDB**，与归档中存的表逐格相同。
+- **内存预算**：常驻的行（列块约 170 字节一行）加归档文件大小超过预算（默认 6 GiB，6.0 前为按解码体积计的 2 GiB）时返回 `E_ARCHIVE_TOO_LARGE`。不做临时目录回退（见 §0.4）。
 - 原归档文件只以只读方式打开，任意数量的 GUI / CLI / MCP 进程可以并发使用而不会互相加锁。
 
 ### 8.2 SQL 沙盒（`sql`、MCP、GUI 证据抽屉共用 `SandboxSession`）
@@ -756,8 +764,8 @@ corecut inspect <in.corecut> [--column <name>] [--file-id <id>] [--skyline-bucke
                 [--scope <scope>] [--forensics | --matrix | --scopes] [--json]
 corecut sim <in.corecut> [--order-by c1,c2] [--curve zorder|hilbert] [--codec zstd:3]
             [--bloom c1,c2] [--target-file-mb N] [--scope <scope>] [--rewrite full|dirty]
-            [--query point|range:<pct>[+partition]] [--sample-mb M] [--source <uri>]
-            [--emit-sql <dialect>] [--json]
+            [--query point|range:<pct>|point:<col>,range:<col>:<pct>[+partition]]
+            [--auto] [--sample-mb M] [--source <uri>] [--emit-sql <dialect>] [--json]
 corecut diff <before.corecut> <after.corecut> [--json]
 corecut sql <in.corecut> "<readonly_sql>" [--json] [--timeout 10s]
 corecut mcp [--allow-root <path|uri>]...
@@ -788,7 +796,8 @@ corecut mcp [--allow-root <path|uri>]...
 
 - 使用 stdio JSON-RPC，协议版本按实现时的最新稳定版。优先使用官方 Rust SDK `rmcp`，实现时核实其 API；若不合适，手写 JSON-RPC 也可接受。
 - 工具：`scan_dataset`、`get_overview_and_findings`、`inspect_forensics`、`inspect_column_physics`、`simulate_relayout`（只做第一阶段；第二阶段需显式传 `sample_mb`）、`diff_snapshots`、`run_evidence_sql`。
-- `scan_dataset` 接受 `skip_orphans`（同 CLI `--no-orphans`）。
+- `scan_dataset` 接受 `skip_orphans`（同 CLI `--no-orphans`）、`as_parquet`（同 `--as-parquet`）与 `full_footers`（同 `--full-footers`）；GUI 扫描选项有同样两项。
+- `inspect_forensics` 另返回 `heat`：分区 × 时间的小文件热力（`forensics::partition_heat`，与 CLI `inspect --forensics --json` 的 `heat` 相同；少于两个含小文件的分区时为 `null`）。
 - `get_overview_and_findings`、`inspect_forensics`、`inspect_column_physics`、`simulate_relayout` 接受 `scope`（同 CLI `--scope`）；`simulate_relayout` 另接受 `rewrite` 与 `query`。
 - `scan_dataset` 与 `simulate_relayout` 接受可选的 S3 连接参数 `profile`、`endpoint`、`region`、`path_style`、`anonymous`（`anonymous` 与 `profile` 互斥），与 CLI 的同名选项一致；第二阶段抽样用调用时给出的连接读取原始数据。
 - `scan_dataset` 的本地路径必须位于 `--allow-root` 白名单之内；没有配置白名单时只允许扫描远端 URI。

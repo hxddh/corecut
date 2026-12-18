@@ -50,6 +50,58 @@ pub struct ScriptOptions {
     pub partitions: Vec<String>,
 }
 
+/// The dialect a format's scripts are written in unless one is asked for.
+pub fn default_dialect(format: Format) -> Dialect {
+    match format {
+        Format::Parquet => Dialect::Duckdb,
+        Format::Iceberg => Dialect::Iceberg,
+        Format::Delta => Dialect::Spark,
+        Format::Lance => Dialect::LanceMaintenance,
+    }
+}
+
+/// What a dialect's script carries out on a format, as [`emit`] writes
+/// it: a plan asking for more is written with a comment saying what
+/// stands in for it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Capabilities {
+    /// The script sorts (or clusters) by the plan's columns.
+    pub sorts: bool,
+    /// Lexicographic `ORDER BY` on two or more columns.
+    pub multi_column_order: bool,
+    /// The space-filling curves it applies.
+    pub curves: Vec<Curve>,
+    /// It writes Bloom filters.
+    pub bloom: bool,
+}
+
+/// What `dialect` carries out on `s` (nothing when it has no script for
+/// the format).
+pub fn capabilities(dialect: Dialect, s: &Snapshot) -> Capabilities {
+    let c = |sorts, multi_column_order, curves: &[Curve], bloom| Capabilities {
+        sorts,
+        multi_column_order,
+        curves: curves.to_vec(),
+        bloom,
+    };
+    match (dialect, s.dataset.meta.format) {
+        (Dialect::Duckdb, Format::Parquet) => c(true, true, &[], false),
+        (Dialect::Spark, Format::Parquet) => c(true, true, &[], true),
+        (Dialect::Iceberg | Dialect::Spark, Format::Iceberg) => {
+            c(true, true, &[Curve::ZOrder], true)
+        }
+        (Dialect::Trino, Format::Iceberg) => c(true, true, &[], false),
+        // Liquid clustering orders by a Hilbert curve; otherwise
+        // OPTIMIZE … ZORDER BY stands in for any order.
+        (Dialect::Spark, Format::Delta) if !delta_clustering(s).is_empty() => {
+            c(true, false, &[Curve::Hilbert], false)
+        }
+        (Dialect::Spark, Format::Delta) => c(true, false, &[Curve::ZOrder], false),
+        (Dialect::LanceMaintenance, Format::Lance) => c(true, true, &[], false),
+        _ => Capabilities::default(),
+    }
+}
+
 /// `'…'` with quotes doubled (ANSI: DuckDB, Trino).
 pub fn sql_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))

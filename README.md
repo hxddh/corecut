@@ -47,8 +47,8 @@ every format to one model of files, row groups (fragments) and column chunks.
   pinning old snapshots, and a fragment × index matrix.
 - **Surgical rewrites and the pruning funnel.** Rewrite only the partitions
   worth it, ranked by return, with scripts that name them; follow a point or
-  range query through partition, zone-map and Bloom/index pruning. Every
-  projection lists the assumptions it rests on.
+  range query through partition, zone-map, page-index and Bloom/index
+  pruning. Every projection lists the assumptions it rests on.
 
 Severity weighs size: a finding about less than 1 GiB is at most Low (10 GiB
 Medium, 100 GiB High), small files by how many compaction would remove. A
@@ -57,7 +57,8 @@ scan says what a lookup on the key reads — "41% → 3%" — rather than an ind
 **Large tables.** An Iceberg table of more than 1,000 data files is modelled
 from its manifests: per-file bounds and column sizes, with the footers of a
 200-file sample for encodings and row groups (`--full-footers` reads them
-all). A million files of fifty columns scan in minutes within 4 GB.
+all). A Delta table of more than 1,000 files is modelled from its log's file
+statistics the same way, column sizes estimated from the sample. A million files of fifty columns scan in minutes within 4 GB.
 
 Snapshots are `.corecut` archives: deterministic, optionally redacted with
 a salt, comparable with `corecut diff` or in the app.
@@ -100,8 +101,9 @@ corecut sim events.corecut --order-by event_time --curve zorder --codec zstd:3 \
 corecut sim events.corecut --order-by event_time --rewrite dirty --query range:5+partition \
   --emit-sql iceberg --table prod.db.events
 corecut scan s3://bucket/warehouse/events --key event_time  # the column queries filter on
+corecut sim events.corecut --auto --query point:user_id,range:event_time:5   # the plan that pays back soonest
 corecut sim before.corecut --order-by event_time --check after.corecut   # did the rewrite do what it said?
-corecut diff before.corecut after.corecut
+corecut diff before.corecut after.corecut --annotations github   # what got worse, and which writer/partition did it
 corecut report events.corecut -o events.html            # or .md: the diagnosis to share
 corecut scan s3://bucket/warehouse/events --fail-on high --annotations github   # a CI gate
 corecut scan s3://bucket/warehouse/events --keep-history ./history   # the app's History reads it
@@ -264,7 +266,10 @@ leave the server.
 
 `scan_dataset` and `simulate_relayout` take `profile`, `endpoint`, `region`,
 `path_style` and `anonymous` for S3; `scan_dataset` also takes
-`skip_orphans` and `keys` (the columns queries filter on). The inspection and simulation tools and `run_evidence_sql`
+`skip_orphans`, `keys` (the columns queries filter on), `as_parquet` and
+`full_footers` (as the CLI's `--as-parquet` and `--full-footers`).
+`inspect_forensics` also returns `heat`, the partition × time map of small
+files (as `inspect --forensics --json`). The inspection and simulation tools and `run_evidence_sql`
 take `scope`; `simulate_relayout` takes `rewrite` and `query`.
 
 Every tool has a `title`, `annotations` (read-only, open-world) and an

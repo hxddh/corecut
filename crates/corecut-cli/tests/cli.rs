@@ -338,6 +338,77 @@ fn diff_order_and_shared_salt_redaction() {
     }
 }
 
+/// `shuffled` plus three small files a streaming writer added.
+fn grown(dir: &Path) {
+    shuffled(dir);
+    let files: Vec<GenFile> = (0..3i64)
+        .map(|i| {
+            GenFile::new(
+                &format!("s{i}.parquet"),
+                parquet_gen::int_file_by(
+                    &(0..100).map(|r| r * 3 + i).collect::<Vec<_>>(),
+                    2,
+                    100,
+                    "flink-streamer",
+                ),
+            )
+        })
+        .collect();
+    write_dir(dir, &files);
+}
+
+#[test]
+fn diff_attributes_what_got_worse() {
+    let t = tempfile::tempdir().unwrap();
+    let (before, after) = (t.path().join("before"), t.path().join("after"));
+    shuffled(&before);
+    grown(&after);
+    let (ba, aa) = (t.path().join("b.corecut"), t.path().join("a.corecut"));
+    for (d, a) in [(&before, &ba), (&after, &aa)] {
+        let o = scan_to(d, a, &[]);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let o = run(&["diff", &p(&ba), &p(&aa), "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let env = json_of(&o);
+    let at = &env["data"]["attribution"];
+    assert_eq!(at["added_files"], 3);
+    assert_eq!(at["causes"][0]["metric"], "small_files");
+    assert_eq!(at["causes"][0]["writers"][0]["name"], "flink-streamer");
+    assert_eq!(at["causes"][0]["writers"][0]["share"], "1.000000");
+    // Human output and CI annotations name the writer.
+    let o = run(&["diff", &p(&ba), &p(&aa), "--annotations", "github"]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("Attribution"), "{out}");
+    assert!(out.contains("small files 8 → 11"), "{out}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.lines().any(|l| l
+            .starts_with("::warning title=Corecut diff%3A small files got worse::")
+            && l.contains("writer flink-streamer")),
+        "{err}"
+    );
+    // Nothing got worse the other way round: no attribution, no annotation.
+    let o = run(&[
+        "diff",
+        &p(&aa),
+        &p(&ba),
+        "--json",
+        "--annotations",
+        "github",
+    ]);
+    assert!(json_of(&o)["data"].get("attribution").is_none());
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("::warning"));
+    let o = run(&["diff", &p(&ba), &p(&aa), "--annotations", "gitlab"]);
+    assert_ne!(o.status.code(), Some(0));
+}
+
 #[test]
 fn concurrent_readers_never_block() {
     let t = tempfile::tempdir().unwrap();
@@ -1588,6 +1659,23 @@ fn mcp_tools_have_metadata_and_outputs_match_their_schemas() {
         json!({"archive": a, "column": "id"}),
     );
     call(&mut m, "diff_snapshots", json!({"before": a, "after": b}));
+    // A writer that added small files is named in `attribution`.
+    grown(&root.join("grown"));
+    let g = call(
+        &mut m,
+        "scan_dataset",
+        json!({"uri": p(&root.join("grown")), "keys": ["id"]}),
+    )["archive"]
+        .clone();
+    let d = call(&mut m, "diff_snapshots", json!({"before": a, "after": g}));
+    assert_eq!(
+        d["attribution"]["causes"][0]["metric"], "small_files",
+        "{d}"
+    );
+    assert_eq!(
+        d["attribution"]["causes"][0]["writers"][0]["name"],
+        "flink-streamer"
+    );
     call(
         &mut m,
         "rank_datasets",
@@ -1604,6 +1692,22 @@ fn mcp_tools_have_metadata_and_outputs_match_their_schemas() {
         "simulate_relayout",
         json!({"archive": b, "order_by": ["id"]}),
     );
+    // An automatic plan: these small files already make one row group, so
+    // nothing pays (the projection is null, the reason says why).
+    let auto = call(
+        &mut m,
+        "simulate_relayout",
+        json!({"archive": a, "auto": true, "query": "point:id"}),
+    );
+    assert!(auto["projection"].is_null(), "{auto}");
+    assert!(auto["auto"]["reason"].is_string(), "{auto}");
+    assert_eq!(auto["auto"]["query"]["predicates"][0]["column"], "id");
+    // What `auto` chooses cannot be passed beside it.
+    let r = m.tool(
+        "simulate_relayout",
+        json!({"archive": a, "auto": true, "order_by": ["id"]}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
     call(
         &mut m,
         "run_evidence_sql",
@@ -1680,5 +1784,152 @@ fn delta_logs_are_replayed_unless_as_parquet() {
             .unwrap()
             .iter()
             .any(|w| w["code"] == "W_FOREIGN_TABLE_FORMAT")
+    );
+
+    // The same choice over MCP.
+    let mut m = Mcp::start(t.path());
+    m.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    m.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let r = m.tool("scan_dataset", json!({"uri": p(&data)}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(
+        r["structuredContent"]["overview"]["totals"]["active_data_files"],
+        2
+    );
+    let r = m.tool("scan_dataset", json!({"uri": p(&data), "as_parquet": true}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(
+        r["structuredContent"]["overview"]["totals"]["active_data_files"],
+        3
+    );
+    drop(m.child.stdin.take());
+    assert!(m.child.wait().unwrap().success());
+}
+
+/// The partition × time heat map of small files: in `inspect --forensics
+/// --json` and in MCP `inspect_forensics`.
+#[test]
+fn forensics_show_where_small_files_land() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let files: Vec<GenFile> = (0..3)
+        .flat_map(|d| {
+            (0..=d).map(move |f| {
+                GenFile::new(
+                    &format!("dt=2026-01-0{}/part-{f}.parquet", d + 1),
+                    parquet_gen::int_file(&(0..400).collect::<Vec<_>>(), 4, 100),
+                )
+            })
+        })
+        .collect();
+    write_dir(&data, &files);
+    let arc = t.path().join("a.corecut");
+    assert_eq!(scan_to(&data, &arc, &[]).status.code(), Some(0));
+
+    let o = run(&["inspect", &p(&arc), "--forensics", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let env = json_of(&o);
+    // The forensics object is unchanged, `heat` is added.
+    assert!(env["data"]["cohorts"].is_array(), "{env}");
+    let heat = &env["data"]["heat"];
+    assert_eq!(heat["partition_count"], 3, "{env}");
+    assert_eq!(heat["partitions"][0]["label"], "dt=2026-01-03");
+    assert_eq!(heat["partitions"][0]["files"], 3);
+    let o = run(&["inspect", &p(&arc), "--forensics"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        text.contains("Small files") && text.contains("dt=2026-01-03"),
+        "{text}"
+    );
+
+    let mut m = Mcp::start(t.path());
+    m.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    m.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let r = m.tool("inspect_forensics", json!({"archive": p(&arc)}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"]["heat"]["partition_count"], 3, "{r}");
+    let tools = m.request("tools/list", json!({}));
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    let find = |n: &str| tools.iter().find(|x| x["name"] == n).unwrap().clone();
+    assert!(find("inspect_forensics")["outputSchema"]["properties"]["heat"].is_object());
+    assert_eq!(
+        find("scan_dataset")["inputSchema"]["properties"]["as_parquet"]["type"],
+        "boolean"
+    );
+    drop(m.child.stdin.take());
+    assert!(m.child.wait().unwrap().success());
+}
+
+/// `sim --auto`: the plan is chosen for the query, with its projection,
+/// its runners-up and its script.
+#[test]
+fn sim_auto_chooses_the_plan_for_the_query() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let files: Vec<GenFile> = (0..8i64)
+        .map(|i| {
+            let vals: Vec<i64> = (0..100_000).map(|r| r * 8 + i).collect();
+            GenFile::new(
+                &format!("p{i}.parquet"),
+                parquet_gen::int_file(&vals, 4, 100_000),
+            )
+        })
+        .collect();
+    write_dir(&data, &files);
+    let arc = t.path().join("a.corecut");
+    assert_eq!(scan_to(&data, &arc, &[]).status.code(), Some(0));
+
+    let o = run(&["sim", &p(&arc), "--auto", "--target-file-mb", "1", "--json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let env = json_of(&o);
+    let d = &env["data"];
+    assert_eq!(
+        d["auto"]["plan"]["order_by"],
+        json!(["id"]),
+        "{}",
+        d["auto"]
+    );
+    assert_eq!(d["auto"]["query"]["predicates"][0]["column"], "id");
+    assert_eq!(d["auto"]["dialect"], "duckdb");
+    let top = d["auto"]["top"].as_array().unwrap();
+    assert!(!top.is_empty() && top.len() <= 3);
+    assert!(top[0]["read_after"].as_u64() < top[0]["read_before"].as_u64());
+    assert!(top[0]["payback_queries"].as_u64().is_some());
+    assert_eq!(d["projection"]["plan"]["order_by"], json!(["id"]));
+    assert!(d["script"].as_str().unwrap().contains("ORDER BY \"id\""));
+    // The projection and script appear once, not again under `auto`.
+    assert!(d["auto"].get("projection").is_none() && d["auto"].get("script").is_none());
+
+    let o = run(&[
+        "sim",
+        &p(&arc),
+        "--auto",
+        "--target-file-mb",
+        "1",
+        "--query",
+        "range:id:10",
+    ]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("automatic plan for `range:id:10`"), "{out}");
+    assert!(out.contains("▸ ORDER BY id"), "{out}");
+    assert!(out.contains("assumes:"), "{out}");
+
+    // What --auto chooses cannot be given beside it.
+    let o = run(&["sim", &p(&arc), "--auto", "--order-by", "id"]);
+    assert_eq!(o.status.code(), Some(2));
+    // A query on a column the table lacks.
+    let o = run(&["sim", &p(&arc), "--auto", "--query", "point:nope", "--json"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        json_of(&o)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown column `nope`")
     );
 }

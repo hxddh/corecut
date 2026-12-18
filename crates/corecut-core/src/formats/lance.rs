@@ -15,8 +15,8 @@ use super::field_row;
 use crate::error::{CoreError, Result, warn};
 use crate::keycodec::KeyKind;
 use crate::model::{
-    ChunkRow, Encryption, FileKind, FileRow, FragmentRow, ProbeStatus, Reachability, SnapshotRow,
-    TableIndexRow,
+    ChunkRow, EncList, Encryption, FileKind, FileRow, FragmentRow, OptU64, ProbeStatus,
+    Reachability, SnapshotRow, TableIndexRow,
 };
 use crate::probe::ListEntry;
 use crate::probe::tail::{FetchOpts, Tail, fetch_tail};
@@ -1359,28 +1359,28 @@ fn add_data_file(
             field_id: field,
             row_count: rows,
             compressed_bytes: bytes,
-            uncompressed_bytes: None,
-            unencoded_bytes: None,
+            uncompressed_bytes: OptU64::NONE,
+            unencoded_bytes: OptU64::NONE,
             codec: None,
             encodings: stats
                 .column_layouts
                 .get(unit as usize)
                 .cloned()
                 .flatten()
-                .map(|l| vec![format!("{LAYOUT_PREFIX}{l}")])
+                .map(|l| EncList::new([format!("{LAYOUT_PREFIX}{l}")]))
                 .unwrap_or_default(),
             data_page_plain_ratio: None,
             dict_present: false,
-            null_count: None,
-            distinct_count: None,
+            null_count: OptU64::NONE,
+            distinct_count: OptU64::NONE,
             min_sort_key: None,
             max_sort_key: None,
             min_display: None,
             max_display: None,
             has_bloom: false,
             has_page_index: false,
-            min_rank: None,
-            max_rank: None,
+            min_rank: OptU64::NONE,
+            max_rank: OptU64::NONE,
         });
     };
     if !stats.column_bytes.is_empty() {

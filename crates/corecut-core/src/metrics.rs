@@ -386,7 +386,43 @@ pub fn column_overlap(chunks: &[&ChunkRow]) -> ColumnOverlap {
 /// pruning, with the window's start drawn from the row distribution
 /// (spec §5.7). `width = 0` is the EBSF.
 pub fn range_fraction(chunks: &[&ChunkRow], width: f64) -> Option<f64> {
-    let (iv, _) = intervals(chunks);
+    fraction(chunks, width, None)
+}
+
+/// [`range_fraction`], each chunk's share of what it reads scaled by
+/// `inner(chunk, w)` once the predicate hits it, `w` being the predicate's
+/// width over the chunk's own span (0 for a point, infinite on a chunk of
+/// one value): what a reader prunes inside a chunk it cannot skip (its
+/// pages).
+pub fn range_fraction_with(
+    chunks: &[&ChunkRow],
+    width: f64,
+    inner: &dyn Fn(&ChunkRow, f64) -> f64,
+) -> Option<f64> {
+    fraction(chunks, width, Some(inner))
+}
+
+type Inner<'a> = Option<&'a dyn Fn(&ChunkRow, f64) -> f64>;
+
+fn fraction(chunks: &[&ChunkRow], width: f64, inner: Inner<'_>) -> Option<f64> {
+    let axis = Axis::of(chunks);
+    // The intervals, with the chunk each comes from.
+    let mut iv = Vec::with_capacity(chunks.len());
+    let mut of = Vec::with_capacity(chunks.len());
+    for c in chunks {
+        if let (Some(lo), Some(hi)) = (&c.min_sort_key, &c.max_sort_key) {
+            let (a, b) = (axis.pos(lo), axis.pos(hi));
+            if a.is_finite() && b.is_finite() {
+                iv.push(Interval {
+                    lo: a.min(b),
+                    hi: a.max(b),
+                    bytes: c.compressed_bytes,
+                    rows: c.row_count,
+                });
+                of.push(*c);
+            }
+        }
+    }
     if iv.is_empty() {
         return None;
     }
@@ -429,9 +465,24 @@ pub fn range_fraction(chunks: &[&ChunkRow], width: f64) -> Option<f64> {
     };
     let f: f64 = iv
         .iter()
-        .map(|i| {
+        .zip(&of)
+        .map(|(i, c)| {
             let hit = (below(i.hi, true) - below(i.lo - w, false)).max(0.0) / m;
-            i.bytes as f64 / b * hit.min(1.0)
+            let inside = match inner {
+                None => 1.0,
+                Some(g) => {
+                    let span = i.hi - i.lo;
+                    let rel = if w <= 0.0 {
+                        0.0
+                    } else if span > 0.0 {
+                        w / span
+                    } else {
+                        f64::INFINITY
+                    };
+                    g(c, rel).clamp(0.0, 1.0)
+                }
+            };
+            i.bytes as f64 / b * hit.min(1.0) * inside
         })
         .sum();
     Some(f.clamp(0.0, 1.0))
@@ -639,6 +690,7 @@ pub mod fixed6 {
 mod tests {
     use super::*;
     use crate::keycodec::{KeyKind, int_key};
+    use crate::model::{EncList, OptU64};
 
     #[test]
     fn range_fraction_is_the_ebsf_at_zero_width_and_grows_with_it() {
@@ -665,22 +717,22 @@ mod tests {
             field_id: 1,
             row_count: rows,
             compressed_bytes: bytes,
-            uncompressed_bytes: None,
-            unencoded_bytes: None,
+            uncompressed_bytes: OptU64::NONE,
+            unencoded_bytes: OptU64::NONE,
             codec: None,
-            encodings: vec![],
+            encodings: EncList::default(),
             data_page_plain_ratio: None,
             dict_present: false,
-            null_count: None,
-            distinct_count: None,
-            min_sort_key: Some(int_key(KeyKind::Int, lo)),
-            max_sort_key: Some(int_key(KeyKind::Int, hi)),
+            null_count: OptU64::NONE,
+            distinct_count: OptU64::NONE,
+            min_sort_key: Some(int_key(KeyKind::Int, lo).into()),
+            max_sort_key: Some(int_key(KeyKind::Int, hi).into()),
             min_display: None,
             max_display: None,
             has_bloom: false,
             has_page_index: false,
-            min_rank: None,
-            max_rank: None,
+            min_rank: OptU64::NONE,
+            max_rank: OptU64::NONE,
         }
     }
 
@@ -793,8 +845,8 @@ mod tests {
             let mut c = chunk(0, 0, 10, 10);
             let lo = format!("{prefix}{:04}", i * 10);
             let hi = format!("{prefix}{:04}", i * 10 + 9);
-            c.min_sort_key = Some(crate::keycodec::bytes_key(lo.as_bytes(), false));
-            c.max_sort_key = Some(crate::keycodec::bytes_key(hi.as_bytes(), true));
+            c.min_sort_key = Some(crate::keycodec::bytes_key(lo.as_bytes(), false).into());
+            c.max_sort_key = Some(crate::keycodec::bytes_key(hi.as_bytes(), true).into());
             cs.push(c);
         }
         let o = column_overlap(&refs(&cs));

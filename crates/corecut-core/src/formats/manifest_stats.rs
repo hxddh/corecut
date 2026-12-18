@@ -19,7 +19,12 @@ pub const MANIFEST_FIRST_FILES: u64 = 1_000;
 pub const DEFAULT_FOOTER_SAMPLE: usize = 200;
 /// At most this many columns get per-file intervals (besides query keys).
 pub const MAX_ORDERED_COLUMNS: usize = 6;
-/// `files.probe` of a data file modelled from its manifest entry.
+/// String bounds shorter than this cannot place sorted keys that share a
+/// prefix (paths, URLs, tenant ids) apart: such a column is judged from
+/// the footers read instead.
+pub const MIN_USEFUL_TRUNCATION: usize = 64;
+/// `files.probe` of a data file modelled from its manifest entry (an
+/// Iceberg manifest, or a Delta log's file statistics).
 pub const MANIFEST: &str = "manifest";
 
 /// How one column's bounds are decoded.

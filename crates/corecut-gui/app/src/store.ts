@@ -8,7 +8,7 @@ import { Corecut } from "corecut-native";
 import { Menu } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { saveKeys, savedKeys } from "./prefs";
-import type { ColumnPhysics, ColumnStats, DragItem, Finding, Forensics, FragmentMatrix, PartitionHeat, ScanRequest, Scope, SimPlan, State, ViewName } from "./types";
+import type { AutoPlan, ColumnPhysics, ColumnStats, DragItem, Finding, Forensics, FragmentMatrix, PartitionHeat, ScanRequest, Scope, SimPlan, State, ViewName } from "./types";
 
 /** The heavy parts last read, by name: kept (the same objects) while their
  *  fingerprint stays, so the views that read only them do no work. */
@@ -215,6 +215,35 @@ export const forensics = scopeReport<Forensics>(() => Corecut.forensics());
 export const matrix = scopeReport<FragmentMatrix>(() => Corecut.matrix());
 /** Small files per partition and time bucket in the scope in view. */
 export const heat = scopeReport<PartitionHeat>(() => Corecut.heat());
+
+/** What the recommendation is judged by besides the scope in view: the
+ *  plan's query and file size, and the query keys (a key change judges
+ *  the dataset again). */
+const autoKey = computed(() => `${viewKey()}|${state().query_text}|${state().plan.target_file_mb}|${JSON.stringify(dataset()?.keys.keys ?? [])}`);
+const autoLoad = computed(
+  async () => {
+    if (autoKey().startsWith("none|")) return null;
+    try {
+      return JSON.parse(await Corecut.autoPlan()) as AutoPlan | null;
+    } catch {
+      return null;
+    }
+  },
+  { initialValue: null as AutoPlan | null },
+);
+/** The recommended plan for the scope in view (computed off the UI thread). */
+export const recommended = computed<AutoPlan | null>(() => (dataset() ? autoLoad() : null));
+
+/** Whether `a` is the plan in view. */
+export function isPlan(a: SimPlan): boolean {
+  return JSON.stringify(a) === JSON.stringify(state().plan);
+}
+
+/** Loads a recommended plan and shows it on the Fix Plan page. */
+export function useRecommended(plan: SimPlan) {
+  setPlan(plan);
+  show("simulator");
+}
 
 /** The query keys order is judged on. */
 export function queryKeys(): string[] {

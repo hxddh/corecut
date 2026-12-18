@@ -597,7 +597,7 @@ async fn lance_structural_encodings_are_exposed() {
         .dataset
         .chunks
         .iter()
-        .map(|c| c.encodings.clone())
+        .map(|c| c.encodings.to_strings())
         .collect();
     assert_eq!(
         layouts,

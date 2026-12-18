@@ -249,6 +249,7 @@ async fn the_funnel_narrows_stage_by_stage() {
         op: QueryOp::Point,
         range_pct: 5,
         partition_filter: true,
+        ..QueryShape::default()
     };
     let p = sim::project(&s, &plan, None).unwrap();
     let f = p.funnel.as_ref().expect("funnel");
@@ -274,6 +275,7 @@ async fn the_funnel_narrows_stage_by_stage() {
         op: QueryOp::Range,
         range_pct: 10,
         partition_filter: false,
+        ..QueryShape::default()
     };
     let r = sim::project(&s, &plan, None).unwrap();
     let rf = r.funnel.unwrap();
@@ -350,6 +352,7 @@ async fn a_hot_partition_stays_dirty_under_clean_history() {
             op: QueryOp::Point,
             range_pct: 5,
             partition_filter: true,
+            ..QueryShape::default()
         },
         ..SimPlan::default()
     };

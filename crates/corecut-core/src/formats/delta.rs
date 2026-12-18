@@ -21,7 +21,6 @@ use crate::keycodec::KeyKind;
 use crate::model::{
     Encryption, FileKind, FileRow, FragmentRow, ProbeStatus, Reachability, SnapshotRow,
 };
-use crate::probe::tail::{FetchOpts, fetch_tail};
 use crate::redact::scrub;
 use crate::scan::{Builder, Classifier, DryRunEstimate, Listed, ScanCtx};
 
@@ -191,18 +190,45 @@ fn arrow_json(a: &dyn arrow_array::Array, i: usize) -> Json {
         D::UInt64 => a.as_primitive::<UInt64Type>().value(i).into(),
         D::Float32 => float(f64::from(a.as_primitive::<Float32Type>().value(i))),
         D::Float64 => float(a.as_primitive::<Float64Type>().value(i)),
-        D::Date32 => a.as_primitive::<Date32Type>().value(i).into(),
-        D::Timestamp(TimeUnit::Second, _) => {
-            a.as_primitive::<TimestampSecondType>().value(i).into()
+        // Dates, timestamps and decimals (only `stats_parsed` has them)
+        // in the text the JSON `stats` write them as.
+        D::Date32 => chrono::DateTime::from_timestamp(
+            i64::from(a.as_primitive::<Date32Type>().value(i)) * 86_400,
+            0,
+        )
+        .map_or(Json::Null, |d| d.format("%Y-%m-%d").to_string().into()),
+        D::Timestamp(unit, tz) => {
+            let (v, per_s, fmt) = match unit {
+                TimeUnit::Second => (
+                    a.as_primitive::<TimestampSecondType>().value(i),
+                    1,
+                    "%Y-%m-%dT%H:%M:%S",
+                ),
+                TimeUnit::Millisecond => (
+                    a.as_primitive::<TimestampMillisecondType>().value(i),
+                    1_000,
+                    "%Y-%m-%dT%H:%M:%S%.3f",
+                ),
+                TimeUnit::Microsecond => (
+                    a.as_primitive::<TimestampMicrosecondType>().value(i),
+                    1_000_000,
+                    "%Y-%m-%dT%H:%M:%S%.6f",
+                ),
+                TimeUnit::Nanosecond => (
+                    a.as_primitive::<TimestampNanosecondType>().value(i),
+                    1_000_000_000,
+                    "%Y-%m-%dT%H:%M:%S%.9f",
+                ),
+            };
+            let nanos = (v.rem_euclid(per_s) * (1_000_000_000 / per_s)) as u32;
+            chrono::DateTime::from_timestamp(v.div_euclid(per_s), nanos).map_or(Json::Null, |d| {
+                let t = d.naive_utc().format(fmt).to_string();
+                Json::String(if tz.is_some() { t + "Z" } else { t })
+            })
         }
-        D::Timestamp(TimeUnit::Millisecond, _) => {
-            a.as_primitive::<TimestampMillisecondType>().value(i).into()
-        }
-        D::Timestamp(TimeUnit::Microsecond, _) => {
-            a.as_primitive::<TimestampMicrosecondType>().value(i).into()
-        }
-        D::Timestamp(TimeUnit::Nanosecond, _) => {
-            a.as_primitive::<TimestampNanosecondType>().value(i).into()
+        D::Decimal128(_, scale) => {
+            let v = a.as_primitive::<Decimal128Type>().value(i);
+            Json::String(decimal_text(v, i32::from(*scale)))
         }
         D::Utf8 => a.as_string::<i32>().value(i).into(),
         D::LargeUtf8 => a.as_string::<i64>().value(i).into(),
@@ -251,6 +277,18 @@ fn arrow_json(a: &dyn arrow_array::Array, i: usize) -> Json {
         }
         _ => Json::Null,
     }
+}
+
+/// `unscaled × 10^-scale` as decimal text.
+fn decimal_text(v: i128, scale: i32) -> String {
+    if scale <= 0 {
+        return v.to_string();
+    }
+    let digits = v.unsigned_abs().to_string();
+    let s = scale as usize;
+    let padded = format!("{digits:0>width$}", width = s + 1);
+    let (int, frac) = padded.split_at(padded.len() - s);
+    format!("{}{int}.{frac}", if v < 0 { "-" } else { "" })
 }
 
 // ---------------------------------------------------------------------------
@@ -498,6 +536,9 @@ struct FileAction {
     deletion_ts: Option<i64>,
     /// The commit that wrote it (`None` from a checkpoint).
     version: Option<u64>,
+    /// The column statistics an `add` carries (`stats`, else
+    /// `stats_parsed`, as JSON text), for a table modelled from its log.
+    col_stats: Option<Box<str>>,
 }
 
 impl FileAction {
@@ -506,6 +547,13 @@ impl FileAction {
             Some(Json::String(s)) => serde_json::from_str::<Json>(s).ok(),
             _ => j.get("stats_parsed").filter(|v| v.is_object()).cloned(),
         };
+        let col_stats = stats
+            .as_ref()
+            .filter(|s| s.get("minValues").is_some() || s.get("nullCount").is_some())
+            .map(|s| match j.get("stats") {
+                Some(Json::String(t)) => t.as_str().into(),
+                _ => s.to_string().into_boxed_str(),
+            });
         Some(Self {
             path: j.get("path")?.as_str()?.to_string(),
             partition: j
@@ -526,6 +574,7 @@ impl FileAction {
             dv: j.get("deletionVector").and_then(Dv::parse),
             deletion_ts: j.get("deletionTimestamp").and_then(Json::as_i64),
             version,
+            col_stats,
         })
     }
 
@@ -585,7 +634,8 @@ impl Replay {
                     }
                 }
                 "remove" => {
-                    if let Some(f) = FileAction::parse(body, version) {
+                    if let Some(mut f) = FileAction::parse(body, version) {
+                        f.col_stats = None;
                         let k = f.key();
                         self.live.remove(&k);
                         self.tombstones.insert(k, f);
@@ -698,7 +748,7 @@ pub fn parse_interval_ms(s: &str) -> Option<i64> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-enum SType {
+pub(super) enum SType {
     Prim(String),
     Struct(Vec<SNode>),
     Array(Box<SType>),
@@ -707,11 +757,11 @@ enum SType {
 
 /// A struct field of the table schema.
 #[derive(Debug, Clone)]
-struct SNode {
-    logical: String,
-    physical: String,
-    id: Option<i32>,
-    ty: SType,
+pub(super) struct SNode {
+    pub(super) logical: String,
+    pub(super) physical: String,
+    pub(super) id: Option<i32>,
+    pub(super) ty: SType,
 }
 
 fn parse_type(t: &Json, mapped: bool) -> SType {
@@ -1266,6 +1316,34 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             .unwrap_or_else(|| decode(raw))
     };
 
+    // A large table is modelled from its log's file statistics, with the
+    // footers of a sample (as a large Iceberg table from its manifests).
+    let live_files = replay.live.len() as u64;
+    let stats_plan = (!ctx.opts.full_footers
+        && live_files > super::manifest_stats::MANIFEST_FIRST_FILES)
+        .then(|| {
+            let partition_cols: BTreeSet<String> = md
+                .get("partitionColumns")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Json::as_str)
+                .map(|p| {
+                    part_cols
+                        .get(p)
+                        .map_or_else(|| p.to_string(), |(n, _)| n.clone())
+                })
+                .collect();
+            super::delta_stats::plan(
+                b,
+                &fields,
+                &partition_cols,
+                &ctx.opts.keys,
+                &|k| conf(k).map(str::to_string),
+                (ctx.opts.footer_sample as f64 / live_files as f64).min(1.0),
+            )
+        });
+    let mut modelled: Vec<super::delta_stats::FileBounds> = Vec::new();
     let mut ref_keys: BTreeSet<String> = BTreeSet::new();
     let mut probes: Vec<(u64, String, u64)> = Vec::new();
     let mut engine_of: HashMap<u64, String> = HashMap::new();
@@ -1352,12 +1430,20 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             engine_of.insert(id, e);
         }
         match &key {
-            Some(k) => probes.push((id, k.clone(), size)),
+            Some(k) => match (&stats_plan, &a.col_stats, rows) {
+                (Some(p), Some(st), Some(n)) if !super::manifest_stats::sampled(k, p.rate) => {
+                    modelled.push(p.file(id, n, st));
+                }
+                _ => probes.push((id, k.clone(), size)),
+            },
             None => {
                 b.files[id as usize].probe =
                     ProbeStatus::Skipped("data file in another store".into());
             }
         }
+    }
+    for a in replay.live.values_mut() {
+        a.col_stats = None;
     }
     // Removed files the retention still protects: time travel reads them.
     let live_paths: BTreeSet<&str> = replay.live.keys().map(|(p, _)| p.as_str()).collect();
@@ -1479,43 +1565,34 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         })),
     );
 
-    // Footers of the live data files, column names mapped back to logical ones.
+    // Footers of the live data files, column names mapped back to logical
+    // ones; the page indexes of the query keys known now come with them.
+    let page_keys = super::parquet::PageKeys::new(
+        super::delta_stats::physical_paths(b, &fields, &ctx.opts.keys),
+        b.table_keys
+            .iter()
+            .map(|k| k.field_id)
+            .filter(|id| mapped && FieldRegistry::is_explicit(*id))
+            .collect::<Vec<_>>(),
+    );
+    let page_keys = &page_keys;
     let fields = Arc::new(fields);
     let mut mismatched: Vec<(u64, i32)> = Vec::new();
     ctx.probe_each(
         probes,
         |(_, key, size)| async move {
-            let tail = fetch_tail(
-                ctx.reader,
-                &key,
-                FetchOpts {
-                    known_size: (size > 0).then_some(size),
-                    meta_hint: None,
-                    max_gaps: 1,
-                },
-                ctx.calib,
-                ctx.cx,
-                super::parquet::need,
-            )
-            .await?;
-            match tail {
-                None => Ok(None),
-                Some(t) => Ok(Some((
-                    t.total_size,
-                    super::parquet::parse_footer(&t, &key)?,
-                ))),
-            }
+            super::parquet::read_footer(ctx, &key, size, None, page_keys).await
         },
         |(id, _, _), r| match r {
             Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
-            Ok(Some((size, footer))) => {
+            Ok(Some((size, footer, pages))) => {
                 let f = fields.clone();
                 let widened = footer
                     .metadata
                     .as_ref()
                     .map(|md| widened_columns(md, &f))
                     .unwrap_or_default();
-                super::parquet::add_footer_with(b, id, size, footer, &move |md, reg| {
+                super::parquet::add_footer_with(b, id, size, footer, pages, &move |md, reg| {
                     register_mapped(md, reg, &f, mapped)
                 });
                 for path in widened {
@@ -1528,6 +1605,10 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         },
     )
     .await?;
+    super::parquet::finish_pages(ctx, b).await?;
+    if let Some(p) = &stats_plan {
+        super::delta_stats::finish(b, p, modelled);
+    }
     // A column whose files were written before its type was widened keeps
     // the old encoding of its bounds: no interval rather than a wrong one.
     if !mismatched.is_empty() {
@@ -1645,6 +1726,22 @@ fn hidden_path(rel: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stats_parsed_cells_read_as_the_stats_text() {
+        use arrow_array::{Date32Array, Decimal128Array, TimestampMillisecondArray};
+        let d = Date32Array::from(vec![19_723]);
+        assert_eq!(arrow_json(&d, 0), json!("2024-01-01"));
+        let t = TimestampMillisecondArray::from(vec![1_704_067_200_123]).with_timezone("UTC");
+        assert_eq!(arrow_json(&t, 0), json!("2024-01-01T00:00:00.123Z"));
+        let ntz = arrow_array::TimestampMicrosecondArray::from(vec![-1]);
+        assert_eq!(arrow_json(&ntz, 0), json!("1969-12-31T23:59:59.999999"));
+        let dec = Decimal128Array::from(vec![-1250])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        assert_eq!(arrow_json(&dec, 0), json!("-12.50"));
+        assert_eq!(decimal_text(5, 3), "0.005");
+    }
 
     #[test]
     fn log_names() {
