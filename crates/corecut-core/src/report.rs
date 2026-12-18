@@ -564,13 +564,25 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
             .map(|k| k.path.clone())
             .collect()
     };
+    // Judged again, the after snapshot's assessment only: its dataset is
+    // not copied (millions of chunk rows on a wide table).
     let aligned;
-    let a: &Snapshot = if comparable_names
+    let aa: &crate::rules::Assessment = if comparable_names
         && !key_paths(b).is_empty()
         && key_paths(a) != key_paths(b)
     {
-        let mut x = a.clone();
-        x.with_keys(&key_paths(b));
+        let cfg = crate::rules::RuleConfig {
+            keys: key_paths(b),
+            ..a.assessment.config.clone()
+        };
+        // As `Snapshot::with_keys` judges it.
+        let x = if a.assessment.config.keys == cfg.keys {
+            a.assessment.clone()
+        } else {
+            let mut x = crate::rules::assess(&a.dataset, &cfg);
+            crate::scope::ensure_partitions(&a.dataset, &mut x);
+            x
+        };
         warnings.push(Warning::new(
             warn::DIFF_KEYS_ALIGNED,
             format!(
@@ -586,9 +598,9 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
         aligned = x;
         &aligned
     } else {
-        a
+        &a.assessment
     };
-    let (bt, at) = (&b.assessment.totals, &a.assessment.totals);
+    let (bt, at) = (&b.assessment.totals, &aa.totals);
     if b.dataset.meta.format != a.dataset.meta.format {
         warnings.push(Warning::new(
             warn::DIFF_FORMAT_CHANGED,
@@ -603,12 +615,8 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
             .iter()
             .map(|c| (c.path.as_str(), c))
             .collect();
-        let am: BTreeMap<&str, &ColumnStats> = a
-            .assessment
-            .columns
-            .iter()
-            .map(|c| (c.path.as_str(), c))
-            .collect();
+        let am: BTreeMap<&str, &ColumnStats> =
+            aa.columns.iter().map(|c| (c.path.as_str(), c)).collect();
         let names: BTreeSet<&str> = bm.keys().chain(am.keys()).copied().collect();
         for n in names {
             let (x, y) = (bm.get(n), am.get(n));
@@ -664,14 +672,9 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
                 .then(p.path.cmp(&q.path))
         });
     }
-    let rules = |s: &Snapshot| {
-        s.assessment
-            .findings
-            .iter()
-            .map(|f| f.rule)
-            .collect::<BTreeSet<_>>()
-    };
-    let (br, ar) = (rules(b), rules(a));
+    let rules =
+        |x: &crate::rules::Assessment| x.findings.iter().map(|f| f.rule).collect::<BTreeSet<_>>();
+    let (br, ar) = (rules(&b.assessment), rules(aa));
     DiffReport {
         before: DiffSide {
             dataset: summary(&b.dataset),
@@ -680,12 +683,11 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
         },
         after: DiffSide {
             dataset: summary(&a.dataset),
-            health_score: a.assessment.health_score,
+            health_score: aa.health_score,
             totals: at.clone(),
         },
         delta: DiffDelta {
-            health_score: i64::from(a.assessment.health_score)
-                - i64::from(b.assessment.health_score),
+            health_score: i64::from(aa.health_score) - i64::from(b.assessment.health_score),
             active_data_bytes: d(bt.active_data_bytes, at.active_data_bytes),
             active_data_files: d(bt.active_data_files, at.active_data_files),
             rows: d(bt.rows, at.rows),
