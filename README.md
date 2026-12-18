@@ -265,7 +265,10 @@ leave the server.
 
 `scan_dataset` and `simulate_relayout` take `profile`, `endpoint`, `region`,
 `path_style` and `anonymous` for S3; `scan_dataset` also takes
-`skip_orphans` and `keys` (the columns queries filter on). The inspection and simulation tools and `run_evidence_sql`
+`skip_orphans`, `keys` (the columns queries filter on), `as_parquet` and
+`full_footers` (as the CLI's `--as-parquet` and `--full-footers`).
+`inspect_forensics` also returns `heat`, the partition × time map of small
+files (as `inspect --forensics --json`). The inspection and simulation tools and `run_evidence_sql`
 take `scope`; `simulate_relayout` takes `rewrite` and `query`.
 
 Every tool has a `title`, `annotations` (read-only, open-world) and an

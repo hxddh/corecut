@@ -5,7 +5,7 @@ import { t } from "nsh/i18n";
 import { bytes, count, num, pct, share } from "../format";
 import { plural } from "../i18n";
 import * as I from "../icons";
-import { contextMenu, copyText, dataset, openColumn, openFinding, setKeys, setScope, show, simulateFix, simulateScope, sortable, state } from "../store";
+import { contextMenu, copyText, dataset, openColumn, openFinding, recommended, setKeys, setScope, show, simulateFix, simulateScope, sortable, state, useRecommended } from "../store";
 import type { Finding } from "../types";
 import { Badge, Btn, Card, EmptyState, Icon, PageHeader, severityText, severityTone, Stat, tip, FOCUS_RING } from "../ui";
 import { ColumnTreemap, HealthGauge, ReclaimBar, SizeHistogram } from "../charts";
@@ -109,6 +109,36 @@ function KeysCard() {
   );
 }
 
+/** The recommended plan in one line, a press from the Fix Plan page; or
+ *  why there is none. */
+function RecommendedCard() {
+  const a = () => recommended();
+  const best = () => a()?.top[0] ?? null;
+  return (
+    <If when={a() && (a()!.plan || a()!.reason)}>
+      <View testID="recommended" class="flex-row flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2">
+        <Icon icon={I.Wrench} size={14} class="text-muted-foreground" />
+        <If
+          when={a()!.plan && best()}
+          else={<Text testID="recommended-none" class="flex-1 text-[13px] text-muted-foreground">{t("ov.recommendedNone", { reason: a()!.reason ?? "" })}</Text>}
+        >
+          {(c) => (
+            <View class="flex-1 flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+              <Text testID="recommended-plan" class="text-[13px] font-medium text-foreground">{t("ov.recommended", { plan: c().summary })}</Text>
+              <Text testID="recommended-gain" class="text-[12px] tabular-nums text-muted-foreground">
+                {t("ov.recommendedGain", { bytes: bytes(c().read_before - c().read_after), n: count(c().payback_queries ?? 0) })}
+              </Text>
+            </View>
+          )}
+        </If>
+        <If when={a()!.plan}>
+          {(p) => <Btn label={t("ov.recommendedOpen")} size="sm" testID="recommended-open" onPress={() => useRecommended(p())} />}
+        </If>
+      </View>
+    </If>
+  );
+}
+
 export function Overview() {
   const o = () => dataset()!;
   const totals = () => o().totals;
@@ -172,6 +202,7 @@ export function Overview() {
           </View>
 
           <KeysCard />
+          <RecommendedCard />
 
           <Card
             title={t("ov.attention")}

@@ -1785,6 +1785,79 @@ fn delta_logs_are_replayed_unless_as_parquet() {
             .iter()
             .any(|w| w["code"] == "W_FOREIGN_TABLE_FORMAT")
     );
+
+    // The same choice over MCP.
+    let mut m = Mcp::start(t.path());
+    m.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    m.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let r = m.tool("scan_dataset", json!({"uri": p(&data)}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(
+        r["structuredContent"]["overview"]["totals"]["active_data_files"],
+        2
+    );
+    let r = m.tool("scan_dataset", json!({"uri": p(&data), "as_parquet": true}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(
+        r["structuredContent"]["overview"]["totals"]["active_data_files"],
+        3
+    );
+    drop(m.child.stdin.take());
+    assert!(m.child.wait().unwrap().success());
+}
+
+/// The partition × time heat map of small files: in `inspect --forensics
+/// --json` and in MCP `inspect_forensics`.
+#[test]
+fn forensics_show_where_small_files_land() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let files: Vec<GenFile> = (0..3)
+        .flat_map(|d| {
+            (0..=d).map(move |f| {
+                GenFile::new(
+                    &format!("dt=2026-01-0{}/part-{f}.parquet", d + 1),
+                    parquet_gen::int_file(&(0..400).collect::<Vec<_>>(), 4, 100),
+                )
+            })
+        })
+        .collect();
+    write_dir(&data, &files);
+    let arc = t.path().join("a.corecut");
+    assert_eq!(scan_to(&data, &arc, &[]).status.code(), Some(0));
+
+    let o = run(&["inspect", &p(&arc), "--forensics", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let env = json_of(&o);
+    // The forensics object is unchanged, `heat` is added.
+    assert!(env["data"]["cohorts"].is_array(), "{env}");
+    let heat = &env["data"]["heat"];
+    assert_eq!(heat["partition_count"], 3, "{env}");
+    assert_eq!(heat["partitions"][0]["label"], "dt=2026-01-03");
+    assert_eq!(heat["partitions"][0]["files"], 3);
+    let o = run(&["inspect", &p(&arc), "--forensics"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        text.contains("Small files") && text.contains("dt=2026-01-03"),
+        "{text}"
+    );
+
+    let mut m = Mcp::start(t.path());
+    m.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    m.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let r = m.tool("inspect_forensics", json!({"archive": p(&arc)}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"]["heat"]["partition_count"], 3, "{r}");
+    let tools = m.request("tools/list", json!({}));
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    let find = |n: &str| tools.iter().find(|x| x["name"] == n).unwrap().clone();
+    assert!(find("inspect_forensics")["outputSchema"]["properties"]["heat"].is_object());
+    assert_eq!(
+        find("scan_dataset")["inputSchema"]["properties"]["as_parquet"]["type"],
+        "boolean"
+    );
+    drop(m.child.stdin.take());
+    assert!(m.child.wait().unwrap().success());
 }
 
 /// `sim --auto`: the plan is chosen for the query, with its projection,

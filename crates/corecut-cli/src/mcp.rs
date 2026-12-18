@@ -254,6 +254,8 @@ fn tools() -> Value {
                 "max_transfer_mb": {"type": "integer", "minimum": 1},
                 "skip_orphans": {"type": "boolean", "description": "Skip orphan analysis; Iceberg and Lance tables are listed by their metadata directories only (much faster on large tables)"},
                 "keys": {"type": "array", "items": {"type": "string"}, "description": "Columns queries filter on: order is judged on these only (default: the table's sort order, else the column it is visibly written by)"},
+                "as_parquet": {"type": "boolean", "description": "Read a directory with a _delta_log/ as plain Parquet files (every file, removed ones included), as before Delta support"},
+                "full_footers": {"type": "boolean", "description": "Read every data file's footer; by default a large table is modelled from its metadata with the footers of a sample"},
                 "redact": {"type": "boolean"}
             })), "required": ["uri"]}
         },
@@ -514,6 +516,18 @@ fn output_schema(name: &str) -> Value {
                     }),
                     &["fragments", "indices"],
                 ),
+                "heat": {
+                    "type": ["object", "null"],
+                    "description": "Small files per partition per time bucket (partitions with the most small files); null with fewer than two such partitions",
+                    "properties": {
+                        "small_bytes": int,
+                        "buckets": arr(int.clone()),
+                        "bucket_ms": int,
+                        "partitions": arr(object.clone()),
+                        "partition_count": int,
+                        "cells": arr(object.clone())
+                    }
+                },
                 "scopes": obj(
                     json!({
                         "dirty": {"type": ["object", "null"]},
@@ -919,6 +933,8 @@ impl Server {
                     store: store_opts(args)?,
                     skip_orphans: args.get("skip_orphans").and_then(Value::as_bool) == Some(true),
                     keys: str_list(args, "keys"),
+                    as_parquet: args.get("as_parquet").and_then(Value::as_bool) == Some(true),
+                    full_footers: args.get("full_footers").and_then(Value::as_bool) == Some(true),
                     ..ScanOptions::default()
                 };
                 let reader: Arc<dyn RangeReader> = match &loc {
@@ -980,6 +996,7 @@ impl Server {
                     "scope": scope::summary(&a.snapshot, &sc)?,
                     "forensics": corecut_core::forensics::forensics(&s),
                     "matrix": corecut_core::forensics::fragment_matrix(&s),
+                    "heat": corecut_core::forensics::partition_heat(&s),
                     "scopes": scope::choices(&a.snapshot),
                 }))
             }

@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use corecut_core::forensics::{Forensics, FragmentMatrix};
+use corecut_core::forensics::{Forensics, FragmentMatrix, PartitionHeat};
 use corecut_core::metrics::ratio_str;
 use corecut_core::report::{ColumnPhysics, DiffReport, FileDetail, Overview};
 use corecut_core::scan::DryRunEstimate;
@@ -819,6 +819,38 @@ fn span(ms: i64) -> String {
     } else {
         format!("{}m", ms / 60_000)
     }
+}
+
+/// The partitions with the most small files, each with when they were
+/// written (one line each, at most five); empty without a heat map.
+pub fn heat(h: Option<&PartitionHeat>) -> String {
+    let Some(h) = h else {
+        return String::new();
+    };
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "\nSmall files (under {}) by partition: {} partitions hold them",
+        bytes(h.small_bytes),
+        h.partition_count
+    );
+    for (i, p) in h.partitions.iter().take(5).enumerate() {
+        let span: Vec<i64> = h
+            .cells
+            .iter()
+            .filter(|c| c.p == i)
+            .filter_map(|c| h.buckets.get(c.b).copied())
+            .collect();
+        let _ = writeln!(
+            s,
+            "  {:<40} {:>6} files  {} … {}",
+            truncate(&p.label, 40),
+            p.files,
+            when(span.iter().min().copied()),
+            when(span.iter().max().map(|m| m + h.bucket_ms))
+        );
+    }
+    s
 }
 
 pub fn forensics(f: &Forensics) -> String {

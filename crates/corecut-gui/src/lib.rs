@@ -607,6 +607,52 @@ impl Corecut {
             .await
     }
 
+    /// The recommended plan for the snapshot in view, judged by the plan's
+    /// query (JSON `AutoPlan` without its projection and script; `null`
+    /// without a dataset). Computed once per scope and query.
+    pub async fn auto_plan() -> Result<String, String> {
+        bridge()
+            .off_ui(|| {
+                let a = bridge().auto_plan().map_err(err)?;
+                let mut v = serde_json::to_value(a.as_deref()).map_err(|e| e.to_string())?;
+                if let Some(m) = v.as_object_mut() {
+                    // Heavy (a row per column) or shown elsewhere: the plan
+                    // in view has its own projection and script.
+                    m.remove("projection");
+                    m.remove("script");
+                }
+                Ok(v.to_string())
+            })
+            .await
+    }
+
+    /// A query as the CLI spells it (`point`, `range:5`,
+    /// `point:user_id,range:ts:5`, optionally `+partition`), as a JSON
+    /// `QueryShape`, checked against the snapshot in view; an error names
+    /// what is wrong (an unknown column, say).
+    pub fn parse_query(text: String) -> Result<String, String> {
+        let q = bridge().parse_query(&text).map_err(err)?;
+        serde_json::to_string(&q).map_err(|e| e.to_string())
+    }
+
+    /// Writers and partitions over the snapshots of the open dataset in
+    /// `dir` (JSON `HistoryTrend`).
+    pub async fn history_trend(dir: String) -> Result<String, String> {
+        let id = bridge()
+            .current()
+            .map(|a| a.snapshot.dataset.meta.dataset_id.clone());
+        bridge()
+            .off_ui(move || {
+                let list =
+                    bridge::history(std::path::Path::new(&dir), id.as_deref()).map_err(err)?;
+                let peeks: Vec<corecut_core::archive::ArchivePeek> =
+                    list.into_iter().map(|e| e.peek).collect();
+                serde_json::to_string(&corecut_core::attribution::history_trend(&peeks))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+    }
+
     /// Small files per partition per time bucket in view (JSON
     /// `PartitionHeat`, `null` with fewer than two such partitions).
     pub async fn heat() -> String {

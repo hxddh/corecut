@@ -9,8 +9,8 @@ import { Corecut } from "corecut-native";
 import { bytes, count, fixed, num, pct, share } from "../format";
 import { tk } from "../i18n";
 import * as I from "../icons";
-import { act, busy, dataset, notify, projection, rescanAndCompare, run, sampleMb, simulateFix, state } from "../store";
-import type { Finding, SimPlan } from "../types";
+import { act, busy, dataset, isPlan, notify, projection, recommended, rescanAndCompare, run, sampleMb, simulateFix, state } from "../store";
+import type { Finding, Funnel, QueryShape, SimPlan } from "../types";
 import { deletePlan, savedPlans, savePlan } from "../prefs";
 import { Badge, Btn, Card, Field, Icon, INPUT, PageHeader, Picker, Segmented, SwitchRow, tip, spin, TYPE } from "../ui";
 import { askSavePath, savedToast } from "../report";
@@ -142,14 +142,95 @@ function blank(p: SimPlan) {
 
 function Suggestions() {
   const fixable = () => (dataset()?.findings ?? []).filter((f: Finding) => FIXABLE.has(f.rule)).slice(0, 3);
+  const auto = () => recommended()?.plan ?? null;
   return (
-    <If when={blank(state().plan) && fixable().length > 0}>
+    <If when={blank(state().plan) && (fixable().length > 0 || auto())}>
       <View testID="suggestions" class="mx-6 mb-3 flex-row flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-3 py-2">
         <Icon icon={I.Wrench} size={14} class="text-muted-foreground" />
         <Text class="text-[12px] text-muted-foreground">{t("sim.startFrom")}</Text>
+        <If when={auto()}>
+          {(p) => <Btn label={t("sim.useRecommended", { plan: recommended()?.top[0]?.summary ?? "" })} variant="primary" size="sm" testID="suggest-auto" onPress={() => setPlan(() => p())} />}
+        </If>
         <Each of={fixable()}>
           {(f) => <Btn label={t(`rule.${f().rule}` as "rule.R1")} size="sm" testID={`suggest-${f().rule}`} onPress={() => simulateFix(f())} />}
         </Each>
+      </View>
+    </If>
+  );
+}
+
+/** The query as the CLI spells it (`point:user_id,range:ts:5`): several
+ *  columns at once, checked by the bridge before it becomes the plan's. */
+function QueryEditor() {
+  const current = computed(() => state().query_text);
+  const draft = signal(current());
+  const error = signal<string | null>(null);
+  // Another query in the plan (the buttons above, a plan loaded): the text follows.
+  effect(() => {
+    draft.set(current());
+    error.set(null);
+  });
+  const apply = () => {
+    try {
+      const q = JSON.parse(Corecut.parseQuery(draft())) as QueryShape;
+      error.set(null);
+      setPlan((p) => ({ ...p, query: q }));
+    } catch (e) {
+      error.set(String((e as Error)?.message ?? e));
+    }
+  };
+  return (
+    <Field label={t("sim.queryText")} hint={t("sim.queryTextHint")}>
+      <View class="flex-row items-center gap-2">
+        <Input testID="query-text" placeholder="point:user_id,range:ts:5" value={draft()} onChange={(e: { value: string }) => draft.set(e.value)} onSubmit={apply} class={`flex-1 ${INPUT} h-7 font-mono text-[12px]`} />
+        <Btn label={t("sim.queryApply")} size="sm" testID="query-apply" disabled={draft().trim() === current()} onPress={apply} />
+      </View>
+      <If when={error()}>{(m) => <Text testID="query-error" class="text-[12px] text-high select-text">{m()}</Text>}</If>
+    </Field>
+  );
+}
+
+/** The funnel's query in words: one predicate on the key column, or each named column. */
+function funnelTitle(f: Funnel): string {
+  const preds = f.query.predicates ?? [];
+  if (preds.length > 1) return t("sim.funnelMulti", { query: preds.map((p) => (p.op === "point" ? `${p.column} =` : `${p.column} ~${p.range_pct}%`)).join(" ∧ ") });
+  return f.query.op === "point" ? t("sim.funnelPoint", { column: f.column }) : t("sim.funnelRange", { column: f.column, pct: f.query.range_pct });
+}
+
+/** The recommended plan and its two runners-up, each a press away. */
+function Recommended() {
+  const a = () => recommended();
+  return (
+    <If when={a() && (a()!.top.length > 0 || a()!.reason)}>
+      <View testID="auto-plans" class="gap-1.5">
+        <Text class="text-[13px] font-semibold text-foreground">{t("sim.autoTitle", { n: a()!.evaluated })}</Text>
+        <If when={a()!.top.length > 0} else={<Text testID="auto-reason" class="text-[12px] text-muted-foreground">{a()!.reason ?? ""}</Text>}>
+          <View class="flex-row gap-2 border-b border-border pb-1">
+            <Text class="flex-1 text-[11px] font-medium text-muted-foreground">{t("sim.h.plan")}</Text>
+            <Text class="w-[96px] text-right text-[11px] font-medium text-muted-foreground">{t("sim.h.saved")}</Text>
+            <Text class="w-[88px] text-right text-[11px] font-medium text-muted-foreground">{t("sim.h.rewrite")}</Text>
+            <Text class="w-[72px] text-right text-[11px] font-medium text-muted-foreground">{t("sim.h.payback")}</Text>
+            <View class="w-[64px]" />
+          </View>
+          <Each of={a()!.top}>
+            {(c, i) => (
+              <View testID={`auto-plan-${i()}`} class={`flex-row items-center gap-2 rounded-md py-0.5 ${isPlan(c().plan) ? "bg-accent" : ""}`}>
+                <Text class="flex-1 text-[12px] text-foreground line-clamp-1" tooltip={tip(c().summary)}>{c().summary}</Text>
+                <Text class="w-[96px] text-right text-[12px] tabular-nums text-good">{bytes(c().read_before - c().read_after)}</Text>
+                <Text class="w-[88px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(c().rewrite_bytes)}</Text>
+                <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{c().payback_queries !== null ? count(c().payback_queries) : "–"}</Text>
+                <View class="w-[64px] flex-row justify-end">
+                  <If when={!isPlan(c().plan)} else={<Badge label={t("sim.inUse")} tone="text-good" />}>
+                    <Btn label={t("sim.use")} size="sm" variant="ghost" testID={`auto-use-${i()}`} onPress={() => setPlan(() => c().plan)} />
+                  </If>
+                </View>
+              </View>
+            )}
+          </Each>
+          <View testID="auto-assumptions" class="gap-0.5 pt-1">
+            <Each of={a()!.assumptions}>{(s) => <Text class="text-[11px] text-muted-foreground">{`· ${s()}`}</Text>}</Each>
+          </View>
+        </If>
       </View>
     </If>
   );
@@ -163,7 +244,7 @@ function PlanForm() {
   const plan = () => state().plan;
   // Open when the plan already uses one of them.
   const advanced = () =>
-    moreOptions() || plan().bloom.length > 0 || plan().rewrite !== "full" || plan().query.op !== "point" || plan().query.partition_filter;
+    moreOptions() || plan().bloom.length > 0 || plan().rewrite !== "full" || plan().query.op !== "point" || plan().query.partition_filter || (plan().query.predicates ?? []).length > 0;
   return (
     <Card title={t("sim.plan")} class="w-[340px]" testID="plan" pad={false}>
       <Scroll class="flex-1">
@@ -242,6 +323,7 @@ function PlanForm() {
             />
           </Field>
           <SwitchRow label={t("sim.queryPartition")} hint={t("sim.queryPartitionHint")} testID="query-partition" checked={plan().query.partition_filter} onChange={(on) => setPlan((p) => ({ ...p, query: { ...p.query, partition_filter: on } }))} />
+          <QueryEditor />
           </If>
         </View>
       </Scroll>
@@ -345,6 +427,7 @@ function Result() {
                   {(r) => <Compare testID="cmp-scan" label={t("sim.readShare", { key: r().key })} before={r().before} after={r().after} fmt={(v) => pct(v)} />}
                 </If>
               </View>
+              <Recommended />
               <SavedPlans />
               <View class="gap-1">
                 <Text testID="payback" class="text-[13px] font-medium text-foreground">
@@ -380,7 +463,7 @@ function Result() {
                 {(f) => (
                   <View testID="funnel" class="gap-2">
                     <View class="flex-row items-center gap-2">
-                      <Text class="flex-1 text-[13px] font-semibold text-foreground">{t("sim.funnel", { query: f().query.op === "point" ? t("sim.funnelPoint", { column: f().column }) : t("sim.funnelRange", { column: f().column, pct: f().query.range_pct }) })}</Text>
+                      <Text class="flex-1 text-[13px] font-semibold text-foreground">{t("sim.funnel", { query: funnelTitle(f()) })}</Text>
                       <View class="flex-row items-center gap-1"><View class="size-2 rounded-full bg-chart-5" /><Text class="text-[11px] text-muted-foreground">{t("sim.now")}</Text></View>
                       <View class="flex-row items-center gap-1"><View class="size-2 rounded-full bg-chart-2" /><Text class="text-[11px] text-muted-foreground">{t("sim.after")}</Text></View>
                     </View>
@@ -393,6 +476,26 @@ function Result() {
                         </View>
                       )}
                     </Each>
+                    <If when={f().deletes}>
+                      {(d) => (
+                        <View testID="funnel-deletes" class="flex-row" tooltip={tip(t("sim.deletesHint", { files: count(d().files), bytes: bytes(d().bytes) }))}>
+                          <Text class="flex-1 text-[12px] text-foreground">{t("sim.funnelDeletes", { files: count(d().files) })}</Text>
+                          <Text class="text-[12px] tabular-nums text-muted-foreground">{`${bytes(d().before)} → ${bytes(d().after)}`}</Text>
+                        </View>
+                      )}
+                    </If>
+                    <If when={(f().predicates ?? []).length > 1}>
+                      <View testID="funnel-predicates" class="gap-0.5 pl-3">
+                        <Each of={f().predicates ?? []}>
+                          {(pp) => (
+                            <View testID={`funnel-pred-${pp().column}`} class="flex-row">
+                              <Text class="flex-1 font-mono text-[12px] text-muted-foreground line-clamp-1">{pp().op === "point" ? t("sim.predPoint", { column: pp().column }) : t("sim.predRange", { column: pp().column, pct: pp().range_pct })}</Text>
+                              <Text class="text-[12px] tabular-nums text-muted-foreground">{t("sim.predLeaves", { before: share(pp().zone_maps_before), after: share(pp().zone_maps_after) })}</Text>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </If>
                     <Each of={f().notes}>{(n) => <Text class="text-[12px] text-muted-foreground">{note(n())}</Text>}</Each>
                   </View>
                 )}

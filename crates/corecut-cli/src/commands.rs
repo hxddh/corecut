@@ -411,7 +411,19 @@ pub async fn run(cli: Cli) -> u8 {
                     emit(json, &ok("inspect", &c), || human::scopes(&c));
                 } else if forensics {
                     let f = corecut_core::forensics::forensics(s);
-                    emit(json, &ok("inspect", &f), || human::forensics(&f));
+                    let heat = corecut_core::forensics::partition_heat(s);
+                    // The forensics object, with the partition × time heat
+                    // map of small files added (`null` without one).
+                    let mut data = serde_json::to_value(&f).unwrap_or_default();
+                    if let Some(m) = data.as_object_mut() {
+                        m.insert(
+                            "heat".into(),
+                            serde_json::to_value(&heat).unwrap_or_default(),
+                        );
+                    }
+                    emit(json, &ok("inspect", &data), || {
+                        human::forensics(&f) + &human::heat(heat.as_ref())
+                    });
                 } else if matrix {
                     let m = corecut_core::forensics::fragment_matrix(s);
                     emit(json, &ok("inspect", &m), || human::matrix(&m));

@@ -198,6 +198,8 @@ function Scanning() {
       </Field>
       <View class="gap-3">
         <SwitchRow label={t("opt.skipOrphans")} hint={t("opt.skipOrphansHint")} testID="opt-skip-orphans" checked={o().skip_orphans} onChange={(on) => set("skip_orphans", on)} />
+        <SwitchRow label={t("opt.asParquet")} hint={t("opt.asParquetHint")} testID="opt-as-parquet" checked={o().as_parquet ?? false} onChange={(on) => set("as_parquet", on)} />
+        <SwitchRow label={t("opt.fullFooters")} hint={t("opt.fullFootersHint")} testID="opt-full-footers" checked={o().full_footers ?? false} onChange={(on) => set("full_footers", on)} />
         <Field label={t("opt.grace")} hint={t("opt.graceHint")}>
           <Number1 testID="opt-grace" placeholder="72" value={o().orphan_grace_hours} onChange={(v) => set("orphan_grace_hours", v)} unit={t("opt.hours")} />
         </Field>
@@ -277,7 +279,7 @@ type Props = { appearance: () => Appearance; setAppearance: (a: Appearance) => v
 /** The settings' content: tabs at the top, the tab's form, the footer. */
 export function SettingsContent(props: Props & { onDone?: () => void }) {
   const reset = () => {
-    scanOptions.set({ max_requests: null, max_transfer_mb: null, dry_run: false, metadata: null, rewrite_prefixes: [], orphan_grace_hours: null, skip_orphans: false, endpoint: null, path_style: false, anonymous: false, region: null, profile: null });
+    scanOptions.set({ max_requests: null, max_transfer_mb: null, dry_run: false, metadata: null, rewrite_prefixes: [], orphan_grace_hours: null, skip_orphans: false, endpoint: null, path_style: false, anonymous: false, region: null, profile: null, as_parquet: false, full_footers: false });
     saltPath.set("");
   };
   return (

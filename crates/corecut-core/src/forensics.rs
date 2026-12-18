@@ -590,3 +590,111 @@ pub fn fragment_matrix(s: &Snapshot) -> FragmentMatrix {
         indices,
     }
 }
+
+/// Small files written per partition per time bucket: the partition × time
+/// heat map (the Writers & History page). Partitions are those with the most
+/// small files, at most [`HEAT_PARTITIONS`]; the time buckets span the small
+/// files' modification times.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartitionHeat {
+    /// A file under this size counts as small (a quarter of the rules'
+    /// target file size, as R4 counts them).
+    pub small_bytes: u64,
+    /// The start of each bucket (ms); every bucket is `bucket_ms` long.
+    pub buckets: Vec<i64>,
+    pub bucket_ms: i64,
+    /// The partitions shown, most small files first: their JSON and label.
+    pub partitions: Vec<HeatPartition>,
+    /// Partitions holding a small file, shown or not.
+    pub partition_count: usize,
+    /// The non-empty cells.
+    pub cells: Vec<HeatCell>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeatPartition {
+    pub partition: String,
+    pub label: String,
+    pub files: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeatCell {
+    /// Index in [`PartitionHeat::partitions`].
+    pub p: usize,
+    /// Index in [`PartitionHeat::buckets`].
+    pub b: usize,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Most partitions the heat map shows (as the treemaps' tiles).
+pub const HEAT_PARTITIONS: usize = 120;
+/// Time buckets of the heat map.
+pub const HEAT_BUCKETS: usize = 24;
+
+/// The partition × time heat map of `snap`, `None` with fewer than two
+/// partitions holding small files or without modification times.
+pub fn partition_heat(snap: &Snapshot) -> Option<PartitionHeat> {
+    let ds = &snap.dataset;
+    let small_bytes = (snap.assessment.config.r4_target_file_bytes / 4).max(1);
+    let part_of: BTreeMap<u64, &str> = ds
+        .fragments
+        .iter()
+        .filter_map(|f| f.partition.as_deref().map(|p| (f.fragment_id, p)))
+        .collect();
+    let small: Vec<(&str, i64, u64)> = ds
+        .files
+        .iter()
+        .filter(|f| f.is_live_data() && f.size_bytes < small_bytes)
+        .filter_map(|f| {
+            let p = f.fragment_id.and_then(|i| part_of.get(&i)).copied()?;
+            Some((p, f.mtime_ms?, f.size_bytes))
+        })
+        .collect();
+    let mut per_part: BTreeMap<&str, u64> = BTreeMap::new();
+    for (p, _, _) in &small {
+        *per_part.entry(p).or_insert(0) += 1;
+    }
+    if per_part.len() < 2 {
+        return None;
+    }
+    let mut ranked: Vec<(&str, u64)> = per_part.iter().map(|(p, n)| (*p, *n)).collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    ranked.truncate(HEAT_PARTITIONS);
+    let index: BTreeMap<&str, usize> = ranked
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| (*p, i))
+        .collect();
+    let lo = small.iter().map(|x| x.1).min()?;
+    let hi = small.iter().map(|x| x.1).max()?;
+    let bucket_ms = ((hi - lo) / HEAT_BUCKETS as i64 + 1).max(60_000);
+    let n = (((hi - lo) / bucket_ms) as usize + 1).min(HEAT_BUCKETS);
+    let mut grid: BTreeMap<(usize, usize), (u64, u64)> = BTreeMap::new();
+    for (p, at, size) in &small {
+        let Some(&pi) = index.get(p) else { continue };
+        let b = (((at - lo) / bucket_ms) as usize).min(n - 1);
+        let c = grid.entry((pi, b)).or_insert((0, 0));
+        c.0 += 1;
+        c.1 += size;
+    }
+    Some(PartitionHeat {
+        small_bytes,
+        buckets: (0..n).map(|i| lo + i as i64 * bucket_ms).collect(),
+        bucket_ms,
+        partitions: ranked
+            .iter()
+            .map(|(p, files)| HeatPartition {
+                partition: (*p).to_string(),
+                label: scope::partition_label(p),
+                files: *files,
+            })
+            .collect(),
+        partition_count: per_part.len(),
+        cells: grid
+            .into_iter()
+            .map(|((p, b), (files, bytes))| HeatCell { p, b, files, bytes })
+            .collect(),
+    })
+}

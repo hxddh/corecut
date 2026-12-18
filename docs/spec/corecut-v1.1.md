@@ -794,7 +794,8 @@ corecut mcp [--allow-root <path|uri>]...
 
 - 使用 stdio JSON-RPC，协议版本按实现时的最新稳定版。优先使用官方 Rust SDK `rmcp`，实现时核实其 API；若不合适，手写 JSON-RPC 也可接受。
 - 工具：`scan_dataset`、`get_overview_and_findings`、`inspect_forensics`、`inspect_column_physics`、`simulate_relayout`（只做第一阶段；第二阶段需显式传 `sample_mb`）、`diff_snapshots`、`run_evidence_sql`。
-- `scan_dataset` 接受 `skip_orphans`（同 CLI `--no-orphans`）。
+- `scan_dataset` 接受 `skip_orphans`（同 CLI `--no-orphans`）、`as_parquet`（同 `--as-parquet`）与 `full_footers`（同 `--full-footers`）；GUI 扫描选项有同样两项。
+- `inspect_forensics` 另返回 `heat`：分区 × 时间的小文件热力（`forensics::partition_heat`，与 CLI `inspect --forensics --json` 的 `heat` 相同；少于两个含小文件的分区时为 `null`）。
 - `get_overview_and_findings`、`inspect_forensics`、`inspect_column_physics`、`simulate_relayout` 接受 `scope`（同 CLI `--scope`）；`simulate_relayout` 另接受 `rewrite` 与 `query`。
 - `scan_dataset` 与 `simulate_relayout` 接受可选的 S3 连接参数 `profile`、`endpoint`、`region`、`path_style`、`anonymous`（`anonymous` 与 `profile` 互斥），与 CLI 的同名选项一致；第二阶段抽样用调用时给出的连接读取原始数据。
 - `scan_dataset` 的本地路径必须位于 `--allow-root` 白名单之内；没有配置白名单时只允许扫描远端 URI。
