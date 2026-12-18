@@ -232,6 +232,23 @@ fn fail(command: &str, json: bool, e: &CoreError) -> u8 {
     exit_code_for(e)
 }
 
+/// The `sim` data of an automatic plan: the chosen plan's projection and
+/// script where a manual plan has them, and the choice under `auto`.
+pub fn auto_data(a: &corecut_core::sim::AutoPlan) -> serde_json::Value {
+    let mut choice = serde_json::to_value(a).unwrap_or_default();
+    if let Some(m) = choice.as_object_mut() {
+        m.remove("projection");
+        m.remove("script");
+    }
+    serde_json::json!({
+        "projection": a.projection,
+        "sample": null,
+        "script": a.script,
+        "check": null,
+        "auto": choice,
+    })
+}
+
 fn ok<T: Serialize>(command: &str, data: &T) -> Envelope {
     Envelope::ok(command, data)
 }
@@ -500,6 +517,7 @@ pub async fn run(cli: Cli) -> u8 {
             scope,
             rewrite,
             query,
+            auto,
             sample_mb,
             source,
             emit_sql,
@@ -524,6 +542,32 @@ pub async fn run(cli: Cli) -> u8 {
                     query: query.parse()?,
                 };
                 let dialect: Option<Dialect> = emit_sql.as_deref().map(str::parse).transpose()?;
+                let script_opts = ScriptOptions {
+                    table: table.clone(),
+                    retention_hours: Some(retention_hours),
+                    repro: Some(std::env::args().collect::<Vec<_>>().join(" ")),
+                    partitions: match &sc {
+                        Scope::Partition(p) => vec![p.clone()],
+                        _ => Vec::new(),
+                    },
+                };
+                if auto {
+                    let a = sim::auto_plan(&a.snapshot, &plan, dialect, &script_opts)?;
+                    let data = auto_data(&a);
+                    emit(json, &ok("sim", &data), || {
+                        let mut t = human::auto_plan(&a);
+                        if let Some(p) = &a.projection {
+                            t.push('\n');
+                            t.push_str(&human::projection(p, None));
+                        }
+                        if let Some(sc) = &a.script {
+                            t.push('\n');
+                            t.push_str(sc);
+                        }
+                        t
+                    });
+                    return Ok(exit::OK);
+                }
                 let (projection, sample) = match sample_mb {
                     None => (sim::project(&a.snapshot, &plan, None)?, None),
                     Some(mb) => {
@@ -552,15 +596,7 @@ pub async fn run(cli: Cli) -> u8 {
                             &a.snapshot,
                             &plan,
                             &projection,
-                            &ScriptOptions {
-                                table,
-                                retention_hours: Some(retention_hours),
-                                repro: Some(std::env::args().collect::<Vec<_>>().join(" ")),
-                                partitions: match &sc {
-                                    Scope::Partition(p) => vec![p.clone()],
-                                    _ => Vec::new(),
-                                },
-                            },
+                            &script_opts,
                         )
                     })
                     .transpose()?;

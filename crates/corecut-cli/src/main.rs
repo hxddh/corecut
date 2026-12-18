@@ -209,10 +209,17 @@ pub enum Command {
         /// full, or dirty: only the partitions (files) a finding points at.
         #[arg(long, default_value = "full")]
         rewrite: String,
-        /// The query the pruning funnel follows: point, range:5, with
-        /// +partition for a partition filter.
+        /// The query the pruning funnel follows: point or range:5 on the
+        /// key column, or predicates on named columns combined with AND
+        /// (point:user_id,range:ts:5); +partition adds a partition filter.
         #[arg(long, default_value = "point")]
         query: String,
+        /// Choose the plan: the query keys sorted alone or on a curve, a
+        /// Bloom filter or not, a full or surgical rewrite (ZSTD where a
+        /// rule asks for it), ranked by the queries the rewrite takes to
+        /// pay back for --query. Prints the plan and its script.
+        #[arg(long, conflicts_with_all = ["order_by", "curve", "codec", "bloom", "rewrite", "sample_mb", "check"])]
+        auto: bool,
         /// Stage 2: read up to this many MiB of row groups and measure.
         #[arg(long)]
         sample_mb: Option<u64>,

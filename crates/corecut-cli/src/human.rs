@@ -7,8 +7,8 @@ use corecut_core::metrics::ratio_str;
 use corecut_core::report::{ColumnPhysics, DiffReport, FileDetail, Overview};
 use corecut_core::scan::DryRunEstimate;
 use corecut_core::scope::{ScopeChoices, ScopeSummary};
-use corecut_core::sim::Projection;
 use corecut_core::sim::sample::SampleReport;
+use corecut_core::sim::{AutoPlan, Projection};
 use corecut_core::sql::QueryResult;
 
 pub fn bytes(n: u64) -> String {
@@ -586,11 +586,19 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
         }
     }
     if let Some(f) = &p.funnel {
-        let q = match f.query.op {
-            corecut_core::sim::QueryOp::Point => format!("{} = ?", f.column),
-            corecut_core::sim::QueryOp::Range => {
-                format!("{} in a {}% range", f.column, f.query.range_pct)
-            }
+        let one = |col: &str, op: corecut_core::sim::QueryOp, pct: u32| match op {
+            corecut_core::sim::QueryOp::Point => format!("{col} = ?"),
+            corecut_core::sim::QueryOp::Range => format!("{col} in a {pct}% range"),
+        };
+        let q = if f.query.predicates.is_empty() {
+            one(&f.column, f.query.op, f.query.range_pct)
+        } else {
+            f.query
+                .predicates
+                .iter()
+                .map(|p| one(&p.column, p.op, p.range_pct))
+                .collect::<Vec<_>>()
+                .join(" and ")
         };
         let _ = writeln!(
             s,
@@ -617,6 +625,28 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
                 bytes(st.before),
                 bytes(st.after)
             );
+        }
+        if let Some(d) = &f.deletes {
+            let _ = writeln!(
+                s,
+                "    {:<11} {:>10} → {:>10}  ({} live delete files, {})",
+                "+ deletes",
+                bytes(d.before),
+                bytes(d.after),
+                d.files,
+                bytes(d.bytes)
+            );
+        }
+        if f.predicates.len() > 1 {
+            for p in &f.predicates {
+                let _ = writeln!(
+                    s,
+                    "    {:<24} zone maps leave {} → {}",
+                    truncate(&p.column, 24),
+                    pct(p.zone_maps_before),
+                    pct(p.zone_maps_after)
+                );
+            }
         }
         for n in &f.notes {
             let _ = writeln!(s, "    ({n})");
@@ -979,4 +1009,47 @@ pub fn column_list(cols: &[String]) -> String {
         out.push_str(&format!(" +{}", cols.len() - 3));
     }
     out
+}
+
+/// The automatic plan: the choice, the runners-up and what it rests on.
+pub fn auto_plan(a: &AutoPlan) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "automatic plan for `{}` ({} plan{} tried)",
+        a.query,
+        a.evaluated,
+        if a.evaluated == 1 { "" } else { "s" }
+    );
+    if let Some(r) = &a.reason {
+        let _ = writeln!(s, "  no plan: {r}");
+    }
+    if !a.top.is_empty() {
+        let _ = writeln!(
+            s,
+            "  {:<44} {:>10} → {:>10} {:>10} {:>9}",
+            "plan", "reads now", "after", "rewrite", "payback"
+        );
+        for (i, c) in a.top.iter().enumerate() {
+            let _ = writeln!(
+                s,
+                "  {}{:<42} {:>10} → {:>10} {:>10} {:>9}",
+                if i == 0 { "▸ " } else { "  " },
+                truncate(&c.summary, 42),
+                bytes(c.read_before),
+                bytes(c.read_after),
+                bytes(c.rewrite_bytes),
+                c.payback_queries
+                    .map_or_else(|| "–".into(), |q| format!("{q} q")),
+            );
+        }
+    }
+    let _ = writeln!(s, "  assumes:");
+    for x in &a.assumptions {
+        let _ = writeln!(s, "    {x}");
+    }
+    if let Some(n) = &a.script_note {
+        let _ = writeln!(s, "  no script: {n}");
+    }
+    s
 }

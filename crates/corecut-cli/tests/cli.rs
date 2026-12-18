@@ -1604,6 +1604,22 @@ fn mcp_tools_have_metadata_and_outputs_match_their_schemas() {
         "simulate_relayout",
         json!({"archive": b, "order_by": ["id"]}),
     );
+    // An automatic plan: these small files already make one row group, so
+    // nothing pays (the projection is null, the reason says why).
+    let auto = call(
+        &mut m,
+        "simulate_relayout",
+        json!({"archive": a, "auto": true, "query": "point:id"}),
+    );
+    assert!(auto["projection"].is_null(), "{auto}");
+    assert!(auto["auto"]["reason"].is_string(), "{auto}");
+    assert_eq!(auto["auto"]["query"]["predicates"][0]["column"], "id");
+    // What `auto` chooses cannot be passed beside it.
+    let r = m.tool(
+        "simulate_relayout",
+        json!({"archive": a, "auto": true, "order_by": ["id"]}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
     call(
         &mut m,
         "run_evidence_sql",
@@ -1680,5 +1696,79 @@ fn delta_logs_are_replayed_unless_as_parquet() {
             .unwrap()
             .iter()
             .any(|w| w["code"] == "W_FOREIGN_TABLE_FORMAT")
+    );
+}
+
+/// `sim --auto`: the plan is chosen for the query, with its projection,
+/// its runners-up and its script.
+#[test]
+fn sim_auto_chooses_the_plan_for_the_query() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let files: Vec<GenFile> = (0..8i64)
+        .map(|i| {
+            let vals: Vec<i64> = (0..100_000).map(|r| r * 8 + i).collect();
+            GenFile::new(
+                &format!("p{i}.parquet"),
+                parquet_gen::int_file(&vals, 4, 100_000),
+            )
+        })
+        .collect();
+    write_dir(&data, &files);
+    let arc = t.path().join("a.corecut");
+    assert_eq!(scan_to(&data, &arc, &[]).status.code(), Some(0));
+
+    let o = run(&["sim", &p(&arc), "--auto", "--target-file-mb", "1", "--json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let env = json_of(&o);
+    let d = &env["data"];
+    assert_eq!(
+        d["auto"]["plan"]["order_by"],
+        json!(["id"]),
+        "{}",
+        d["auto"]
+    );
+    assert_eq!(d["auto"]["query"]["predicates"][0]["column"], "id");
+    assert_eq!(d["auto"]["dialect"], "duckdb");
+    let top = d["auto"]["top"].as_array().unwrap();
+    assert!(!top.is_empty() && top.len() <= 3);
+    assert!(top[0]["read_after"].as_u64() < top[0]["read_before"].as_u64());
+    assert!(top[0]["payback_queries"].as_u64().is_some());
+    assert_eq!(d["projection"]["plan"]["order_by"], json!(["id"]));
+    assert!(d["script"].as_str().unwrap().contains("ORDER BY \"id\""));
+    // The projection and script appear once, not again under `auto`.
+    assert!(d["auto"].get("projection").is_none() && d["auto"].get("script").is_none());
+
+    let o = run(&[
+        "sim",
+        &p(&arc),
+        "--auto",
+        "--target-file-mb",
+        "1",
+        "--query",
+        "range:id:10",
+    ]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("automatic plan for `range:id:10`"), "{out}");
+    assert!(out.contains("▸ ORDER BY id"), "{out}");
+    assert!(out.contains("assumes:"), "{out}");
+
+    // What --auto chooses cannot be given beside it.
+    let o = run(&["sim", &p(&arc), "--auto", "--order-by", "id"]);
+    assert_eq!(o.status.code(), Some(2));
+    // A query on a column the table lacks.
+    let o = run(&["sim", &p(&arc), "--auto", "--query", "point:nope", "--json"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        json_of(&o)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown column `nope`")
     );
 }

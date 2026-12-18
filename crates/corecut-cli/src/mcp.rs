@@ -294,7 +294,7 @@ fn tools() -> Value {
         },
         {
             "name": "simulate_relayout",
-            "description": "Project the effect of a rewrite (sort/curve, codec, Bloom filters, file size, cleanup). Stage 1 reads nothing; pass sample_mb to calibrate on sampled row groups (Parquet/Iceberg). Optionally emit a maintenance script.",
+            "description": "Project the effect of a rewrite (sort/curve, codec, Bloom filters, file size, cleanup). Stage 1 reads nothing; pass sample_mb to calibrate on sampled row groups (Parquet/Iceberg). Optionally emit a maintenance script. With auto: true the plan is chosen instead: the query keys sorted alone or on a curve, a Bloom filter or not, a full or surgical rewrite, ranked by the queries the rewrite takes to pay back for `query`; the result adds `auto` (the top three plans, the keys, the assumptions) and the chosen plan's projection and script.",
             "inputSchema": {"type": "object", "properties": with_s3(json!({
                 "archive": archive,
                 "order_by": {"type": "array", "items": {"type": "string"}},
@@ -304,7 +304,8 @@ fn tools() -> Value {
                 "target_file_mb": {"type": "integer", "minimum": 1},
                 "scope": scope,
                 "rewrite": {"type": "string", "enum": ["full", "dirty"], "description": "dirty: rewrite only the partitions (files) a finding points at, best return first"},
-                "query": {"type": "string", "description": "Query shape for the pruning funnel: point, range:<percent>, optionally +partition"},
+                "query": {"type": "string", "description": "Query shape for the pruning funnel: point or range:<percent> on the key column, or predicates on named columns combined with AND (point:user_id,range:ts:5); optionally +partition"},
+                "auto": {"type": "boolean", "description": "Choose the plan for `query` (with target_file_mb, scope, emit_sql, table); not with order_by, curve, codec, bloom, rewrite or sample_mb"},
                 "sample_mb": {"type": "integer", "minimum": 1, "maximum": MAX_SAMPLE_MB},
                 "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "trino", "lance-maintenance"]},
                 "table": {"type": "string", "description": "catalog.namespace.table for iceberg/trino scripts"}
@@ -593,9 +594,10 @@ fn output_schema(name: &str) -> Value {
             ))}),
             &["datasets"],
         ),
-        "simulate_relayout" => obj(
-            json!({
-                "projection": obj(
+        "simulate_relayout" => {
+            // Null only for an automatic plan that found nothing to do.
+            let projection = {
+                let mut p = obj(
                     json!({
                         "plan": object,
                         "basis": string,
@@ -606,18 +608,55 @@ fn output_schema(name: &str) -> Value {
                         "rewrite_bytes": int,
                         "notes": arr(string.clone())
                     }),
-                    &["plan", "basis", "before", "after", "columns", "rewrite_bytes"],
-                ),
-                "sample": {"type": ["object", "null"], "properties": {
-                    "sampled_files": int,
-                    "sampled_row_groups": int,
-                    "sample_rows": int,
-                    "sample_wire_bytes": int
-                }},
-                "script": nullable("string")
-            }),
-            &["projection", "sample", "script"],
-        ),
+                    &[
+                        "plan",
+                        "basis",
+                        "before",
+                        "after",
+                        "columns",
+                        "rewrite_bytes",
+                    ],
+                );
+                p["type"] = json!(["object", "null"]);
+                p
+            };
+            obj(
+                json!({
+                    "auto": obj(
+                        json!({
+                            "query": object,
+                            "keys": arr(object.clone()),
+                            "dialect": string,
+                            "plan": {"type": ["object", "null"]},
+                            "top": arr(obj(
+                                json!({
+                                    "plan": object,
+                                    "summary": string,
+                                    "read_before": int,
+                                    "read_after": int,
+                                    "rewrite_bytes": int,
+                                    "payback_queries": nullable("integer")
+                                }),
+                                &["plan", "summary", "read_before", "read_after", "rewrite_bytes"],
+                            )),
+                            "evaluated": int,
+                            "reason": string,
+                            "assumptions": arr(string.clone())
+                        }),
+                        &["query", "keys", "plan", "top", "assumptions"],
+                    ),
+                    "projection": projection,
+                    "sample": {"type": ["object", "null"], "properties": {
+                        "sampled_files": int,
+                        "sampled_row_groups": int,
+                        "sample_rows": int,
+                        "sample_wire_bytes": int
+                    }},
+                    "script": nullable("string")
+                }),
+                &["projection", "sample", "script"],
+            )
+        }
         "run_evidence_sql" => obj(
             json!({
                 "sql": obj(
@@ -947,6 +986,42 @@ impl Server {
                     rewrite: str_arg(args, "rewrite").unwrap_or("full").parse()?,
                     query: str_arg(args, "query").unwrap_or("point").parse()?,
                 };
+                if args.get("auto").and_then(Value::as_bool) == Some(true) {
+                    if let Some(k) = [
+                        "order_by",
+                        "curve",
+                        "codec",
+                        "bloom",
+                        "rewrite",
+                        "sample_mb",
+                    ]
+                    .into_iter()
+                    .find(|k| args.get(*k).is_some_and(|v| !v.is_null()))
+                    {
+                        return Err(CoreError::InvalidArgument(format!(
+                            "`{k}` is chosen by `auto`: leave it out"
+                        )));
+                    }
+                    let dialect = str_arg(args, "emit_sql").map(str::parse).transpose()?;
+                    let a = sim::auto_plan(
+                        &snap,
+                        &plan,
+                        dialect,
+                        &sim::scripts::ScriptOptions {
+                            table: str_arg(args, "table").map(str::to_string),
+                            partitions: match &sc {
+                                Scope::Partition(p) => vec![p.clone()],
+                                _ => Vec::new(),
+                            },
+                            ..Default::default()
+                        },
+                    )?;
+                    let mut data = crate::commands::auto_data(&a);
+                    if let Some(m) = data.as_object_mut() {
+                        m.remove("check");
+                    }
+                    return Ok(data);
+                }
                 let (projection, sample) = match args.get("sample_mb").and_then(Value::as_u64) {
                     None => (sim::project(&snap, &plan, None)?, None),
                     Some(mb) => {
