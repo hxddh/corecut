@@ -597,6 +597,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<Option<KeyBytes>>(), 16);
         assert_eq!(std::mem::size_of::<Option<SmallStr>>(), 16);
         assert_eq!(std::mem::size_of::<OptU64>(), 8);
+        // 296 bytes and 6-8 allocations a chunk in 5.0.
+        assert_eq!(std::mem::size_of::<crate::model::ChunkRow>(), 168);
     }
 
     #[test]
