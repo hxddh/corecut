@@ -412,6 +412,44 @@ pub fn diff(d: &DiffReport) -> String {
             c.after_ebsf.map(pct).unwrap_or_else(|| "–".into())
         );
     }
+    if let Some(at) = &d.attribution {
+        let _ = writeln!(
+            s,
+            "\nAttribution  added {} files ({})  removed {} ({})  new delete files {} ({})",
+            at.added_files,
+            bytes(at.added_bytes),
+            at.removed_files,
+            bytes(at.removed_bytes),
+            at.added_delete_files,
+            bytes(at.added_delete_bytes)
+        );
+        for c in &at.causes {
+            let _ = writeln!(s, "  {}", c.sentence());
+            for w in c.writers.iter().skip(1) {
+                let _ = writeln!(
+                    s,
+                    "    writer {}  {}  {} files  {}",
+                    w.name,
+                    pct(w.share),
+                    w.files,
+                    bytes(w.bytes)
+                );
+            }
+            for p in c.partitions.iter().skip(1) {
+                let _ = writeln!(
+                    s,
+                    "    partition {}  {}  {} files  {}",
+                    p.name,
+                    pct(p.share),
+                    p.files,
+                    bytes(p.bytes)
+                );
+            }
+        }
+        if let Some(n) = &at.note {
+            let _ = writeln!(s, "  note: {n}");
+        }
+    }
     for w in &d.warnings {
         let _ = writeln!(s, "warning {}: {}", w.code, w.message);
     }

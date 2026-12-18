@@ -338,6 +338,77 @@ fn diff_order_and_shared_salt_redaction() {
     }
 }
 
+/// `shuffled` plus three small files a streaming writer added.
+fn grown(dir: &Path) {
+    shuffled(dir);
+    let files: Vec<GenFile> = (0..3i64)
+        .map(|i| {
+            GenFile::new(
+                &format!("s{i}.parquet"),
+                parquet_gen::int_file_by(
+                    &(0..100).map(|r| r * 3 + i).collect::<Vec<_>>(),
+                    2,
+                    100,
+                    "flink-streamer",
+                ),
+            )
+        })
+        .collect();
+    write_dir(dir, &files);
+}
+
+#[test]
+fn diff_attributes_what_got_worse() {
+    let t = tempfile::tempdir().unwrap();
+    let (before, after) = (t.path().join("before"), t.path().join("after"));
+    shuffled(&before);
+    grown(&after);
+    let (ba, aa) = (t.path().join("b.corecut"), t.path().join("a.corecut"));
+    for (d, a) in [(&before, &ba), (&after, &aa)] {
+        let o = scan_to(d, a, &[]);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let o = run(&["diff", &p(&ba), &p(&aa), "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let env = json_of(&o);
+    let at = &env["data"]["attribution"];
+    assert_eq!(at["added_files"], 3);
+    assert_eq!(at["causes"][0]["metric"], "small_files");
+    assert_eq!(at["causes"][0]["writers"][0]["name"], "flink-streamer");
+    assert_eq!(at["causes"][0]["writers"][0]["share"], "1.000000");
+    // Human output and CI annotations name the writer.
+    let o = run(&["diff", &p(&ba), &p(&aa), "--annotations", "github"]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("Attribution"), "{out}");
+    assert!(out.contains("small files 8 → 11"), "{out}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.lines().any(|l| l
+            .starts_with("::warning title=Corecut diff%3A small files got worse::")
+            && l.contains("writer flink-streamer")),
+        "{err}"
+    );
+    // Nothing got worse the other way round: no attribution, no annotation.
+    let o = run(&[
+        "diff",
+        &p(&aa),
+        &p(&ba),
+        "--json",
+        "--annotations",
+        "github",
+    ]);
+    assert!(json_of(&o)["data"].get("attribution").is_none());
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("::warning"));
+    let o = run(&["diff", &p(&ba), &p(&aa), "--annotations", "gitlab"]);
+    assert_ne!(o.status.code(), Some(0));
+}
+
 #[test]
 fn concurrent_readers_never_block() {
     let t = tempfile::tempdir().unwrap();
@@ -1588,6 +1659,23 @@ fn mcp_tools_have_metadata_and_outputs_match_their_schemas() {
         json!({"archive": a, "column": "id"}),
     );
     call(&mut m, "diff_snapshots", json!({"before": a, "after": b}));
+    // A writer that added small files is named in `attribution`.
+    grown(&root.join("grown"));
+    let g = call(
+        &mut m,
+        "scan_dataset",
+        json!({"uri": p(&root.join("grown")), "keys": ["id"]}),
+    )["archive"]
+        .clone();
+    let d = call(&mut m, "diff_snapshots", json!({"before": a, "after": g}));
+    assert_eq!(
+        d["attribution"]["causes"][0]["metric"], "small_files",
+        "{d}"
+    );
+    assert_eq!(
+        d["attribution"]["causes"][0]["writers"][0]["name"],
+        "flink-streamer"
+    );
     call(
         &mut m,
         "rank_datasets",

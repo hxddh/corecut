@@ -121,6 +121,19 @@ pub fn format_time(ms: Option<i64>) -> String {
         .unwrap_or_else(|| "–".into())
 }
 
+/// The writer a file's cohort is named after: its footer's `created_by`,
+/// else the engine the commit log records for it, else [`UNKNOWN_WRITER`].
+pub fn writer_name(f: &crate::model::FileRow) -> String {
+    f.writer.clone().unwrap_or_else(|| UNKNOWN_WRITER.into())
+}
+
+/// A data file modelled from its manifest entry without reading its footer
+/// (a large Iceberg table): its writer, if any, comes from the commit log.
+pub fn footer_unread(f: &crate::model::FileRow) -> bool {
+    matches!(&f.probe, crate::model::ProbeStatus::Skipped(r)
+        if r == crate::formats::manifest_stats::MANIFEST)
+}
+
 fn active_data(ds: &Dataset) -> impl Iterator<Item = &crate::model::FileRow> {
     ds.files.iter().filter(|f| f.is_live_data())
 }
@@ -173,18 +186,11 @@ pub fn forensics(s: &Snapshot) -> Forensics {
     let mut by_writer: BTreeMap<String, Vec<&crate::model::FileRow>> = BTreeMap::new();
     // Writers are known where footers were read: files modelled from their
     // manifests are left out of the cohorts (a sample of a large table).
-    let modelled = |f: &crate::model::FileRow| {
-        matches!(&f.probe, crate::model::ProbeStatus::Skipped(r)
-            if r == crate::formats::manifest_stats::MANIFEST)
-    };
-    let writers_sampled = active_data(ds).any(modelled);
+    let writers_sampled = active_data(ds).any(footer_unread);
     let mut cohort_total = 0u64;
-    for f in active_data(ds).filter(|f| !modelled(f) && f.fragment_id.is_some()) {
+    for f in active_data(ds).filter(|f| !footer_unread(f) && f.fragment_id.is_some()) {
         cohort_total += f.size_bytes;
-        by_writer
-            .entry(f.writer.clone().unwrap_or_else(|| UNKNOWN_WRITER.into()))
-            .or_default()
-            .push(f);
+        by_writer.entry(writer_name(f)).or_default().push(f);
     }
     let partition_of = crate::rules::file_partitions(ds);
     let partitioned = partition_of.values().collect::<BTreeSet<_>>().len() >= 2;

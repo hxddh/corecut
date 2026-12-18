@@ -250,6 +250,10 @@ pub enum Command {
     Diff {
         before: PathBuf,
         after: PathBuf,
+        /// Report what got worse, with the writer and partition responsible,
+        /// as CI annotations: github.
+        #[arg(long, value_name = "FORMAT")]
+        annotations: Option<String>,
         #[arg(long)]
         json: bool,
     },

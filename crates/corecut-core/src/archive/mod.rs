@@ -64,6 +64,10 @@ pub struct ArchiveManifest {
     /// Format of the dataset, when recorded (3.1+).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<crate::model::Format>,
+    /// Writers and partitions of the live data, for history trends (6.0+;
+    /// older readers ignore it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<crate::attribution::LayoutSummary>,
 }
 
 /// What an archive holds.
@@ -190,6 +194,7 @@ pub fn write(snapshot: &Snapshot, salt_fingerprint: Option<String>) -> Result<Ve
             .collect(),
         location: Some(ds.meta.location.clone()),
         format: Some(ds.meta.format),
+        summary: Some(crate::attribution::layout_summary(snapshot)),
     };
     entries.push((
         "manifest.json".into(),
@@ -491,6 +496,9 @@ pub struct ArchivePeek {
     /// Most important finding's rule and title, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_title: Option<String>,
+    /// Writers and partitions of the live data (archives written by 6.0+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<crate::attribution::LayoutSummary>,
 }
 
 /// The manifest and assessment of the archive at `path` (checksums
@@ -565,7 +573,7 @@ pub fn peek(path: &Path) -> Result<ArchivePeek> {
         format = format.or(Some(full.snapshot.dataset.meta.format));
         a = full.snapshot.assessment;
     }
-    Ok(peek_from(
+    let mut p = peek_from(
         manifest.created_at_ms,
         manifest.dataset_ids,
         manifest.redaction,
@@ -573,7 +581,9 @@ pub fn peek(path: &Path) -> Result<ArchivePeek> {
         format,
         &a,
         size,
-    ))
+    );
+    p.summary = manifest.summary;
+    Ok(p)
 }
 
 fn peek_from(
@@ -627,6 +637,7 @@ fn peek_from(
         surplus_files,
         max_severity,
         top_title,
+        summary: None,
     }
 }
 

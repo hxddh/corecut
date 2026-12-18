@@ -627,15 +627,26 @@ pub async fn run(cli: Cli) -> u8 {
         Command::Diff {
             before,
             after,
+            annotations,
             json,
         } => {
             let r: Result<u8> = (|| {
+                let (_, gh) = validate_gate(None, annotations.as_deref())?;
                 let b = archive::open(&before, DEFAULT_MEM_BUDGET)?;
                 let a = archive::open(&after, DEFAULT_MEM_BUDGET)?;
                 let d = report::diff(&b, &a);
                 let mut env = ok("diff", &d);
                 env.warnings = d.warnings.clone();
                 emit(json, &env, || human::diff(&d));
+                if gh && let Some(at) = &d.attribution {
+                    for c in &at.causes {
+                        let title = gh_escape_prop(&format!(
+                            "Corecut diff: {} got worse",
+                            c.metric.label()
+                        ));
+                        eprintln!("::warning title={title}::{}", gh_escape_data(&c.sentence()));
+                    }
+                }
                 Ok(exit::OK)
             })();
             r.unwrap_or_else(|e| fail("diff", json, &e))

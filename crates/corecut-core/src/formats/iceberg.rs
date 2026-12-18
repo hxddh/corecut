@@ -576,6 +576,9 @@ pub struct ManifestRef {
     pub sequence_number: Option<i64>,
     /// The partition spec its entries were written with.
     pub spec_id: Option<i32>,
+    /// The snapshot that wrote it: what its added entries without a
+    /// snapshot id inherit.
+    pub added_snapshot_id: Option<i64>,
 }
 
 /// One live or deleted entry of a manifest.
@@ -609,6 +612,9 @@ pub struct ManifestEntry {
     pub first_row_id: Option<i64>,
     /// The file is encrypted (`key_metadata` is set).
     pub encrypted: bool,
+    /// The snapshot that added the file (inherited from its manifest when
+    /// the entry has none).
+    pub snapshot_id: Option<i64>,
 }
 
 /// A manifest entry's identity: its file, and for deletion vectors the data
@@ -650,6 +656,7 @@ pub fn parse_manifest_list(rows: &[Avro]) -> Vec<ManifestRef> {
                 },
                 sequence_number: as_i64(rec(r, "sequence_number")),
                 spec_id: as_i64(rec(r, "partition_spec_id")).map(|v| v as i32),
+                added_snapshot_id: as_i64(rec(r, "added_snapshot_id")),
             })
         })
         .collect()
@@ -712,6 +719,7 @@ pub fn parse_manifest_with(
                     Some(Avro::Bytes(b) | Avro::Fixed(_, b)) => !b.is_empty(),
                     _ => false,
                 },
+                snapshot_id: as_i64(rec(r, "snapshot_id")),
             })
         })
         .collect()
@@ -728,6 +736,8 @@ struct Snap {
     seq: Option<i64>,
     ts: Option<i64>,
     op: Option<String>,
+    /// `engine-name engine-version` from the summary, when recorded.
+    engine: Option<String>,
     manifest_list: Option<String>,
     inline_manifests: Vec<String>,
 }
@@ -748,6 +758,13 @@ fn parse_snapshots(md: &Json) -> Vec<Snap> {
                     .and_then(|x| x.get("operation"))
                     .and_then(Json::as_str)
                     .map(str::to_string),
+                engine: s.get("summary").and_then(|x| {
+                    let name = x.get("engine-name").and_then(Json::as_str)?;
+                    Some(match x.get("engine-version").and_then(Json::as_str) {
+                        Some(v) => format!("{name} {v}"),
+                        None => name.to_string(),
+                    })
+                }),
                 manifest_list: s
                     .get("manifest-list")
                     .and_then(Json::as_str)
@@ -900,6 +917,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                     files: None,
                     sequence_number: None,
                     spec_id: None,
+                    added_snapshot_id: None,
                 })
                 .collect(),
         }
@@ -1017,6 +1035,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     let mut manifest_flags: HashMap<String, (bool, bool)> = HashMap::new();
     let mut manifest_seq: HashMap<String, i64> = HashMap::new();
     let mut manifest_spec: HashMap<String, i32> = HashMap::new();
+    let mut manifest_snap: HashMap<String, i64> = HashMap::new();
     for s in &snaps {
         let is_head = heads.contains(&s.id);
         let is_cur = active_table_snaps.contains(&s.id);
@@ -1037,6 +1056,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             if let Some(spec) = m.spec_id {
                 manifest_spec.insert(m.path.clone(), spec);
             }
+            if let Some(id) = m.added_snapshot_id {
+                manifest_snap.insert(m.path.clone(), id);
+            }
             let f = manifest_flags.entry(m.path).or_default();
             f.0 |= is_head;
             f.1 |= is_cur;
@@ -1051,12 +1073,16 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         };
         let inherited = manifest_seq.get(&path).copied();
         let spec = manifest_spec.get(&path).copied();
+        let added_by = manifest_snap.get(&path).copied();
         for mut e in list {
             if e.status == 2 {
                 continue;
             }
             if e.sequence_number.is_none() {
                 e.sequence_number = inherited;
+            }
+            if e.snapshot_id.is_none() {
+                e.snapshot_id = added_by;
             }
             e.spec_id = spec;
             // Only the current table's files become chunks: statistics of
@@ -1122,6 +1148,13 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         }
     }
     let mut file_of: HashMap<Cow<'_, str>, u64> = HashMap::new();
+    // The engine each snapshot's summary records: the writer of the files
+    // it added whose footers are not read.
+    let engine_of_snap: HashMap<i64, &str> = snaps
+        .iter()
+        .filter_map(|s| s.engine.as_deref().map(|e| (s.id, e)))
+        .collect();
+    let mut engine_of: Vec<(u64, String)> = Vec::new();
     for &(_, e) in &ordered {
         // Entries of one file are adjacent (sorted by content, then path).
         if last_path == Some(e.path.as_str()) {
@@ -1179,6 +1212,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             lineage_bytes: 0,
             probe: ProbeStatus::NotProbed,
         });
+        if let Some(e) = e.snapshot_id.and_then(|s| engine_of_snap.get(&s)) {
+            engine_of.push((id, (*e).to_string()));
+        }
         if kind == FileKind::Data {
             if in_current {
                 fragment_of.insert(normalize_uri(&e.path), id);
@@ -1338,6 +1374,13 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         },
     )
     .await?;
+    // Footers name their writer; the others take their commit's engine.
+    for (id, engine) in engine_of {
+        let f = &mut b.files[id as usize];
+        if f.writer.is_none() {
+            f.writer = Some(engine);
+        }
+    }
     mark_dropped_columns(b, &schema_ids);
     if let Some(plan) = &plan {
         for (k, bytes) in extra_bytes {

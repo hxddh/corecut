@@ -529,6 +529,11 @@ pub struct DiffReport {
     pub introduced: Vec<RuleId>,
     pub persisting: Vec<RuleId>,
     pub warnings: Vec<Warning>,
+    /// Who made it worse: the writers and partitions of the files the
+    /// after snapshot added, per metric that got worse (6.0). `None` when
+    /// nothing got worse or file paths are not comparable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<crate::attribution::Attribution>,
 }
 
 fn d(a: u64, b: u64) -> i64 {
@@ -672,6 +677,11 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
             .collect::<BTreeSet<_>>()
     };
     let (br, ar) = (rules(b), rules(a));
+    let attribution = if comparable_names {
+        crate::attribution::attribute(b, a, &key_paths(b), &columns)
+    } else {
+        None
+    };
     DiffReport {
         before: DiffSide {
             dataset: summary(&b.dataset),
@@ -699,6 +709,7 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
         introduced: ar.difference(&br).copied().collect(),
         persisting: br.intersection(&ar).copied().collect(),
         warnings,
+        attribution,
     }
 }
 

@@ -280,7 +280,7 @@ fn tools() -> Value {
         },
         {
             "name": "diff_snapshots",
-            "description": "Compare two archives; every delta is after minus before.",
+            "description": "Compare two archives; every delta is after minus before. When small files, a query key's overlap, the delete ratio or wasted bytes got worse, `attribution` blames the files the after snapshot added (matched by path) and names the responsible writers and partitions with their share.",
             "inputSchema": {"type": "object", "properties": {"before": archive, "after": archive}, "required": ["before", "after"]}
         },
         {
@@ -557,6 +557,53 @@ fn output_schema(name: &str) -> Value {
                 &["dataset", "health_score", "totals"],
             );
             let rules = arr(string.clone());
+            let share = arr(obj(
+                json!({"name": string, "files": int, "bytes": int, "share": ratio}),
+                &["name", "files", "bytes", "share"],
+            ));
+            let cause = obj(
+                json!({
+                    "metric": {"type": "string", "description": "small_files, key_overlap, delete_ratio or wasted_bytes"},
+                    "column": string,
+                    "before": ratio,
+                    "after": ratio,
+                    "files": int,
+                    "bytes": int,
+                    "writers": share,
+                    "partitions": share
+                }),
+                &[
+                    "metric",
+                    "before",
+                    "after",
+                    "files",
+                    "bytes",
+                    "writers",
+                    "partitions",
+                ],
+            );
+            let attribution = obj(
+                json!({
+                    "added_files": int,
+                    "added_bytes": int,
+                    "removed_files": int,
+                    "removed_bytes": int,
+                    "added_delete_files": int,
+                    "added_delete_bytes": int,
+                    "causes": arr(cause),
+                    "sampled": boolean,
+                    "note": string
+                }),
+                &[
+                    "added_files",
+                    "added_bytes",
+                    "removed_files",
+                    "removed_bytes",
+                    "added_delete_files",
+                    "added_delete_bytes",
+                    "causes",
+                ],
+            );
             obj(
                 json!({
                     "before": side,
@@ -566,7 +613,8 @@ fn output_schema(name: &str) -> Value {
                     "resolved": rules,
                     "introduced": rules,
                     "persisting": rules,
-                    "warnings": warnings
+                    "warnings": warnings,
+                    "attribution": attribution
                 }),
                 &[
                     "before",
