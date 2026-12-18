@@ -69,7 +69,7 @@ fn rows_serialize_as_5_0_did() {
     let want = std::fs::read_to_string(fixture("mixed.inspect.json")).unwrap();
     let got = serde_json::to_string_pretty(&report::Envelope::ok(
         "inspect",
-        &report::file_detail(&a.snapshot, 0, true).unwrap(),
+        report::file_detail(&a.snapshot, 0, true).unwrap(),
     ))
     .unwrap();
     assert!(got == want, "inspect JSON differs from 5.0.1's");
