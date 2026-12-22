@@ -78,7 +78,7 @@ function Recommended() {
     <If when={a() && (plan() || a()!.reason)}>
       <View testID="recommended" class="flex-row items-center gap-3 border-t border-border pt-3">
         <Icon icon={I.Wrench} size={14} class="text-muted-foreground" />
-        <If when={plan()} else={<Text testID="recommended-none" class={`flex-1 ${TYPE.caption} text-muted-foreground`}>{t("ov.recommendedNone", { reason: sentence(a()!.reason ?? "") })}</Text>}>
+        <If when={plan()} else={<Text testID="recommended-none" class={`flex-1 ${TYPE.caption} text-muted-foreground`}>{t("ov.recommendedNone", { reason: sentence(a()!.reason, a()!.reason_code) })}</Text>}>
           {(p) => (
             <View class="flex-1 flex-row items-center gap-3">
               <View class="flex-1 gap-0.5">

@@ -145,7 +145,7 @@ fn index_coverage_counts_rows() {
         .iter()
         .map(|f| f.row_count - f.deleted_rows)
         .sum();
-    let v = b.matrix_view().unwrap();
+    let v = serde_json::to_value(b.matrix()).unwrap();
     let rows = v["indices"].as_array().unwrap();
     assert!(!rows.is_empty());
     for i in rows {

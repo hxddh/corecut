@@ -17,7 +17,7 @@ import { FIXABLE } from "./Findings";
 import { datasetLine } from "./Overview";
 import { PlanReads } from "./Queries";
 import { scopeTitle } from "./ScopeMenu";
-import { sentence } from "../words";
+import { assumptionsOf, sentence, sentences } from "../words";
 
 const CODECS: (string | null)[] = [null, "ZSTD:3", "ZSTD:9", "SNAPPY", "GZIP:6", "LZ4_RAW", "UNCOMPRESSED"];
 const SIZES = [128, 256, 512, 1024];
@@ -116,7 +116,7 @@ function Recommended() {
     <If when={!isLance() && a() && (a()!.top.length > 0 || a()!.reason)}>
       <View testID="auto-plans" class="gap-1.5">
         <Text class="text-[13px] font-semibold text-foreground">{t("sim.autoTitle", { n: a()!.evaluated })}</Text>
-        <If when={a()!.top.length > 0} else={<Text testID="auto-reason" class="text-[12px] text-muted-foreground">{sentence(a()!.reason ?? "")}</Text>}>
+        <If when={a()!.top.length > 0} else={<Text testID="auto-reason" class="text-[12px] text-muted-foreground">{sentence(a()!.reason, a()!.reason_code)}</Text>}>
           <View class="flex-row gap-2 border-b border-border pb-1">
             <Text class="flex-1 text-[11px] font-medium text-muted-foreground">{t("sim.h.plan")}</Text>
             <Text class={`w-[80px] ${HEAD}`}>{t("sim.h.saved")}</Text>
@@ -140,7 +140,7 @@ function Recommended() {
             )}
           </Each>
           <View testID="auto-assumptions" class="gap-0.5 pt-1">
-            <Each of={a()!.assumptions.map(sentence).filter((x) => x !== "")}>{(s) => <Text class="text-[11px] text-muted-foreground">{`· ${s()}`}</Text>}</Each>
+            <Each of={assumptionsOf(a()!)}>{(s) => <Text class="text-[11px] text-muted-foreground">{`· ${s()}`}</Text>}</Each>
           </View>
         </If>
       </View>
@@ -360,7 +360,7 @@ function Result() {
               <If when={state().sample}>
                 {(s) => <Text testID="sample-report" class="text-[12px] text-muted-foreground">{t("sim.sampled", { rgs: s().sampled_row_groups, files: s().sampled_files, rows: count(s().sample_rows), bytes: bytes(s().sample_wire_bytes) })}</Text>}
               </If>
-              <Each of={p().notes.map(sentence).filter((n) => n !== "")}>
+              <Each of={sentences(p().notes, p().note_codes)}>
                 {(n) => (
                   <View class="flex-row items-start gap-1.5">
                     <Icon icon={I.Info} size={13} class="mt-0.5 text-muted-foreground" />
@@ -374,7 +374,7 @@ function Result() {
                   <Each of={p().assumptions ?? []}>
                     {(a) => (
                       <View class="flex-row items-start gap-2">
-                        <Text class="flex-1 text-[12px] text-muted-foreground">{sentence(a().value)}</Text>
+                        <Text class="flex-1 text-[12px] text-muted-foreground">{sentence(a().value, a().code)}</Text>
                         <Badge label={a().measured ? t("sim.assumeMeasured") : t("sim.assumed")} tone={a().measured ? "text-good" : "text-muted-foreground"} />
                       </View>
                     )}

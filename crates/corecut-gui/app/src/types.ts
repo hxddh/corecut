@@ -176,7 +176,12 @@ export interface AutoPlan {
   /** Why there is no plan. */
   reason?: string;
   assumptions: string[];
+  reason_code?: Coded;
+  assumption_codes?: Coded[];
 }
+
+/** A planner's sentence by its stable code, with the values in it. */
+export interface Coded { code: string; params?: Record<string, string> }
 
 export interface Layout { files: number; units: number; data_bytes: number; metadata_bytes: number; footer_requests: number }
 
@@ -210,6 +215,7 @@ export interface Projection {
   surgical?: Surgical;
   funnel?: Funnel;
   assumptions?: Assumption[];
+  note_codes?: Coded[];
 }
 
 export interface SampleReport { sampled_files: number; sampled_row_groups: number; sample_rows: number; sample_wire_bytes: number; bloom_bytes: number }
@@ -295,7 +301,7 @@ export interface ScopeChoice { scope: Scope; label: string; files: number; bytes
 
 export interface Hotspot { partition: string; label: string; rules: string[]; columns: string[]; files: number; bytes: number }
 
-export interface Assumption { key: string; value: string; measured: boolean }
+export interface Assumption { key: string; value: string; measured: boolean code?: Coded; }
 export interface ScopeChoices { dirty: ScopeChoice | null; partitions: ScopeChoice[]; partition_count: number; writers: ScopeChoice[]; recent: ScopeChoice[] }
 
 export interface WriterCohort {

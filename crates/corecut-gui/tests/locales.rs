@@ -91,21 +91,18 @@ fn every_code_of_the_core_has_words() {
     }
 }
 
-/// The planner's sentences are translated by pattern (`app/src/words.ts`):
-/// each pattern's key exists.
+/// The planner's sentences: every shape's words use only the values it has.
 #[test]
-fn every_sentence_pattern_has_words() {
-    let words = concat!(env!("CARGO_MANIFEST_DIR"), "/app/src/words.ts");
-    let text = std::fs::read_to_string(words).unwrap();
-    let keys: Vec<&str> = text
-        .split('"')
-        .filter(|k| {
-            ["core.", "sim.n.", "asm."].iter().any(|p| k.starts_with(p))
-                && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
-        })
-        .collect();
-    assert!(keys.len() >= 30, "{keys:?}");
-    for k in keys {
-        assert_translated(k);
+fn every_sentence_of_the_planner_has_words() {
+    use corecut_core::sim::coded::SHAPES;
+    for (code, _) in SHAPES {
+        let key = format!("note.{code}");
+        assert_translated(&key);
+        // Shapes of one code share its words: only values all of them have.
+        for (_, shape) in SHAPES.iter().filter(|(c, _)| c == code) {
+            for p in placeholders(&load("en")[&key]) {
+                assert!(shape.contains(&format!("{{{p}}}")), "{key}: %{{{p}}}");
+            }
+        }
     }
 }

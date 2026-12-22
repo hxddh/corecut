@@ -23,7 +23,7 @@ pub use corecut_core::forensics::{
     HEAT_BUCKETS, HEAT_PARTITIONS, HeatCell, HeatPartition, PartitionHeat, partition_heat,
 };
 use corecut_core::probe::{Budget, ProbeCx, ProbeTelemetry, StoreOptions, reader_for};
-use corecut_core::prove::{LanceMeasured, Proof, prove};
+use corecut_core::prove::{self, LanceMeasured, Proof};
 use corecut_core::redact::Redactor;
 use corecut_core::report::{self, ColumnPhysics};
 use corecut_core::rules::RuleConfig;
@@ -773,56 +773,6 @@ fn query_columns(queries: &[Query]) -> Vec<String> {
     out
 }
 
-/// What an index covers, in rows and bytes. A fragment count alone misleads:
-/// one large fragment of 31 can hold most of the rows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct IndexRows {
-    covered_rows: Option<u64>,
-    uncovered_rows: Option<u64>,
-    uncovered_bytes: Option<u64>,
-    vector: bool,
-}
-
-/// [`IndexRows`] from the fragments. The snapshot says which fragments some
-/// index covers, not which one: `None` when it does not settle this index.
-fn index_rows(s: &Snapshot, i: &forensics::IndexCoverage) -> IndexRows {
-    let mut out = IndexRows {
-        covered_rows: None,
-        uncovered_rows: None,
-        uncovered_bytes: None,
-        vector: sim::funnel::scalar_index_type(&i.kind).is_none(),
-    };
-    let ds = &s.dataset;
-    let covered = |f: &corecut_core::model::FragmentRow| f.has_index_coverage == Some(true);
-    let known = i.uncovered_fragments == 0
-        || i.covered_fragments == 0
-        || ds.fragments.iter().filter(|f| covered(f)).count() as u64 == i.covered_fragments;
-    if !known {
-        return out;
-    }
-    let (mut inside, mut outside, mut beside) = (0, 0, 0);
-    for f in &ds.fragments {
-        let live = f.row_count.saturating_sub(f.deleted_rows);
-        if i.uncovered_fragments == 0 || (i.covered_fragments > 0 && covered(f)) {
-            inside += live;
-        } else {
-            outside += live;
-            let files = ds
-                .files
-                .iter()
-                .filter(|x| x.fragment_id == Some(f.fragment_id));
-            beside += files
-                .filter(|x| x.is_live_data())
-                .map(|x| x.size_bytes)
-                .sum::<u64>();
-        }
-    }
-    out.covered_rows = Some(inside);
-    out.uncovered_rows = Some(outside);
-    out.uncovered_bytes = Some(beside);
-    out
-}
-
 /// One line of the queries as typed: what it reads now, or what is wrong
 /// with it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -848,9 +798,6 @@ pub struct PlanEffect {
     pub known: usize,
 }
 
-/// A saving under this share of what is read now is noise.
-const MIN_SAVING: f64 = 0.01;
-
 fn plan_effect(rewrite_bytes: u64, queries: Vec<QueryView>) -> PlanEffect {
     let both: Vec<(u64, u64)> = queries
         .iter()
@@ -863,8 +810,7 @@ fn plan_effect(rewrite_bytes: u64, queries: Vec<QueryView>) -> PlanEffect {
         queries,
         rewrite_bytes,
         saved_bytes: saved,
-        payback_queries: (saved > 0 && saved as f64 >= MIN_SAVING * before as f64)
-            .then(|| rewrite_bytes.div_ceil(saved)),
+        payback_queries: sim::payback(rewrite_bytes, before, after),
         known: both.len(),
     }
 }
@@ -1371,7 +1317,7 @@ impl AppBridge {
         dialect: &str,
         table: Option<String>,
     ) -> Result<String> {
-        let (a, plan, proj, sc) = {
+        let (a, plan, proj, sc, text) = {
             let s = lock(&self.state);
             let proj = if plan.is_none() {
                 s.projection.clone()
@@ -1383,6 +1329,7 @@ impl AppBridge {
                 plan.unwrap_or_else(|| s.plan.clone()),
                 proj,
                 s.scope.clone(),
+                s.queries.clone(),
             )
         };
         let a = a.ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
@@ -1391,6 +1338,14 @@ impl AppBridge {
             None => sim::project(&a, &plan, None)?,
         };
         let d: Dialect = dialect.parse()?;
+        // The Lance script measures them; the others only rewrite.
+        let queries = if d == Dialect::LanceMaintenance {
+            let all = parsed(&text).into_iter().map(|q| q.text(true));
+            all.filter(|q| sim::scripts::measurable(&a.dataset, q))
+                .collect()
+        } else {
+            Vec::new()
+        };
         sim::scripts::emit(
             d,
             &a,
@@ -1398,6 +1353,7 @@ impl AppBridge {
             &proj,
             &ScriptOptions {
                 table,
+                queries,
                 partitions: match sc {
                     Scope::Partition(p) => vec![p],
                     _ => Vec::new(),
@@ -1834,7 +1790,8 @@ impl AppBridge {
         if queries.is_empty() {
             queries = stand_in_queries(b, plan.as_ref());
         }
-        let run = |q: &[Query]| prove(b, a, q, plan.as_ref(), measured.as_deref(), show_values);
+        let run =
+            |q: &[Query]| prove::compare(b, a, q, plan.as_ref(), measured.as_deref(), show_values);
         run(&queries)
             .or_else(|e| {
                 // A query on a column `before` never had says so in the
@@ -2120,25 +2077,6 @@ impl AppBridge {
     /// The fragment matrix of the snapshot in view.
     pub fn matrix(&self) -> Option<FragmentMatrix> {
         lock(&self.state).derived.as_ref().map(|d| d.matrix.clone())
-    }
-
-    /// The matrix as the views read it, each index with the rows and bytes
-    /// it covers.
-    pub fn matrix_view(&self) -> Option<serde_json::Value> {
-        let (snap, matrix) = {
-            let s = lock(&self.state);
-            (s.snapshot()?, s.derived.as_ref()?.matrix.clone())
-        };
-        let mut v = serde_json::to_value(&matrix).ok()?;
-        for (row, i) in v["indices"].as_array_mut()?.iter_mut().zip(&matrix.indices) {
-            for (k, x) in serde_json::to_value(index_rows(&snap, i))
-                .ok()?
-                .as_object()?
-            {
-                row[k] = x.clone();
-            }
-        }
-        Some(v)
     }
 
     /// The partition × time heat map of small files in view.

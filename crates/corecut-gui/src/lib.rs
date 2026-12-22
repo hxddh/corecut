@@ -667,9 +667,7 @@ impl Corecut {
     /// Fragments, deletes, dead bytes and index coverage of the snapshot in view (JSON, `null` without one).
     pub async fn matrix() -> String {
         bridge()
-            .off_ui(|| {
-                serde_json::to_string(&bridge().matrix_view()).unwrap_or_else(|_| "null".into())
-            })
+            .off_ui(|| serde_json::to_string(&bridge().matrix()).unwrap_or_else(|_| "null".into()))
             .await
     }
 
