@@ -3,8 +3,10 @@
 //! Sandboxing:
 //! - local scans and archive files must lie under an `--allow-root`;
 //!   without any, only remote locations and in-session archives are usable;
-//! - SQL runs in an [`Exposure::Agent`] session: no raw statistic values and
-//!   no partition values; every other view drops display values too.
+//! - SQL runs in a process of its own ([`crate::sql_worker`]) as an agent
+//!   session: no raw statistic values and no `partition` column; every other
+//!   view drops display values too. Partition values do appear where the
+//!   dataset itself writes them: in file paths and partition labels.
 //!
 //! Concurrency: the reader answers `initialize`, `ping`, `tools/list` and
 //! `server/discover` itself, in order; each `tools/call` runs in its own task
@@ -33,7 +35,6 @@ use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{ScanOptions, scan_with};
 use corecut_core::scope::{self, Scope};
 use corecut_core::sim::{self, SimPlan};
-use corecut_core::sql::{Exposure, SandboxOptions, SandboxSession};
 use corecut_core::{Location, redact::Redactor};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -67,11 +68,13 @@ const LIST_TTL_MS: u64 = 3_600_000;
 /// Approximate bytes of in-session archives kept before the least recently
 /// used ones are dropped.
 const ARCHIVE_CACHE_BYTES: u64 = 2 << 30;
+/// Queries running at once: each is a process with its own memory.
+const SQL_AT_ONCE: usize = 2;
 /// Minimum spacing of progress notifications (at most 5 per second).
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_SAMPLE_MB: u64 = 512;
 const MAX_LINE_BYTES: usize = 4 << 20;
-const INSTRUCTIONS: &str = "Corecut inspects the physical layout of Parquet, Iceberg and Lance datasets without reading row data. Scan a dataset, then read findings and run evidence SQL by evidence_id.";
+const INSTRUCTIONS: &str = "Corecut inspects the physical layout of Parquet, Iceberg and Lance datasets without reading row data. Statistic values are never returned; partition values appear as part of file paths and partition labels. Scan a dataset, then read findings and run evidence SQL by evidence_id.";
 
 fn server_info() -> Value {
     json!({"name": "corecut", "version": env!("CARGO_PKG_VERSION")})
@@ -207,7 +210,9 @@ impl CallCx {
 
 struct Server {
     roots: Vec<PathBuf>,
-    archives: Mutex<ByteLru<Arc<Archive>>>,
+    /// In-session archives, each with its file form (what SQL runs on).
+    archives: Mutex<ByteLru<(Arc<Archive>, bytes::Bytes)>>,
+    sql: tokio::sync::Semaphore,
     next: AtomicU64,
     cancel: CancellationToken,
 }
@@ -314,7 +319,7 @@ fn tools() -> Value {
         },
         {
             "name": "run_evidence_sql",
-            "description": "Run a stored evidence query (evidence_id) or one read-only SELECT over the archive tables (dataset_meta, snapshots, fields, fragments, files, chunks, table_indices), restricted to a scope when given. Statistic values are not available.",
+            "description": "Run a stored evidence query (evidence_id) or one read-only SELECT over the archive tables (dataset_meta, snapshots, fields, fragments, files, chunks, table_indices), restricted to a scope when given. Statistic values are not available; partition values appear only inside `path`. At most two queries run at once, each stopped after 10 seconds.",
             "inputSchema": {"type": "object", "properties": {
                 "archive": archive,
                 "evidence_id": {"type": "string"},
@@ -762,12 +767,13 @@ fn archive_output(p: &Path) -> Result<()> {
 }
 
 /// http(s) locations an agent names must be public: not this machine, a
-/// private network or a cloud metadata service.
-fn refuse_internal_host(uri: &str) -> Result<()> {
-    if corecut_core::location::public_only() && corecut_core::location::is_internal_http(uri) {
+/// private network or a cloud metadata service. Takes the parsed URL that
+/// is then read, so what is checked is what is used.
+fn refuse_internal_host(u: &corecut_core::location::Url) -> Result<()> {
+    if corecut_core::location::public_only() && corecut_core::location::is_internal_http(u) {
         return Err(CoreError::AccessDenied(format!(
             "{}: an agent may only read public http(s) locations",
-            corecut_core::redact::scrub(uri)
+            corecut_core::redact::scrub(u.as_str())
         )));
     }
     Ok(())
@@ -782,7 +788,15 @@ fn store_opts(args: &Value) -> Result<StoreOptions> {
     };
     let flag = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
     let o = StoreOptions {
-        endpoint: text("endpoint"),
+        endpoint: text("endpoint")
+            .map(|e| -> Result<String> {
+                // An endpoint is where requests go: the same rule as for a
+                // uri, and the reader gets the URL that was checked.
+                let u = corecut_core::location::parse_endpoint(&e)?;
+                refuse_internal_host(&u)?;
+                Ok(u.to_string())
+            })
+            .transpose()?,
         region: text("region"),
         path_style: flag("path_style"),
         anonymous: flag("anonymous"),
@@ -793,15 +807,6 @@ fn store_opts(args: &Value) -> Result<StoreOptions> {
         return Err(CoreError::InvalidArgument(
             "`anonymous` and `profile` are mutually exclusive".into(),
         ));
-    }
-    if let Some(e) = &o.endpoint {
-        // An endpoint is where requests go: the same rule as for a uri.
-        let e = if e.contains("://") {
-            e.clone()
-        } else {
-            format!("https://{e}")
-        };
-        refuse_internal_host(&e)?;
     }
     if o.endpoint.is_some() && !o.anonymous {
         return Err(CoreError::AccessDenied(
@@ -827,13 +832,22 @@ fn need<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
 
 impl Server {
     fn allowed(&self, p: &Path) -> Result<PathBuf> {
-        let abs = std::path::absolute(p).map_err(|e| CoreError::io(&p.display().to_string(), e))?;
+        let outside = || {
+            CoreError::AccessDenied(format!(
+                "{} is outside the allowed roots",
+                corecut_core::redact::scrub(&p.display().to_string())
+            ))
+        };
+        let abs = std::path::absolute(p).map_err(|_| outside())?;
         // Canonicalize the deepest existing ancestor so `..` and symlinks cannot escape.
         let mut probe = abs.clone();
         let mut tail = Vec::new();
         let canon = loop {
             match probe.canonicalize() {
                 Ok(c) => break c,
+                // A link that leads nowhere is judged as one that leads out:
+                // whether its target exists is not the agent's to learn.
+                Err(_) if probe.is_symlink() => return Err(outside()),
                 Err(_) => {
                     let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
                         return Err(CoreError::access_denied(&abs.display().to_string()));
@@ -858,29 +872,36 @@ impl Server {
         {
             Ok(full)
         } else {
-            Err(CoreError::AccessDenied(format!(
-                "{} is outside the allowed roots",
-                corecut_core::redact::scrub(&p.display().to_string())
-            )))
+            Err(outside())
         }
     }
 
-    fn remember_archive(&self, handle: String, archive: Arc<Archive>) {
+    fn remember_archive(&self, handle: String, archive: Arc<Archive>, file: bytes::Bytes) {
         let bytes = archive_bytes(&archive);
-        lock(&self.archives).insert(handle, archive, bytes);
+        lock(&self.archives).insert(handle, (archive, file), bytes);
     }
 
-    fn archive(&self, handle: &str) -> Result<Arc<Archive>> {
+    /// An archive of this session, or the allowed path `handle` names.
+    fn find(
+        &self,
+        handle: &str,
+    ) -> Result<std::result::Result<(Arc<Archive>, bytes::Bytes), PathBuf>> {
         if let Some(a) = lock(&self.archives).get(handle) {
-            return Ok(a);
+            return Ok(Ok(a));
         }
         if handle.starts_with("mem:") {
             return Err(CoreError::InvalidArgument(format!(
                 "archive `{handle}` is not in this session (evicted or never created); scan again or pass a .corecut path"
             )));
         }
-        let p = self.allowed(Path::new(handle))?;
-        Ok(Arc::new(archive::open(&p, DEFAULT_MEM_BUDGET)?))
+        Ok(Err(self.allowed(Path::new(handle))?))
+    }
+
+    fn archive(&self, handle: &str) -> Result<Arc<Archive>> {
+        match self.find(handle)? {
+            Ok((a, _)) => Ok(a),
+            Err(p) => Ok(Arc::new(archive::open(&p, DEFAULT_MEM_BUDGET)?)),
+        }
     }
 
     async fn call(&self, name: &str, args: &Value, cx: &CallCx) -> Result<Value> {
@@ -888,10 +909,13 @@ impl Server {
             "scan_dataset" => {
                 let uri = need(args, "uri")?;
                 let loc = Location::parse(uri)?;
-                if let Location::Local(p) = &loc {
-                    self.allowed(p)?;
+                match &loc {
+                    Location::Local(p) => {
+                        self.allowed(p)?;
+                    }
+                    Location::Https(u) => refuse_internal_host(u)?,
+                    Location::S3 { .. } => {}
                 }
-                refuse_internal_host(uri)?;
                 let metadata = str_arg(args, "metadata").map(str::to_string);
                 if let Some(meta) = &metadata {
                     if meta.contains("://") {
@@ -914,7 +938,7 @@ impl Server {
                     .get("max_transfer_mb")
                     .and_then(Value::as_u64)
                     .map(|m| {
-                        m.checked_shl(20).ok_or_else(|| {
+                        m.checked_mul(1 << 20).ok_or_else(|| {
                             CoreError::InvalidArgument("`max_transfer_mb` is too large".into())
                         })
                     })
@@ -957,20 +981,21 @@ impl Server {
                 // Assessing and encoding is CPU work: off the async workers.
                 let dataset = out.dataset;
                 let out_path = output.clone();
-                let a = tokio::task::spawn_blocking(move || -> Result<Archive> {
+                let (a, file) = tokio::task::spawn_blocking(move || -> Result<_> {
                     let snap = report::snapshot(dataset, &cfg, redactor.as_ref());
                     let bytes =
                         archive::write(&snap, redactor.as_ref().map(Redactor::fingerprint))?;
                     if let Some(p) = &out_path {
                         archive::write_file(p, &bytes)?;
                     }
-                    archive::read(bytes::Bytes::from(bytes))
+                    let file = bytes::Bytes::from(bytes);
+                    Ok((archive::read(file.clone())?, file))
                 })
                 .await
                 .map_err(|e| CoreError::Io(e.to_string()))??;
                 let a = Arc::new(a);
                 let handle = format!("mem:{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
-                self.remember_archive(handle.clone(), Arc::clone(&a));
+                self.remember_archive(handle.clone(), Arc::clone(&a), file);
                 Ok(json!({
                     "archive": handle,
                     "written_to": output.map(|p| p.display().to_string()),
@@ -1014,7 +1039,10 @@ impl Server {
             "rank_datasets" => {
                 let dir = self.allowed(Path::new(need(args, "dir")?))?;
                 let sort: archive::RankSort = str_arg(args, "sort").unwrap_or("waste").parse()?;
-                let mut rows = archive::rank_dir(&dir, sort)?;
+                let mut rows = archive::rank_dir_where(&dir, sort, &|p| {
+                    // A link in the folder may lead out of the roots.
+                    self.allowed(p).is_ok()
+                })?;
                 if let Some(n) = args.get("top").and_then(Value::as_u64) {
                     rows.truncate(n as usize);
                 }
@@ -1101,7 +1129,9 @@ impl Server {
                                 Arc::new(ConfinedLocalReader::new(&self.roots))
                             }
                             _ => {
-                                refuse_internal_host(&a.snapshot.dataset.meta.location)?;
+                                if let Location::Https(u) = &loc {
+                                    refuse_internal_host(u)?;
+                                }
                                 reader_for(&loc, &store_opts(args)?)?
                             }
                         };
@@ -1145,41 +1175,25 @@ impl Server {
                 Ok(json!({ "projection": projection, "sample": sample, "script": script }))
             }
             "run_evidence_sql" => {
-                let a = self.archive(need(args, "archive")?)?;
+                let found = self.find(need(args, "archive")?)?;
                 let sc: Scope = str_arg(args, "scope").unwrap_or("all").parse()?;
-                // Evidence of the scope's own assessment.
-                let snap = (sc != Scope::All)
-                    .then(|| scope::slice(&a.snapshot, &sc))
-                    .transpose()?;
-                let evidence = &snap.as_ref().unwrap_or(&a.snapshot).assessment.evidence;
-                let sql = match (str_arg(args, "evidence_id"), str_arg(args, "sql")) {
-                    (Some(id), _) => evidence
-                        .iter()
-                        .find(|e| e.id == id)
-                        .map(|e| e.sql.clone())
-                        .ok_or_else(|| {
-                            CoreError::InvalidArgument(format!("unknown evidence id `{id}`"))
-                        })?,
-                    (None, Some(q)) => q.to_string(),
-                    (None, None) => {
-                        return Err(CoreError::InvalidArgument(
-                            "pass `evidence_id` or `sql`".into(),
-                        ));
+                let text = |k: &str| str_arg(args, k).map(str::to_string);
+                let mut req = crate::sql_worker::Request {
+                    path: None,
+                    scope: str_arg(args, "scope").unwrap_or("all").to_string(),
+                    evidence_id: text("evidence_id"),
+                    sql: text("sql"),
+                };
+                let (file, size) = match found {
+                    Ok((a, file)) => (Some(file), a.size),
+                    Err(p) => {
+                        let size = std::fs::metadata(&p).map_or(0, |m| m.len());
+                        req.path = Some(p);
+                        (None, size)
                     }
                 };
-                let r = tokio::task::spawn_blocking(move || {
-                    let opts = SandboxOptions {
-                        exposure: Exposure::Agent,
-                        ..SandboxOptions::default()
-                    };
-                    let s = match &snap {
-                        Some(sn) => SandboxSession::from_snapshot(sn, opts)?,
-                        None => SandboxSession::open(&a, opts)?,
-                    };
-                    s.query(&sql)
-                })
-                .await
-                .map_err(|e| CoreError::Sql(e.to_string()))??;
+                let _turn = self.sql.acquire().await.map_err(|_| CoreError::Cancelled)?;
+                let r = crate::sql_worker::query(&req, file, size).await?;
                 Ok(json!({ "sql": r, "scope": sc.to_string() }))
             }
             other => Err(CoreError::InvalidArgument(format!(
@@ -1497,6 +1511,7 @@ pub async fn serve(
     let server = Arc::new(Server {
         roots,
         archives: Mutex::new(ByteLru::new(ARCHIVE_CACHE_BYTES)),
+        sql: tokio::sync::Semaphore::new(SQL_AT_ONCE),
         next: AtomicU64::new(0),
         cancel: cancel.clone(),
     });

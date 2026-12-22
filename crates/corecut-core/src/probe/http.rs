@@ -87,13 +87,21 @@ impl HttpReader {
             .filter(|s| !s.is_empty());
         let custom = endpoint_str.is_some();
         let endpoint = endpoint_str.unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
-        let endpoint =
-            Url::parse(&endpoint).map_err(|e| CoreError::InvalidUri(scrub(&e.to_string())))?;
+        let endpoint = crate::location::parse_endpoint(&endpoint)?;
+        if !crate::location::is_bucket_name(bucket) {
+            return Err(CoreError::InvalidUri(format!(
+                "`{}` is not an S3 bucket name",
+                scrub(bucket)
+            )));
+        }
         let host_is_ip_or_local = endpoint.host().is_some_and(|h| match h {
             url::Host::Domain(d) => d == "localhost",
             _ => true,
         });
-        let path_style = opts.path_style || bucket.contains('.') || (custom && host_is_ip_or_local);
+        // Dots break the TLS wildcard; capitals and `_` are not host names.
+        let not_a_label =
+            bucket.contains(['.', '_']) || bucket.contains(|c: char| c.is_ascii_uppercase());
+        let path_style = opts.path_style || not_a_label || (custom && host_is_ip_or_local);
         Ok(Self {
             client: build_client()?,
             kind: Kind::S3 {
@@ -127,9 +135,9 @@ impl HttpReader {
     }
 
     /// URL and the encoded path used for signing.
-    fn object_url(&self, key: &str, query: &[(String, String)]) -> (Url, String) {
+    fn object_url(&self, key: &str, query: &[(String, String)]) -> Result<(Url, String)> {
         match &self.kind {
-            Kind::Https { url } => (url.clone(), url.path().to_string()),
+            Kind::Https { url } => Ok((url.clone(), url.path().to_string())),
             Kind::S3 {
                 bucket,
                 endpoint,
@@ -137,6 +145,8 @@ impl HttpReader {
                 ..
             } => {
                 let enc_key = sigv4::encode_path(key);
+                let endpoint_host = endpoint.host_str().unwrap_or_default();
+                let mut host = endpoint_host.to_string();
                 let (base, path) = if *path_style {
                     let mut p = endpoint.path().trim_end_matches('/').to_string();
                     p.push('/');
@@ -148,8 +158,9 @@ impl HttpReader {
                     (endpoint.clone(), p)
                 } else {
                     let mut u = endpoint.clone();
-                    let host = format!("{bucket}.{}", endpoint.host_str().unwrap_or_default());
-                    let _ = u.set_host(Some(&host));
+                    host = format!("{bucket}.{endpoint_host}");
+                    u.set_host(Some(&host))
+                        .map_err(|e| CoreError::InvalidUri(format!("{}: {e}", scrub(&host))))?;
                     (u, format!("/{enc_key}"))
                 };
                 let mut u = base;
@@ -169,7 +180,15 @@ impl HttpReader {
                         .join("&");
                     u.set_query(Some(&qs));
                 }
-                (u, path)
+                // Nothing is signed for, or sent to, any other host.
+                if u.host_str() != Some(host.as_str()) {
+                    return Err(CoreError::InvalidUri(format!(
+                        "bucket `{}` does not belong to {}",
+                        scrub(bucket),
+                        scrub(endpoint_host)
+                    )));
+                }
+                Ok((u, path))
             }
         }
     }
@@ -239,7 +258,7 @@ impl HttpReader {
             let permit = cx.limiter.acquire(&cx.cancel).await?;
             let reservation = cx.budget.reserve(reserve)?;
             let guard = InflightGuard::new(&cx.telemetry);
-            let (url, path) = self.object_url(key, query);
+            let (url, path) = self.object_url(key, query)?;
             let mut req = self.client.get(url.clone());
             for (k, v) in self.auth_headers(&url, &path, query).await? {
                 req = req.header(k, v);
@@ -936,16 +955,18 @@ mod tests {
             ..StoreOptions::default()
         };
         let r = HttpReader::s3("bkt", &opts).unwrap();
-        let (u, p) = r.object_url("a b/c.parquet", &[]);
+        let (u, p) = r.object_url("a b/c.parquet", &[]).unwrap();
         assert_eq!(u.as_str(), "http://127.0.0.1:9000/bkt/a%20b/c.parquet");
         assert_eq!(p, "/bkt/a%20b/c.parquet");
-        let (u, _) = r.object_url(
-            "",
-            &[
-                ("prefix".into(), "a/".into()),
-                ("list-type".into(), "2".into()),
-            ],
-        );
+        let (u, _) = r
+            .object_url(
+                "",
+                &[
+                    ("prefix".into(), "a/".into()),
+                    ("list-type".into(), "2".into()),
+                ],
+            )
+            .unwrap();
         assert_eq!(
             u.as_str(),
             "http://127.0.0.1:9000/bkt?list-type=2&prefix=a%2F"
@@ -960,8 +981,27 @@ mod tests {
             },
         )
         .unwrap();
-        let (u, p) = r.object_url("k", &[]);
+        let (u, p) = r.object_url("k", &[]).unwrap();
         assert_eq!(u.as_str(), "https://bkt.s3.eu-west-1.amazonaws.com/k");
         assert_eq!(p, "/k");
+    }
+
+    /// The second line of defence, behind the bucket-name check: a host that
+    /// is not `<bucket>.<endpoint host>` is an error, never the endpoint.
+    #[test]
+    fn a_host_the_url_did_not_take_is_an_error() {
+        let opts = StoreOptions {
+            anonymous: true,
+            region: Some("us-east-1".into()),
+            ..StoreOptions::default()
+        };
+        let mut r = HttpReader::s3("b", &opts).unwrap();
+        assert!(r.object_url("k", &[]).is_ok());
+        for bad in ["evil%2Ecom:x", "evil.com/", "evil.com?", "evil.com#", "B"] {
+            if let Kind::S3 { bucket, .. } = &mut r.kind {
+                *bucket = bad.into();
+            }
+            assert!(r.object_url("k", &[]).is_err(), "{bad}");
+        }
     }
 }
