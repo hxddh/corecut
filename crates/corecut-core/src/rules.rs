@@ -1599,34 +1599,18 @@ fn r5_by_rows(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     (Some(with_files(f, ids)), ev)
 }
 
-/// On Lance an index gap costs every query, deletes and small fragments
-/// what they add to a scan: the gap leads when it reads more.
-fn lead_with_index_gap(c: &Ctx<'_>, findings: &mut Vec<Finding>) {
-    let at = |r: RuleId, v: &[Finding]| v.iter().position(|f| f.rule == r);
-    let Some(gap) = at(RuleId::R5, findings) else {
+/// A Lance table is read through its indexes, so a gap in one leads, unless
+/// something is more severe.
+fn lead_with_index_gap(findings: &mut Vec<Finding>) {
+    let Some(gap) = findings.iter().position(|f| f.rule == RuleId::R5) else {
         return;
     };
-    let count = |f: &Finding, k: &str| f.detail[k].as_u64().unwrap_or(0) as f64;
-    let cost = |f: &Finding| match f.rule {
-        RuleId::R4 => {
-            count(f, "surplus") * c.meta_share() * c.t.active_data_bytes as f64
-                / c.t.active_data_files.max(1) as f64
-        }
-        _ => count(f, "deleted_rows") / c.t.rows.max(1) as f64 * c.t.active_data_bytes as f64,
-    };
-    let others = [RuleId::R4, RuleId::R6].map(|r| at(r, findings));
-    let dearest = others
+    let f = findings.remove(gap);
+    let first = findings
         .iter()
-        .flatten()
-        .map(|i| cost(&findings[*i]))
-        .fold(0.0, f64::max);
-    if let Some(first) = others.into_iter().flatten().min()
-        && first < gap
-        && findings[gap].affected_bytes as f64 >= dearest
-    {
-        let f = findings.remove(gap);
-        findings.insert(first, f);
-    }
+        .position(|o| o.severity <= f.severity)
+        .unwrap_or(findings.len());
+    findings.insert(first, f);
 }
 
 fn r5(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
@@ -2058,7 +2042,7 @@ pub fn assess_with(
                 _ => {}
             }
         }
-        lead_with_index_gap(&ctx, &mut findings);
+        lead_with_index_gap(&mut findings);
     }
     Assessment {
         partitions: None,

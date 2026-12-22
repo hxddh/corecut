@@ -338,7 +338,7 @@
 | 方言 | 删除 Trino 与纯 Parquet 的 Spark；错误信息写明替代方言 |
 | DuckDB 脚本 | 每个分区目录一条 `COPY … ORDER BY`，`union_by_name`，目录名原样保留，结尾核对行数与列；要求 DuckDB 2.0（更早的版本在多个输出文件之间不保持顺序） |
 | Iceberg 脚本 | 快照过期取表属性与 `--retention-hours` 中较长者；特殊名称在 CALL 参数里加反引号；孤儿清理只在分析完整时输出 |
-| Lance | R5 按未覆盖的行与字节计，逐索引列出，代价高于 R4/R6 时排在最前；方案只有 `compact_files` + `optimize_indices`，排序、换编码与 Bloom 一律拒绝；脚本先测、再修、再测，写出 `corecut-measured-<dataset_id>.json`（`corecut.lance-measured/v1`） |
+| Lance | R5 按未覆盖的行与字节计，逐索引列出，没有更严重的发现时排在最前；方案只有 `compact_files` + `optimize_indices`，排序、换编码与 Bloom 一律拒绝；脚本先测、再修、再测，写出 `corecut-measured-<dataset_id>.json`（`corecut.lance-measured/v1`） |
 | R2 | 已用 ZSTD/GZIP/BROTLI 等强编码而压不动的列不再报告 |
 | 规则版本 | `RULES_VERSION = 7` |
 | 兼容 | 归档只增列：`dataset_meta.maintenance`，`table_indices.covered_rows/uncovered_rows/uncovered_bytes` |

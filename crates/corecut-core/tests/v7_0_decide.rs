@@ -365,11 +365,11 @@ async fn a_lance_index_gap_is_counted_in_rows_and_leads() {
     );
     assert_eq!(ix[0]["uncovered_rows"], 100_000);
     assert_eq!(ix[1]["vector"], false);
-    // It leads the small fragments and the deletes it costs more than.
-    let at = |r: RuleId| s.assessment.findings.iter().position(|f| f.rule == r);
-    for r in [RuleId::R4, RuleId::R6] {
-        assert!(at(r).is_none_or(|x| at(RuleId::R5).unwrap() < x));
-    }
+    // It leads everything that is not more severe.
+    let all = &s.assessment.findings;
+    let at = all.iter().position(|f| f.rule == RuleId::R5).unwrap();
+    assert!(all.len() > 1);
+    assert!(all[..at].iter().all(|f| f.severity > all[at].severity));
     // The matrix lists each index with its rows.
     let m = corecut_core::forensics::fragment_matrix(&s);
     let v = m.indices.iter().find(|i| i.vector).unwrap();
