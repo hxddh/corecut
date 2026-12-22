@@ -1,4 +1,4 @@
 duckdb==2.0.1
 pyarrow==27.0.0
 pylance==15.0.0
-pyspark==4.1.*
+pyspark==4.1.4

@@ -1,9 +1,20 @@
 # Corecut
 
-A read-only physical inspector for columnar data and lakehouse tables:
-Parquet, Apache Iceberg v1–v3, Delta Lake and Lance. Corecut reads footers and table
-metadata with suffix `Range` requests, never writes to storage, and reduces
-every format to one model of files, row groups (fragments) and column chunks.
+Give Corecut the queries a table serves. It shows what they read for
+nothing, writes the script that fixes it, and proves afterwards whether the
+fix delivered. For Lance, Apache Iceberg v1–v3, Delta Lake and Parquet.
+
+```sh
+corecut scan ./events -o before.corecut
+corecut inspect before.corecut --query "user_id = 42"      # what it reads now
+corecut sim before.corecut --order-by user_id --query "user_id = 42" --emit-sql duckdb   # the fix, and what it will read
+# … run the script with your own engine, scan again …
+corecut prove before.corecut after.corecut --order-by user_id --query "user_id = 42" -o proof.html
+```
+
+Corecut is read-only: it reads footers and table metadata with `Range`
+requests, never writes to a table and never runs a fix itself. It works
+offline, on one model of files, row groups (fragments) and column chunks.
 
 ## What it measures
 
@@ -12,8 +23,9 @@ every format to one model of files, row groups (fragments) and column chunks.
   looks out of order. Corecut judges order on query keys only — declared
   (`--key`, the app's Columns page), else the table's own (an Iceberg sort
   order or identifier fields, Delta liquid clustering columns, Parquet
-  `sorting_columns`, Lance scalar indices), else the column the data is visibly written by. With none
-  known, it names candidates instead of guessing.
+  `sorting_columns`, Lance scalar indices). With none known, order is not judged and
+  no rewrite is recommended; the order the data is visibly written in is only
+  named as a candidate.
 - **Zone-map overlap.** Every column chunk's `[min, max]` is an interval on
   the column's value axis. The **EBSF** (expected byte scan fraction) is the
   share of the column's bytes a random equality predicate has to read after
@@ -155,8 +167,7 @@ SigV4-signed catalogs (Glue, S3 Tables) are not supported.
 
 `--key <column>` (repeatable, on `scan`, `inspect`, `report` and `sim`)
 names the columns queries filter on; order is judged on them only. Without
-it, the table's own sort order or its layout decides, and the overview says
-which.
+it, the table's own sort order decides; with neither, order is not judged.
 
 **Your queries.** `--query "…"` (repeatable) and `--queries <file>` (one a
 line, `#` for comments) take the conditions your queries filter on, joined
@@ -274,14 +285,15 @@ Simplified Chinese, following the system by default.
 ## MCP
 
 `corecut mcp` serves the tools `scan_dataset`, `get_overview_and_findings`,
-`inspect_forensics`, `inspect_column_physics`, `simulate_relayout`, `diff_snapshots`,
+`inspect_forensics`, `inspect_column_physics`, `simulate_relayout`, `prove_rewrite`, `diff_snapshots`,
 `rank_datasets` and `run_evidence_sql` over stdio. Local paths are limited
 to `--allow-root` directories and archives are the only files it writes;
 http(s) locations and endpoints must be public hosts, checked again after
 DNS resolution (`--allow-internal-hosts` lets the person who starts the
 server allow a local store such as MinIO); a scan is bounded (200,000
-requests, 4 GiB) unless the call names a budget. Statistic values never
-leave the server. Partition values do: they are part of file paths
+requests, 4 GiB) unless the call names a budget. Statistic values are never
+returned, but what `queries` reads tells whether a file may hold a value, so
+a client that tries many values can narrow a column's range down. Partition values do: they are part of file paths
 (`dt=2026-01-01/…`) and partition labels; scan with `redact: true` to hash
 both.
 
@@ -337,10 +349,15 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ./scripts/deps-audit.sh
+pip install -r tests/closed_loop/requirements.txt && python tests/closed_loop/run.py   # needs Java 17+
 ```
 
+The last one builds tables with DuckDB, Spark, Iceberg, Delta and Lance,
+runs the scripts Corecut emits on them, and compares every row and every
+prediction.
+
 The CLI and core build with Rust 1.90; the desktop app (`crates/corecut-gui`,
-Native Shell 0.9) needs Rust 1.97 and is packaged with `nsh package`. The
+Native Shell 0.10) needs Rust 1.97 and is packaged with `nsh package`. The
 specification is [docs/spec/corecut-v1.1.md](docs/spec/corecut-v1.1.md).
 
 ## License
