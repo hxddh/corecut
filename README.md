@@ -131,7 +131,9 @@ resources; light and dark; printable).
 `--fail-on <low|medium|high|critical>` (on `scan`, `inspect`, `report` and
 `rank`) exits with status 6 when a finding is at least that severe, so a
 pipeline or a scheduled job can stop on it; `--annotations github` also
-reports each finding as a GitHub Actions annotation, on stderr.
+reports each finding as a GitHub Actions annotation, on stderr. When no
+finding is that severe but part of the table could not be read, the gate
+exits with status 3: what was not read cannot pass.
 
 An Iceberg REST catalog's table URL (`…/v1/{prefix}/namespaces/{ns}/tables/{table}`)
 opens the table it names, in the CLI and in the app: Corecut asks the
@@ -165,7 +167,7 @@ finding) or by health score, without decoding Parquet tables.
 compaction keeps the order queries filter on, and says so.
 
 Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
-0 ok, 1 error, 2 usage, 3 partial (budget reached), 4 cancelled, 5 SQL
+0 ok, 1 error, 2 usage, 3 partial (budget reached, or part of the table unreadable), 4 cancelled, 5 SQL
 rejected, 6 a finding at or above `--fail-on`.
 
 S3 credentials follow the AWS chain: environment, web identity (IRSA:

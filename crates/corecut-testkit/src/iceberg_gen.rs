@@ -626,12 +626,25 @@ pub fn write_metadata_only_table(
 /// written in `id` order) whose manifests record each file's column sizes
 /// and bounds, as Iceberg writers do.
 pub fn many_files_table(base: &str, files: usize) -> Vec<GenFile> {
+    let ids = |f: usize| (f as i64 * 10..f as i64 * 10 + 10).collect();
+    many_files_table_with(base, files, &ids, 10, true)
+}
+
+/// [`many_files_table`] with the ids of file `f` given by `ids_of`, row
+/// groups of `rows_per_group` rows, and manifest bounds only if `bounds`.
+pub fn many_files_table_with(
+    base: &str,
+    files: usize,
+    ids_of: &dyn Fn(usize) -> Vec<i64>,
+    rows_per_group: usize,
+    bounds: bool,
+) -> Vec<GenFile> {
     let p = |rel: &str| format!("{base}/{rel}");
     let mut out = Vec::new();
     let mut entries = Vec::new();
     for f in 0..files {
-        let ids: Vec<i64> = (f as i64 * 10..f as i64 * 10 + 10).collect();
-        let bytes = parquet_gen::int_file(&ids, 2, 10);
+        let ids = ids_of(f);
+        let bytes = parquet_gen::int_file(&ids, 2, rows_per_group);
         let md = parquet_gen::metadata(&bytes);
         let size_of = |col: usize| -> i64 {
             md.row_groups()
@@ -639,7 +652,8 @@ pub fn many_files_table(base: &str, files: usize) -> Vec<GenFile> {
                 .map(|rg| rg.column(col).compressed_size())
                 .sum()
         };
-        let (lo, hi) = (ids[0], ids[9]);
+        let lo = *ids.iter().min().expect("rows");
+        let hi = *ids.iter().max().expect("rows");
         let rel = format!("data/part-{f:05}.parquet");
         entries.push(Entry {
             status: 1,
@@ -647,9 +661,13 @@ pub fn many_files_table(base: &str, files: usize) -> Vec<GenFile> {
             content: 0,
             path: p(&rel),
             format: "PARQUET",
-            records: 10,
+            records: ids.len() as i64,
             size: bytes.len() as i64,
-            bounds: vec![(1, lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())],
+            bounds: if bounds {
+                vec![(1, lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())]
+            } else {
+                vec![]
+            },
             sizes: vec![(1, size_of(0)), (2, size_of(1))],
             ..Entry::default()
         });

@@ -47,7 +47,8 @@ pub struct DatasetMeta {
     /// Probe counters of the scan that produced this dataset.
     #[serde(default)]
     pub telemetry: crate::probe::ProbeTelemetry,
-    /// True when the probe budget stopped the scan early.
+    /// True when the probe budget stopped the scan early, or a live file or
+    /// a manifest could not be read.
     #[serde(default)]
     pub partial: bool,
     /// `"safe"` or `"redacted"`.
@@ -228,6 +229,14 @@ impl FileRow {
         self.kind == FileKind::Data
             && self.reachability == Reachability::Active
             && !matches!(&self.probe, ProbeStatus::Skipped(r) if r == PINNED_BY_REF)
+    }
+
+    /// A live Lance blob sidecar (`data/<stem>/*.blob`): column bytes of
+    /// its fragment's data file kept beside it.
+    pub fn is_blob_sidecar(&self) -> bool {
+        self.kind == FileKind::Other
+            && self.reachability == Reachability::Active
+            && self.fragment_id.is_some()
     }
 
     /// A file of any kind held only by a branch or tag other than the

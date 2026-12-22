@@ -88,7 +88,11 @@ pub fn summary(ds: &Dataset) -> DatasetSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Overview {
     pub dataset: DatasetSummary,
+    /// 0 when not `assessed`.
     pub health_score: u32,
+    /// False when nothing of the table could be read: no health score.
+    #[serde(default = "crate::rules::yes")]
+    pub assessed: bool,
     pub totals: Totals,
     pub findings: Vec<Finding>,
     pub columns: Vec<ColumnStats>,
@@ -227,6 +231,7 @@ pub fn overview(s: &Snapshot, prices: Option<&PriceProfile>) -> Overview {
     Overview {
         dataset: summary(&s.dataset),
         health_score: a.health_score,
+        assessed: a.assessed,
         totals: t.clone(),
         findings: a
             .findings
@@ -333,24 +338,24 @@ pub fn column_physics(
 ) -> Result<ColumnPhysics> {
     let col = find_column(s, column)?.clone();
     let ds = &s.dataset;
-    let chunks: Vec<&ChunkRow> = crate::rules::units_of(
-        &ds.chunks
-            .iter()
-            .filter(|c| c.field_id == col.field_id)
-            .collect::<Vec<_>>(),
-        &crate::rules::modelled_files(ds),
-    );
-    let mut sky = metrics::skyline(&chunks, buckets);
+    let all: Vec<&ChunkRow> = ds
+        .chunks
+        .iter()
+        .filter(|c| c.field_id == col.field_id)
+        .collect();
+    let view = crate::rules::UnitView::new(&all, &crate::rules::modelled_files(ds));
+    let chunks = &view.units;
+    let mut sky = metrics::skyline(chunks, buckets);
     // The axis's span is a difference of statistic values (max − min):
     // without values, positions are kept in [0, 1] only.
     if !with_values {
         sky.x_min = 0.0;
         sky.x_max = 1.0;
     }
-    let overlap = metrics::column_overlap(&chunks);
+    let overlap = view.overlap(&all);
     let files: BTreeMap<u64, &FileRow> = ds.files.iter().map(|f| (f.file_id, f)).collect();
     let span = (sky.x_max - sky.x_min).max(f64::MIN_POSITIVE);
-    let axis = metrics::Axis::of(&chunks);
+    let axis = metrics::Axis::of(chunks);
     let pos = |k: &Option<crate::model::KeyBytes>| {
         k.as_ref().map(|k| {
             if sky.degenerate {
@@ -476,6 +481,8 @@ pub fn file_detail(s: &Snapshot, file_id: u64, with_values: bool) -> Result<File
 pub struct DiffSide {
     pub dataset: DatasetSummary,
     pub health_score: u32,
+    #[serde(default = "crate::rules::yes")]
+    pub assessed: bool,
     pub totals: Totals,
 }
 
@@ -689,15 +696,22 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
         before: DiffSide {
             dataset: summary(&b.dataset),
             health_score: b.assessment.health_score,
+            assessed: b.assessment.assessed,
             totals: bt.clone(),
         },
         after: DiffSide {
             dataset: summary(&a.dataset),
             health_score: aa.health_score,
+            assessed: aa.assessed,
             totals: at.clone(),
         },
         delta: DiffDelta {
-            health_score: i64::from(aa.health_score) - i64::from(b.assessment.health_score),
+            // No score on either side: no change to report.
+            health_score: if aa.assessed && b.assessment.assessed {
+                i64::from(aa.health_score) - i64::from(b.assessment.health_score)
+            } else {
+                0
+            },
             active_data_bytes: d(bt.active_data_bytes, at.active_data_bytes),
             active_data_files: d(bt.active_data_files, at.active_data_files),
             rows: d(bt.rows, at.rows),

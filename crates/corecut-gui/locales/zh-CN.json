@@ -517,6 +517,8 @@
   "report.title": "Corecut 报告",
   "report.verdict.fair": "需要关注",
   "report.verdict.good": "健康",
+  "report.notAssessed": "未评估：没有读到这张表的任何内容",
+  "report.partial": "部分内容未能读取（见扫描警告）：发现与合计只覆盖已读取的部分。",
   "report.verdict.poor": "较差",
   "report.why": "为什么重要",
   "rule.R1": "字典编码退化为 PLAIN",

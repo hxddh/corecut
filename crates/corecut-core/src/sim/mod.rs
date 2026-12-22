@@ -851,8 +851,9 @@ fn project_layout(
 
     // Rows removed by materialising deletes.
     let deleted: u64 = ds.fragments.iter().map(|f| f.deleted_rows).sum();
-    let keep = if t.rows > 0 {
-        1.0 - (deleted as f64 / t.rows as f64).min(1.0)
+    let stored = crate::rules::stored_rows(ds);
+    let keep = if stored > 0 {
+        1.0 - (deleted as f64 / stored as f64).min(1.0)
     } else {
         1.0
     };

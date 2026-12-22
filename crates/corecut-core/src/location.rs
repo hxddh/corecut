@@ -119,12 +119,14 @@ impl Location {
 
     /// Map an absolute URI found inside table metadata (Iceberg paths, Lance
     /// base paths) into this location's key space. Returns `None` when the URI
-    /// points at a different store.
+    /// points at a different store. The path is taken as written: Iceberg
+    /// records names literally (`k=a%20b` is a directory of that name);
+    /// Delta, whose paths are URI-encoded, decodes the result itself.
     pub fn resolve_uri(&self, uri: &str) -> Option<String> {
         match self {
             Self::Local(_) => {
                 if uri.to_ascii_lowercase().starts_with("file:") {
-                    file_uri_to_path(uri).ok().map(|p| path_to_key(&p))
+                    file_path(uri, false).ok().map(|p| path_to_key(&p))
                 } else if uri.contains("://") && !is_windows_drive_path(uri) {
                     None
                 } else {
@@ -141,7 +143,12 @@ impl Location {
 }
 
 /// Convert `file:` URIs (`file:/x`, `file:///x`, `file:///C:/x`, `file://host/share`) to paths.
+/// The path is percent-decoded and ends at a `?` or `#`, as in any URI.
 pub fn file_uri_to_path(uri: &str) -> Result<PathBuf> {
+    file_path(uri, true)
+}
+
+fn file_path(uri: &str, encoded: bool) -> Result<PathBuf> {
     let Some(rest) = uri
         .get(..5)
         .filter(|p| p.eq_ignore_ascii_case("file:"))
@@ -149,8 +156,15 @@ pub fn file_uri_to_path(uri: &str) -> Result<PathBuf> {
     else {
         return Err(CoreError::InvalidUri(scrub(uri)));
     };
-    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let rest = if encoded {
+        rest.split(['?', '#']).next().unwrap_or(rest)
+    } else {
+        rest
+    };
     let decode = |s: &str| -> Result<String> {
+        if !encoded {
+            return Ok(s.to_string());
+        }
         percent_encoding::percent_decode_str(s)
             .decode_utf8()
             .map(|c| c.into_owned())
@@ -397,6 +411,11 @@ mod tests {
         assert_eq!(local.resolve_uri("file:/w/t/x").as_deref(), Some("/w/t/x"));
         assert_eq!(local.resolve_uri("/w/t/x").as_deref(), Some("/w/t/x"));
         assert_eq!(local.resolve_uri("s3://b/x"), None);
+        // Metadata paths are literal, not URI-encoded.
+        assert_eq!(
+            local.resolve_uri("file:///w/k=a%20b?c#d/x").as_deref(),
+            Some("/w/k=a%20b?c#d/x")
+        );
     }
 
     #[test]

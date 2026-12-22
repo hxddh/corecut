@@ -59,6 +59,14 @@ pub const LABELS: &[(&str, &str)] = &[
     ("report.scope", "Scope"),
     ("report.summary", "Summary"),
     ("report.health", "Health score"),
+    (
+        "report.notAssessed",
+        "not assessed: nothing of the table could be read",
+    ),
+    (
+        "report.partial",
+        "Part of the table was not read (see the scan's warnings): findings and totals cover only what was.",
+    ),
     ("report.verdict.good", "Healthy"),
     ("report.verdict.fair", "Needs attention"),
     ("report.verdict.poor", "Poor"),
@@ -341,6 +349,7 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
     // Summary.
     let t = &o.totals;
     let verdict = match o.health_score {
+        _ if !o.assessed => String::new(),
         85.. => l.get("report.verdict.good"),
         60..=84 => l.get("report.verdict.fair"),
         _ => l.get("report.verdict.poor"),
@@ -349,7 +358,11 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
     let mut summary = vec![
         (
             l.get("report.health"),
-            format!("{} / 100 · {verdict}", o.health_score),
+            if o.assessed {
+                format!("{} / 100 · {verdict}", o.health_score)
+            } else {
+                l.get("report.notAssessed")
+            },
         ),
         (l.get("report.size"), bytes(t.active_data_bytes)),
         (l.get("report.rows"), count(t.rows)),
@@ -393,7 +406,10 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
 
     // Findings.
     out.push(Block::Heading(2, l.get("report.findings")));
-    if o.findings.is_empty() {
+    if o.dataset.partial {
+        out.push(Block::Para(l.get("report.partial")));
+    }
+    if o.findings.is_empty() && o.assessed {
         out.push(Block::Para(l.get("report.noFindings")));
     }
     for f in &o.findings {

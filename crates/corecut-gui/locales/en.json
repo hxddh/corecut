@@ -517,6 +517,8 @@
   "report.title": "Corecut report",
   "report.verdict.fair": "Needs attention",
   "report.verdict.good": "Healthy",
+  "report.notAssessed": "not assessed: nothing of the table could be read",
+  "report.partial": "Part of the table was not read (see the scan's warnings): findings and totals cover only what was.",
   "report.verdict.poor": "Poor",
   "report.why": "Why it matters",
   "rule.R1": "Dictionary encoding degraded to PLAIN",

@@ -577,7 +577,10 @@ pub struct ArchivePeek {
     pub created_at_ms: i64,
     pub dataset_ids: Vec<String>,
     pub redaction: String,
+    /// 0 when not `assessed`.
     pub health_score: u32,
+    pub assessed: bool,
+    pub partial: bool,
     pub totals: crate::rules::Totals,
     /// The findings' rules and severities, most important first.
     pub findings: Vec<(crate::rules::RuleId, crate::rules::Severity)>,
@@ -731,6 +734,8 @@ fn peek_from(
         dataset_ids,
         redaction,
         health_score: a.health_score,
+        assessed: a.assessed,
+        partial: a.partial,
         totals: a.totals.clone(),
         findings: a.findings.iter().map(|f| (f.rule, f.severity)).collect(),
         size,
