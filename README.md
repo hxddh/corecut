@@ -103,6 +103,7 @@ corecut sim events.corecut --order-by event_time --rewrite dirty --query range:5
   --emit-sql iceberg --table prod.db.events
 corecut scan s3://bucket/warehouse/events --key event_time  # the column queries filter on
 corecut sim events.corecut --auto --query point:user_id,range:event_time:5   # the plan that pays back soonest
+corecut sim vectors.corecut --emit-sql lance-maintenance --measure "id = 42"   # Lance: measure, compact and index, measure again
 corecut sim before.corecut --order-by event_time --check after.corecut   # did the rewrite do what it said?
 corecut diff before.corecut after.corecut --annotations github   # what got worse, and which writer/partition did it
 corecut report events.corecut -o events.html            # or .md: the diagnosis to share

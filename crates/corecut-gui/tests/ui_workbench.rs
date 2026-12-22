@@ -88,6 +88,7 @@ fn scopes_forensics_matrix_and_surgery() {
         bridge().state().scope == Scope::Partition(r#"{"dt":"2026-01-03"}"#.into())
     })
     .unwrap();
+    app.wait_for("id:scope-reset").unwrap();
     app.press("id:scope-reset").unwrap();
     app.wait_for_gone("id:scope-reset", Duration::from_secs(5))
         .unwrap();
@@ -145,7 +146,9 @@ fn scopes_forensics_matrix_and_surgery() {
     assert_eq!(p.query.range_pct, 10);
     assert!(p.query.partition_filter);
     let sql = bridge().script("duckdb", None).unwrap();
-    assert!(sql.contains("WHERE (\"dt\" = "), "{sql}");
+    // The partitions rewritten are the directories copied (7.0).
+    assert!(sql.contains("/dt=2026-01-01/**/*.parquet'"), "{sql}");
+    assert!(!sql.contains("/dt=2026-01-03/"), "{sql}");
     let cmd = bridge().repro_command();
     assert!(
         cmd.contains("--rewrite dirty --query range:10+partition"),

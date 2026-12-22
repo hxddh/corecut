@@ -32,7 +32,7 @@ function planned(p: SimPlan | undefined): boolean {
   return !!p && (p.order_by.length > 0 || p.codec !== null || p.bloom.length > 0 || p.rewrite === "dirty");
 }
 
-const DEFAULT_DIALECT: Record<string, string> = { parquet: "duckdb", iceberg: "spark", lance: "lance-maintenance" };
+const DEFAULT_DIALECT: Record<string, string> = { parquet: "duckdb", iceberg: "iceberg", delta: "spark", lance: "lance-maintenance" };
 
 /** After a file is written: says where, and offers to show it in the file
  *  manager (Finder, File Explorer). */

@@ -25,6 +25,11 @@ fn drop_rescan_close_and_chinese() {
     app.drop_files("id:workbench", vec![format!("file://{}", data.display())])
         .unwrap();
     app.wait_for("id:telemetry").unwrap();
+    // Pick the query key it offers: the layout alone names none (7.0).
+    app.wait_for("id:key-candidate-id").unwrap();
+    app.press("id:key-candidate-id").unwrap();
+    app.wait_for("text:Out-of-order data: overlapping zone maps")
+        .unwrap();
     let opts = corecut_gui::bridge().state().scan_options;
     assert_eq!(opts.max_requests, Some(5000));
 
