@@ -790,7 +790,7 @@
   "ix.rows": "Rows",
   "ix.bytes": "Bytes",
   "ix.rowsOf": "%{share} · %{n} of %{total}",
-  "ix.scanned": "%{bytes} scanned by every lookup",
+  "ix.scanned": "%{bytes} read every time",
   "ix.scannedNone": "nothing left to scan",
   "ix.scalar": "Scalar indexes",
   "ix.vector": "Vector indexes",

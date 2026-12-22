@@ -15,7 +15,7 @@ import { askSavePath, savedToast } from "../report";
 import { ColumnChooser } from "./Columns";
 import { FIXABLE } from "./Findings";
 import { datasetLine } from "./Overview";
-import { PlanReads } from "./Queries";
+import { paysNever, PlanReads } from "./Queries";
 import { scopeTitle } from "./ScopeMenu";
 import { assumptionsOf, sentence, sentences, ruleTitle } from "../words";
 
@@ -74,7 +74,10 @@ function blank(p: SimPlan) {
 
 function Suggestions() {
   const fixable = () => (dataset()?.findings ?? []).filter((f: Finding) => FIXABLE.has(f.rule)).slice(0, 3);
-  const auto = () => recommended()?.plan ?? null;
+  const plan = () => recommended()?.plan ?? null;
+  const effect = computed(async () => (plan() ? effectOf(plan()!) : null), { initialValue: null as PlanEffect | null });
+  // As on the overview: one that gains these queries nothing is no advice.
+  const auto = () => (effect() && !paysNever(effect()) ? plan() : null);
   return (
     <If when={hasQueries() && !isLance() && blank(state().plan) && (fixable().length > 0 || auto())}>
       <View testID="suggestions" class="mx-6 mb-3 flex-row flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-3 py-2">
@@ -458,7 +461,7 @@ function ScriptPanel() {
   };
   return (
     <Card class="mx-6 mb-4 gap-2" testID="script-card" style={scriptOpen() ? { height: 220 } : {}} pad={false}>
-      <View class={`flex-row items-center gap-2 px-4 pt-3 ${scriptOpen() ? "" : "pb-3"}`}>
+      <View class={`flex-row flex-wrap items-center gap-2 px-4 pt-3 ${scriptOpen() ? "" : "pb-3"}`}>
         <Btn label={scriptOpen() ? t("sim.collapse") : t("sim.expand")} icon={scriptOpen() ? I.ChevronDown : I.ChevronRight} iconOnly variant="ghost" size="sm" testID="script-toggle" onPress={() => scriptOpen.update((o) => !o)} />
         <Text class="text-[13px] font-semibold text-foreground">{t("sim.script")}</Text>
         <Picker testID="dialect" label={t("sim.dialect")} items={dialects().map((d) => ({ value: d, title: DIALECT_TITLE[d] ?? d }))} value={dialect()} onChange={(d) => dialect.set(d)} size="sm" width={200} />

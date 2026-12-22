@@ -119,6 +119,14 @@ fn recommended_plan_from_summary_to_fix_plan() {
             ..SimPlan::default()
         })
         .unwrap();
+    // A value no file can hold: a plan gains it nothing, so no page
+    // recommends one.
+    ask(&mut app, "id = -5");
+    app.wait_for("id:recommended-none").unwrap();
+    app.press("id:nav-simulator").unwrap();
+    app.wait_for("id:suggest-R3").unwrap();
+    let _ = app.wait_for("id:suggest-auto");
+    assert_eq!(app.screen().count("id:suggest-auto"), Ok(0));
     // Queries filter on both columns: a plan for them, with what it saves.
     ask(&mut app, "id = 42 AND uid = 7");
     app.wait_for("id:reads-1").unwrap();
