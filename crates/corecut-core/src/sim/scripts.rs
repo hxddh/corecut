@@ -1,6 +1,8 @@
 //! Maintenance scripts (spec §7.3). Every identifier and literal is escaped
 //! for its dialect; locations pass through [`crate::redact::scrub`].
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{Curve, Projection, SimPlan};
@@ -16,7 +18,6 @@ pub enum Dialect {
     Duckdb,
     Spark,
     Iceberg,
-    Trino,
     LanceMaintenance,
 }
 
@@ -27,10 +28,12 @@ impl std::str::FromStr for Dialect {
             "duckdb" => Ok(Self::Duckdb),
             "spark" | "pyspark" => Ok(Self::Spark),
             "iceberg" => Ok(Self::Iceberg),
-            "trino" => Ok(Self::Trino),
+            "trino" => Err(CoreError::InvalidArgument(
+                "the trino dialect was removed in 7.0: use iceberg for Iceberg tables and spark for Delta tables (both run on Spark)".into(),
+            )),
             "lance" | "lance-maintenance" => Ok(Self::LanceMaintenance),
             _ => Err(CoreError::InvalidArgument(format!(
-                "unknown dialect `{s}` (duckdb|spark|iceberg|trino|lance-maintenance)"
+                "unknown dialect `{s}` (duckdb|spark|iceberg|lance-maintenance)"
             ))),
         }
     }
@@ -39,7 +42,7 @@ impl std::str::FromStr for Dialect {
 /// Extra inputs for scripts.
 #[derive(Debug, Clone, Default)]
 pub struct ScriptOptions {
-    /// Catalog identifier, e.g. `prod.db.events` (Iceberg/Trino).
+    /// Catalog identifier, e.g. `prod.db.events` (Iceberg, Delta).
     pub table: Option<String>,
     /// Snapshot retention for expiry, in hours (default 168).
     pub retention_hours: Option<u64>,
@@ -48,6 +51,11 @@ pub struct ScriptOptions {
     /// Partitions (JSON) the statements are limited to when the plan is not
     /// surgical: the partition a scope selects.
     pub partitions: Vec<String>,
+    /// Queries the Lance script measures before and after: filters
+    /// (`id = 42`) and `vector(col, k)`, a nearest-neighbour search with an
+    /// existing row's vector. Empty: one per indexed column, with a value
+    /// the script samples.
+    pub queries: Vec<String>,
 }
 
 /// The dialect a format's scripts are written in unless one is asked for.
@@ -86,23 +94,20 @@ pub fn capabilities(dialect: Dialect, s: &Snapshot) -> Capabilities {
     };
     match (dialect, s.dataset.meta.format) {
         (Dialect::Duckdb, Format::Parquet) => c(true, true, &[], false),
-        (Dialect::Spark, Format::Parquet) => c(true, true, &[], true),
         (Dialect::Iceberg | Dialect::Spark, Format::Iceberg) => {
             c(true, true, &[Curve::ZOrder], true)
         }
-        (Dialect::Trino, Format::Iceberg) => c(true, true, &[], false),
         // Liquid clustering orders by a Hilbert curve; otherwise
         // OPTIMIZE … ZORDER BY stands in for any order.
         (Dialect::Spark, Format::Delta) if !delta_clustering(s).is_empty() => {
             c(true, false, &[Curve::Hilbert], false)
         }
         (Dialect::Spark, Format::Delta) => c(true, false, &[Curve::ZOrder], false),
-        (Dialect::LanceMaintenance, Format::Lance) => c(true, true, &[], false),
         _ => Capabilities::default(),
     }
 }
 
-/// `'…'` with quotes doubled (ANSI: DuckDB, Trino).
+/// `'…'` with quotes doubled (ANSI: DuckDB).
 pub fn sql_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
@@ -114,7 +119,7 @@ pub fn spark_str(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-/// `"…"` with quotes doubled (DuckDB, Trino).
+/// `"…"` with quotes doubled (DuckDB).
 pub fn ident_dq(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -175,30 +180,22 @@ fn quote_path(s: &Snapshot, c: &str, quote: fn(&str) -> String) -> String {
         .join(".")
 }
 
-/// An Iceberg `sort_order` term: each segment quoted only when it has
-/// characters outside `[A-Za-z0-9_]`.
+/// `x` as Spark parses it inside a procedure's string argument: bare when
+/// it is a plain identifier, else in backticks.
+fn bare_or_bt(x: &str) -> String {
+    let plain = x.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && x.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_');
+    if plain { x.to_string() } else { ident_bt(x) }
+}
+
+/// An Iceberg `sort_order` term.
 fn iceberg_sort_ident(s: &Snapshot, c: &str) -> String {
-    segments(s, c)
-        .iter()
-        .map(|x| {
-            if !x.is_empty() && x.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
-                x.clone()
-            } else {
-                ident_bt(x)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
+    quote_path(s, c, bare_or_bt)
 }
 
 /// Dialect-valid codec name.
 fn dialect_codec(dialect: Dialect, name: &str) -> String {
     match dialect {
-        Dialect::Trino => match name {
-            "UNCOMPRESSED" => "NONE".into(),
-            "LZ4_RAW" => "LZ4".into(),
-            other => other.to_string(),
-        },
         Dialect::Iceberg | Dialect::Spark => match name {
             "LZ4_RAW" => "lz4".into(),
             other => other.to_ascii_lowercase(),
@@ -208,46 +205,77 @@ fn dialect_codec(dialect: Dialect, name: &str) -> String {
     }
 }
 
-/// Hive partition columns present on a Parquet dataset (preserving full-table
-/// partitioning when rewriting the whole table).
-fn hive_partition_keys(s: &Snapshot) -> Vec<String> {
-    if s.dataset.meta.format != Format::Parquet {
-        return Vec::new();
+/// The Hive directories of a Parquet dataset (`""` for files in none), as
+/// they are spelled, with the partition each holds and its bytes.
+fn hive_dirs(s: &Snapshot, loc: &str) -> BTreeMap<String, (String, u64)> {
+    let parts = crate::rules::file_partitions(&s.dataset);
+    let mut out: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    for f in s.dataset.files.iter().filter(|f| f.is_live_data()) {
+        let rel = f.path.strip_prefix(loc).unwrap_or(&f.path);
+        let segs: Vec<&str> = rel.trim_start_matches('/').split('/').collect();
+        let dirs = &segs[..segs.len() - 1];
+        let depth = dirs
+            .iter()
+            .rposition(|d| d.contains('='))
+            .map_or(0, |i| i + 1);
+        let part = parts.get(&f.file_id).cloned().unwrap_or_default();
+        out.entry(dirs[..depth].join("/")).or_insert((part, 0)).1 += f.size_bytes;
     }
-    let mut keys = Vec::new();
-    for fr in &s.dataset.fragments {
-        if let Some(p) = &fr.partition
-            && let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(p)
-        {
-            for k in m.keys() {
-                if !keys.contains(k) {
-                    keys.push(k.clone());
-                }
-            }
-        }
+    out
+}
+
+/// `path` with DuckDB's glob characters matched literally.
+fn no_glob(path: &str) -> String {
+    path.chars()
+        .map(|c| match c {
+            '*' | '?' | '[' => format!("[{c}]"),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+/// Why no statement may remove unreferenced files, when the scan does not
+/// know for certain which those are.
+fn orphans_uncertain(s: &Snapshot) -> Option<&'static str> {
+    use crate::error::warn;
+    let m = &s.dataset.meta;
+    if m.orphan_analysis != crate::model::OrphanAnalysis::Enabled {
+        return Some("orphan analysis was not enabled or complete during this scan");
     }
-    keys
+    let uncertain = [
+        warn::PARTIAL_RESULT,
+        warn::METADATA_HEURISTIC,
+        warn::FILE_PROBE_FAILED,
+        warn::FOREIGN_TABLE_FORMAT,
+        warn::DELTA_RECOGNIZED_ONLY,
+        warn::DELTA_CHECKPOINT_FALLBACK,
+    ];
+    (m.partial
+        || m.warnings
+            .iter()
+            .any(|w| uncertain.contains(&w.code.as_str())))
+    .then_some(
+        "this scan is partial or read uncertain metadata, so what is unreferenced is not known",
+    )
 }
 
 /// Safety pre-flight warnings emitted before destructive maintenance steps.
 fn safety_preflight(c: &str, s: &Snapshot, retention_hours: u64) -> String {
-    use crate::model::{OrphanAnalysis, ProbeStatus};
+    use crate::model::ProbeStatus;
     let mut out = String::new();
     let t = &s.assessment.totals;
     // Lance cleanup has no orphan step to omit.
-    if s.dataset.meta.orphan_analysis != OrphanAnalysis::Enabled
-        && s.dataset.meta.format == Format::Delta
+    if s.dataset.meta.format != Format::Lance
+        && let Some(why) = orphans_uncertain(s)
     {
+        let step = if s.dataset.meta.format == Format::Delta {
+            "VACUUM"
+        } else {
+            "remove_orphan_files"
+        };
         out.push_str(&format!(
-            "{c} SAFETY: orphan analysis was not enabled or complete during this scan; VACUUM is omitted.\n\
-             {c}         Re-scan with orphan listing enabled before vacuuming.\n"
-        ));
-    } else if s.dataset.meta.orphan_analysis != OrphanAnalysis::Enabled
-        && s.dataset.meta.format != crate::model::Format::Lance
-    {
-        out.push_str(&format!(
-            "{c} SAFETY: orphan analysis was not enabled or complete during this scan; remove_orphan_files is omitted.\n\
-             {c}         Re-scan with orphan listing enabled before removing orphan files.\n"
+            "{c} SAFETY: {why}; {step} is omitted.\n\
+             {c}         Re-scan with orphan listing enabled, to the end, before removing files.\n"
         ));
     }
     if t.recent_unreferenced_bytes > 0 {
@@ -330,7 +358,6 @@ enum Selection {
     All,
     /// Each selected partition as `(column, value)` pairs.
     Partitions {
-        keys: Vec<String>,
         /// `(column, literal)`; a `None` literal is `IS NULL`.
         rows: Vec<Vec<(String, Option<Lit>)>>,
     },
@@ -345,10 +372,97 @@ enum Selection {
 enum Lit {
     Str(String),
     Raw(String),
+    /// `[from, to)`: the rows of a time transform's partition.
+    Within(String, String),
+}
+
+/// Why the script of a surgical plan could not be limited to its
+/// selection (`None` when it can).
+pub(super) fn unnameable(s: &Snapshot, sg: &super::Surgical) -> Option<String> {
+    match named(s, Some(sg), &[]) {
+        Selection::Unnamed(why) => Some(why),
+        _ => None,
+    }
+}
+
+/// The half-open range of source values a time transform's partition holds,
+/// as literals for a column of type `ty`. The value is the transform's
+/// integer (since 1970) or its date form (`2026-01-02`).
+fn time_range(transform: &str, v: &serde_json::Value, ty: &str) -> Option<Lit> {
+    use chrono::{Datelike, Duration, NaiveDate};
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1)?;
+    let digits: Vec<i32> = v
+        .as_str()
+        .unwrap_or("")
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    let part = |i: usize| digits.get(i).copied();
+    let n = v
+        .as_i64()
+        .or_else(|| (transform != "year").then(|| v.as_str()?.parse().ok())?);
+    let month = |m: i64| {
+        NaiveDate::from_ymd_opt(
+            i32::try_from(1970 + m.div_euclid(12)).ok()?,
+            m.rem_euclid(12) as u32 + 1,
+            1,
+        )
+    };
+    let day = || NaiveDate::from_ymd_opt(part(0)?, part(1)? as u32, part(2)? as u32);
+    let midnight = |d: NaiveDate| d.and_hms_opt(0, 0, 0);
+    let (from, to) = match transform {
+        "year" => {
+            let y = match n {
+                Some(n) => i32::try_from(1970 + n).ok()?,
+                None => part(0)?,
+            };
+            (
+                midnight(NaiveDate::from_ymd_opt(y, 1, 1)?)?,
+                midnight(NaiveDate::from_ymd_opt(y + 1, 1, 1)?)?,
+            )
+        }
+        "month" => {
+            let m = match n {
+                Some(n) => n,
+                None => i64::from(part(0)? - 1970) * 12 + i64::from(part(1)?) - 1,
+            };
+            (midnight(month(m)?)?, midnight(month(m + 1)?)?)
+        }
+        "day" => {
+            let d = match n {
+                Some(n) => epoch.checked_add_signed(Duration::try_days(n)?)?,
+                None => day()?,
+            };
+            (midnight(d)?, midnight(d.succ_opt()?)?)
+        }
+        "hour" => {
+            let h = match n {
+                Some(n) => midnight(epoch)?.checked_add_signed(Duration::try_hours(n)?)?,
+                None => day()?.and_hms_opt(part(3)? as u32, 0, 0)?,
+            };
+            (h, h.checked_add_signed(Duration::hours(1))?)
+        }
+        _ => return None,
+    };
+    // Spark literals have four-digit years.
+    if !(1..=9998).contains(&from.year()) {
+        return None;
+    }
+    let lit = |t: chrono::NaiveDateTime| match ty {
+        "date" => Some(format!("DATE '{}'", t.format("%Y-%m-%d"))),
+        "timestamp" => Some(format!("TIMESTAMP_NTZ '{}'", t.format("%Y-%m-%d %H:%M:%S"))),
+        "timestamptz" => Some(format!("TIMESTAMP '{} UTC'", t.format("%Y-%m-%d %H:%M:%S"))),
+        _ => None,
+    };
+    Some(Lit::Within(lit(from)?, lit(to)?))
 }
 
 fn selection(s: &Snapshot, proj: &Projection, opts: &ScriptOptions) -> Selection {
-    let chosen: Vec<String> = match &proj.surgical {
+    named(s, proj.surgical.as_ref(), &opts.partitions)
+}
+
+fn named(s: &Snapshot, surgical: Option<&super::Surgical>, partitions: &[String]) -> Selection {
+    let chosen: Vec<String> = match surgical {
         Some(sg) if !sg.partitioned => {
             return Selection::Unnamed(format!(
                 "the {} dirty files are not partition-aligned, so no WHERE clause names them",
@@ -356,7 +470,7 @@ fn selection(s: &Snapshot, proj: &Projection, opts: &ScriptOptions) -> Selection
             ));
         }
         Some(sg) => sg.selected.iter().map(|r| r.partition.clone()).collect(),
-        None if opts.partitions.iter().any(|p| !p.is_empty()) => opts.partitions.clone(),
+        None if partitions.iter().any(|p| !p.is_empty()) => partitions.to_vec(),
         None => return Selection::All,
     };
     let labels = chosen
@@ -367,7 +481,6 @@ fn selection(s: &Snapshot, proj: &Projection, opts: &ScriptOptions) -> Selection
     // Hive directories are partition columns; Iceberg partition fields
     // name a column only for identity transforms.
     let hive = s.dataset.meta.format == Format::Parquet;
-    let mut keys: Vec<String> = Vec::new();
     let mut rows = Vec::new();
     for p in &chosen {
         let Ok(serde_json::Value::Object(m)) = serde_json::from_str(p) else {
@@ -375,10 +488,21 @@ fn selection(s: &Snapshot, proj: &Projection, opts: &ScriptOptions) -> Selection
         };
         let mut row = Vec::new();
         for (k, v) in m {
-            let field = s.dataset.field_by_name(&k);
+            // An Iceberg partition field is its source column's transform.
+            let spec = s
+                .dataset
+                .meta
+                .maintenance
+                .partition_fields
+                .iter()
+                .find(|f| f.name == k);
+            let field = match spec {
+                Some(p) => s.dataset.fields.iter().find(|f| f.field_id == p.source_id),
+                None => s.dataset.field_by_name(&k),
+            };
             let unnamed = || {
                 Selection::Unnamed(format!(
-                    "partitions {labels} (field `{k}` is not an identity partition column)"
+                    "partitions {labels} (field `{k}` is neither a column nor a time transform of one)"
                 ))
             };
             if !(hive || field.is_some()) || v.is_array() || v.is_object() {
@@ -388,8 +512,27 @@ fn selection(s: &Snapshot, proj: &Projection, opts: &ScriptOptions) -> Selection
                 .and_then(|f| f.logical_type.as_deref())
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            let column = match (spec, field) {
+                (Some(_), Some(f)) => f.path.clone(),
+                _ => k.clone(),
+            };
+            let transform = spec.map_or("identity", |p| {
+                // Some writers spell them in the plural.
+                p.transform.strip_suffix('s').unwrap_or(&p.transform)
+            });
             let lit = match &v {
                 serde_json::Value::Null => None,
+                v if transform != "identity" => match time_range(transform, v, &logical) {
+                    Some(l) => Some(l),
+                    None => return unnamed(),
+                },
+                serde_json::Value::String(d)
+                    if !hive
+                        && logical.contains("date")
+                        && chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok() =>
+                {
+                    Some(Lit::Raw(format!("DATE '{d}'")))
+                }
                 // Iceberg stores identity dates as days since the epoch.
                 serde_json::Value::Number(n) if !hive && logical.contains("date") => {
                     let d = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).and_then(|e| {
@@ -405,14 +548,11 @@ fn selection(s: &Snapshot, proj: &Projection, opts: &ScriptOptions) -> Selection
                 }
                 other => Some(literal(other)),
             };
-            if !keys.contains(&k) {
-                keys.push(k.clone());
-            }
-            row.push((k, lit));
+            row.push((column, lit));
         }
         rows.push(row);
     }
-    Selection::Partitions { keys, rows }
+    Selection::Partitions { rows }
 }
 
 fn literal(v: &serde_json::Value) -> Lit {
@@ -425,9 +565,12 @@ fn literal(v: &serde_json::Value) -> Lit {
 
 /// `(k = v AND …) OR (…)` with identifiers quoted by `quote` and strings
 /// by `string`.
+///
+/// Partition columns are top-level; a nested source column's path is
+/// quoted by `quote`.
 fn predicate(
     rows: &[Vec<(String, Option<Lit>)>],
-    quote: fn(&str) -> String,
+    quote: impl Fn(&str) -> String,
     string: fn(&str) -> String,
 ) -> String {
     rows.iter()
@@ -438,6 +581,9 @@ fn predicate(
                     None => format!("{} IS NULL", quote(k)),
                     Some(Lit::Str(l)) => format!("{} = {}", quote(k), string(l)),
                     Some(Lit::Raw(l)) => format!("{} = {l}", quote(k)),
+                    Some(Lit::Within(a, b)) => {
+                        format!("{} >= {a} AND {} < {b}", quote(k), quote(k))
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join(" AND ");
@@ -450,16 +596,10 @@ fn predicate(
 fn surgical_note(c: &str, proj: &Projection, sel: &Selection) -> String {
     let Some(sg) = &proj.surgical else {
         return match sel {
-            Selection::Partitions { rows, .. } => {
+            Selection::Partitions { rows } => {
                 format!("{c} Limited to {} partition(s) of the scope.\n", rows.len())
             }
-            Selection::Unnamed(why) => {
-                format!(
-                    "{c} {}: the statements below rewrite the whole table.\n",
-                    comment_line(why)
-                )
-            }
-            Selection::All => String::new(),
+            _ => String::new(),
         };
     };
     let mut h = format!(
@@ -485,12 +625,6 @@ fn surgical_note(c: &str, proj: &Projection, sel: &Selection) -> String {
     if sg.selected.len() > 20 {
         h.push_str(&format!("{c}   … and {} more\n", sg.selected.len() - 20));
     }
-    if let Selection::Unnamed(why) = sel {
-        h.push_str(&format!(
-            "{c} {}: the statements below rewrite the whole table.\n",
-            comment_line(why)
-        ));
-    }
     h
 }
 
@@ -512,143 +646,30 @@ pub fn emit(
         },
         proj.surgical.as_ref(),
     );
-    // Files the rewritten part ends up in.
-    let files_after = proj
-        .surgical
-        .as_ref()
-        .map_or(proj.after.files, |g| g.files_after.max(1));
     let fmt = s.dataset.meta.format;
     let target = plan.target_file_mb.max(1) << 20;
     let retention = opts.retention_hours.unwrap_or(168);
     let scanned = s.dataset.meta.scanned_at_ms;
     let grace_ms = (s.dataset.meta.orphan_grace_hours as i64).saturating_mul(3_600_000);
-    let t = &s.assessment.totals;
     let codec = plan.codec.clone().unwrap_or(super::CodecSpec {
         name: "ZSTD".into(),
         level: Some(3),
     });
     let mut out = String::new();
     let sel = selection(s, proj, opts);
-    let (mut part_keys, part_rows) = match &sel {
-        Selection::Partitions { keys, rows } => (keys.clone(), rows.clone()),
-        _ => (Vec::new(), Vec::new()),
+    let part_rows = match &sel {
+        Selection::Partitions { rows } => rows.clone(),
+        Selection::All => Vec::new(),
+        // Never a statement that does more than what was projected.
+        Selection::Unnamed(why) => {
+            return Err(CoreError::InvalidArgument(format!(
+                "no statement can be limited to what this plan rewrites: {why}. Plan a full rewrite of the table instead"
+            )));
+        }
     };
-    if part_keys.is_empty() && fmt == Format::Parquet {
-        part_keys = hive_partition_keys(s);
-    }
-    let orphans_safe = s.dataset.meta.orphan_analysis == crate::model::OrphanAnalysis::Enabled;
     match (dialect, fmt) {
         (Dialect::Duckdb, Format::Parquet) => {
-            let loc = location(s)?;
-            out.push_str(&header("--", s, proj, opts));
-            out.push_str(&surgical_note("--", proj, &sel));
-            if plan.curve != Curve::None {
-                out.push_str("-- DuckDB has no Z-order/Hilbert function in core: ordering lexicographically.\n");
-            }
-            let order = if plan.order_by.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "\n  ORDER BY {}",
-                    plan.order_by
-                        .iter()
-                        .map(|c| quote_path(s, c, ident_dq))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            let filter = if part_rows.is_empty() {
-                String::new()
-            } else {
-                format!("\n  WHERE {}", predicate(&part_rows, ident_dq, sql_str))
-            };
-            let partition_by = if part_keys.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "  PARTITION_BY ({}),\n",
-                    part_keys
-                        .iter()
-                        .map(|k| ident_dq(k))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            let src = if loc.to_ascii_lowercase().ends_with(".parquet") {
-                loc.clone()
-            } else {
-                format!("{loc}/**/*.parquet")
-            };
-            out.push_str(&format!(
-                "COPY (\n  SELECT * FROM read_parquet({}, hive_partitioning = true){filter}{order}\n) TO {} (\n  FORMAT parquet,\n{partition_by}  COMPRESSION {},\n{}  ROW_GROUP_SIZE 1048576,\n  FILE_SIZE_BYTES {}\n);\n",
-                sql_str(&src),
-                sql_str(&format!("{loc}_relayout")),
-                dialect_codec(Dialect::Duckdb, &codec.name),
-                codec.level.map(|l| format!("  COMPRESSION_LEVEL {l},\n")).unwrap_or_default(),
-                sql_str(&format!("{}MB", plan.target_file_mb))
-            ));
-            if !part_rows.is_empty() {
-                out.push_str(
-                    "-- Then replace each listed partition directory with its rewritten copy.\n",
-                );
-            }
-        }
-        (Dialect::Spark, Format::Parquet) => {
-            let loc = location(s)?;
-            out.push_str(&header("#", s, proj, opts));
-            out.push_str("from pyspark.sql import SparkSession, functions as F\n\nspark = SparkSession.builder.getOrCreate()\n");
-            out.push_str(&surgical_note("#", proj, &sel));
-            out.push_str(&format!("df = spark.read.parquet({})\n", py_str(&loc)));
-            if !part_rows.is_empty() {
-                out.push_str(&format!(
-                    "df = df.where({})\n",
-                    py_str(&predicate(&part_rows, ident_bt, spark_str))
-                ));
-            }
-            if !plan.order_by.is_empty() {
-                let cols = plan
-                    .order_by
-                    .iter()
-                    .map(|c| format!("F.col({})", py_str(&quote_path(s, c, ident_bt))))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if plan.curve != Curve::None {
-                    out.push_str("# Spark has no built-in space-filling curve: range-partitioning lexicographically.\n");
-                }
-                out.push_str(&format!(
-                    "df = df.repartitionByRange({}, {cols}).sortWithinPartitions({cols})\n",
-                    files_after.max(1)
-                ));
-            }
-            out.push_str(&format!(
-                "writer = df.write.option(\"compression\", {})\n",
-                py_str(&dialect_codec(Dialect::Spark, &codec.name))
-            ));
-            for b in &plan.bloom {
-                out.push_str(&format!(
-                    "writer = writer.option({}, \"true\")\n",
-                    py_str(&format!("parquet.bloom.filter.enabled#{b}"))
-                ));
-            }
-            if !part_keys.is_empty() {
-                out.push_str(&format!(
-                    "writer = writer.partitionBy({})\n",
-                    part_keys
-                        .iter()
-                        .map(|k| py_str(k))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            out.push_str(&format!(
-                "writer.mode(\"errorifexists\").parquet({})\n",
-                py_str(&format!("{loc}_relayout"))
-            ));
-            if !part_rows.is_empty() {
-                out.push_str(
-                    "# Then replace each listed partition directory with its rewritten copy.\n",
-                );
-            }
+            out.push_str(&duckdb_parquet(s, plan, proj, opts, &sel, &codec)?);
         }
         (Dialect::Iceberg | Dialect::Spark, Format::Iceberg) => {
             let table = need_table(opts)?;
@@ -687,6 +708,7 @@ pub fn emit(
                     .join(",\n")
             ));
             let cat = ident_bt(catalog);
+            let ident = dotted(&ident, bare_or_bt);
             let mut args = vec![format!("table => {}", spark_str(&ident))];
             if plan.order_by.is_empty() {
                 args.push("strategy => 'binpack'".into());
@@ -716,8 +738,18 @@ pub fn emit(
             if !part_rows.is_empty() {
                 args.push(format!(
                     "where => {}",
-                    spark_str(&predicate(&part_rows, ident_bt, spark_str))
+                    spark_str(&predicate(
+                        &part_rows,
+                        |c| quote_path(s, c, ident_bt),
+                        spark_str
+                    ))
                 ));
+            }
+            if largest_partition(s) > GROUP_LIMIT {
+                out.push_str(
+                    "-- Spark sorts at most 100 GB at a time (max-file-group-size-bytes): a larger partition is\n\
+                     -- sorted in several runs, and a lookup opens a row group in each.\n",
+                );
             }
             args.push(format!(
                 "options => map('target-file-size-bytes', {}, 'rewrite-all', 'true')",
@@ -727,94 +759,32 @@ pub fn emit(
                 "CALL {cat}.system.rewrite_data_files(\n  {}\n);\n",
                 args.join(",\n  ")
             ));
-            if t.delete_files > 0 {
+            if s.assessment.totals.delete_files > 0 {
                 out.push_str(&format!(
                     "\nCALL {cat}.system.rewrite_position_delete_files(table => {});\n",
                     spark_str(&ident)
                 ));
             }
+            // The table's own retention wins over a shorter one asked for.
+            let m = &s.dataset.meta.maintenance;
+            let keep_ms = m
+                .snapshot_max_age_ms
+                .unwrap_or(0)
+                .max(retention.saturating_mul(3_600_000));
             out.push_str(&format!(
-                "\nCALL {cat}.system.expire_snapshots(\n  table => {},\n  older_than => TIMESTAMP {},\n  retain_last => 1\n);\n",
+                "\nCALL {cat}.system.expire_snapshots(\n  table => {},\n  older_than => TIMESTAMP {},\n  retain_last => {}\n);\n",
                 spark_str(&ident),
-                spark_str(&iso(scanned.saturating_sub((retention as i64).saturating_mul(3_600_000))))
+                spark_str(&format!(
+                    "{} UTC",
+                    iso(scanned.saturating_sub(i64::try_from(keep_ms).unwrap_or(i64::MAX)))
+                )),
+                m.min_snapshots.unwrap_or(1).max(1)
             ));
-            if orphans_safe {
+            if orphans_uncertain(s).is_none() {
                 out.push_str(&format!(
                     "\nCALL {cat}.system.remove_orphan_files(\n  table => {},\n  older_than => TIMESTAMP {}\n);\n",
                     spark_str(&ident),
-                    spark_str(&iso(scanned.saturating_sub(grace_ms)))
-                ));
-            }
-        }
-        (Dialect::Trino, Format::Iceberg) => {
-            let table = need_table(opts)?;
-            let tq = dotted(table, ident_dq);
-            let catalog = table.split('.').next().unwrap_or_default();
-            out.push_str(&header("--", s, proj, opts));
-            out.push_str(&surgical_note("--", proj, &sel));
-            out.push_str(&safety_preflight("--", s, retention));
-            out.push_str(&format!(
-                "SET SESSION {}.compression_codec = {};\n",
-                ident_dq(catalog),
-                sql_str(&dialect_codec(Dialect::Trino, &codec.name))
-            ));
-            if !plan.order_by.is_empty() {
-                if plan.curve != Curve::None {
-                    out.push_str(
-                        "-- Trino sorts lexicographically (sorted_by); curves are not available.\n",
-                    );
-                }
-                out.push_str(&format!(
-                    "ALTER TABLE {tq} SET PROPERTIES sorted_by = ARRAY[{}];\n",
-                    plan.order_by
-                        .iter()
-                        .map(|c| sql_str(c))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            out.push_str(&format!(
-                "SET SESSION {}.target_max_file_size = {};\n",
-                ident_dq(catalog),
-                sql_str(&format!("{}MB", plan.target_file_mb))
-            ));
-            // optimize rewrites only files *smaller* than the threshold: a
-            // sort or codec change must reach every file, however large.
-            let rewrite_all = !plan.order_by.is_empty() || plan.codec.is_some();
-            let threshold_mb = if rewrite_all {
-                let largest = s
-                    .dataset
-                    .files
-                    .iter()
-                    .filter(|f| f.is_live_data())
-                    .map(|f| f.size_bytes)
-                    .max()
-                    .unwrap_or(0);
-                (largest >> 20)
-                    .saturating_add(1)
-                    .max(plan.target_file_mb.saturating_mul(2))
-            } else {
-                plan.target_file_mb
-            };
-            out.push_str(&format!(
-                "ALTER TABLE {tq} EXECUTE optimize(file_size_threshold => {}){};\n",
-                sql_str(&format!("{threshold_mb}MB")),
-                if part_rows.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n  WHERE {}", predicate(&part_rows, ident_dq, sql_str))
-                }
-            ));
-            out.push_str(&format!(
-                "ALTER TABLE {tq} EXECUTE expire_snapshots(retention_threshold => {});\n",
-                sql_str(&format!("{retention}h"))
-            ));
-            if orphans_safe {
-                out.push_str(&format!(
-                    "ALTER TABLE {tq} EXECUTE remove_orphan_files(retention_threshold => {});\n",
-                    // Trino refuses a threshold below its
-                    // `iceberg.remove-orphan-files.min-retention` (7 days).
-                    sql_str(&format!("{}h", s.dataset.meta.orphan_grace_hours.max(168)))
+                    spark_str(&format!("{} UTC", iso(scanned.saturating_sub(grace_ms))))
                 ));
             }
         }
@@ -823,76 +793,13 @@ pub fn emit(
                 s, plan, proj, opts, &sel, &part_rows, retention,
             )?);
         }
-        (Dialect::Trino, Format::Delta) => {
-            let table = need_table(opts)?;
-            let tq = dotted(table, ident_dq);
-            let parts: Vec<&str> = table.split('.').collect();
-            if parts.len() < 3 {
-                return Err(CoreError::InvalidArgument(
-                    "pass --table <catalog>.<schema>.<table> for Trino".into(),
-                ));
-            }
-            let catalog = parts[0];
-            out.push_str(&header("--", s, proj, opts));
-            out.push_str(&surgical_note("--", proj, &sel));
-            out.push_str(&safety_preflight("--", s, retention));
-            out.push_str(&format!(
-                "SET SESSION {}.compression_codec = {};\n",
-                ident_dq(catalog),
-                sql_str(&dialect_codec(Dialect::Trino, &codec.name))
-            ));
-            if !plan.order_by.is_empty() {
-                out.push_str("-- Trino's Delta connector cannot cluster or Z-order: optimize only compacts.\n");
-            }
-            out.push_str(&format!(
-                "SET SESSION {}.target_max_file_size = {};\n",
-                ident_dq(catalog),
-                sql_str(&format!("{}MB", plan.target_file_mb))
-            ));
-            // optimize rewrites only files smaller than the threshold.
-            let threshold_mb = if plan.codec.is_some() {
-                let largest = s
-                    .dataset
-                    .files
-                    .iter()
-                    .filter(|f| f.is_live_data())
-                    .map(|f| f.size_bytes)
-                    .max()
-                    .unwrap_or(0);
-                (largest >> 20)
-                    .saturating_add(1)
-                    .max(plan.target_file_mb.saturating_mul(2))
-            } else {
-                plan.target_file_mb
-            };
-            out.push_str(&format!(
-                "ALTER TABLE {tq} EXECUTE optimize(file_size_threshold => {}){};\n",
-                sql_str(&format!("{threshold_mb}MB")),
-                if part_rows.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n  WHERE {}", predicate(&part_rows, ident_dq, sql_str))
-                }
-            ));
-            if orphans_safe {
-                let schema = parts[1..parts.len() - 1].join(".");
-                out.push_str(&format!(
-                    "CALL {}.system.vacuum({}, {}, {});\n",
-                    ident_dq(catalog),
-                    sql_str(&schema),
-                    sql_str(parts[parts.len() - 1]),
-                    // Trino refuses less than `delta.vacuum.min-retention` (7 days).
-                    sql_str(&format!("{}h", delta_vacuum_hours(s, retention)))
-                ));
-            }
-        }
         (Dialect::Duckdb, Format::Delta) => {
             let loc = location(s)?;
             out.push_str(&header("--", s, proj, opts));
             out.push_str(&surgical_note("--", proj, &sel));
             out.push_str(
                 "-- DuckDB cannot rewrite a Delta table: these read-only queries verify the table\n\
-                 -- before and after running the Spark or Trino script.\n",
+                 -- before and after running the Spark script.\n",
             );
             let src = format!("delta_scan({})", sql_str(&loc));
             let filter = if part_rows.is_empty() {
@@ -912,39 +819,16 @@ pub fn emit(
             }
         }
         (Dialect::LanceMaintenance, Format::Lance) => {
-            let loc = location(s)?;
-            out.push_str(&header("#", s, proj, opts));
-            out.push_str(&surgical_note("#", proj, &sel));
-            out.push_str(&safety_preflight("#", s, retention));
-            let rows_per_fragment = (t.rows / proj.after.files.max(1)).max(1);
-            out.push_str("from datetime import timedelta\n\nimport lance\n\n");
-            out.push_str(&format!("ds = lance.dataset({})\n", py_str(&loc)));
-            if plan.order_by.is_empty() {
-                out.push_str(&format!(
-                    "ds.optimize.compact_files(\n    target_rows_per_fragment={rows_per_fragment},\n    materialize_deletions=True,\n)\n"
-                ));
-                if !s.dataset.indices.is_empty() {
-                    out.push_str("ds.optimize.optimize_indices()\n");
-                }
-            } else {
-                // The sorted overwrite already rewrites every fragment at the
-                // target size; compacting afterwards would rewrite it twice.
-                out.push_str(&format!(
-                    "# Lance compaction does not sort. Re-writing sorted loads the table into memory:\n\
-                     table = ds.to_table().sort_by([{}])\n\
-                     ds = lance.write_dataset(table, {}, mode=\"overwrite\", max_rows_per_file={rows_per_fragment})\n",
-                    plan.order_by.iter().map(|c| format!("({}, \"ascending\")", py_str(c))).collect::<Vec<_>>().join(", "),
-                    py_str(&loc)
-                ));
-                out.push_str(&lance_reindex(s));
-            }
-            out.push_str(&format!(
-                "ds.cleanup_old_versions(older_than=timedelta(hours={retention}))\n"
+            out.push_str(&lance_python(s, plan, proj, opts, retention)?);
+        }
+        (Dialect::Spark, Format::Parquet) => {
+            return Err(CoreError::InvalidArgument(
+                "Spark scripts for plain Parquet were removed in 7.0: use duckdb, which sorts and splits each partition directory itself".into(),
             ));
         }
         (d, f) => {
             return Err(CoreError::InvalidArgument(format!(
-                "the {d:?} dialect does not apply to {f:?} datasets (Parquet: duckdb, spark; Iceberg: iceberg, spark, trino; Delta: spark, trino, duckdb; Lance: lance-maintenance)"
+                "the {d:?} dialect does not apply to {f:?} datasets (Parquet: duckdb; Iceberg: iceberg, spark; Delta: spark, duckdb; Lance: lance-maintenance)"
             )));
         }
     }
@@ -952,7 +836,7 @@ pub fn emit(
 }
 
 /// VACUUM's retention in hours: the plan's, never below the table's file
-/// retention or the 7 days Spark and Trino enforce by default.
+/// retention or the 7 days Spark enforces by default.
 fn delta_vacuum_hours(s: &Snapshot, retention: u64) -> u64 {
     retention.max(s.dataset.meta.orphan_grace_hours).max(168)
 }
@@ -1027,9 +911,12 @@ fn delta_spark(
                 "ALTER TABLE {tq} CLUSTER BY ({});\n",
                 cols(&plan.order_by)
             ));
-            out.push_str("-- OPTIMIZE clusters new and changed files; OPTIMIZE ... FULL (Delta 3.3+) reclusters every file.\n");
         }
-        out.push_str(&format!("OPTIMIZE {tq};\n"));
+        out.push_str(
+            "-- FULL (Delta 3.3 or later) reclusters every file, as projected; without it OPTIMIZE\n\
+             -- clusters new and changed files only.\n",
+        );
+        out.push_str(&format!("OPTIMIZE {tq} FULL;\n"));
     } else if plan.order_by.is_empty() {
         out.push_str(&format!("OPTIMIZE {tq}{filter};\n"));
     } else {
@@ -1047,7 +934,7 @@ fn delta_spark(
             "\n-- {deleted} rows are deleted through deletion vectors: rewrite the files that carry them.\nREORG TABLE {tq}{filter} APPLY (PURGE);\n"
         ));
     }
-    if s.dataset.meta.orphan_analysis == crate::model::OrphanAnalysis::Enabled {
+    if orphans_uncertain(s).is_none() {
         out.push_str(&format!(
             "\nVACUUM {tq} RETAIN {} HOURS;\n",
             delta_vacuum_hours(s, retention)
@@ -1056,11 +943,213 @@ fn delta_spark(
     Ok(out)
 }
 
-/// Statements re-creating a Lance dataset's indexes after a sorted
-/// overwrite, which does not carry them over: scalar indexes by type,
-/// vector indexes (which need their training parameters) as a comment.
-fn lance_reindex(s: &Snapshot) -> String {
-    let mut out = String::new();
+/// What Spark rewrites (and sorts) at once by default.
+const GROUP_LIMIT: u64 = 100 << 30;
+
+fn largest_partition(s: &Snapshot) -> u64 {
+    let parts = crate::rules::file_partitions(&s.dataset);
+    let mut by: BTreeMap<&str, u64> = BTreeMap::new();
+    for f in s.dataset.files.iter().filter(|f| f.is_live_data()) {
+        *by.entry(parts.get(&f.file_id).map_or("", String::as_str))
+            .or_default() += f.size_bytes;
+    }
+    by.into_values().max().unwrap_or(0)
+}
+
+/// DuckDB statements rewriting a Parquet directory tree beside itself: one
+/// `COPY` per partition directory. `PARTITION_BY` would neither split files
+/// nor keep rows sorted in them, and would respell the directories.
+fn duckdb_parquet(
+    s: &Snapshot,
+    plan: &SimPlan,
+    proj: &Projection,
+    opts: &ScriptOptions,
+    sel: &Selection,
+    codec: &super::CodecSpec,
+) -> Result<String> {
+    let loc = location(s)?;
+    let mut out = header("--", s, proj, opts);
+    out.push_str(&surgical_note("--", proj, sel));
+    out.push_str(
+        "-- Needs DuckDB 2.0 or later: earlier versions do not keep rows sorted across the files of a COPY.\n\
+         SELECT CASE WHEN version() < 'v2' THEN error('DuckDB 2.0 or later is needed') ELSE version() END AS duckdb;\n\n",
+    );
+    if plan.curve != Curve::None {
+        out.push_str(
+            "-- DuckDB has no Z-order/Hilbert function in core: ordering lexicographically.\n",
+        );
+    }
+    let single = loc.to_ascii_lowercase().ends_with(".parquet");
+    let dest = format!("{loc}_relayout");
+    let mut dirs = if single {
+        BTreeMap::from([(String::new(), (String::new(), 0))])
+    } else {
+        hive_dirs(s, &loc)
+    };
+    let nested = dirs.keys().any(|d| !d.is_empty());
+    let chosen: Option<Vec<&String>> = match (&proj.surgical, sel) {
+        (Some(sg), _) => Some(sg.selected.iter().map(|r| &r.partition).collect()),
+        (None, Selection::Partitions { .. }) => Some(opts.partitions.iter().collect()),
+        _ => None,
+    };
+    if let Some(c) = &chosen {
+        dirs.retain(|_, (p, _)| c.contains(&&*p));
+    }
+    let glob = |root: &str, dir: &str| -> String {
+        if root.to_ascii_lowercase().ends_with(".parquet") {
+            sql_str(&no_glob(root))
+        } else if dir.is_empty() {
+            // Files beside the partition directories, or the whole tree.
+            sql_str(&format!(
+                "{}{}/*.parquet",
+                no_glob(root),
+                if nested { "" } else { "/**" }
+            ))
+        } else {
+            sql_str(&format!(
+                "{}/**/*.parquet",
+                no_glob(&format!("{root}/{dir}"))
+            ))
+        }
+    };
+    // A partition column is constant in its directory, and may not be in
+    // the files at all.
+    let keys: Vec<String> = dirs
+        .values()
+        .filter_map(|(p, _)| serde_json::from_str::<serde_json::Value>(p).ok())
+        .filter_map(|v| v.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()))
+        .flatten()
+        .collect();
+    let order: Vec<String> = plan
+        .order_by
+        .iter()
+        .filter(|c| !keys.contains(c))
+        .map(|c| quote_path(s, c, ident_dq))
+        .collect();
+    let order = if order.is_empty() {
+        String::new()
+    } else {
+        format!("\n  ORDER BY {}", order.join(", "))
+    };
+    // Row groups as projected: the target, at most 128 MiB each.
+    let t = &s.assessment.totals;
+    let row_bytes = proj.after.data_bytes as f64 / t.rows.max(1) as f64;
+    let group = (plan.target_file_mb.max(1) << 20).min(128 << 20);
+    let group_rows =
+        ((group as f64 / row_bytes.max(0.01)) as u64).clamp(2048, 1 << 24) / 2048 * 2048;
+    // COPY makes a directory, not the ones above it.
+    if nested && !loc.contains("://") {
+        let mut above = std::collections::BTreeSet::from([dest.clone()]);
+        for d in dirs.keys() {
+            for (i, _) in d.match_indices('/') {
+                above.insert(format!("{dest}/{}", &d[..i]));
+            }
+        }
+        out.push_str("-- The directories above the partitions, empty.\n");
+        for d in above {
+            out.push_str(&format!(
+                "COPY (SELECT 1 WHERE false) TO {} (FORMAT parquet, FILE_SIZE_BYTES '1GiB', WRITE_EMPTY_FILE false, OVERWRITE_OR_IGNORE);\n",
+                sql_str(&d)
+            ));
+        }
+        out.push('\n');
+    }
+    for dir in dirs.keys() {
+        let to = if dir.is_empty() {
+            dest.clone()
+        } else {
+            format!("{dest}/{dir}")
+        };
+        out.push_str(&format!(
+            "COPY (\n  SELECT * FROM read_parquet({}, union_by_name = true, hive_partitioning = false){order}\n) TO {} (FORMAT parquet, COMPRESSION {}{}, ROW_GROUP_SIZE {group_rows}, FILE_SIZE_BYTES '{}MiB'{});\n",
+            glob(&loc, dir),
+            sql_str(&to),
+            dialect_codec(Dialect::Duckdb, &codec.name),
+            codec
+                .level
+                .map(|l| format!(", COMPRESSION_LEVEL {l}"))
+                .unwrap_or_default(),
+            plan.target_file_mb.max(1),
+            // Files at the root are written after the directories above.
+            if dir.is_empty() && nested { ", OVERWRITE_OR_IGNORE" } else { "" },
+        ));
+    }
+    let read = |root: &str| {
+        let files = if chosen.is_none() && !single {
+            sql_str(&format!("{}/**/*.parquet", no_glob(root)))
+        } else {
+            format!(
+                "[{}]",
+                dirs.keys()
+                    .map(|d| glob(root, d))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        format!("read_parquet({files}, union_by_name = true, hive_partitioning = false)")
+    };
+    let (before, after) = (
+        read(&loc),
+        if single {
+            format!(
+                "read_parquet({}, union_by_name = true, hive_partitioning = false)",
+                sql_str(&format!("{}/*.parquet", no_glob(&dest)))
+            )
+        } else {
+            read(&dest)
+        },
+    );
+    out.push_str(&format!(
+        "\n-- Check before replacing anything: the row counts are equal, and no column is listed below them.\n\
+         SELECT\n  (SELECT count(*) FROM {before}) AS rows_before,\n  (SELECT count(*) FROM {after}) AS rows_after;\n\
+         SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {before})\n\
+         EXCEPT\nSELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {after});\n\n\
+         -- Nothing is replaced by this script. When both checks pass: stop every writer, run them again,\n"
+    ));
+    out.push_str(&if chosen.is_some() {
+        format!(
+            "-- then for each partition directory above, move the original aside and the copy of {} in its\n\
+             -- place, whole directory for whole directory (never file by file: both sets in one directory\n\
+             -- duplicate every row). Delete the originals once readers are fine.\n",
+            comment_line(&dest)
+        )
+    } else {
+        format!(
+            "-- then move the original aside and {} in its place as a whole (never file by file: both sets\n\
+             -- in one directory duplicate every row). Delete the original once readers are fine.\n",
+            comment_line(&dest)
+        )
+    });
+    Ok(out)
+}
+
+/// A query of the user's as the Lance script runs it: `vector(col, k)` or a
+/// filter.
+fn lance_query(text: &str) -> String {
+    let nearest = text
+        .trim()
+        .strip_prefix("vector(")
+        .and_then(|r| r.strip_suffix(')'))
+        .and_then(|r| r.rsplit_once(','))
+        .and_then(|(c, k)| Some((c.trim(), k.trim().parse::<u32>().ok()?)));
+    match nearest {
+        Some((c, k)) => format!("({}, \"vector\", {}, {k})", py_str(text), py_str(c)),
+        None => format!("({}, \"filter\", None, None)", py_str(text)),
+    }
+}
+
+/// The Python script that maintains a Lance dataset and proves it: it
+/// measures the queries, runs `compact_files` and `optimize_indices`, and
+/// measures again.
+fn lance_python(
+    s: &Snapshot,
+    plan: &SimPlan,
+    proj: &Projection,
+    opts: &ScriptOptions,
+    retention: u64,
+) -> Result<String> {
+    let loc = location(s)?;
+    let target = super::lance::compaction(&s.dataset, plan.target_file_mb.max(1) << 20).target_rows;
     let path = |id: &i32| {
         s.dataset
             .fields
@@ -1068,34 +1157,168 @@ fn lance_reindex(s: &Snapshot) -> String {
             .find(|f| f.field_id == *id)
             .map(|f| f.path.clone())
     };
-    let mut vector = 0;
-    for i in &s.dataset.indices {
-        let (Some(t), [f]) = (
-            super::funnel::scalar_index_type(&i.kind),
-            i.fields.as_slice(),
-        ) else {
-            vector += 1;
-            continue;
-        };
-        let Some(col) = path(f) else {
-            vector += 1;
-            continue;
-        };
+    // One query per indexed column unless the user has some.
+    let (mut values, mut vectors, mut other) = (Vec::new(), Vec::new(), Vec::new());
+    if opts.queries.is_empty() {
+        for i in &s.dataset.indices {
+            let Some(col) = i.fields.first().and_then(path) else {
+                continue;
+            };
+            let to = match super::funnel::scalar_index_type(&i.kind) {
+                None => &mut vectors,
+                Some("BTREE" | "BITMAP" | "ZONEMAP" | "BLOOMFILTER") => &mut values,
+                Some(_) => &mut other,
+            };
+            if !to.contains(&col) {
+                to.push(col);
+            }
+        }
+    }
+    let list = |v: &[String]| v.iter().map(|c| py_str(c)).collect::<Vec<_>>().join(", ");
+    let id: String = s
+        .dataset
+        .meta
+        .dataset_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let mut out = header("#", s, proj, opts);
+    out.push_str(&safety_preflight("#", s, retention));
+    out.push_str(
+        "# Needs pylance 15 or later. Pause writers: a commit in between makes the counts differ,\n\
+         # and the cleanup below is then skipped.\n",
+    );
+    if !other.is_empty() {
         out.push_str(&format!(
-            "ds.create_scalar_index({}, index_type={}, name={})\n",
-            py_str(&col),
-            py_str(t),
-            py_str(&i.name)
+            "# Not measured (no single value to look up): {}. Pass --query to measure them.\n",
+            comment_line(&other.join(", "))
         ));
     }
-    if vector > 0 {
-        out.push_str(&format!(
-            "# The overwrite does not carry the {vector} other index(es) over (vector or\n\
-             # multi-column): re-create them with ds.create_index and their parameters.\n"
-        ));
-    }
-    out
+    let queries = opts
+        .queries
+        .iter()
+        .map(|q| format!("    {},\n", lance_query(q)))
+        .collect::<String>();
+    out.push_str(&format!(
+        "import json\nimport sys\nfrom datetime import date, datetime, timedelta\n\nimport lance\n\n\
+         URI = {}\n\
+         DATASET_ID = {}\n\
+         TARGET_ROWS = {target}\n\
+         # (text, kind, vector column, k)\n\
+         QUERIES = [\n{queries}]\n\
+         # Looked up by a value (or searched by a vector) taken from an existing row.\n\
+         SAMPLE_VALUES = [{}]\n\
+         SAMPLE_VECTORS = [{}]\n",
+        py_str(&loc),
+        py_str(&id),
+        list(&values),
+        list(&vectors),
+    ));
+    out.push_str(LANCE_BODY);
+    out.push_str(&format!(
+        "\n# Only now, and only versions older than the retention.\n\
+         ds.cleanup_old_versions(\n    older_than=timedelta(hours={retention}), error_if_tagged_old_versions=False\n)\n"
+    ));
+    Ok(out)
 }
+
+const LANCE_BODY: &str = r#"
+
+def existing(ds, column):
+    """A value of `column` in the middle of the table, else any that is set."""
+    rows = ds.count_rows()
+    for at in (rows // 2, rows // 3, rows - 1, 0):
+        value = ds.take([at], columns=[column]).column(0)[0].as_py()
+        if value is not None:
+            return value
+    return None
+
+
+def literal(value):
+    """`value` in a Lance filter; None when it has no literal."""
+    if isinstance(value, bool) or isinstance(value, int):
+        return str(value).lower()
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    if isinstance(value, datetime):
+        return "timestamp '" + value.isoformat(sep=" ") + "'"
+    if isinstance(value, date):
+        return "date '" + value.isoformat() + "'"
+    return None
+
+
+def quoted(column):
+    return ".".join("`" + p + "`" for p in column.split("."))
+
+
+def measure():
+    """Bytes and requests of each query, on a dataset opened for it alone (no warm cache)."""
+    out = []
+    for text, kind, column, k in QUERIES:
+        ds = lance.dataset(URI)
+        stats = []
+        kw = {"filter": text} if kind == "filter" else {
+            "nearest": {"column": column, "q": VECTORS[column], "k": k}
+        }
+        ds.scanner(scan_stats_callback=stats.append, **kw).to_table()
+        out.append({
+            "bytes_read": sum(s.bytes_read for s in stats),
+            "iops": sum(s.iops for s in stats),
+        })
+    return out
+
+
+ds = lance.dataset(URI)
+rows_before = ds.count_rows()
+if rows_before == 0:
+    sys.exit("the table has no rows: nothing to maintain")
+for column in SAMPLE_VALUES:
+    value = literal(existing(ds, column))
+    if value is None:
+        print("not measured:", column, "(no value to look up)")
+    else:
+        QUERIES.append((quoted(column) + " = " + value, "filter", None, None))
+for column in SAMPLE_VECTORS:
+    QUERIES.append(("vector(" + column + ", 10)", "vector", column, 10))
+VECTORS = {c: existing(ds, c) for _, kind, c, _ in QUERIES if kind == "vector"}
+for c in [c for c, v in VECTORS.items() if v is None]:
+    print("not measured:", c, "(no vector found)")
+    QUERIES = [q for q in QUERIES if q[2] != c]
+
+before = measure()
+
+ds = lance.dataset(URI)
+ds.optimize.compact_files(target_rows_per_fragment=TARGET_ROWS, materialize_deletions=True)
+ds = lance.dataset(URI)
+ds.optimize.optimize_indices()
+
+ds = lance.dataset(URI)
+rows_after = ds.count_rows()
+after = measure()
+
+report = {
+    "schema": "corecut.lance-measured/v1",
+    "dataset_id": DATASET_ID,
+    "queries": [
+        {"text": q[0], "before": b, "after": a} for q, b, a in zip(QUERIES, before, after)
+    ],
+    "rows_before": rows_before,
+    "rows_after": rows_after,
+}
+path = "corecut-measured-" + DATASET_ID + ".json"
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(report, f, indent=2)
+
+print(f"{'bytes before':>14} {'after':>14} {'iops before':>12} {'after':>8}  query")
+for q in report["queries"]:
+    b, a = q["before"], q["after"]
+    print(f"{b['bytes_read']:>14} {a['bytes_read']:>14} {b['iops']:>12} {a['iops']:>8}  {q['text']}")
+print("rows", rows_before, "->", rows_after, "| written to", path)
+if rows_after != rows_before:
+    sys.exit("the row count changed (another writer?): old versions are kept, check before cleaning up")
+"#;
 
 #[cfg(test)]
 mod spark_quoting {

@@ -363,7 +363,7 @@ pub async fn run(
             let sg = super::surgical::surgical(s, plan);
             if sg.file_ids.is_empty() {
                 return Err(CoreError::InvalidArgument(
-                    "no partition or file has a finding to fix: nothing to rewrite surgically"
+                    "no partition or file has a finding to fix: nothing to rewrite surgically (order counts only on query keys: --key names one)"
                         .into(),
                 ));
             }

@@ -91,12 +91,14 @@ async fn stage1_projects_sorting_and_codec() {
     let pt = project(&tiny, &plan(&["id"]), None).unwrap();
     assert_eq!(pt.after.units, 1);
     let tid = pt.columns.iter().find(|c| c.path == "id").unwrap();
-    assert_eq!(
-        tid.ebsf_after, tid.ebsf_before,
-        "one row group: sorting changes nothing"
-    );
-    // Merging 8 footers into one still saves metadata reads.
-    assert!(pt.scan_bytes_after < pt.scan_bytes_before);
+    // Today a lookup reads one of the two row groups of each file; merged
+    // into one there is nothing to skip, and the projection says so (7.0).
+    assert!(tid.ebsf_before.unwrap() < 0.51);
+    assert_eq!(tid.ebsf_after, Some(1.0));
+    // One payback definition (7.0): what the query reads, and it still reads
+    // the one row group there is.
+    assert_eq!(pt.scan_bytes_after, Some(pt.after.data_bytes));
+    assert!(pt.payback_queries.is_none() && pt.payback_note.is_some());
 
     // No sort column: the plan sorts by the query key and says so.
     let none = project(&s, &plan(&[]), None).unwrap();
@@ -248,10 +250,11 @@ async fn lance_supports_stage1_only() {
     write_dir(d.path(), &files);
     let s = snap(d.path()).await;
     let p = project(&s, &SimPlan::default(), None).unwrap();
-    assert_eq!(
-        p.freed.dead_column_bytes,
-        s.assessment.totals.dead_column_bytes
-    );
+    // Compaction merges neighbours of the same index coverage: the two
+    // fragments (one indexed, one not) stay, dead columns included.
+    assert_eq!((p.before.units, p.after.units), (2, 2));
+    assert!(s.assessment.totals.dead_column_bytes > 0);
+    assert_eq!(p.freed.dead_column_bytes, 0);
     assert!(p.freed.orphan_bytes > 0);
     let cx = ProbeCx::unlimited();
     let r = run(
@@ -277,28 +280,13 @@ async fn lance_supports_stage1_only() {
     assert!(script.contains("ds.optimize.compact_files("));
     assert!(script.contains("materialize_deletions=True"));
     assert!(script.contains("ds.optimize.optimize_indices()"));
-    assert!(script.contains("ds.cleanup_old_versions(older_than=timedelta(hours=168))"));
-    // A sorted overwrite already rewrites every fragment: no second compaction,
-    // and the indices it drops are called out instead of "optimized".
+    assert!(script.contains("older_than=timedelta(hours=168)"));
+    // Lance is not sorted: a whole-table sorted overwrite would drop its
+    // indexes and versions.
     let col = s.assessment.columns[0].path.clone();
-    let sorted = plan(&[col.as_str()]);
-    let ps = project(&s, &sorted, None).unwrap();
-    let script = emit(
-        Dialect::LanceMaintenance,
-        &s,
-        &sorted,
-        &ps,
-        &ScriptOptions::default(),
-    )
-    .unwrap();
-    assert!(script.contains("mode=\"overwrite\""), "{script}");
-    assert!(!script.contains("compact_files"), "{script}");
-    assert!(!script.contains("optimize_indices"), "{script}");
-    // The overwrite drops indexes: the script re-creates the scalar ones.
-    assert!(
-        script.contains("ds.create_scalar_index(") && script.contains("index_type=\"BTREE\""),
-        "{script}"
-    );
+    let e = project(&s, &plan(&[col.as_str()]), None).unwrap_err();
+    assert!(e.to_string().contains("no in-place sort"), "{e}");
+    assert!(!script.contains("overwrite"), "{script}");
     assert!(
         emit(
             Dialect::Duckdb,
@@ -339,11 +327,9 @@ async fn scripts_escape_hostile_names() {
         "{duck}"
     );
     assert!(!duck.contains("DROP TABLE t;\n"));
-    let spark = emit(Dialect::Spark, &s, &pl, &p, &ScriptOptions::default()).unwrap();
-    assert!(
-        spark.contains(r#"F.col("`x'); DROP TABLE t; --\"```")"#),
-        "{spark}"
-    );
+    // Spark for plain Parquet is gone, and says what replaced it.
+    let e = emit(Dialect::Spark, &s, &pl, &p, &ScriptOptions::default()).unwrap_err();
+    assert!(e.to_string().contains("duckdb"), "{e}");
     let repro = ScriptOptions {
         repro: Some("corecut sim a.corecut --source s3://b/k?X-Amz-Signature=secret".into()),
         ..ScriptOptions::default()
@@ -356,7 +342,7 @@ async fn scripts_escape_hostile_names() {
 }
 
 #[tokio::test]
-async fn iceberg_and_trino_scripts() {
+async fn iceberg_scripts() {
     let d = tempfile::tempdir().unwrap();
     let (files, _) = iceberg_gen::reference_table_v2(&file_uri(d.path()));
     write_dir(d.path(), &files);
@@ -387,18 +373,8 @@ async fn iceberg_and_trino_scripts() {
     ] {
         assert!(ice.contains(needle), "missing {needle}:\n{ice}");
     }
-    let trino = emit(Dialect::Trino, &s, &pl, &p, &opts).unwrap();
-    for needle in [
-        "SET SESSION \"prod\".compression_codec = 'ZSTD';",
-        "ALTER TABLE \"prod\".\"db\".\"events\" SET PROPERTIES sorted_by = ARRAY['id', 'tag'];",
-        "SET SESSION \"prod\".target_max_file_size = '1MB';",
-        // A sort reaches every file: the threshold is above the largest.
-        "EXECUTE optimize(file_size_threshold => '2MB')",
-        "EXECUTE expire_snapshots(retention_threshold => '168h')",
-        "EXECUTE remove_orphan_files(retention_threshold => '168h')",
-    ] {
-        assert!(trino.contains(needle), "missing {needle}:\n{trino}");
-    }
+    let e = "trino".parse::<Dialect>().unwrap_err().to_string();
+    assert!(e.contains("iceberg") && e.contains("spark"), "{e}");
 }
 
 /// Spec §7.1: stage 1 within 30 ms for 10 000 files × 200 columns (release
