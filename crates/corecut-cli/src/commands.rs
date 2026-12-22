@@ -14,15 +14,16 @@ use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{ScanOptions, scan};
 use corecut_core::scope::{self as scope_mod, Scope};
 use corecut_core::sim::{
-    self, SimPlan,
+    self, QueryShape, SimPlan,
     scripts::{Dialect, ScriptOptions},
 };
 use corecut_core::sql::{SandboxOptions, SandboxSession};
+use corecut_core::workload::{self, Query, QueryView};
 use corecut_core::{Location, formats};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Cli, Command, StoreArgs, exit, human};
+use crate::{Cli, Command, PlanArgs, QueryArgs, StoreArgs, exit, human};
 
 impl StoreArgs {
     pub fn options(&self) -> StoreOptions {
@@ -35,6 +36,93 @@ impl StoreArgs {
             vended: None,
         }
     }
+}
+
+/// Whether a `--query` is a shape (`point:user_id`) rather than conditions.
+fn is_shape(q: &str) -> bool {
+    let t = q.trim();
+    ["point", "range"].iter().any(|k| {
+        t.strip_prefix(k)
+            .is_some_and(|r| r.is_empty() || r.starts_with([':', '+', ',']))
+    })
+}
+
+impl QueryArgs {
+    /// The queries of `--query` and `--queries`.
+    fn load(&self) -> Result<Vec<Query>> {
+        let mut out = self
+            .query
+            .iter()
+            .map(|q| Query::parse(q))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(p) = &self.queries {
+            let text = std::fs::read_to_string(p)
+                .map_err(|e| CoreError::io(&p.display().to_string(), e))?;
+            out.extend(workload::parse_file(&text)?);
+        }
+        Ok(out)
+    }
+
+    /// The same with `--query` also taking one shape, as `sim` does.
+    fn with_shape(mut self) -> Result<(Vec<Query>, Option<QueryShape>)> {
+        let (shapes, query): (Vec<_>, Vec<_>) = self.query.into_iter().partition(|q| is_shape(q));
+        self.query = query;
+        if shapes.len() > 1 {
+            return Err(CoreError::InvalidArgument(
+                "give one query shape; real queries (user_id = 42) may be many".into(),
+            ));
+        }
+        let queries = self.load()?;
+        let shape = match shapes.first() {
+            Some(s) => Some(s.parse()?),
+            None => queries.iter().find_map(Query::shape),
+        };
+        Ok((queries, shape))
+    }
+}
+
+impl PlanArgs {
+    fn given(&self) -> bool {
+        self.auto
+            || !self.order_by.is_empty()
+            || self.curve.is_some()
+            || self.codec.is_some()
+            || !self.bloom.is_empty()
+            || self.target_file_mb.is_some()
+            || self.rewrite.is_some()
+    }
+
+    fn plan(self, query: Option<QueryShape>) -> Result<SimPlan> {
+        Ok(SimPlan {
+            order_by: self.order_by,
+            curve: self.curve.as_deref().unwrap_or("none").parse()?,
+            codec: self.codec.map(|c| c.parse()).transpose()?,
+            bloom: self.bloom,
+            target_file_mb: self.target_file_mb.unwrap_or(512),
+            rewrite: self.rewrite.as_deref().unwrap_or("full").parse()?,
+            query: query.unwrap_or_default(),
+        })
+    }
+}
+
+/// This command line for a script's header: a script is kept and shared,
+/// so its queries' values stay out.
+fn repro() -> String {
+    let safe = |q: &str| match Query::parse(q) {
+        Ok(p) => format!("\"{}\"", p.text(false)),
+        Err(_) => q.to_string(),
+    };
+    let mut out = Vec::new();
+    let mut value = false;
+    for a in std::env::args() {
+        out.push(match a.strip_prefix("--query=") {
+            _ if value => safe(&a),
+            Some(q) => format!("--query={}", safe(q)),
+            None => a.clone(),
+        });
+        value = a == "--query";
+    }
+    out.join(" ")
 }
 
 /// Parse `72h`, `3d`, `90m`, `500ms`, `10s` or a bare number of `unit_default`.
@@ -244,8 +332,38 @@ pub fn auto_data(a: &corecut_core::sim::AutoPlan) -> serde_json::Value {
         "projection": a.projection,
         "sample": null,
         "script": a.script,
-        "check": null,
         "auto": choice,
+    })
+}
+
+/// What each query reads now and after `plan`.
+fn views(
+    s: &archive::Snapshot,
+    queries: &[Query],
+    plan: Option<&SimPlan>,
+    measured: Option<&sim::Measured>,
+    show_values: bool,
+) -> Result<Vec<QueryView>> {
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+    workload::view(s, queries, plan.map(|p| (p, measured)), show_values)
+}
+
+/// The plan a proof is held to: the flags', or the one `--auto` chooses
+/// again from the snapshot before.
+fn proven_plan(before: &archive::Snapshot, args: PlanArgs, queries: &[Query]) -> Result<SimPlan> {
+    let auto = args.auto;
+    let plan = args.plan(queries.iter().find_map(Query::shape))?;
+    if !auto {
+        return Ok(plan);
+    }
+    let a = sim::auto_plan(before, &plan, None, &ScriptOptions::default())?;
+    a.plan.ok_or_else(|| {
+        CoreError::InvalidArgument(format!(
+            "--auto finds no plan on the snapshot before{}: leave it out to compare without a prediction",
+            a.reason.map_or(String::new(), |r| format!(" ({r})"))
+        ))
     })
 }
 
@@ -390,6 +508,7 @@ pub async fn run(cli: Cli) -> u8 {
             forensics,
             matrix,
             scopes,
+            workload: queries,
             price_profile,
             store,
             gate: gate_args,
@@ -406,7 +525,13 @@ pub async fn run(cli: Cli) -> u8 {
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 let sliced = scope_mod::slice(&a.snapshot, &sc)?;
                 let s = &sliced;
-                if scopes {
+                let show_values = queries.show_values;
+                let queries = queries.load()?;
+                if !queries.is_empty() {
+                    let v = workload::view(s, &queries, None, show_values)?;
+                    let data = serde_json::json!({ "queries": v });
+                    emit(json, &ok("inspect", &data), || human::queries(&v));
+                } else if scopes {
                     let c = scope_mod::choices(s);
                     emit(json, &ok("inspect", &c), || human::scopes(&c));
                 } else if forensics {
@@ -521,21 +646,14 @@ pub async fn run(cli: Cli) -> u8 {
         Command::Sim {
             archive: path,
             keys,
-            order_by,
-            curve,
-            codec,
-            bloom,
-            target_file_mb,
+            plan,
             scope,
-            rewrite,
-            query,
-            auto,
+            workload: queries,
             sample_mb,
             source,
             emit_sql,
             table,
             retention_hours,
-            check,
             store,
             json,
         } => {
@@ -544,30 +662,32 @@ pub async fn run(cli: Cli) -> u8 {
                 a.snapshot.with_keys(&keys);
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 a.snapshot = scope_mod::slice(&a.snapshot, &sc)?;
-                let plan = SimPlan {
-                    order_by,
-                    curve: curve.parse()?,
-                    codec: codec.map(|c| c.parse()).transpose()?,
-                    bloom,
-                    target_file_mb,
-                    rewrite: rewrite.parse()?,
-                    query: query.parse()?,
-                };
+                let auto = plan.auto;
+                let show_values = queries.show_values;
+                let (queries, shape) = queries.with_shape()?;
+                let plan = plan.plan(shape)?;
                 let dialect: Option<Dialect> = emit_sql.as_deref().map(str::parse).transpose()?;
                 let script_opts = ScriptOptions {
                     table: table.clone(),
                     retention_hours: Some(retention_hours),
-                    repro: Some(std::env::args().collect::<Vec<_>>().join(" ")),
+                    repro: Some(repro()),
                     partitions: match &sc {
                         Scope::Partition(p) => vec![p.clone()],
                         _ => Vec::new(),
                     },
                 };
                 if auto {
-                    let a = sim::auto_plan(&a.snapshot, &plan, dialect, &script_opts)?;
-                    let data = auto_data(&a);
+                    let snap = &a.snapshot;
+                    let a = sim::auto_plan(snap, &plan, dialect, &script_opts)?;
+                    let views = views(snap, &queries, a.plan.as_ref(), None, show_values)?;
+                    let mut data = auto_data(&a);
+                    data["queries"] = serde_json::to_value(&views).unwrap_or_default();
                     emit(json, &ok("sim", &data), || {
                         let mut t = human::auto_plan(&a);
+                        if !views.is_empty() {
+                            t.push('\n');
+                            t.push_str(&human::queries(&views));
+                        }
                         if let Some(p) = &a.projection {
                             t.push('\n');
                             t.push_str(&human::projection(p, None));
@@ -612,18 +732,19 @@ pub async fn run(cli: Cli) -> u8 {
                         )
                     })
                     .transpose()?;
-                let checked = check
-                    .map(|p| -> Result<_> {
-                        let after = archive::open(&p, DEFAULT_MEM_BUDGET)?;
-                        Ok(corecut_core::sim::check(&projection, &after.snapshot))
-                    })
-                    .transpose()?;
-                let data = serde_json::json!({ "projection": projection, "sample": sample, "script": script, "check": checked });
+                let views = views(
+                    &a.snapshot,
+                    &queries,
+                    Some(&plan),
+                    sample.as_ref().map(|r| &r.measured),
+                    show_values,
+                )?;
+                let data = serde_json::json!({ "projection": projection, "sample": sample, "script": script, "queries": views });
                 emit(json, &ok("sim", &data), || {
                     let mut t = human::projection(&projection, sample.as_ref());
-                    if let Some(c) = &checked {
+                    if !views.is_empty() {
                         t.push('\n');
-                        t.push_str(&human::prediction_check(c));
+                        t.push_str(&human::queries(&views));
                     }
                     if let Some(sc) = &script {
                         t.push('\n');
@@ -635,6 +756,95 @@ pub async fn run(cli: Cli) -> u8 {
             }
             .await;
             r.unwrap_or_else(|e| fail("sim", json, &e))
+        }
+        Command::Prove {
+            before,
+            after,
+            workload: queries,
+            keys,
+            plan,
+            measured,
+            output,
+            fail_on_undelivered,
+            json,
+        } => {
+            let r: Result<u8> = (|| {
+                use corecut_core::document::{self, DocFormat};
+                use corecut_core::prove::{LanceMeasured, prove};
+                // Before any work: a name the proof cannot be written as.
+                let doc = output
+                    .map(|p| {
+                        let f: Option<DocFormat> = p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .and_then(|e| e.parse().ok());
+                        f.map(|f| (p, f)).ok_or_else(|| {
+                            CoreError::InvalidArgument(
+                                "a proof is written as .html or .md: name the output so".into(),
+                            )
+                        })
+                    })
+                    .transpose()?;
+                let mut b = archive::open(&before, DEFAULT_MEM_BUDGET)?.snapshot;
+                b.with_keys(&keys);
+                let a = archive::open(&after, DEFAULT_MEM_BUDGET)?.snapshot;
+                let measured = measured
+                    .map(|p| -> Result<_> {
+                        let text = std::fs::read_to_string(&p)
+                            .map_err(|e| CoreError::io(&p.display().to_string(), e))?;
+                        LanceMeasured::parse(&text)
+                    })
+                    .transpose()?;
+                let show_values = queries.show_values;
+                let mut queries = queries.load()?;
+                if queries.is_empty() {
+                    queries = measured
+                        .iter()
+                        .flat_map(|m| &m.queries)
+                        .map(|q| Query::parse(&q.text))
+                        .collect::<Result<_>>()?;
+                }
+                // Without a query, one lookup on each column named.
+                if queries.is_empty() {
+                    queries = keys
+                        .iter()
+                        .chain(plan.order_by.first())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .filter_map(|c| Query::lookup_in(&b, c))
+                        .collect();
+                }
+                let plan = plan
+                    .given()
+                    .then(|| proven_plan(&b, plan, &queries))
+                    .transpose()?;
+                let p = prove(
+                    &b,
+                    &a,
+                    &queries,
+                    plan.as_ref(),
+                    measured.as_ref(),
+                    show_values,
+                )?;
+                if let Some((path, f)) = &doc {
+                    let text = document::render_proof(&p, &Default::default(), *f);
+                    std::fs::write(path, text)
+                        .map_err(|e| CoreError::io(&path.display().to_string(), e))?;
+                }
+                emit(json, &ok("prove", &p), || {
+                    let mut t = human::proof(&p);
+                    if let Some((path, _)) = &doc {
+                        t.push_str(&format!("\nwrote {}\n", path.display()));
+                    }
+                    t
+                });
+                Ok(if fail_on_undelivered && !p.passed {
+                    exit::FINDINGS
+                } else {
+                    exit::OK
+                })
+            })();
+            r.unwrap_or_else(|e| fail("prove", json, &e))
         }
         Command::Diff {
             before,

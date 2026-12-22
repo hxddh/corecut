@@ -437,6 +437,17 @@ pub struct Measured {
     pub gamma: BTreeMap<String, f64>,
     /// EBSF of each sort column in the rewritten sample.
     pub ebsf_sample: BTreeMap<String, SampleEbsf>,
+    /// The first sort column's sampled keys.
+    pub key_sample: Option<KeySample>,
+}
+
+/// How the sampled rows are spread over the first sort column: runs of
+/// equally many rows in its order, each as its smallest and largest key.
+/// Kept in memory only: these are values of the data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeySample {
+    pub path: String,
+    pub runs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// EBSF of one sort column in the sample, before and after the rewrite.
@@ -1104,88 +1115,6 @@ fn project_layout(
         funnel: None,
         assumptions: Vec::new(),
     })
-}
-
-/// One predicted number next to what the next snapshot shows.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Checked {
-    pub predicted: f64,
-    pub actual: f64,
-    /// `(actual − predicted) / predicted` (`None` when nothing was predicted).
-    #[serde(with = "crate::metrics::fixed6::opt")]
-    pub error: Option<f64>,
-    /// `error` is `actual − predicted` in points of a share, not relative.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub in_points: bool,
-}
-
-impl Checked {
-    fn of(predicted: f64, actual: f64) -> Self {
-        Checked {
-            predicted,
-            actual,
-            in_points: false,
-            error: (predicted.abs() > f64::EPSILON).then(|| (actual - predicted) / predicted),
-        }
-    }
-}
-
-/// A projection held against the snapshot taken after the rewrite: did
-/// the maintenance do what the plan said? Works whoever ran it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PredictionCheck {
-    pub files: Checked,
-    pub data_bytes: Checked,
-    /// The share of data a query on the first sort column reads (inside
-    /// partitions when there are two or more).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_read: Option<Checked>,
-    /// The sort column `key_read` is about.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    /// Every number within ±25% of the prediction.
-    pub within: bool,
-}
-
-/// Bound for [`PredictionCheck::within`].
-pub const CHECK_TOLERANCE: f64 = 0.25;
-
-/// Holds `p` (projected on the snapshot before) against `after`.
-pub fn check(p: &Projection, after: &Snapshot) -> PredictionCheck {
-    let t = &after.assessment.totals;
-    let files = Checked::of(p.after.files as f64, t.active_data_files as f64);
-    let data_bytes = Checked::of(p.after.data_bytes as f64, t.active_data_bytes as f64);
-    let lead = p.columns.iter().find(|c| c.sort_position == Some(0));
-    let key_read = lead.and_then(|c| {
-        let now = after.assessment.columns.iter().find(|x| x.path == c.path)?;
-        match (c.intra_ebsf_after, now.intra.as_ref().and_then(|i| i.ebsf)) {
-            (Some(pred), Some(act)) => Some(Checked::of(pred, act)),
-            _ => Some(Checked::of(c.ebsf_after?, now.overlap.ebsf?)),
-        }
-    });
-    let ok = |c: &Checked| match c.error {
-        Some(e) => e.abs() <= CHECK_TOLERANCE,
-        None => c.actual.abs() <= f64::EPSILON,
-    };
-    // A read share is judged and shown in points: within 2 points, or
-    // within 25% of the prediction (0.01 → 0.02 doubles but is fine;
-    // 0.008 → 0.042 is not).
-    let key_read = key_read.map(|c| Checked {
-        error: Some(c.actual - c.predicted),
-        in_points: true,
-        ..c
-    });
-    let key_ok = key_read.as_ref().is_none_or(|c| {
-        let d = (c.actual - c.predicted).abs();
-        d <= 0.02 || (c.predicted > 0.0 && d / c.predicted <= CHECK_TOLERANCE)
-    });
-    PredictionCheck {
-        within: ok(&files) && ok(&data_bytes) && key_ok,
-        files,
-        data_bytes,
-        key: lead.map(|c| c.path.clone()),
-        key_read,
-    }
 }
 
 #[cfg(test)]

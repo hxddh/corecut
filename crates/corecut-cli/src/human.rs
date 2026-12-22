@@ -4,12 +4,14 @@ use std::fmt::Write;
 
 use corecut_core::forensics::{Forensics, FragmentMatrix, PartitionHeat};
 use corecut_core::metrics::ratio_str;
+use corecut_core::prove::{Proof, Verdict};
 use corecut_core::report::{ColumnPhysics, DiffReport, FileDetail, Overview};
 use corecut_core::scan::DryRunEstimate;
 use corecut_core::scope::{ScopeChoices, ScopeSummary};
 use corecut_core::sim::sample::SampleReport;
 use corecut_core::sim::{AutoPlan, Projection};
 use corecut_core::sql::QueryResult;
+use corecut_core::workload::{QueryReads, QueryView, ReadsBasis};
 
 pub fn bytes(n: u64) -> String {
     const U: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -707,37 +709,122 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
     s
 }
 
-/// Predicted against actual, after a rewrite.
-pub fn prediction_check(c: &corecut_core::sim::PredictionCheck) -> String {
+/// What each query reads, now and after a plan.
+pub fn queries(v: &[QueryView]) -> String {
     let mut s = String::new();
-    let _ = writeln!(
-        s,
-        "Prediction vs the snapshot after: {}",
-        if c.within {
-            "within 25%"
-        } else {
-            "off by more than 25%"
+    let _ = writeln!(s, "What your queries read (bytes, every column selected)");
+    let reads = |r: &QueryReads| {
+        format!(
+            "{} of {} ({}), {} row groups in {} files",
+            bytes(r.bytes),
+            bytes(r.total_bytes),
+            pct(r.share()),
+            r.units,
+            r.files
+        )
+    };
+    for q in v {
+        let _ = writeln!(s, "  {}", q.text);
+        if let Some(r) = &q.reads {
+            let _ = writeln!(s, "    now       {}", reads(r));
+            if r.delete_bytes > 0 {
+                let _ = writeln!(
+                    s,
+                    "              {} of it delete files",
+                    bytes(r.delete_bytes)
+                );
+            }
+            if !r.unpruned.is_empty() {
+                let _ = writeln!(s, "    skips nothing by {}", r.unpruned.join(", "));
+            }
         }
-    );
-    let row =
-        |s: &mut String, name: &str, c: &corecut_core::sim::Checked, f: &dyn Fn(f64) -> String| {
+        if let Some(p) = &q.predicted {
             let _ = writeln!(
                 s,
-                "  {:<22} predicted {:>12}   actual {:>12}   {}",
-                name,
-                f(c.predicted),
-                f(c.actual),
-                match (c.error, c.in_points) {
-                    (Some(e), true) => format!("{:+.1} pts", e * 100.0),
-                    (Some(e), false) => format!("{:+.0}%", e * 100.0),
-                    (None, _) => "–".into(),
-                }
+                "    predicted {}{}",
+                match p.basis {
+                    ReadsBasis::UpperBound => "at most ",
+                    _ => "",
+                },
+                reads(p)
             );
-        };
-    row(&mut s, "data files", &c.files, &|v| format!("{v:.0}"));
-    row(&mut s, "data", &c.data_bytes, &|v| bytes(v.max(0.0) as u64));
-    if let (Some(k), Some(key)) = (&c.key_read, &c.key) {
-        row(&mut s, &format!("read on {key}"), k, &|v| pct(v));
+        }
+        if let Some(r) = &q.reason {
+            let _ = writeln!(s, "    no number: {r}");
+        }
+    }
+    s
+}
+
+/// A rewrite's proof.
+pub fn proof(p: &Proof) -> String {
+    let mut s = String::new();
+    let none = Default::default();
+    let _ = writeln!(
+        s,
+        "{:<14} {:>10} {:>10} {:>10}  {:<18} query",
+        "verdict", "before", "predicted", "after", "change"
+    );
+    let size = |b: Option<u64>| b.map_or("–".to_string(), bytes);
+    for q in &p.queries {
+        let _ = writeln!(
+            s,
+            "{:<14} {:>10} {:>10} {:>10}  {:<18} {}{}",
+            match q.verdict {
+                Verdict::Delivered => "delivered",
+                Verdict::Partly => "partly",
+                Verdict::NotDelivered => "NOT DELIVERED",
+                Verdict::Unchanged => "unchanged",
+                Verdict::Worse => "WORSE",
+                Verdict::Less => "less",
+                Verdict::More => "MORE",
+                Verdict::Unknown => "no number",
+            },
+            size(q.before_bytes),
+            size(q.predicted_bytes),
+            size(q.after_bytes),
+            corecut_core::document::change(q.times_less, q.after_bytes, &none),
+            q.text,
+            if q.measured { "  (measured)" } else { "" }
+        );
+        if let Some(r) = &q.reason {
+            let _ = writeln!(s, "  no number: {r}");
+        }
+        if let Some(r) = q.after.as_ref().filter(|r| !r.unpruned.is_empty()) {
+            let _ = writeln!(s, "  still skips nothing by {}", r.unpruned.join(", "));
+        }
+    }
+    let i = &p.integrity;
+    let n = |v: Option<u64>| v.map_or("unknown".to_string(), |v| v.to_string());
+    let _ = writeln!(
+        s,
+        "\nlive rows      {} → {}  {}",
+        n(i.rows_before),
+        n(i.rows_after),
+        match i.rows_match {
+            Some(true) => "equal",
+            Some(false) => "DIFFERENT",
+            None => "not compared",
+        }
+    );
+    if i.columns_missing.is_empty() && i.columns_retyped.is_empty() {
+        let _ = writeln!(s, "columns        all present");
+    }
+    for (k, v) in [
+        ("columns MISSING", &i.columns_missing),
+        ("columns RETYPED", &i.columns_retyped),
+        ("columns added", &i.columns_added),
+    ] {
+        if !v.is_empty() {
+            let _ = writeln!(s, "{k}: {}", v.join(", "));
+        }
+    }
+    if let Some(x) = &i.note {
+        let _ = writeln!(s, "  {x}");
+    }
+    s.push('\n');
+    for b in &p.basis_notes {
+        let _ = writeln!(s, "({})", b.text);
     }
     s
 }
