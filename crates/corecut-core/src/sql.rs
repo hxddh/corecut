@@ -136,53 +136,131 @@ fn expose(spec: &TableSpec, batch: &RecordBatch, exposure: Exposure) -> Result<R
         .map_err(|e| CoreError::Sql(e.to_string()))
 }
 
-/// Skip leading whitespace, `--` line comments, nested `/* ... */` block
-/// comments, and opening parentheses.
-fn skip_leading(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if let Some(r) = s.strip_prefix("--") {
-            s = r.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
-        } else if let Some(mut r) = s.strip_prefix("/*") {
-            let mut depth = 1usize;
-            while depth > 0 {
-                let open = r.find("/*");
-                let close = r.find("*/");
-                match (open, close) {
-                    (Some(o), Some(c)) if o < c => {
+/// What a statement is made of, as far as judging it needs.
+#[derive(Debug, PartialEq, Eq)]
+enum Tok {
+    /// A bare word (never a quoted name or a string), in capitals.
+    Word(String),
+    Open,
+    Close,
+    Semi,
+    Other,
+}
+
+/// Split `sql` as DuckDB's lexer does: comments dropped; strings (plain,
+/// `E'…'` with backslash escapes, `$tag$…$tag$`) and quoted names opaque.
+fn tokens(sql: &str) -> Result<Vec<Tok>> {
+    let b = sql.as_bytes();
+    let word_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    // The end of a quoted run whose first quote is at `at`.
+    let quoted = |at: usize, escapes: bool| {
+        let q = b[at];
+        let mut i = at + 1;
+        while i < b.len() {
+            if escapes && b[i] == b'\\' {
+                i += 2;
+            } else if b[i] != q {
+                i += 1;
+            } else if b.get(i + 1) == Some(&q) {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        }
+        b.len()
+    };
+    while i < b.len() {
+        match b[i] {
+            c if c.is_ascii_whitespace() || c == 0x0b => i += 1,
+            b'\'' | b'"' => {
+                i = quoted(i, false);
+                out.push(Tok::Other);
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let mut depth = 1usize;
+                i += 2;
+                while i < b.len() && depth > 0 {
+                    if b[i..].starts_with(b"/*") {
                         depth += 1;
-                        r = &r[o + 2..];
-                    }
-                    (_, Some(c)) => {
+                        i += 2;
+                    } else if b[i..].starts_with(b"*/") {
                         depth -= 1;
-                        r = &r[c + 2..];
-                    }
-                    (_, None) => {
-                        r = "";
-                        break;
+                        i += 2;
+                    } else {
+                        i += 1;
                     }
                 }
             }
-            s = r;
-        } else if let Some(r) = s.strip_prefix('(') {
-            s = r;
-        } else {
-            return s;
+            b'$' => {
+                let n = b[i + 1..].iter().take_while(|c| word_byte(**c)).count();
+                let end = i + 1 + n;
+                // `$1` is a parameter: a tag does not start with a digit.
+                if b.get(end) == Some(&b'$') && !b[i + 1].is_ascii_digit() {
+                    let tag = &b[i..=end];
+                    i = end + 1;
+                    while i < b.len() && !b[i..].starts_with(tag) {
+                        i += 1;
+                    }
+                    i = (i + tag.len()).min(b.len());
+                } else {
+                    i = end;
+                }
+                out.push(Tok::Other);
+            }
+            c if word_byte(c) => {
+                let start = i;
+                while i < b.len() && (word_byte(b[i]) || b[i] == b'$') {
+                    i += 1;
+                }
+                let w = String::from_utf8_lossy(&b[start..i]).to_ascii_uppercase();
+                if b.get(i) == Some(&b'\'') {
+                    if c.is_ascii_digit() {
+                        // `1e'…'`: a number then a string, or not at all.
+                        return Err(CoreError::SqlForbidden(
+                            "a string must not follow a number directly".into(),
+                        ));
+                    }
+                    if w == "E" {
+                        i = quoted(i, true);
+                        out.push(Tok::Other);
+                        continue;
+                    }
+                }
+                out.push(Tok::Word(w));
+            }
+            c => {
+                out.push(match c {
+                    b'(' => Tok::Open,
+                    b')' => Tok::Close,
+                    b';' => Tok::Semi,
+                    _ => Tok::Other,
+                });
+                i += 1;
+            }
         }
     }
+    Ok(out)
 }
 
-fn next_word(s: &str) -> (String, &str) {
-    let s = skip_leading(s);
-    let len = s
-        .find(|c: char| !c.is_ascii_alphabetic())
-        .unwrap_or(s.len());
-    (s[..len].to_ascii_uppercase(), &s[len..])
+fn first_word(t: &[Tok]) -> &str {
+    match t.iter().find(|t| **t != Tok::Open) {
+        Some(Tok::Word(w)) => w,
+        _ => "",
+    }
 }
 
 /// First keyword of a statement, skipping comments and parentheses.
 pub fn leading_keyword(sql: &str) -> String {
-    next_word(sql).0
+    tokens(sql)
+        .map(|t| first_word(&t).to_string())
+        .unwrap_or_default()
 }
 
 const ALLOWED: &[&str] = &[
@@ -201,114 +279,69 @@ const ALLOWED: &[&str] = &[
 
 /// Reject anything but a single read-only statement.
 pub fn check_statement(sql: &str) -> Result<()> {
-    let (kw, rest) = next_word(sql);
-    if !ALLOWED.contains(&kw.as_str()) {
+    let mut t = tokens(sql)?;
+    while t.last() == Some(&Tok::Semi) {
+        t.pop();
+    }
+    if t.contains(&Tok::Semi) {
+        return Err(CoreError::SqlForbidden("one statement per query".into()));
+    }
+    check_read_only(&t)
+}
+
+fn check_read_only(t: &[Tok]) -> Result<()> {
+    let kw = first_word(t);
+    if !ALLOWED.contains(&kw) {
         return Err(CoreError::SqlForbidden(format!(
             "only read-only statements are allowed (got `{kw}`)"
         )));
     }
-    // `EXPLAIN ANALYZE <DML/DDL>` actually executes the wrapped statement.
-    if kw == "EXPLAIN" {
-        let (next, after_next) = next_word(rest);
-        if next == "ANALYZE" {
-            let (inner, _) = next_word(after_next);
-            if !ALLOWED.contains(&inner.as_str()) || inner == "EXPLAIN" {
-                return Err(CoreError::SqlForbidden(format!(
-                    "only read-only statements are allowed in EXPLAIN ANALYZE (got `{inner}`)"
-                )));
+    let start = t.iter().take_while(|t| **t == Tok::Open).count() + 1;
+    let rest = &t[start..];
+    // The tokens after the parenthesis group that starts at `i`.
+    let after_group = |i: usize| {
+        let mut depth = 0usize;
+        for (j, x) in rest.iter().enumerate().skip(i) {
+            match x {
+                Tok::Open => depth += 1,
+                Tok::Close if depth <= 1 => return j + 1,
+                Tok::Close => depth -= 1,
+                _ => {}
             }
-        } else if !ALLOWED.contains(&next.as_str()) && next != "FORMAT" {
-            return Err(CoreError::SqlForbidden(format!(
-                "only read-only statements are allowed in EXPLAIN (got `{next}`)"
-            )));
         }
-    }
-    let body = sql.trim().trim_end_matches(';');
-    if body.contains(';') && statement_count(body) > 1 {
-        return Err(CoreError::SqlForbidden("one statement per query".into()));
-    }
-    Ok(())
-}
-
-/// Count `;`-separated statements outside quotes, dollar quotes, and comments
-/// (including nested `/* ... */`).
-fn statement_count(sql: &str) -> usize {
-    let bytes = sql.as_bytes();
-    let (mut i, mut n) = (0usize, 1usize);
-    let mut quote: Option<u8> = None;
-    let mut block_depth = 0usize;
-    let mut dollar_tag: Option<&[u8]> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(tag) = dollar_tag {
-            if bytes[i..].starts_with(tag) {
-                i += tag.len();
-                dollar_tag = None;
-            } else {
-                i += 1;
-            }
-            continue;
+        rest.len()
+    };
+    match kw {
+        // `EXPLAIN ANALYZE` runs what it wraps.
+        "EXPLAIN" => {
+            let wrapped = match rest {
+                [Tok::Word(w), ..] if w == "ANALYZE" => 1,
+                [Tok::Open, Tok::Word(w), ..] if w == "ANALYZE" || w == "FORMAT" => after_group(0),
+                _ => 0,
+            };
+            check_read_only(&rest[wrapped..])
         }
-        if block_depth > 0 {
-            if bytes[i..].starts_with(b"/*") {
-                block_depth += 1;
-                i += 2;
-            } else if bytes[i..].starts_with(b"*/") {
-                block_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if let Some(q) = quote {
-            if b == q {
-                if bytes.get(i + 1) == Some(&q) {
-                    i += 2;
+        // `WITH a AS (…) INSERT …`: the statement is what follows the last
+        // query's parentheses (not a column list's, which `AS` or `USING
+        // KEY` follows).
+        "WITH" => {
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] != Tok::Open {
+                    i += 1;
                     continue;
                 }
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => {
-                quote = Some(b);
-                i += 1;
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
+                i = after_group(i);
+                match rest.get(i) {
+                    Some(Tok::Word(w)) if w == "AS" || w == "USING" => {}
+                    Some(Tok::Word(_) | Tok::Open) => return check_read_only(&rest[i..]),
+                    _ => {}
                 }
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                block_depth = 1;
-                i += 2;
-            }
-            b'$' => {
-                // Match `$tag$` dollar-quoted string delimiters.
-                if let Some(end) = bytes[i + 1..]
-                    .iter()
-                    .position(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
-                    && bytes[i + 1 + end] == b'$'
-                {
-                    let tag = &bytes[i..=i + 1 + end];
-                    dollar_tag = Some(tag);
-                    i += tag.len();
-                } else {
-                    i += 1;
-                }
-            }
-            b';' => {
-                n += 1;
-                i += 1;
-            }
-            _ => i += 1,
+            Ok(())
         }
+        _ => Ok(()),
     }
-    n
 }
 
 impl SandboxSession {
@@ -543,6 +576,7 @@ mod tests {
         assert!(check_statement("COPY t TO 'x'").is_err());
         assert!(check_statement("ATTACH 'x.db'").is_err());
         assert!(check_statement("/* x */ INSTALL httpfs").is_err());
+        assert!(check_statement("SELECT 1; -- done").is_ok());
         assert_eq!(leading_keyword("/*a*/ -- b\n ( select"), "SELECT");
     }
 }

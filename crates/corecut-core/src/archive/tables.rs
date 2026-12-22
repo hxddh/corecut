@@ -514,6 +514,22 @@ pub fn dataset_from_batches(get: impl Fn(&str) -> Option<RecordBatch>) -> Result
     b.finish()
 }
 
+/// Memory one row of `spec`'s table takes, without its strings.
+pub fn row_bytes(spec: &TableSpec) -> u64 {
+    use crate::model::*;
+    use std::mem::size_of;
+    (match spec.name {
+        "dataset_meta" => size_of::<DatasetMeta>(),
+        "snapshots" => size_of::<SnapshotRow>(),
+        "fields" => size_of::<FieldRow>(),
+        "fragments" => size_of::<FragmentRow>(),
+        "files" => size_of::<FileRow>(),
+        "chunks" => size_of::<ChunkRow>(),
+        "table_indices" => size_of::<TableIndexRow>(),
+        _ => size_of::<ChunkPages>(),
+    }) as u64
+}
+
 /// A dataset rebuilt from its tables, batch by batch (a table may come in
 /// several batches; none is kept once its rows are read).
 #[derive(Debug, Default)]

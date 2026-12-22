@@ -573,6 +573,33 @@ fn avro_to_json(v: &Avro) -> Json {
     }
 }
 
+/// The most one Avro block may inflate to, and one record may allocate.
+/// Writers cut blocks at 16 to 64 KB.
+const MAX_AVRO_BLOCK: usize = 128 << 20;
+/// The most records one manifest or manifest list may hold (their files are
+/// cut at about 8 MB: some 100,000 entries).
+const MAX_AVRO_RECORDS: usize = 2_000_000;
+
+/// The records of an Avro file, one at a time and bounded: a small file
+/// cannot inflate past [`MAX_AVRO_BLOCK`] at once or yield more than
+/// [`MAX_AVRO_RECORDS`].
+fn avro_records<'a>(bytes: &'a [u8], key: &'a str) -> Result<impl Iterator<Item = Result<Avro>>> {
+    // One setting for the process, fixed by its first use.
+    apache_avro::util::max_allocation_bytes(MAX_AVRO_BLOCK);
+    let reader =
+        apache_avro::Reader::new(bytes).map_err(|e| CoreError::corrupt("iceberg", key, e))?;
+    Ok(reader.enumerate().map(move |(i, r)| {
+        if i >= MAX_AVRO_RECORDS {
+            return Err(CoreError::corrupt(
+                "iceberg",
+                key,
+                format!("more than {MAX_AVRO_RECORDS} records"),
+            ));
+        }
+        r.map_err(|e| CoreError::corrupt("iceberg", key, e))
+    }))
+}
+
 /// A manifest's entries, decoded one record at a time: a large manifest's
 /// statistics maps never sit in memory as a whole tree.
 fn read_manifest(
@@ -581,22 +608,20 @@ fn read_manifest(
     plan: Option<&StatsPlan>,
     extra: &mut HashMap<i32, u64>,
 ) -> Result<Vec<ManifestEntry>> {
-    let reader =
-        apache_avro::Reader::new(bytes).map_err(|e| CoreError::corrupt("iceberg", key, e))?;
     let mut out = Vec::new();
-    for r in reader {
-        let r = r.map_err(|e| CoreError::corrupt("iceberg", key, e))?;
-        out.extend(parse_manifest_with(std::slice::from_ref(&r), plan, extra));
+    for r in avro_records(bytes, key)? {
+        out.extend(parse_manifest_with(std::slice::from_ref(&r?), plan, extra));
     }
     Ok(out)
 }
 
-fn read_avro(bytes: &[u8], key: &str) -> Result<Vec<Avro>> {
-    let reader =
-        apache_avro::Reader::new(bytes).map_err(|e| CoreError::corrupt("iceberg", key, e))?;
-    reader
-        .map(|r| r.map_err(|e| CoreError::corrupt("iceberg", key, e)))
-        .collect()
+/// A manifest list's entries, one record at a time.
+fn read_manifest_list(bytes: &[u8], key: &str) -> Result<Vec<ManifestRef>> {
+    let mut out = Vec::new();
+    for r in avro_records(bytes, key)? {
+        out.extend(parse_manifest_list(std::slice::from_ref(&r?)));
+    }
+    Ok(out)
 }
 
 /// One entry of a manifest list.
@@ -1052,7 +1077,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                 CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
             })?;
             let bytes = read_whole(ctx, &key).await?;
-            crate::scan::decode(move || Ok(parse_manifest_list(&read_avro(&bytes, &key)?))).await
+            crate::scan::decode(move || read_manifest_list(&bytes, &key)).await
         })
         .await?;
     let mut list_map: HashMap<String, Vec<ManifestRef>> = HashMap::new();
@@ -2180,5 +2205,56 @@ mod tests {
         assert_eq!(iceberg_key_kind("decimal(10,2)"), KeyKind::Decimal);
         assert_eq!(iceberg_key_kind("timestamptz"), KeyKind::Temporal);
         assert_eq!(iceberg_key_kind("variant"), KeyKind::Unsupported);
+    }
+
+    /// An Avro file of one deflate block holding `count` records of `data`.
+    fn avro(schema: &str, count: i64, data: &[u8]) -> Vec<u8> {
+        fn long(out: &mut Vec<u8>, v: i64) {
+            let mut z = ((v << 1) ^ (v >> 63)) as u64;
+            while z >= 0x80 {
+                out.push(z as u8 | 0x80);
+                z >>= 7;
+            }
+            out.push(z as u8);
+        }
+        let mut out = b"Obj\x01".to_vec();
+        long(&mut out, 2);
+        for (k, v) in [("avro.schema", schema), ("avro.codec", "deflate")] {
+            long(&mut out, k.len() as i64);
+            out.extend(k.as_bytes());
+            long(&mut out, v.len() as i64);
+            out.extend(v.as_bytes());
+        }
+        long(&mut out, 0);
+        out.extend([7u8; 16]);
+        let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut z, data).unwrap();
+        let z = z.finish().unwrap();
+        long(&mut out, count);
+        long(&mut out, z.len() as i64);
+        out.extend(z);
+        out.extend([7u8; 16]);
+        out
+    }
+
+    #[test]
+    fn a_small_manifest_list_cannot_inflate_without_bound() {
+        const LIST: &str = r#"{"type":"record","name":"manifest_file","fields":[
+            {"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},
+            {"name":"partition_spec_id","type":"int"},{"name":"content","type":"int"}]}"#;
+        let one = [2, b'x', 2, 0, 0];
+        let read = |b: Vec<u8>| read_manifest_list(&b, "k").map(|v| v.len());
+        assert_eq!(read(avro(LIST, 3, &one.repeat(3))).unwrap(), 3);
+        // One block of 200 MB of nothing, 1 MB in the file.
+        let mut data = vec![0; 200 << 20];
+        data[..5].copy_from_slice(&one);
+        let list = avro(LIST, 1, &data);
+        assert!(list.len() < 2 << 20);
+        let e = read(list).unwrap_err().to_string();
+        assert!(e.contains(&MAX_AVRO_BLOCK.to_string()), "{e}");
+        // More records than any manifest list holds.
+        let n = MAX_AVRO_RECORDS + 1;
+        let e = read(avro(LIST, n as i64, &one.repeat(n))).unwrap_err();
+        assert!(e.to_string().contains("more than"), "{e}");
     }
 }

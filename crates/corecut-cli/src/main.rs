@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 mod commands;
 mod human;
 mod mcp;
+mod sql_worker;
 
 /// Exit codes (spec §8.3).
 pub mod exit {
@@ -358,6 +359,14 @@ pub enum Command {
 }
 
 fn main() -> ExitCode {
+    // The MCP server's own child, not a command: before anything else runs.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == sql_worker::ARG)
+    {
+        sql_worker::worker();
+        return ExitCode::from(exit::OK);
+    }
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {

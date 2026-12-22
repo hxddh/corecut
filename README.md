@@ -145,6 +145,9 @@ table as usual. The only authentication is a bearer token in
 Corecut asks the catalog for vended credentials: when it returns short-lived
 S3 keys (and the store's endpoint and region) for the table, those read it,
 unless the scan names a profile, anonymous access or its own endpoint.
+A store the catalog names gets the catalog's keys or unsigned requests
+(`--no-sign`), never your own AWS keys: when a catalog names a store outside
+AWS without vending keys for it, the scan stops and asks for `--endpoint`.
 Otherwise storage access uses the credentials below. OAuth2 flows and
 SigV4-signed catalogs (Glue, S3 Tables) are not supported.
 
@@ -275,8 +278,18 @@ to `--allow-root` directories and archives are the only files it writes;
 http(s) locations and endpoints must be public hosts, checked again after
 DNS resolution (`--allow-internal-hosts` lets the person who starts the
 server allow a local store such as MinIO); a scan is bounded (200,000
-requests, 4 GiB) unless the call names a budget; statistic values never
-leave the server.
+requests, 4 GiB) unless the call names a budget. Statistic values never
+leave the server. Partition values do: they are part of file paths
+(`dt=2026-01-01/…`) and partition labels; scan with `redact: true` to hash
+both.
+
+`run_evidence_sql` runs each query in a process of its own, without the
+server's environment, two at a time. The process ends with the call, after
+10 seconds of query time, or when it needs more memory than its cap (2 GiB
+plus 40 times the archive's size, 8 GiB at most). The cap is enforced on
+Linux (`ulimit -v`, through `/bin/sh`), watched on macOS (resident memory,
+sampled, so a burst can pass it briefly) and absent on Windows, where only
+DuckDB's own 512 MiB limit and the time limit apply.
 
 ```json
 {

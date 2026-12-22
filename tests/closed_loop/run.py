@@ -133,17 +133,16 @@ def parquet_case(cc, w, name):
             pq.write_table(t, f"{src}{p}/{i}.parquet", compression="snappy", row_group_size=30_000)
     q = [f"user_id = {42 if name == 'skewed' else user_of(seen)}"]
     plan = ["--order-by", "user_id", "--target-file-mb", "2"]
-    if name == "skewed":
-        plan += ["--sample-mb", "64"]
+    sample = ["--sample-mb", "64"] if name == "skewed" else []
     cc.scan(src, f"{w}/b.corecut", "--key", "user_id")
-    sql = cc.script(f"{w}/b.corecut", "duckdb", *plan)
+    sql = cc.script(f"{w}/b.corecut", "duckdb", *plan, *sample)
     con = duckdb.connect()
     for s in duckdb.extract_statements(sql):
         con.execute(s)
     dst = src + "_relayout"
     check(os.path.isdir(dst), "the script wrote no _relayout")
     cc.scan(dst, f"{w}/a.corecut", "--key", "user_id")
-    read = lambda r: con.execute(f"SELECT * FROM read_parquet('{r}/**/*.parquet', union_by_name=true, hive_partitioning=true, hive_types_autocast=false)").to_arrow_table()
+    read = lambda r: con.sql(f"SELECT * FROM read_parquet('{r}/**/*.parquet', union_by_name=true, hive_partitioning=true, hive_types_autocast=false)").to_arrow_table()
     check(digest(read(src)) == digest(read(dst)), "rows changed")
     d = prove(cc, f"{w}/b.corecut", f"{w}/a.corecut", q, plan)
     v = int(q[0].split("= ")[1])
@@ -253,10 +252,11 @@ def spark_case(cc, w, fmt, name):
     before = spark_rows(sp, table)
     v = next(u for u in iter(lambda: user_of(last), None) if u % 7 != 1)
     q = [f"user_id = {42 if name == 'skewed' else v}"]
-    plan = ["--order-by", "user_id", "--target-file-mb", "2"] + (["--sample-mb", "64"] if name == "skewed" else [])
+    plan = ["--order-by", "user_id", "--target-file-mb", "2"]
+    sample = ["--sample-mb", "64"] if name == "skewed" else []
     cc.scan(loc, f"{w}/b.corecut", "--key", "user_id")
     dialect = "iceberg" if fmt == "iceberg" else "spark"
-    sql = cc.script(f"{w}/b.corecut", dialect, *plan, *(["--table", table] if fmt == "iceberg" else []))
+    sql = cc.script(f"{w}/b.corecut", dialect, *plan, *sample, *(["--table", table] if fmt == "iceberg" else []))
     run_sql(sp, sql)
     check(spark_rows(sp, table) == before, "rows changed")
     if fmt == "iceberg":

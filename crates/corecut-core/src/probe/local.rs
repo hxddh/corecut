@@ -203,20 +203,41 @@ fn walk(
 }
 
 fn check_confined(path: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
-    let canon = path.canonicalize().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            CoreError::not_found(&path.display().to_string())
-        } else {
-            CoreError::access_denied(&path.display().to_string())
-        }
-    })?;
-    if roots.iter().any(|r| canon.starts_with(r)) {
-        Ok(canon)
-    } else {
-        Err(CoreError::AccessDenied(format!(
+    let inside = |p: &Path| roots.iter().any(|r| p.starts_with(r));
+    let outside = || {
+        CoreError::AccessDenied(format!(
             "{} is outside the allowed roots",
             crate::redact::scrub(&path.display().to_string())
-        )))
+        ))
+    };
+    match path.canonicalize() {
+        Ok(canon) if inside(&canon) => Ok(canon),
+        Ok(_) => Err(outside()),
+        Err(_) => {
+            // Missing, or not readable: said only of a path under a root.
+            // Anything else gets the one answer an existing file gets.
+            let mut up = path;
+            loop {
+                let dotted = matches!(
+                    up.components().next_back(),
+                    Some(std::path::Component::ParentDir)
+                );
+                if dotted || up.is_symlink() {
+                    return Err(outside());
+                }
+                let Some(parent) = up.parent() else {
+                    return Err(outside());
+                };
+                up = parent;
+                match up.canonicalize() {
+                    Ok(c) if inside(&c) => {
+                        return Err(CoreError::not_found(&path.display().to_string()));
+                    }
+                    Ok(_) => return Err(outside()),
+                    Err(_) => {}
+                }
+            }
+        }
     }
 }
 
