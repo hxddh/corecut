@@ -13,7 +13,7 @@ use crate::archive::Snapshot;
 use crate::error::{CoreError, Result};
 use crate::model::{FileKind, Format, ProbeStatus, Reachability};
 use crate::sim::SimPlan;
-use crate::workload::{Query, QueryReads, ReadsBasis, Replay, or_reason};
+use crate::workload::{Query, QueryReads, ReadsBasis, Replay, or_reason, reason_code};
 
 /// A prediction holds within this share of itself …
 pub const TOLERANCE: f64 = 0.25;
@@ -74,6 +74,9 @@ pub struct ProofQuery {
     /// Why a number is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// [`reason_code`] of `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
 }
 
 /// Whether the table is still the same table, from metadata alone.
@@ -90,7 +93,26 @@ pub struct Integrity {
     pub columns_retyped: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Stable codes of what `note` says, for translations: one of
+    /// [`INTEGRITY_CODES`], as `before.` or `after.` and the reason that
+    /// side's rows are not known, or alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_codes: Vec<String>,
 }
+
+/// What [`Integrity::note_codes`] are made of.
+pub const INTEGRITY_CODES: [&str; 4] = [
+    ROWS_PARTIAL.0,
+    ROWS_UNCOUNTED.0,
+    ROWS_DELETES.0,
+    "rows_differ",
+];
+const ROWS_PARTIAL: (&str, &str) = ("partial_scan", "the scan stopped before it read every file");
+const ROWS_UNCOUNTED: (&str, &str) = ("uncounted_file", "a data file's row count is not known");
+const ROWS_DELETES: (&str, &str) = (
+    "uncounted_deletes",
+    "its delete files do not say how many live rows they remove",
+);
 
 impl Integrity {
     /// Nothing is known to be lost.
@@ -206,6 +228,19 @@ pub fn prove(
             "a proof needs at least one query".into(),
         ));
     }
+    compare(before, after, queries, plan, measured, show_values)
+}
+
+/// [`prove`], also without a query: then only whether `after` is still the
+/// same table.
+pub fn compare(
+    before: &Snapshot,
+    after: &Snapshot,
+    queries: &[Query],
+    plan: Option<&SimPlan>,
+    measured: Option<&LanceMeasured>,
+    show_values: bool,
+) -> Result<Proof> {
     let (rb, ra) = (Replay::new(before)?, Replay::new(after)?);
     if let Some(id) = measured.and_then(|m| m.dataset_id.as_deref())
         && !id.is_empty()
@@ -285,6 +320,7 @@ pub fn prove(
             before: now.ok(),
             predicted,
             after: then.ok(),
+            reason_code: reason.as_deref().map(|r: &str| reason_code(r).to_string()),
             reason,
         });
     }
@@ -359,14 +395,14 @@ fn verdict(before: u64, predicted: Option<u64>, after: u64, table: u64) -> Verdi
 }
 
 /// Live rows of a snapshot, when its metadata counts them all.
-fn live_rows(s: &Snapshot) -> std::result::Result<u64, &'static str> {
+fn live_rows(s: &Snapshot) -> std::result::Result<u64, (&'static str, &'static str)> {
     let ds = &s.dataset;
     if ds.meta.partial {
-        return Err("the scan stopped before it read every file");
+        return Err(ROWS_PARTIAL);
     }
     let live: Vec<_> = ds.files.iter().filter(|f| f.is_live_data()).collect();
     if live.iter().any(|f| f.row_count.is_none()) {
-        return Err("a data file's row count is not known");
+        return Err(ROWS_UNCOUNTED);
     }
     let counted = |p: &ProbeStatus| {
         use crate::formats::iceberg::{DANGLING, SPREAD};
@@ -379,7 +415,7 @@ fn live_rows(s: &Snapshot) -> std::result::Result<u64, &'static str> {
             && (f.kind == FileKind::EqualityDelete
                 || (f.kind == FileKind::PositionDelete && f.fragment_id.is_none()))
     }) {
-        return Err("its delete files do not say how many live rows they remove");
+        return Err(ROWS_DELETES);
     }
     let ids: BTreeSet<u64> = live.iter().filter_map(|f| f.fragment_id).collect();
     let deleted: u64 = ds
@@ -457,9 +493,10 @@ fn integrity(before: &Snapshot, after: &Snapshot, measured: Option<&LanceMeasure
         a.keys().filter(|k| !b.contains_key(*k)).cloned().collect()
     };
     let (b, a) = (live_rows(before), live_rows(after));
-    let mut note = Vec::new();
+    let (mut note, mut note_codes) = (Vec::new(), Vec::new());
     for (which, r) in [("before", &b), ("after", &a)] {
-        if let Err(why) = r {
+        if let Err((code, why)) = r {
+            note_codes.push(format!("{which}.{code}"));
             note.push(format!("live rows {which} are not known: {why}"));
         }
     }
@@ -469,6 +506,7 @@ fn integrity(before: &Snapshot, after: &Snapshot, measured: Option<&LanceMeasure
     let (rows_before, rows_after) = counted.map_or((b.ok(), a.ok()), |(b, a)| (Some(b), Some(a)));
     let rows_match = rows_before.zip(rows_after).map(|(b, a)| b == a);
     if rows_match == Some(false) {
+        note_codes.push("rows_differ".into());
         note.push(
             "row counts differ: rows were lost or added by the rewrite, or another writer changed the table between the two scans; compare snapshots taken right before and after it".into(),
         );
@@ -488,6 +526,7 @@ fn integrity(before: &Snapshot, after: &Snapshot, measured: Option<&LanceMeasure
         columns_added: minus(&ca, &cb),
         columns_retyped: retyped,
         note: (!note.is_empty()).then(|| note.join("; ")),
+        note_codes,
     }
 }
 

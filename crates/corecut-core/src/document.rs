@@ -327,6 +327,37 @@ impl L<'_> {
         key.strip_prefix("severity.").unwrap_or(key).to_string()
     }
 
+    /// `key`'s label when the caller sent one, else `english`: for
+    /// sentences the core has only in English.
+    fn or(&self, key: &str, english: &str) -> String {
+        self.0
+            .get(key)
+            .map_or_else(|| english.to_string(), Clone::clone)
+    }
+
+    /// An integrity note from its codes, when every label is there.
+    fn integrity(&self, codes: &[String]) -> Option<String> {
+        let one = |c: &String| {
+            let Some((side, code)) = c.split_once('.') else {
+                return self.0.get(&format!("integrity.{c}")).cloned();
+            };
+            let why = self.0.get(&format!("integrity.{code}"))?.clone();
+            let side = self.get(&format!("proof.{side}"));
+            self.0
+                .contains_key("integrity.side")
+                .then(|| self.fill("integrity.side", &[("side", side), ("why", why)]))
+        };
+        let said: Option<Vec<String>> = codes.iter().map(one).collect();
+        said.filter(|v| !v.is_empty()).map(|v| v.join("; "))
+    }
+
+    /// A warning's text in the report's language, when it has one.
+    fn warning(&self, c: &crate::sim::coded::Coded) -> Option<String> {
+        let key = format!("warning.{}", c.code);
+        let args: Vec<(&str, String)> = c.params.iter().map(|(k, v)| (&**k, v.clone())).collect();
+        self.0.contains_key(&key).then(|| self.fill(&key, &args))
+    }
+
     fn fill(&self, key: &str, args: &[(&str, String)]) -> String {
         let mut s = self.get(key);
         for (k, v) in args {
@@ -806,7 +837,12 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
         out.push(Block::Facts(
             o.warnings
                 .iter()
-                .map(|w| (w.code.clone(), w.message.clone()))
+                .enumerate()
+                .map(|(i, w)| {
+                    let code = o.warning_codes.get(i).and_then(Option::as_ref);
+                    let text = code.and_then(|c| l.warning(c));
+                    (w.code.clone(), text.unwrap_or_else(|| w.message.clone()))
+                })
                 .collect(),
         ));
     }
@@ -1127,14 +1163,16 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
         .queries
         .iter()
         .any(|q| matches!(q.verdict, Verdict::Partly | Verdict::Unknown));
-    out.push(Block::Para(l.get(match (p.passed, open, planned) {
-        (false, ..) => "proof.failed",
-        (_, true, _) => "proof.open",
-        (_, _, true) => "proof.passed",
-        _ => "proof.passedNoPlan",
-    })));
-
-    out.push(Block::Heading(2, l.get("proof.queries")));
+    // Without a query the row and column check speaks for itself.
+    if !p.queries.is_empty() {
+        out.push(Block::Para(l.get(match (p.passed, open, planned) {
+            (false, ..) => "proof.failed",
+            (_, true, _) => "proof.open",
+            (_, _, true) => "proof.passed",
+            _ => "proof.passedNoPlan",
+        })));
+        out.push(Block::Heading(2, l.get("proof.queries")));
+    }
     let size = |b: Option<u64>| b.map_or_else(|| "–".to_string(), bytes);
     let word = |v: Verdict| {
         let v = serde_json::to_value(v).unwrap_or_default();
@@ -1143,25 +1181,27 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
             v.as_str().unwrap_or("unknown")
         ))
     };
-    out.push(Block::MarkdownOnly(Box::new(Block::Table(
-        ["query", "before", "predicted", "after", "change", "verdict"]
-            .iter()
-            .map(|k| l.get(&format!("proof.{k}")))
-            .collect(),
-        p.queries
-            .iter()
-            .map(|q| {
-                vec![
-                    q.text.clone(),
-                    size(q.before_bytes),
-                    size(q.predicted_bytes),
-                    size(q.after_bytes),
-                    change(q.times_less, q.after_bytes, l.0),
-                    word(q.verdict),
-                ]
-            })
-            .collect(),
-    ))));
+    if !p.queries.is_empty() {
+        out.push(Block::MarkdownOnly(Box::new(Block::Table(
+            ["query", "before", "predicted", "after", "change", "verdict"]
+                .iter()
+                .map(|k| l.get(&format!("proof.{k}")))
+                .collect(),
+            p.queries
+                .iter()
+                .map(|q| {
+                    vec![
+                        q.text.clone(),
+                        size(q.before_bytes),
+                        size(q.predicted_bytes),
+                        size(q.after_bytes),
+                        change(q.times_less, q.after_bytes, l.0),
+                        word(q.verdict),
+                    ]
+                })
+                .collect(),
+        ))));
+    }
     for q in &p.queries {
         let longest = [q.before_bytes, q.predicted_bytes, q.after_bytes]
             .into_iter()
@@ -1175,7 +1215,10 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
         if q.measured {
             notes.push(l.get("proof.measured"));
         }
-        notes.extend(q.reason.clone());
+        notes.extend(q.reason.as_ref().map(|r| {
+            let code = q.reason_code.as_deref().unwrap_or_default();
+            l.or(&format!("reason.{code}"), r)
+        }));
         let open = q
             .after
             .as_ref()
@@ -1237,7 +1280,8 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
         }
     }
     if let Some(n) = &i.note {
-        facts.push((l.get("proof.note"), n.clone()));
+        let said = l.integrity(&i.note_codes).unwrap_or_else(|| n.clone());
+        facts.push((l.get("proof.note"), said));
     }
     out.push(Block::Facts(facts));
 
@@ -1283,6 +1327,18 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_warning_reads_in_the_language_of_the_labels() {
+        let w = crate::error::Warning::new(
+            crate::error::warn::FILE_PROBE_FAILED,
+            "3 file(s) not probed: E_HTTP",
+        );
+        let code = crate::sim::coded::of_warnings(&[w])[0].clone().unwrap();
+        let labels = [("warning.not_probed".into(), "%{n} 个：%{error}".into())].into();
+        assert_eq!(L(&labels).warning(&code).unwrap(), "3 个：E_HTTP");
+        assert_eq!(L(&BTreeMap::new()).warning(&code), None);
+    }
 
     #[test]
     fn rule_keys_resolve() {

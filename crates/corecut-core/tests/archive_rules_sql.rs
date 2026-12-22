@@ -230,7 +230,7 @@ async fn fused_lance_dataset_reports_no_retention_or_orphans() {
     let (files, _) = lance_gen::reference_dataset(lance_gen::DatasetOpts {
         reader_flags: 1 << 12,
         writer_flags: 1 << 12,
-        v1_naming: false,
+        ..lance_gen::DatasetOpts::default()
     });
     write_dir(d.path(), &files);
     let s = snapshot_of(d.path(), &RuleConfig::default()).await;

@@ -74,6 +74,9 @@ export function when(ms: number | null | undefined): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/** `when` to the second, in local time. */
+export const whenSecond = (ms: number | null | undefined): string => (ms === null || ms === undefined ? "–" : `${when(ms).slice(11)}:${String(new Date(ms).getSeconds()).padStart(2, "0")}`);
+
 /** A path's last `n` parts: a data file with its partition folder. */
 export function tail(path: string, n = 2): string {
   return path.split(/[\\/]/).filter((x) => x !== "").slice(-n).join("/");

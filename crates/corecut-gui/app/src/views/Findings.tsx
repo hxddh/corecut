@@ -8,27 +8,29 @@ import * as I from "../icons";
 import { choices, dataset, openEvidence, partitionDrag, selectedFinding, setScope, simulateFix, state } from "../store";
 import type { Finding } from "../types";
 import { Badge, Bar, Btn, Card, DragPill, EmptyState, Icon, PageHeader, SectionTitle, severityText, severityTone, FOCUS_RING } from "../ui";
+import { ReclaimBar, SizeHistogram } from "../charts";
 import { datasetLine, impact } from "./Overview";
+import { ruleTitle } from "../words";
 
 /** Rules a rewrite fixes: these findings offer "Plan a fix". */
 export const FIXABLE = new Set(["R1", "R2", "R3", "R4", "R5", "R6", "R7"]);
 
 function ListRow(props: { f: Finding; on: boolean }) {
-  const f = props.f;
+  const f = () => props.f;
   return (
     <View
       role="button" focusable focusVisibleStyle={FOCUS_RING()}
-      testID={`finding-${f.rule}`}
-      accessibilityLabel={`${f.rule} ${t(`rule.${f.rule}` as "rule.R1")}`}
+      testID={`finding-${f().rule}`}
+      accessibilityLabel={`${f().rule} ${ruleTitle(f().rule)}`}
       accessibilityState={{ selected: props.on }}
-      onPress={() => selectedFinding.set(f.rule)}
+      onPress={() => selectedFinding.set(f().rule)}
       class={`gap-1 rounded-lg px-3 py-2.5 ${props.on ? "bg-accent" : "hover:bg-accent"}`}
     >
       <View class="flex-row items-center gap-2">
-        <View class={`size-2 rounded-full ${severityTone[f.severity]}`} />
-        <Text class="flex-1 text-[13px] font-medium text-foreground line-clamp-1">{t(`rule.${f.rule}` as "rule.R1")}</Text>
+        <View class={`size-2 rounded-full ${severityTone[f().severity]}`} />
+        <Text class="flex-1 text-[13px] font-medium text-foreground line-clamp-1">{ruleTitle(f().rule)}</Text>
       </View>
-      <Text class="pl-4 text-[12px] tabular-nums text-muted-foreground line-clamp-1">{impact(f)}</Text>
+      <Text class="pl-4 text-[12px] tabular-nums text-muted-foreground line-clamp-1">{impact(f())}</Text>
     </View>
   );
 }
@@ -44,7 +46,7 @@ function Detail(props: { f: Finding }) {
             <Badge label={t(`severity.${f().severity}` as "severity.low")} tone={severityText[f().severity]} />
             <Badge label={f().rule} mono />
           </View>
-          <Text testID="finding-title" class="text-[18px] font-semibold text-foreground">{t(`rule.${f().rule}` as "rule.R1")}</Text>
+          <Text testID="finding-title" class="text-[18px] font-semibold text-foreground">{ruleTitle(f().rule)}</Text>
           <Text class="text-[13px] leading-5 text-foreground">{tk(`why.${f().rule}`)}</Text>
         </View>
 
@@ -72,6 +74,19 @@ function Detail(props: { f: Finding }) {
           <View class="w-[360px]"><Bar value={Number(f().ratio)} tone={severityTone[f().severity]} height={5} /></View>
         </View>
 
+        <If when={f().rule === "R4" && (dataset()?.file_sizes ?? []).length > 1}>
+          <View testID="file-sizes" class="gap-2">
+            <SectionTitle title={t("ov.sizesTitle")} hint={t("ov.sizesHint")} />
+            <SizeHistogram buckets={dataset()?.file_sizes ?? []} targetMb={state().plan.target_file_mb} />
+          </View>
+        </If>
+        <If when={["R7", "R8", "R9"].includes(f().rule) && (dataset()?.reclaimable.total_bytes ?? 0) > 0}>
+          <View testID="reclaim" class="gap-2">
+            <SectionTitle title={t("ov.reclaimable")} hint={t("ov.reclaimableHint")} />
+            <ReclaimBar r={dataset()!.reclaimable} />
+          </View>
+        </If>
+
         <If when={(f().columns ?? []).length > 0 || where().length > 0}>
           <View class="gap-2">
             <SectionTitle title={t("fd.where")} />
@@ -88,7 +103,7 @@ function Detail(props: { f: Finding }) {
                 <Text class="text-[12px] text-muted-foreground">{t("fd.partitions")}</Text>
                 <Each of={where()}>
                   {(h) => (
-                    <View role="button" focusable focusVisibleStyle={FOCUS_RING()} testID={`finding-partition-${h().label}`} accessibilityLabel={t("mx.scopeTo", { partition: h().label })} onPress={() => setScope({ kind: "partition", value: h().partition })} dragValue={partitionDrag(h().partition, h().label)} dragPreview={<DragPill label={h().label} />} class="h-7 w-[420px] flex-row items-center gap-2 rounded-md px-2 hover:bg-accent">
+                    <View role="button" focusable focusVisibleStyle={FOCUS_RING()} testID={`finding-partition-${h().label}`} accessibilityLabel={t("mx.scopeTo", { partition: h().label })} onPress={() => setScope({ kind: "partition", value: h().partition })} dragValue={partitionDrag(h().partition, h().label)} dragPreview={<DragPill label={h().label} />} class="h-7 w-full max-w-[420px] flex-row items-center gap-2 rounded-md px-2 hover:bg-accent">
                       <Icon icon={I.ListFilter} size={13} class="text-muted-foreground" />
                       <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{h().label}</Text>
                       <Text class="text-[12px] tabular-nums text-muted-foreground">{`${plural("ov.files", h().files)} · ${bytes(h().bytes)}`}</Text>
@@ -124,7 +139,7 @@ export function Findings() {
   return (
     <View testID="page-findings" class="flex-1">
       <PageHeader title={t("nav.findings")} subtitle={datasetLine()} />
-      <If when={list().length > 0} else={<EmptyState icon={I.CircleCheck} title={t("ov.noFindings")} hint={t("ov.noFindingsHint")} testID="no-findings" />}>
+      <If when={list().length > 0} else={dataset()?.assessed === false ? <EmptyState icon={I.CircleHelp} title={t("ov.notAssessed")} hint={t("ov.notAssessedHint")} testID="not-assessed" /> : <EmptyState icon={I.CircleCheck} title={t("ov.noFindings")} hint={t("ov.noFindingsHint")} testID="no-findings" />}>
         <View class="flex-1 flex-row border-t border-border">
           <Scroll class="w-[320px] border-r border-border">
             <View class="gap-0.5 p-2">

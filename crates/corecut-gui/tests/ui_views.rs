@@ -18,16 +18,19 @@ fn pages_evidence_and_shortcuts() {
     );
 
     let mut app = app();
-    // The summary: health, the problems first, the biggest columns.
+    // The summary: the queries, the first problem, the health as a fact.
     app.wait_for("id:sidebar").unwrap();
     app.wait_for("id:telemetry").unwrap();
     app.wait_for("id:health").unwrap();
-    app.wait_for("id:verdict").unwrap();
-    app.wait_for("id:column-treemap").unwrap();
-    app.wait_for("id:finding-R3").unwrap();
+    app.wait_for("id:queries-input").unwrap();
+    app.wait_for("id:health-only").unwrap();
+    // The first thing to fix; the others are a press away.
+    app.wait_for("id:finding-R4").unwrap();
+    assert_eq!(app.screen().count("id:finding-R3"), Ok(0));
     assert_finite_layout(&app);
 
     // A finding opens on the Findings page: what, why, where, how to fix.
+    app.press("id:all-findings").unwrap();
     app.press("id:finding-R3").unwrap();
     app.wait_for("id:finding-detail").unwrap();
     app.wait_for("id:finding-title").unwrap();
@@ -63,11 +66,8 @@ fn pages_evidence_and_shortcuts() {
     // The fix plan: sort by id, measure on a sample, the script.
     app.press_key("mod+6").unwrap();
     app.wait_for("id:page-simulator").unwrap();
-    app.wait_for("id:suggestions").unwrap();
     app.press("id:order-id").unwrap();
-    app.wait_for_gone("id:suggestions", Duration::from_secs(5))
-        .unwrap();
-    app.wait_for("id:cmp-scan").unwrap();
+    app.wait_for("id:cmp-files").unwrap();
     app.wait_for("text:Estimated").unwrap();
     app.press("id:sample").unwrap();
     app.wait_for_within("text:Measured", Duration::from_secs(30))
@@ -90,8 +90,8 @@ fn pages_evidence_and_shortcuts() {
     // Columns: a sortable table; the picked column opens in Zone Maps.
     app.press("id:nav-columns").unwrap();
     app.wait_for("id:columns-table").unwrap();
-    app.wait_for("text:tag").unwrap();
-    app.press("text:tag").unwrap();
+    app.wait_for("id:column-treemap").unwrap();
+    app.press("id:columns-table >> text:tag").unwrap();
     app.press("id:col-open").unwrap();
     app.wait_for("id:page-skyline").unwrap();
     app.wait_until("tag in zone maps", Duration::from_secs(5), |_| {

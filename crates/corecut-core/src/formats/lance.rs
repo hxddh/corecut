@@ -1082,11 +1082,18 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         index_frags.push((i, bm));
     }
     let any_index = !index_frags.is_empty();
+    // A delta segment covers only what it added: an index covers what its
+    // segments do together.
+    let mut covered: BTreeMap<(&str, &[i32]), RoaringBitmap> = BTreeMap::new();
+    for (i, bm) in &index_frags {
+        let idx = &cur.indices[*i];
+        *covered.entry((&idx.name, &idx.fields)).or_default() |= bm;
+    }
     let mut probes = Vec::new();
     for frag in &m.fragments {
-        let in_index = index_frags
-            .iter()
-            .all(|(_, bm)| u32::try_from(frag.id).is_ok_and(|id| bm.contains(id)));
+        let in_index = covered
+            .values()
+            .all(|bm| u32::try_from(frag.id).is_ok_and(|id| bm.contains(id)));
         b.fragments.push(FragmentRow {
             fragment_id: frag.id,
             partition: None,

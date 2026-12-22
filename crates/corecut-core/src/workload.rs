@@ -88,6 +88,29 @@ fn bad(msg: impl std::fmt::Display) -> CoreError {
     ))
 }
 
+/// Why a query has no number: a stable code for translations, and the words
+/// only that reason has.
+pub const REASONS: [(&str, &str); 8] = [
+    ("vector_search", "a vector search reads"),
+    ("curve", "Z-order or Hilbert layout"),
+    ("no_sort_column", "sorts by no column"),
+    ("few_values", "a few values own much of the data"),
+    ("no_min_max", "rows have no min/max of"),
+    ("index_matches", "a value of a"),
+    ("lance_range", "Lance keeps no min/max values"),
+    // The rewrite lost it: a proof's answer, an error before that.
+    ("unknown_column", "unknown column"),
+];
+
+/// The code of a reason of [`QueryView::reason`]; `other` for the errors a
+/// plan itself ends with and for a query the other snapshot cannot answer.
+pub fn reason_code(reason: &str) -> &'static str {
+    REASONS
+        .iter()
+        .find(|(_, words)| reason.contains(words))
+        .map_or("other", |(code, _)| code)
+}
+
 /// Why a query has no number (it is not a mistake in the query).
 fn no_estimate(msg: impl Into<String>) -> CoreError {
     CoreError::Unsupported(msg.into())
@@ -967,6 +990,9 @@ pub struct QueryView {
     /// Why a number is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// [`reason_code`] of `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
 }
 
 const UNSEEN: u32 = u32::MAX;
@@ -2103,6 +2129,7 @@ pub fn view(
                 text: q.text(show_values),
                 reads: now.ok(),
                 predicted: then.and_then(std::result::Result::ok),
+                reason_code: reason.as_deref().map(|r| reason_code(r).to_string()),
                 reason,
             })
         })

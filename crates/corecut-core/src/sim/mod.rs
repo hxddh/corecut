@@ -20,6 +20,7 @@ pub use funnel::{DeleteReads, Funnel, Predicate, PredicatePruning, QueryOp, Quer
 pub use surgical::Surgical;
 
 pub mod auto;
+pub mod coded;
 pub mod curve;
 pub mod funnel;
 pub mod lance;
@@ -285,6 +286,9 @@ pub struct Projection {
     /// stage 2 measured.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumptions: Vec<Assumption>,
+    /// `notes` by their codes, one for one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_codes: Vec<coded::Coded>,
 }
 
 /// One number the projection assumes rather than reads.
@@ -297,6 +301,9 @@ pub struct Assumption {
     pub value: String,
     /// Stage 2 measured it on sampled row groups.
     pub measured: bool,
+    /// `value` by its code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<coded::Coded>,
 }
 
 /// The assumptions behind `p` (filled by [`project`]).
@@ -305,6 +312,7 @@ fn assumptions(s: &Snapshot, p: &Projection, measured: Option<&Measured>) -> Vec
     let mut out = Vec::new();
     let a = |key: &str, value: String, measured: bool| Assumption {
         key: key.into(),
+        code: Some(coded::of(&value)),
         value,
         measured,
     };
@@ -768,6 +776,17 @@ impl<'a> Prepared<'a> {
 /// [`project`], with the chunks it reads already gathered (`prep` is of
 /// `s`).
 pub(crate) fn project_with(
+    s: &Snapshot,
+    plan: &SimPlan,
+    measured: Option<&Measured>,
+    prep: Option<&Prepared<'_>>,
+) -> Result<Projection> {
+    let mut p = projected(s, plan, measured, prep)?;
+    p.note_codes = coded::all(&p.notes);
+    Ok(p)
+}
+
+fn projected(
     s: &Snapshot,
     plan: &SimPlan,
     measured: Option<&Measured>,
@@ -1302,6 +1321,7 @@ fn project_layout(
         surgical: None,
         funnel: None,
         assumptions: Vec::new(),
+        note_codes: Vec::new(),
     })
 }
 

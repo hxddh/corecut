@@ -102,6 +102,11 @@ fn dropped_items_become_paths() {
         PathBuf::from("C:\\data\\x")
     );
     assert_eq!(sh_quote("plain/path-1.corecut"), "plain/path-1.corecut");
-    assert_eq!(sh_quote("a b"), "'a b'");
-    assert_eq!(sh_quote("it's"), "'it'\\''s'");
+    if cfg!(windows) {
+        assert_eq!(sh_quote("C:\\data~1\\x"), "C:\\data~1\\x");
+        assert_eq!(sh_quote("a b"), "\"a b\"");
+    } else {
+        assert_eq!(sh_quote("a b"), "'a b'");
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+    }
 }

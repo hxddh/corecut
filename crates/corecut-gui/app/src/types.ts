@@ -76,12 +76,16 @@ export interface Overview {
     redaction: string;
     partial: boolean;
   };
+  /** 0 when not `assessed`: show "not assessed", never the 0. */
   health_score: number;
+  assessed: boolean;
   totals: Totals;
   findings: Finding[];
   columns: ColumnStats[];
   reclaimable: { orphan_bytes: number; historical_bytes: number; dead_column_bytes: number; total_bytes: number };
   warnings: Warning[];
+  /** Each warning's text by its code; null for one an older version worded. */
+  warning_codes?: (Coded | null)[];
   hotspots?: Hotspot[];
   /** The query keys order was judged on. */
   keys: QueryKeys;
@@ -89,7 +93,7 @@ export interface Overview {
   file_sizes?: { lo: number; hi: number; files: number; bytes: number }[];
 }
 
-export type KeySource = "declared" | "sort_order" | "identifier" | "index" | "inferred";
+export type KeySource = "declared" | "sort_order" | "identifier" | "index" | "clustering" | "inferred";
 
 export interface QueryKeys {
   keys: { field_id: number; path: string; source: KeySource }[];
@@ -174,7 +178,12 @@ export interface AutoPlan {
   /** Why there is no plan. */
   reason?: string;
   assumptions: string[];
+  reason_code?: Coded;
+  assumption_codes?: Coded[];
 }
+
+/** A planner's sentence by its stable code, with the values in it. */
+export interface Coded { code: string; params?: Record<string, string> }
 
 export interface Layout { files: number; units: number; data_bytes: number; metadata_bytes: number; footer_requests: number }
 
@@ -208,6 +217,7 @@ export interface Projection {
   surgical?: Surgical;
   funnel?: Funnel;
   assumptions?: Assumption[];
+  note_codes?: Coded[];
 }
 
 export interface SampleReport { sampled_files: number; sampled_row_groups: number; sample_rows: number; sample_wire_bytes: number; bloom_bytes: number }
@@ -226,15 +236,19 @@ export interface ColumnDiff {
   intra_ebsf_delta?: Ratio | null;
 }
 
+export interface DiffSide { dataset: Overview["dataset"]; health_score: number; assessed: boolean; totals: Totals }
+
 export interface DiffReport {
-  before: { dataset: Overview["dataset"]; health_score: number; totals: Totals };
-  after: { dataset: Overview["dataset"]; health_score: number; totals: Totals };
+  before: DiffSide;
+  after: DiffSide;
   delta: { health_score: number; active_data_bytes: number; active_data_files: number; rows: number; delete_bytes: number; historical_bytes: number; orphan_bytes: number; dead_column_bytes: number };
   columns: ColumnDiff[];
   resolved: string[];
   introduced: string[];
   persisting: string[];
   warnings: Warning[];
+  /** Each warning's text by its code; null for one an older version worded. */
+  warning_codes?: (Coded | null)[];
   /** Who made it worse: the writers and partitions of the files added. */
   attribution?: Attribution | null;
 }
@@ -291,7 +305,7 @@ export interface ScopeChoice { scope: Scope; label: string; files: number; bytes
 
 export interface Hotspot { partition: string; label: string; rules: string[]; columns: string[]; files: number; bytes: number }
 
-export interface Assumption { key: string; value: string; measured: boolean }
+export interface Assumption { key: string; value: string; measured: boolean; code?: Coded; }
 export interface ScopeChoices { dirty: ScopeChoice | null; partitions: ScopeChoice[]; partition_count: number; writers: ScopeChoice[]; recent: ScopeChoice[] }
 
 export interface WriterCohort {
@@ -333,7 +347,7 @@ export interface FragmentCell { fragment_id: number; partition: string | null; r
 export interface FragmentMatrix {
   fragments: FragmentCell[];
   fragment_count: number;
-  indices: { name: string; kind: string; columns: string[]; covered_fragments: number; uncovered_fragments: number; coverage: Ratio; size_bytes: number | null; covered_rows: number | null; uncovered_rows: number | null; uncovered_bytes: number | null; vector: boolean }[];
+  indices: { name: string; kind: string; columns: string[]; covered_fragments: number; uncovered_fragments: number; coverage: Ratio; size_bytes: number | null; vector: boolean; covered_rows: number | null; uncovered_rows: number | null; uncovered_bytes: number | null }[];
   deleted_rows: number;
   rows: number;
   tombstoned_bytes: number;
@@ -347,13 +361,17 @@ export interface State {
   column: string | null;
   sortable_columns: string[];
   plan: SimPlan;
+  /** The user chose the plan in view (it is not the untouched default). */
+  planned: boolean;
+  /** The table's queries, one per line, as typed. */
+  queries: string;
   /** The plan's query as the CLI spells it. */
   query_text: string;
   projection: Projection | null;
   sample: SampleReport | null;
   diff: DiffReport | null;
-  /** The plan in view held against the rescan (after Rescan and Compare). */
-  prediction: Proof | null;
+  /** The file of measured reads the proof uses. */
+  measured: string | null;
   diff_paths: [string | null, string | null];
   busy: Busy[];
   last_error: ErrorInfo | null;
@@ -370,6 +388,9 @@ export interface State {
   reconciling: boolean;
   /** When the open snapshot was taken. */
   snapshot_at_ms?: number | null;
+  opened: number;
+  /** Vector columns by path, as `float[64]`. */
+  vector_types: Record<string, string>;
 }
 
 export interface DryRunEstimate {
@@ -413,6 +434,8 @@ export interface HistoryEntry {
   format?: string | null;
   redaction: string;
   health_score: number;
+  assessed: boolean;
+  partial: boolean;
   totals: Totals;
   findings: [string, Finding["severity"]][];
   reclaimable_bytes?: number;
@@ -433,6 +456,8 @@ export interface RankedDataset {
   created_at_ms: number;
   snapshots: number;
   health_score: number;
+  assessed: boolean;
+  partial: boolean;
   totals: Totals;
   reclaimable_bytes: number;
   affected_bytes: number;
@@ -468,6 +493,44 @@ export interface ColumnPhysics {
   structural_encodings?: Record<string, number>;
 }
 
+/** What one query reads (`QueryReads` in Rust). */
+export interface QueryReads {
+  files: number;
+  units: number;
+  bytes: number;
+  /** Bytes a query without conditions reads. */
+  total_bytes: number;
+  delete_bytes: number;
+  /** Columns whose condition skipped nothing. */
+  unpruned: string[];
+  basis: string;
+}
+
+/** One query: what it reads now and, with a plan, after (`QueryView` in Rust). */
+export interface QueryView {
+  text: string;
+  reads: QueryReads | null;
+  predicted?: QueryReads | null;
+  /** Why a number is missing: English, and its stable code. */
+  reason?: string;
+  reason_code?: string;
+}
+
+/** One line of the queries as typed: what it reads, or what is wrong with it. */
+export interface QueryLine { line: number; text: string; error: string | null; view: QueryView | null }
+
+/** What a plan does for the queries; the one payback number of the app. */
+export interface PlanEffect {
+  queries: QueryView[];
+  rewrite_bytes: number;
+  saved_bytes: number;
+  /** Rounds of the queries until the rewrite's bytes are saved. */
+  payback_queries: number | null;
+  known: number;
+}
+
+export type Verdict = "delivered" | "partly" | "not_delivered" | "unchanged" | "worse" | "less" | "more" | "unknown";
+
 /** One query of a proof (`ProofQuery` in Rust). */
 export interface ProofQuery {
   text: string;
@@ -475,14 +538,32 @@ export interface ProofQuery {
   predicted_bytes: number | null;
   after_bytes: number | null;
   times_less: number | null;
-  verdict: "delivered" | "partly" | "not_delivered" | "unchanged" | "worse" | "less" | "more" | "unknown";
+  verdict: Verdict;
+  measured: boolean;
+  before: QueryReads | null;
+  after: QueryReads | null;
+  reason?: string;
+  reason_code?: string;
+}
+
+export interface Integrity {
+  rows_before: number | null;
+  rows_after: number | null;
+  rows_match: boolean | null;
+  columns_missing: string[];
+  columns_added: string[];
+  columns_retyped: string[];
+  note?: string;
+  note_codes?: string[];
 }
 
 /** What a rewrite delivered (`Proof` in Rust). */
 export interface Proof {
   queries: ProofQuery[];
+  integrity: Integrity;
   prediction_ok: boolean | null;
   passed: boolean;
+  basis_notes: { code: string; text: string }[];
 }
 
 /** Small files per partition per time bucket (`PartitionHeat` in Rust). */

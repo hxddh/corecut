@@ -72,7 +72,7 @@ fn declared_keys_judge_order_and_rescans_check_the_plan() {
         Outcome::Applied
     );
     let s = b.state();
-    let c = s.prediction.expect("a proof");
+    let c = b.proof(false).unwrap().expect("a proof");
     assert_eq!(c.queries[0].text, "id = ?");
     // Nothing was rewritten: the lookup reads what it read, rows unchanged.
     assert_eq!(c.queries[0].before_bytes, c.queries[0].after_bytes);

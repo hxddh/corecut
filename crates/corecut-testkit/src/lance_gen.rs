@@ -238,6 +238,8 @@ pub struct DatasetOpts {
     pub writer_flags: u64,
     /// Use `{version}.manifest` names instead of the inverted 20-digit ones.
     pub v1_naming: bool,
+    /// The index has a second segment, of its own name, covering fragment 1.
+    pub delta_segment: bool,
 }
 
 impl Default for DatasetOpts {
@@ -246,6 +248,7 @@ impl Default for DatasetOpts {
             reader_flags: 1, // deletion files
             writer_flags: 1,
             v1_naming: false,
+            delta_segment: false,
         }
     }
 }
@@ -380,6 +383,16 @@ pub fn reference_dataset(opts: DatasetOpts) -> (Vec<GenFile>, DatasetTruth) {
         index_details: Some(any("type.googleapis.com/lance.table.BTreeIndexDetails")),
         ..Default::default()
     };
+    let mut indexes = vec![index];
+    if opts.delta_segment {
+        indexes.push(IndexMetadata {
+            uuid: Some(Uuid {
+                uuid: vec![0x22u8; 16],
+            }),
+            fragment_bitmap: fragment_ids(&[1]),
+            ..indexes[0].clone()
+        });
+    }
     let m3 = Manifest {
         fields: schema_v3,
         fragments: vec![
@@ -428,7 +441,7 @@ pub fn reference_dataset(opts: DatasetOpts) -> (Vec<GenFile>, DatasetTruth) {
     let mut files = vec![
         GenFile::new(&name(1), manifest_file(&m1, &[])),
         GenFile::new(&name(2), manifest_file(&m2, &[])),
-        GenFile::new(&name(3), manifest_file(&m3, &[index])),
+        GenFile::new(&name(3), manifest_file(&m3, &indexes)),
         GenFile::new(
             "_versions/latest_version_hint.json",
             br#"{"version":3}"#.to_vec(),
