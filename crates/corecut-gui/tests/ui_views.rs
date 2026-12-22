@@ -78,10 +78,10 @@ fn pages_evidence_and_shortcuts() {
         s.texts().iter().any(|t| t.contains("ORDER BY \"id\""))
     })
     .unwrap();
-    // Parquet's dialects: DuckDB and Spark, no catalog ones.
+    // Parquet's one dialect is DuckDB (7.0).
     app.press("id:dialect").unwrap();
-    app.wait_for("text:Spark SQL").unwrap();
-    assert!(!app.screen().shows("Trino"));
+    app.wait_for("text:DuckDB").unwrap();
+    assert!(!app.screen().shows("Spark SQL") && !app.screen().shows("Trino"));
     app.press_key("escape").unwrap();
 
     app.press_key("mod+7").unwrap();
@@ -113,10 +113,11 @@ fn pages_evidence_and_shortcuts() {
     app.wait_for("id:table").unwrap(); // the default dialect is the catalog's
     app.type_text("id:table", "prod.db.events").unwrap();
     app.wait_for("text:prod.db.events").unwrap();
+    // One dialect here too: Spark's was the same script (7.0).
     app.press("id:dialect").unwrap();
-    app.press("text:Spark SQL").unwrap();
-    app.wait_for_gone("id:table", Duration::from_secs(5))
-        .unwrap();
+    app.wait_for("text:Iceberg (Spark procedures)").unwrap();
+    assert!(!app.screen().shows("Spark SQL") && !app.screen().shows("Trino"));
+    app.press_key("escape").unwrap();
 
     app.press_key("mod+shift+w").unwrap();
     app.wait_for("id:empty").unwrap();

@@ -106,6 +106,7 @@ corecut sim events.corecut --auto --query point:user_id,range:event_time:5   # t
 corecut inspect events.corecut --query "user_id = 42 AND event_time >= '2026-01-01'"   # what your query reads now
 corecut sim events.corecut --auto --queries queries.txt --emit-sql iceberg --table prod.db.events   # the fix, and what they will read
 corecut prove before.corecut after.corecut --queries queries.txt --order-by event_time -o proof.html   # did it deliver?
+corecut sim vectors.corecut --emit-sql lance-maintenance --query "id = 42" --query "vector(vec, 10)"   # Lance: measure, compact and index, measure again
 corecut diff before.corecut after.corecut --annotations github   # what got worse, and which writer/partition did it
 corecut report events.corecut -o events.html            # or .md: the diagnosis to share
 corecut scan s3://bucket/warehouse/events --fail-on high --annotations github   # a CI gate
