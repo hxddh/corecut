@@ -510,13 +510,21 @@ pub struct PartitionOverlap {
 
 /// Overlap inside each group of chunks; `None` for fewer than two groups.
 pub fn partition_overlap(groups: &[Vec<&ChunkRow>]) -> Option<PartitionOverlap> {
+    partition_overlap_by(groups, &column_overlap)
+}
+
+/// [`partition_overlap`] with each group's overlap measured by `overlap`.
+pub fn partition_overlap_by(
+    groups: &[Vec<&ChunkRow>],
+    overlap: &dyn Fn(&[&ChunkRow]) -> ColumnOverlap,
+) -> Option<PartitionOverlap> {
     if groups.len() < 2 {
         return None;
     }
     let (mut w, mut e, mut d, mut ideal) = (0f64, 0f64, 0f64, 0f64);
     let (mut max_ends, mut repeat, mut informative) = (0, true, false);
     for g in groups {
-        let o = column_overlap(g);
+        let o = overlap(g);
         max_ends = max_ends.max(o.distinct_endpoints);
         // A group of one chunk says nothing about repeating endpoints (a
         // fresh partition, a small bucket): only larger groups decide.

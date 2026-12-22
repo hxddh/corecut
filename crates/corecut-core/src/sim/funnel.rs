@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{Curve, Projection, SimPlan};
 use crate::archive::Snapshot;
 use crate::keycodec::KeyKind;
-use crate::metrics::{self, fixed6};
+use crate::metrics::fixed6;
 use crate::model::{ChunkRow, Format};
 use crate::rules::{self, ColumnStats};
 
@@ -452,10 +452,11 @@ pub(crate) fn funnel_with(
                 &gathered
             }
         };
-        let key_chunks: Vec<&ChunkRow> = crate::rules::units_of(all, &modelled);
+        let view = crate::rules::UnitView::new(all, &modelled);
+        let key_chunks = &view.units;
         let z_before = if use_parts {
             let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
-            for c in &key_chunks {
+            for &c in all {
                 groups
                     .entry(parts.get(&c.file_id).map_or("", String::as_str))
                     .or_default()
@@ -464,14 +465,14 @@ pub(crate) fn funnel_with(
             let (mut acc, mut wsum) = (0.0, 0.0);
             for (p, g) in &groups {
                 let r = by_part.get(p).map_or(0.0, |v| v.0);
-                if let Some(x) = metrics::range_fraction(g, w) {
+                if let Some(x) = view.read(g, w, None) {
                     acc += r * x;
                     wsum += r;
                 }
             }
             if wsum > 0.0 { acc / wsum } else { 1.0 }
         } else {
-            metrics::range_fraction(&key_chunks, w).unwrap_or(1.0)
+            view.read(all, w, None).unwrap_or(1.0)
         };
         let col = proj.columns.iter().find(|c| c.field_id == key.field_id);
         let sorted = col.and_then(|c| c.sort_position);
@@ -531,7 +532,7 @@ pub(crate) fn funnel_with(
             };
             let zp_before = if use_parts {
                 let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
-                for c in &key_chunks {
+                for &c in all {
                     groups
                         .entry(parts.get(&c.file_id).map_or("", String::as_str))
                         .or_default()
@@ -540,14 +541,14 @@ pub(crate) fn funnel_with(
                 let (mut acc, mut wsum) = (0.0, 0.0);
                 for (p, g) in &groups {
                     let r = by_part.get(p).map_or(0.0, |v| v.0);
-                    if let Some(x) = metrics::range_fraction_with(g, w, &inner) {
+                    if let Some(x) = view.read(g, w, Some(&inner)) {
                         acc += r * x;
                         wsum += r;
                     }
                 }
                 if wsum > 0.0 { acc / wsum } else { 1.0 }
             } else {
-                metrics::range_fraction_with(&key_chunks, w, &inner).unwrap_or(1.0)
+                view.read(all, w, Some(&inner)).unwrap_or(1.0)
             }
             .min(z_before);
             let n_pages: f64 = paged_chunks
