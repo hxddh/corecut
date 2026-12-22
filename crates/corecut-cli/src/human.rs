@@ -753,6 +753,15 @@ pub fn queries(v: &[QueryView]) -> String {
             let _ = writeln!(s, "    no number: {r}");
         }
     }
+    if v.iter()
+        .flat_map(|q| &q.reads)
+        .any(|r| r.basis == ReadsBasis::LanceModel)
+    {
+        let _ = writeln!(
+            s,
+            "  (Lance keeps no min/max: modelled from index coverage with one matching row per value; a value many rows share reads more)"
+        );
+    }
     s
 }
 
@@ -788,7 +797,15 @@ pub fn proof(p: &Proof) -> String {
             if q.measured { "  (measured)" } else { "" }
         );
         if let Some(r) = &q.reason {
-            let _ = writeln!(s, "  no number: {r}");
+            let _ = writeln!(
+                s,
+                "  no {}: {r}",
+                if q.after_bytes.is_some() {
+                    "prediction"
+                } else {
+                    "number"
+                }
+            );
         }
         if let Some(r) = q.after.as_ref().filter(|r| !r.unpruned.is_empty()) {
             let _ = writeln!(s, "  still skips nothing by {}", r.unpruned.join(", "));

@@ -436,6 +436,14 @@ async fn no_number_where_the_metadata_cannot_tell() {
     };
     let why = refused(predict(&s, &plan(&["id"], Curve::None), &q("id = 7"), None));
     assert!(why.contains("sample"), "{why}");
+    // A range around it too; one beside it reads what the bounds say.
+    refused(predict(
+        &s,
+        &plan(&["id"], Curve::None),
+        &q("id < 100"),
+        None,
+    ));
+    assert!(predict(&s, &plan(&["id"], Curve::None), &q("id > 100"), None).is_ok());
     let why = refused(predict(
         &s,
         &plan(&["id", "uid"], Curve::ZOrder),
@@ -526,4 +534,39 @@ async fn strings_and_quoted_columns() {
     let s = snap(t.path()).await;
     assert_eq!(units(&s, "\"odd name\" = 'k050'"), 1);
     assert_eq!(units(&s, "\"odd name\" > 'k099'"), 0);
+}
+
+/// A large table keeps most footers unread: those files count whole, and
+/// the same files are skipped.
+#[tokio::test]
+async fn files_known_from_manifests_count_whole() {
+    let t = tempfile::tempdir().unwrap();
+    let files = iceberg_gen::many_files_table(&common::file_uri(t.path()), 1200);
+    write_dir(t.path(), &files);
+    let fast = snap(t.path()).await;
+    let (out, _) = scan_local(
+        t.path(),
+        &ScanOptions {
+            full_footers: true,
+            ..ScanOptions::default()
+        },
+    )
+    .await;
+    let full = report::snapshot(out.dataset, &RuleConfig::default(), None);
+    let mut skipped = false;
+    for text in ["id = 500", "id < 1000", "id >= 0", "id = -1"] {
+        let (a, b) = (
+            reads(&fast, &q(text)).unwrap(),
+            reads(&full, &q(text)).unwrap(),
+        );
+        assert_eq!(a.basis, ReadsBasis::Files);
+        assert_eq!(b.basis, ReadsBasis::RowGroups);
+        assert_eq!(a.files, b.files, "{text}");
+        assert!(
+            a.bytes >= b.bytes,
+            "{text}: a whole file holds its row groups"
+        );
+        skipped |= a.files < 1200;
+    }
+    assert!(skipped);
 }

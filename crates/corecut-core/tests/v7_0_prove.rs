@@ -141,7 +141,7 @@ async fn measured_numbers_win_over_replayed_ones() {
         serde_json::json!({
             "schema": "corecut.lance-measured/v1",
             "dataset_id": id,
-            "queries": [{"text": "id=42", "before": {"bytes_read": 9_000_000, "iops": 9},
+            "queries": [{"text": "`id` = 42", "before": {"bytes_read": 9_000_000, "iops": 9},
                          "after": {"bytes_read": 9000, "iops": 3}}],
             "rows_before": 10, "rows_after": 10
         })

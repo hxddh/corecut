@@ -1618,21 +1618,20 @@ impl<'r, 'a> KeyMass<'r, 'a> {
         if bounds.len() < 4 {
             return Ok(());
         }
-        let ends: BTreeSet<&[u8]> = bounds.iter().flat_map(|(a, b)| [*a, *b]).collect();
-        // A value asked for that bounds half of the row groups or more.
-        let hot = on_sort
-            .iter()
-            .flat_map(|b| &b.ranges)
-            .any(|q| match (&q.lo, &q.hi) {
-                (Some((a, _)), Some((b, _))) if a == b => {
-                    let n = bounds
-                        .iter()
-                        .filter(|(lo, hi)| *lo == a.as_slice() || *hi == a.as_slice())
-                        .count();
-                    n * 2 >= bounds.len()
-                }
-                _ => false,
-            });
+        let mut ends: BTreeMap<&[u8], usize> = BTreeMap::new();
+        for (a, b) in bounds {
+            *ends.entry(a).or_default() += 1;
+            if a != b {
+                *ends.entry(b).or_default() += 1;
+            }
+        }
+        // A value that bounds half of the row groups or more, asked for.
+        let hot = ends.iter().any(|(k, n)| {
+            n * 2 >= bounds.len()
+                && on_sort
+                    .iter()
+                    .all(|b| b.ranges.iter().any(|q| q.hits(k, k)))
+        });
         if hot || ends.len() * 2 <= bounds.len() {
             return Err(no_estimate(format!(
                 "row groups share the same min/max values of `{path}`: a few values own much of the data, and how much is not in the metadata; sample it (sim --sample-mb)"

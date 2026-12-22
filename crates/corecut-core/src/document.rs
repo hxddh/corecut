@@ -406,7 +406,7 @@ enum Block {
     /// A finding: severity class, heading, body blocks.
     Finding(&'static str, String, Vec<Block>),
     /// One query of a proof (drawn in HTML; Markdown has the table).
-    Bars(Bars),
+    Bars(Box<Bars>),
     /// Shown in Markdown only.
     MarkdownOnly(Box<Block>),
 }
@@ -914,7 +914,7 @@ th:first-child,td:first-child{text-align:left;white-space:normal;word-break:brea
 .finding{border:1px solid var(--border);border-left:4px solid var(--low);border-radius:10px;background:var(--card);padding:14px 16px;margin:12px 0}
 .finding.critical{border-left-color:var(--critical)}.finding.high{border-left-color:var(--high)}.finding.medium{border-left-color:var(--medium)}
 pre{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;font:12px/1.5 "SF Mono",Menlo,Consolas,monospace}
-.query{border-top:1px solid var(--border);padding:14px 0}.query h3 code{font:600 13px/1.5 "SF Mono",Menlo,Consolas,monospace;word-break:break-word}.verdict{color:var(--muted)}.verdict b{color:var(--fg)}
+.query{border-top:1px solid var(--border);padding:14px 0}h2+.query{border-top:0;padding-top:0}.query h3 code{font:600 13px/1.5 "SF Mono",Menlo,Consolas,monospace;word-break:break-word}.verdict{color:var(--muted)}.verdict b{color:var(--fg)}
 .query.good .verdict b{color:var(--good)}.query.warn .verdict b{color:var(--high)}.query.bad .verdict b{color:var(--critical)}
 .row{display:grid;grid-template-columns:90px 1fr 100px;gap:12px;align-items:center;margin:6px 0}.row .n{text-align:right;font-variant-numeric:tabular-nums}
 .track{position:relative;height:18px}.track i{position:absolute;left:0;top:0;height:18px;min-width:2px;border-radius:3px}.was{background:var(--muted)}.now{background:var(--accent)}
@@ -1068,7 +1068,8 @@ pub fn change(
 ) -> String {
     let l = L(labels);
     match times_less {
-        Some(x) if (1.0 / 1.05..1.05).contains(&x) => l.get("proof.same"),
+        // As far apart as the verdict calls unchanged.
+        Some(x) if (0.9..=1.0 / 0.9).contains(&x) => l.get("proof.same"),
         Some(x) if x >= 1.0 => l.fill("proof.timesLess", &[("n", factor(x))]),
         Some(x) if x > 0.0 => l.fill("proof.timesMore", &[("n", factor(1.0 / x))]),
         _ if after == Some(0) => l.get("proof.nothing"),
@@ -1174,7 +1175,7 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
                 notes.join(" · ")
             )))));
         }
-        out.push(Block::Bars(Bars {
+        out.push(Block::Bars(Box::new(Bars {
             class: match q.verdict {
                 Verdict::Delivered | Verdict::Less => "good",
                 Verdict::Partly => "warn",
@@ -1188,7 +1189,7 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
             after: bar("proof.after", q.after_bytes),
             predicted: q.predicted_bytes.map(|b| bar("proof.predicted", Some(b))),
             notes,
-        }));
+        })));
     }
 
     out.push(Block::Heading(2, l.get("proof.integrity")));
@@ -1226,6 +1227,10 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
 
     out.push(Block::Heading(2, l.get("proof.table")));
     let (b, a) = (&p.before, &p.after);
+    out.push(Block::Facts(vec![
+        (l.get("proof.before"), b.location.clone()),
+        (l.get("proof.after"), a.location.clone()),
+    ]));
     let row = |k: &str, x: String, y: String| vec![l.get(k), x, y];
     out.push(Block::Table(
         vec![
@@ -1234,7 +1239,6 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
             l.get("proof.after"),
         ],
         vec![
-            row("report.location", b.location.clone(), a.location.clone()),
             row(
                 "report.scanned",
                 date(b.scanned_at_ms),
