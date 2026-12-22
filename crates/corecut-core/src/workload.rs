@@ -1399,19 +1399,9 @@ impl<'a> Replay<'a> {
         }
         // Each partition's files and row groups, as `sim::project` counts
         // them.
-        let mut size_of: BTreeMap<&str, u64> = BTreeMap::new();
-        for (f, (label, _)) in self.files.iter().zip(&self.parts) {
-            *size_of.entry(label).or_default() += f.size_bytes;
-        }
-        let all_size = size_of.values().sum::<u64>().max(1) as f64;
-        let target = (plan.target_file_mb.max(1) << 20) as f64;
-        let rg_target = target.min((128u64 << 20) as f64);
-        let layout = |label: &str| -> (u64, u64) {
-            let b = p.after.data_bytes as f64 * size_of.get(label).copied().unwrap_or(0) as f64
-                / all_size;
-            let files = ((b / target).ceil() as u64).max(1);
-            (files, ((b / rg_target).ceil() as u64).max(files))
-        };
+        let parts = crate::rules::file_partitions(ds);
+        let target = plan.target_file_mb.max(1) << 20;
+        let layout = sim::parts_after(self.s, &parts, p.after.data_bytes as f64, target);
         // Column bytes only, as `reads` counts them.
         let before: u64 = self.units.iter().map(|u| u.bytes).sum();
         let after: f64 = p.columns.iter().map(|c| c.bytes_after as f64).sum();
@@ -1427,7 +1417,7 @@ impl<'a> Replay<'a> {
         let mut sort_skips = false;
         for (label, idx) in &by_part {
             // Row groups of the partition the sort conditions leave.
-            let (pf, pu) = layout(label);
+            let (pf, pu) = layout.get(label).map_or((1, 1), |l| (l.files, l.units));
             let read: u64 = match &mass {
                 None => pu,
                 Some(m) => {

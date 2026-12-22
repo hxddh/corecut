@@ -205,6 +205,28 @@ fn dialect_codec(dialect: Dialect, name: &str) -> String {
     }
 }
 
+/// The codec most bytes are in. A plan that names none is projected in it, so
+/// that is what its script writes.
+fn written_codec(s: &Snapshot) -> Option<super::CodecSpec> {
+    let mut by: BTreeMap<&str, u64> = BTreeMap::new();
+    for c in &s.dataset.chunks {
+        if let Some(name) = c.codec.as_deref() {
+            *by.entry(name).or_default() += c.compressed_bytes;
+        }
+    }
+    let (name, _) = by.into_iter().max_by_key(|(_, bytes)| *bytes)?;
+    // Retired: written by no current engine.
+    let name = if matches!(name, "LZ4" | "LZO") {
+        "LZ4_RAW"
+    } else {
+        name
+    };
+    Some(super::CodecSpec {
+        name: name.to_string(),
+        level: None,
+    })
+}
+
 /// The Hive directories of a Parquet dataset (`""` for files in none), as
 /// they are spelled, with the partition each holds and its bytes.
 fn hive_dirs(s: &Snapshot, loc: &str) -> BTreeMap<String, (String, u64)> {
@@ -656,10 +678,7 @@ pub fn emit(
     let retention = opts.retention_hours.unwrap_or(168);
     let scanned = s.dataset.meta.scanned_at_ms;
     let grace_ms = (s.dataset.meta.orphan_grace_hours as i64).saturating_mul(3_600_000);
-    let codec = plan.codec.clone().unwrap_or(super::CodecSpec {
-        name: "ZSTD".into(),
-        level: Some(3),
-    });
+    let codec = plan.codec.clone().or_else(|| written_codec(s));
     let mut out = String::new();
     let sel = selection(s, proj, opts);
     let part_rows = match &sel {
@@ -674,7 +693,7 @@ pub fn emit(
     };
     match (dialect, fmt) {
         (Dialect::Duckdb, Format::Parquet) => {
-            out.push_str(&duckdb_parquet(s, plan, proj, opts, &sel, &codec)?);
+            out.push_str(&duckdb_parquet(s, plan, proj, opts, &sel, codec.as_ref())?);
         }
         (Dialect::Iceberg | Dialect::Spark, Format::Iceberg) => {
             let table = need_table(opts)?;
@@ -688,15 +707,19 @@ pub fn emit(
             out.push_str(&header("--", s, proj, opts));
             out.push_str(&surgical_note("--", proj, &sel));
             out.push_str(&safety_preflight("--", s, retention));
-            let mut props = vec![
-                (
-                    "write.parquet.compression-codec".to_string(),
-                    dialect_codec(Dialect::Iceberg, &codec.name),
-                ),
-                ("write.target-file-size-bytes".into(), target.to_string()),
-            ];
-            if let Some(l) = codec.level {
-                props.push(("write.parquet.compression-level".into(), l.to_string()));
+            let mut props = vec![(
+                "write.target-file-size-bytes".to_string(),
+                target.to_string(),
+            )];
+            // Otherwise the table's own setting stands.
+            if let Some(c) = &plan.codec {
+                props.push((
+                    "write.parquet.compression-codec".into(),
+                    dialect_codec(Dialect::Iceberg, &c.name),
+                ));
+                if let Some(l) = c.level {
+                    props.push(("write.parquet.compression-level".into(), l.to_string()));
+                }
             }
             for b in &plan.bloom {
                 props.push((
@@ -785,7 +808,9 @@ pub fn emit(
                 )),
                 m.min_snapshots.unwrap_or(1).max(1)
             ));
-            if orphans_uncertain(s).is_none() {
+            if orphans_uncertain(s).is_none() && s.assessment.totals.orphan_bytes > 0 {
+                // Spark refuses an interval under a day.
+                let grace_ms = grace_ms.max(24 * 3_600_000);
                 out.push_str(&format!(
                     "\nCALL {cat}.system.remove_orphan_files(\n  table => {},\n  older_than => TIMESTAMP {}\n);\n",
                     spark_str(&ident),
@@ -883,14 +908,13 @@ fn delta_spark(
     let mut out = header("--", s, proj, opts);
     out.push_str(&surgical_note("--", proj, sel));
     out.push_str(&safety_preflight("--", s, retention));
-    let codec = plan.codec.clone().unwrap_or(super::CodecSpec {
-        name: "ZSTD".into(),
-        level: Some(3),
-    });
-    out.push_str(&format!(
-        "SET spark.sql.parquet.compression.codec = {};\n",
-        dialect_codec(Dialect::Spark, &codec.name)
-    ));
+    let codec = plan.codec.clone().or_else(|| written_codec(s));
+    if let Some(c) = codec {
+        out.push_str(&format!(
+            "SET spark.sql.parquet.compression.codec = {};\n",
+            dialect_codec(Dialect::Spark, &c.name)
+        ));
+    }
     out.push_str(&format!(
         "SET spark.databricks.delta.optimize.maxFileSize = {};\n\n",
         (plan.target_file_mb.max(1)) << 20
@@ -970,7 +994,7 @@ fn duckdb_parquet(
     proj: &Projection,
     opts: &ScriptOptions,
     sel: &Selection,
-    codec: &super::CodecSpec,
+    codec: Option<&super::CodecSpec>,
 ) -> Result<String> {
     let loc = location(s)?;
     let mut out = header("--", s, proj, opts);
@@ -1069,9 +1093,9 @@ fn duckdb_parquet(
             "COPY (\n  SELECT * FROM read_parquet({}, union_by_name = true, hive_partitioning = false){order}\n) TO {} (FORMAT parquet, COMPRESSION {}{}, ROW_GROUP_SIZE {group_rows}, FILE_SIZE_BYTES '{}MiB'{});\n",
             glob(&loc, dir),
             sql_str(&to),
-            dialect_codec(Dialect::Duckdb, &codec.name),
+            codec.map_or("zstd".into(), |c| dialect_codec(Dialect::Duckdb, &c.name)),
             codec
-                .level
+                .and_then(|c| c.level)
                 .map(|l| format!(", COMPRESSION_LEVEL {l}"))
                 .unwrap_or_default(),
             plan.target_file_mb.max(1),

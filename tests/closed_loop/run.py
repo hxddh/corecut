@@ -87,12 +87,13 @@ def prove(cc, before, after, queries, plan, *extra):
     check(d["integrity"]["rows_match"], f"rows differ: {d['integrity']}")
     check(not d["integrity"]["columns_missing"], f"columns lost: {d['integrity']}")
     for q in d["queries"]:
-        b, p, a = q["before"], q.get("predicted"), q["after"]
-        said = f"{q['text']}: {b['bytes']:,} -> {a['bytes']:,}" + (f" (predicted {p['bytes']:,})" if p else " (no prediction)")
-        print("     ", said, "·", q["verdict"])
-        if p and p.get("bytes") is not None:
-            off = abs(a["bytes"] - p["bytes"])
-            check(off <= TOLERANCE * p["bytes"] or off <= POINTS * a["total_bytes"], f"prediction off: {said}")
+        b, p, a = q.get("before_bytes"), q.get("predicted_bytes"), q.get("after_bytes")
+        check(b is not None and a is not None, f"no reads for {q}")
+        said = f"{q['text']}: {b:,} -> {a:,}" + (f" (predicted {p:,})" if p is not None else " (no prediction)")
+        print("     ", said, "·", q["verdict"], "· measured" if q["measured"] else "")
+        if p is not None and not q["measured"]:
+            off = abs(a - p)
+            check(off <= TOLERANCE * p or off <= POINTS * q["after"]["total_bytes"], f"prediction off: {said}")
     return d
 
 

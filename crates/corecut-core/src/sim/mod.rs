@@ -502,9 +502,9 @@ fn carried(m: Option<&SampleEbsf>, k: u32, units: u64) -> (f64, f64) {
 
 /// A partition after the rewrite.
 #[derive(Debug, Clone, Copy)]
-struct PartAfter {
-    files: u64,
-    units: u64,
+pub(crate) struct PartAfter {
+    pub files: u64,
+    pub units: u64,
 }
 
 /// DuckDB's own row group size: small enough to skip well.
@@ -529,7 +529,7 @@ fn row_group_rows(s: &Snapshot, data_bytes: f64, target: u64) -> Option<u64> {
 /// `data_bytes` rewritten to `target`-byte files: each partition on its own,
 /// at least one file (and row group) each. An unpartitioned table is one
 /// partition.
-fn parts_after<'a>(
+pub(crate) fn parts_after<'a>(
     s: &Snapshot,
     parts: &'a BTreeMap<u64, String>,
     data_bytes: f64,
@@ -551,7 +551,14 @@ fn parts_after<'a>(
     by.into_iter()
         .map(|(p, b)| {
             let bytes = data_bytes * b as f64 / total;
-            let files = ((bytes / target as f64).ceil() as u64).max(1);
+            let files = bytes / target as f64;
+            // OPTIMIZE rounds down.
+            let files = if s.dataset.meta.format == Format::Delta {
+                files.floor()
+            } else {
+                files.ceil()
+            };
+            let files = (files as u64).max(1);
             let units = ((bytes / rg_target).ceil() as u64).max(files);
             (p, PartAfter { files, units })
         })
