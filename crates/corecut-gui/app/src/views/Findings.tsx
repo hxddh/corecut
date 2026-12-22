@@ -8,6 +8,7 @@ import * as I from "../icons";
 import { choices, dataset, openEvidence, partitionDrag, selectedFinding, setScope, simulateFix, state } from "../store";
 import type { Finding } from "../types";
 import { Badge, Bar, Btn, Card, DragPill, EmptyState, Icon, PageHeader, SectionTitle, severityText, severityTone, FOCUS_RING } from "../ui";
+import { ReclaimBar, SizeHistogram } from "../charts";
 import { datasetLine, impact } from "./Overview";
 
 /** Rules a rewrite fixes: these findings offer "Plan a fix". */
@@ -72,6 +73,19 @@ function Detail(props: { f: Finding }) {
           <View class="w-[360px]"><Bar value={Number(f().ratio)} tone={severityTone[f().severity]} height={5} /></View>
         </View>
 
+        <If when={f().rule === "R4" && (dataset()?.file_sizes ?? []).length > 1}>
+          <View testID="file-sizes" class="gap-2">
+            <SectionTitle title={t("ov.sizesTitle")} hint={t("ov.sizesHint")} />
+            <SizeHistogram buckets={dataset()?.file_sizes ?? []} targetMb={state().plan.target_file_mb} />
+          </View>
+        </If>
+        <If when={["R7", "R8", "R9"].includes(f().rule) && (dataset()?.reclaimable.total_bytes ?? 0) > 0}>
+          <View testID="reclaim" class="gap-2">
+            <SectionTitle title={t("ov.reclaimable")} hint={t("ov.reclaimableHint")} />
+            <ReclaimBar r={dataset()!.reclaimable} />
+          </View>
+        </If>
+
         <If when={(f().columns ?? []).length > 0 || where().length > 0}>
           <View class="gap-2">
             <SectionTitle title={t("fd.where")} />
@@ -124,7 +138,7 @@ export function Findings() {
   return (
     <View testID="page-findings" class="flex-1">
       <PageHeader title={t("nav.findings")} subtitle={datasetLine()} />
-      <If when={list().length > 0} else={<EmptyState icon={I.CircleCheck} title={t("ov.noFindings")} hint={t("ov.noFindingsHint")} testID="no-findings" />}>
+      <If when={list().length > 0} else={dataset()?.assessed === false ? <EmptyState icon={I.CircleHelp} title={t("ov.notAssessed")} hint={t("ov.notAssessedHint")} testID="not-assessed" /> : <EmptyState icon={I.CircleCheck} title={t("ov.noFindings")} hint={t("ov.noFindingsHint")} testID="no-findings" />}>
         <View class="flex-1 flex-row border-t border-border">
           <Scroll class="w-[320px] border-r border-border">
             <View class="gap-0.5 p-2">

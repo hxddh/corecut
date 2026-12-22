@@ -6,9 +6,10 @@ import { DataTable, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, fixed, num, share } from "../format";
 import * as I from "../icons";
-import { columnDrag, contextMenu, copyText, dataset, inspectChunks, openColumn, queryKeys, sortable, sortBy, state, toggleKey } from "../store";
+import { columnDrag, contextMenu, copyText, dataset, declaredKeys, fromQueries, inspectChunks, isLance, openColumn, sortable, sortBy, state, toggleKey } from "../store";
 import type { ColumnStats } from "../types";
 import { Btn, DragChip, INPUT, PageHeader, TABLE_CLASSES, Keyed, stableRows } from "../ui";
+import { ColumnTreemap } from "../charts";
 import { datasetLine } from "./Overview";
 
 type Key = "path" | "key" | "kind" | "bytes" | "share" | "ratio" | "encoding" | "ebsf" | "intra";
@@ -26,7 +27,8 @@ function tags(c: ColumnStats): string[] {
 /** How `c` is a query key ("" when it is not one). */
 function keyLabel(c: ColumnStats): string {
   const k = dataset()?.keys.keys.find((q) => q.field_id === c.field_id);
-  return k ? t(`keys.src.${k.source}` as "keys.src.declared") : "";
+  if (!k) return "";
+  return fromQueries(k) ? t("keys.src.query") : t(`keys.src.${k.source}` as "keys.src.declared");
 }
 
 /** What a column's row sorts by, per key. */
@@ -61,10 +63,10 @@ export function columnMenu(c: ColumnStats) {
     ...(canSort
       ? [
           { label: t("ctx.openZones"), onSelect: () => openColumn(c.path) },
-          { label: t("ctx.sortBy"), onSelect: () => sortBy(c.path) },
+          ...(isLance() ? [] : [{ label: t("ctx.sortBy"), onSelect: () => sortBy(c.path) }]),
         ]
       : []),
-    ...(canSort ? [{ label: queryKeys().includes(c.path) ? t("keys.unmark") : t("keys.mark"), onSelect: () => toggleKey(c.path) }] : []),
+    ...(canSort ? [{ label: declaredKeys().includes(c.path) ? t("keys.unmark") : t("keys.mark"), onSelect: () => toggleKey(c.path) }] : []),
     { label: t("ctx.chunks"), onSelect: () => inspectChunks(c) },
     { label: t("ctx.copyName"), onSelect: () => void copyText(c.path) },
   ]);
@@ -154,7 +156,7 @@ export function ColumnsPage() {
         <Btn label={t("ctx.openZones")} icon={I.ChartNoAxesGantt} size="sm" testID="col-open" disabled={!canSort()} onPress={() => picked() && openColumn(picked()!.path)} />
         <Btn label={t("cols.chunks")} icon={I.SquareTerminal} size="sm" testID="col-chunks" disabled={!picked()} onPress={() => picked() && inspectChunks(picked()!)} />
         <Btn
-          label={picked() && queryKeys().includes(picked()!.path) ? t("keys.unmark") : t("keys.mark")}
+          label={picked() && declaredKeys().includes(picked()!.path) ? t("keys.unmark") : t("keys.mark")}
           icon={I.ListFilter}
           size="sm"
           testID="col-key"
@@ -162,8 +164,19 @@ export function ColumnsPage() {
           tooltip={t("keys.markHint")}
           onPress={() => picked() && toggleKey(picked()!.path)}
         />
-        <Btn label={t("cols.sortBy")} icon={I.Wrench} size="sm" testID="col-sort" disabled={!canSort()} onPress={() => picked() && sortBy(picked()!.path)} />
+        <If when={!isLance()}>
+          <Btn label={t("cols.sortBy")} icon={I.Wrench} size="sm" testID="col-sort" disabled={!canSort()} onPress={() => picked() && sortBy(picked()!.path)} />
+        </If>
       </View>
+      <If when={(dataset()?.keys.unknown ?? []).length > 0}>
+        <Text testID="keys-unknown" class="px-6 pb-2 text-[12px] text-high">{t("keys.unknown", { names: (dataset()?.keys.unknown ?? []).join(", ") })}</Text>
+      </If>
+      <If when={(dataset()?.columns ?? []).length > 1}>
+        <View class="gap-1 px-6 pb-3">
+          <ColumnTreemap columns={dataset()!.columns} onPick={(c) => pickedColumn.set(c.path)} />
+          <Text class="text-[11px] text-muted-foreground">{t("ov.columnsHint")}</Text>
+        </View>
+      </If>
       <View class="flex-1 px-6 pb-4">
         <Keyed id={JSON.stringify(columns().map((c) => [c.title, c.hidden ?? false]))}>
           {() => (

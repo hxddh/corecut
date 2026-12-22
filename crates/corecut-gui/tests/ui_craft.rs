@@ -60,7 +60,7 @@ fn recent_sources_quick_switch_and_simulate_fix() {
     // (a column that cannot be sorted shows them on a plain press).
     app.press("id:nav-columns").unwrap();
     app.wait_for("id:columns-table").unwrap();
-    app.right_click("text:tag").unwrap();
+    app.right_click("id:columns-table >> text:tag").unwrap();
     app.choose_menu_item("Inspect Chunks in SQL").unwrap();
     app.wait_for("id:drawer-result").unwrap();
     app.wait_for("text:compressed_bytes").unwrap();
@@ -70,7 +70,7 @@ fn recent_sources_quick_switch_and_simulate_fix() {
     app.wait_for("text:42").unwrap();
 
     // A column's context menu.
-    app.right_click("text:id").unwrap();
+    app.right_click("id:columns-table >> text:id").unwrap();
     let menu = app.menu().expect("context menu");
     assert!(
         menu.iter()

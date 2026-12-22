@@ -1,6 +1,6 @@
 //! The decision path: Delta read as plain Parquet from the scan options,
 //! the recommended plan on the summary opened on the Fix Plan page, its
-//! runners-up a press away, and a query on several columns.
+//! runners-up a press away, and the queries it is judged by.
 
 mod support;
 
@@ -108,24 +108,37 @@ fn recommended_plan_from_summary_to_fix_plan() {
         "{cmd}"
     );
 
-    // The summary recommends a plan for the query keys, with what it saves.
+    // Without a query the summary checks the health and recommends nothing.
     assert_eq!(wait(bridge().open(arc)), Outcome::Applied);
-    // Queries filter on both columns.
+    app.press("id:nav-overview").unwrap();
+    app.wait_for("id:health-only").unwrap();
+    assert_eq!(app.screen().count("id:recommended"), Ok(0));
     bridge()
         .set_plan(SimPlan {
             target_file_mb: 1,
-            query: "point:id,point:uid".parse().unwrap(),
             ..SimPlan::default()
         })
         .unwrap();
-    app.press("id:nav-overview").unwrap();
+    // Queries filter on both columns: a plan for them, with what it saves.
+    ask(&mut app, "id = 42 AND uid = 7");
+    app.wait_for("id:reads-1").unwrap();
     app.wait_for("id:recommended").unwrap();
     app.wait_for("id:recommended-gain").unwrap();
     let auto = bridge().auto_plan().unwrap().expect("a recommendation");
     let chosen = auto.plan.clone().expect("a plan");
     assert!(!chosen.order_by.is_empty(), "{chosen:?}");
-    app.wait_for(&format!("text:Recommended: {}", auto.top[0].summary))
-        .unwrap();
+    // The same number on every page.
+    let saves = |s: &nsh_testing::Screen| {
+        s.texts()
+            .into_iter()
+            .find(|t| t.starts_with("Saves "))
+            .map(str::to_string)
+    };
+    app.wait_until("what it saves", Duration::from_secs(20), |s| {
+        saves(s).is_some()
+    })
+    .unwrap();
+    let on_summary = saves(app.screen());
 
     // One press: the Fix Plan page with that plan.
     app.press("id:recommended-open").unwrap();
@@ -138,6 +151,10 @@ fn recommended_plan_from_summary_to_fix_plan() {
     app.wait_for("id:auto-plan-0").unwrap();
     app.wait_for("text:In use").unwrap();
     app.wait_for("id:auto-assumptions").unwrap();
+    app.wait_until("one payback", Duration::from_secs(20), |s| {
+        s.count("id:payback") == Ok(1) && saves(s) == on_summary
+    })
+    .unwrap();
     // The runner-up, a press away.
     assert!(auto.top.len() >= 2, "{:?}", auto.top);
     app.press("id:auto-use-1").unwrap();
@@ -152,36 +169,12 @@ fn recommended_plan_from_summary_to_fix_plan() {
     })
     .unwrap();
 
-    // The funnel shows each column's own pruning.
-    app.wait_for("id:funnel-predicates").unwrap();
-    app.wait_for("id:funnel-pred-uid").unwrap();
-
-    // Another query, as the CLI spells it.
-    if app.screen().count("id:query-text") == Ok(0) {
-        app.press("id:plan-more").unwrap();
-    }
-    app.wait_for("id:query-text").unwrap();
-    app.clear("id:query-text").unwrap();
-    app.type_text("id:query-text", "point:nope\n").unwrap();
-    app.wait_for("id:query-error").unwrap();
-    app.clear("id:query-text").unwrap();
-    app.type_text("id:query-text", "point:id,range:uid:10")
-        .unwrap();
-    app.press("id:query-apply").unwrap();
-    app.wait_until("the new query", Duration::from_secs(5), |_| {
-        bridge().state().query_text == "point:id,range:uid:10"
-    })
-    .unwrap();
-    let cmd = bridge().repro_command();
-    assert!(cmd.contains("--query point:id,range:uid:10"), "{cmd}");
-    assert!(cmd.contains("--key id"), "{cmd}");
-    // The recommendation follows the query.
+    // Another query: the recommendation follows it.
+    ask(&mut app, "uid = 7");
     app.wait_until("judged by the new query", Duration::from_secs(20), |_| {
-        bridge()
-            .auto_plan()
-            .ok()
-            .flatten()
-            .is_some_and(|a| a.query.to_string() == "point:id,range:uid:10")
+        bridge().auto_plan().ok().flatten().is_some_and(|a| {
+            a.query.to_string().contains("uid") && !a.query.to_string().contains("id:7,")
+        })
     })
     .unwrap();
     assert_finite_layout(&app);

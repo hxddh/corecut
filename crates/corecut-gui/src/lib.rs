@@ -591,6 +591,70 @@ impl Corecut {
         }
     }
 
+    /// Keeps the table's queries (one per line, as typed) and the query keys
+    /// declared beside them (a JSON array); judges the dataset again when
+    /// the columns they filter on changed.
+    pub async fn set_queries(text: String, keys: String) -> Result<String, String> {
+        let keys: Vec<String> =
+            serde_json::from_str(&keys).map_err(|e| format!("invalid keys: {e}"))?;
+        outcome_json(bridge().set_queries(text, keys).await)
+    }
+
+    /// What each query reads now, or what is wrong with it (JSON
+    /// `QueryLine[]`).
+    pub async fn query_lines() -> Result<String, String> {
+        bridge()
+            .off_ui(|| serde_json::to_string(&bridge().query_lines()).map_err(|e| e.to_string()))
+            .await
+    }
+
+    /// What a plan (JSON `SimPlan`, "" for the one in view) does for the
+    /// queries (JSON `PlanEffect`).
+    pub async fn plan_effect(plan: String) -> Result<String, String> {
+        let plan = parse_plan(&plan)?;
+        bridge()
+            .off_ui(move || {
+                let e = bridge().plan_effect(plan).map_err(err)?;
+                serde_json::to_string(&e).map_err(|e| e.to_string())
+            })
+            .await
+    }
+
+    /// The comparison as a proof for the queries (JSON `Proof`, `null`
+    /// without two snapshots).
+    pub async fn proof() -> Result<String, String> {
+        bridge()
+            .off_ui(|| {
+                let p = bridge().proof(true).map_err(err)?;
+                serde_json::to_string(&p).map_err(|e| e.to_string())
+            })
+            .await
+    }
+
+    /// Uses the measured reads in the file at `path` in the proof ("" for
+    /// none).
+    pub fn set_measured(path: String) -> Result<(), String> {
+        bridge().set_measured(optional_path(&path)).map_err(err)
+    }
+
+    /// Writes the proof to `path` as `format` (md or html), its queries'
+    /// values left out. Resolves with the path written.
+    pub async fn write_proof(
+        path: String,
+        format: String,
+        labels: String,
+    ) -> Result<String, String> {
+        let fmt: corecut_core::document::DocFormat = format.parse().map_err(err)?;
+        let labels: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&labels).map_err(|e| format!("invalid labels: {e}"))?;
+        bridge()
+            .off_ui(move || {
+                let doc = bridge().proof_doc(fmt, &labels).map_err(err)?;
+                write_file(&path, doc.as_bytes())
+            })
+            .await
+    }
+
     /// Writer cohorts, commits and pinned refs of the snapshot in view (JSON, `null` without one).
     pub async fn forensics() -> String {
         bridge()
@@ -603,7 +667,9 @@ impl Corecut {
     /// Fragments, deletes, dead bytes and index coverage of the snapshot in view (JSON, `null` without one).
     pub async fn matrix() -> String {
         bridge()
-            .off_ui(|| serde_json::to_string(&bridge().matrix()).unwrap_or_else(|_| "null".into()))
+            .off_ui(|| {
+                serde_json::to_string(&bridge().matrix_view()).unwrap_or_else(|_| "null".into())
+            })
             .await
     }
 

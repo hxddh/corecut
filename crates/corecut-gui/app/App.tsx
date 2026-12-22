@@ -14,7 +14,7 @@ import { History } from "./src/views/History";
 import { reopen } from "./src/views/Recent";
 import { openRules } from "./src/views/Rules";
 import { scopeTitle } from "./src/views/ScopeMenu";
-import { applySavedKeys, cancelAll, scanUri, copyText, drawerOpen, errorText, findOpen, openSettings, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, settingsRequest, show, sidebarOpen, state, switcherOpen, toast } from "./src/store";
+import { applySaved, cancelAll, scanUri, copyText, drawerOpen, errorText, findOpen, openSettings, refresh, rescanAndCompare, run, saltPath, scanOptions, scanOptionsJson, settingsRequest, show, sidebarOpen, state, switcherOpen, toast } from "./src/store";
 import { PAPER } from "./src/themes";
 import { Btn, Icon, IS_MAC, TYPE } from "./src/ui";
 import { loadKeymap, onAction, pageAction, shortcutOf, type ActionName } from "./src/keys";
@@ -104,10 +104,10 @@ function restorePrefs() {
     const kind = !s.can_rescan ? "archive" : /^[a-z][a-z0-9+.-]*:\/\//i.test(src) ? "uri" : "folder";
     remember(src, kind, s.dataset.dataset.format);
   });
-  // Judge every dataset that opens with the query keys declared for it.
+  // Judge every table that opens by the queries and query keys kept for it.
   effect(() => {
-    if (!restored() || !state().dataset) return;
-    untracked(() => applySavedKeys());
+    if (!restored() || (!state().dataset && !state().diff)) return;
+    untracked(() => applySaved());
   });
 }
 

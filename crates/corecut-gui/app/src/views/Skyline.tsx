@@ -148,7 +148,7 @@ function ZoneMaps() {
   );
   const maxDepth = () => Math.max(1, ...(p()?.skyline.buckets ?? [1]));
   return (
-    <If when={p()} else={<EmptyState icon={I.ChartNoAxesGantt} title={sortable().length > 0 ? t("sky.chooseColumn") : t("sky.noStats")} hint={t("sky.intro")} />}>
+    <If when={p()} else={sortable().length > 0 ? <EmptyState testID="zones-choose" icon={I.ChartNoAxesGantt} title={t("sky.chooseColumn")} hint={t("sky.chooseHint")} /> : <EmptyState icon={I.ChartNoAxesGantt} title={t("sky.noStats")} hint={t("sky.intro")} />}>
       <View class="flex-1 gap-4 px-6 pb-4">
         <View class="flex-row flex-wrap items-end gap-x-8 gap-y-2">
           <Stat testID="skyline-ebsf" label={t("sky.overlap")} value={fixed(p()!.overlap.ebsf)} hint={t("sky.overlapHint")} tone={(num(p()!.overlap.ebsf) ?? 0) > 0.5 ? "text-high" : undefined} />

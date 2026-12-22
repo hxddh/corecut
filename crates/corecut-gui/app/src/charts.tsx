@@ -3,11 +3,12 @@
 // follows the system's reduce-motion setting. They draw only what the core
 // computed; pressing a mark scopes the pages to it or opens its evidence.
 import { accentColor, computed, signal, Text, token, View } from "nsh";
-import { Arc, Area, Bar, Cell, Dot, Grid, Line, Plot, PlotAxis, Treemap } from "nsh/base/plot";
+import type { JSX } from "nsh";
+import { Area, Bar, Cell, Dot, Grid, Plot, PlotAxis, Treemap } from "nsh/base/plot";
 import { t } from "nsh/i18n";
 import { bytes, count, num, share } from "./format";
-import { DragPill } from "./ui";
-import type { ColumnDiff, ColumnStats, DragItem, HistoryEntry, Overview, PartitionHeat, PartitionRoi, ScopeChoice, TimeBucket, WriterCohort } from "./types";
+import { DragPill, tip } from "./ui";
+import type { ColumnDiff, ColumnStats, DragItem, HistoryEntry, Overview, FragmentMatrix, PartitionHeat, ScopeChoice, TimeBucket } from "./types";
 
 /** At most this many tiles in a treemap: the rest are too small to read. */
 const TILES = 120;
@@ -33,22 +34,111 @@ export function ChartTip(props: { title: string; lines: string[] }) {
   );
 }
 
-/** The health score as a half-ring gauge. */
-export function HealthGauge(props: { score: number; tone: string }) {
-  const end = () => -Math.PI / 2 + Math.PI * Math.max(0, Math.min(100, props.score)) / 100;
+/** What each color stands for, under or over a chart. */
+export function Legend(props: { items: { label: string; swatch: string }[]; testID?: string }) {
   return (
-    <Plot
-      testID="health-gauge"
-      data={[]}
-      interactive={false}
-      motion={MOTION}
-      appearGeneration={0}
-      accessibilityLabel={t("chart.health", { score: props.score })}
-      class="h-[64px] w-[128px]"
-    >
-      <Arc startAngle={-Math.PI / 2} endAngle={Math.PI / 2} innerRadius="78%" outerRadius="100%" cornerRadius={3} class="fill-muted" />
-      <Arc startAngle={-Math.PI / 2} endAngle={end()} innerRadius="78%" outerRadius="100%" cornerRadius={3} class={props.tone.replace("text-", "fill-")} />
-    </Plot>
+    <View testID={props.testID} class="flex-row flex-wrap gap-x-4 gap-y-1">
+      <Each of={props.items}>
+        {(x) => (
+          <View class="flex-row items-center gap-1.5">
+            <View class={`size-2 rounded-sm ${x().swatch}`} />
+            <Text class="text-[11px] text-muted-foreground">{x().label}</Text>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+/** One horizontal bar of parts of a whole, 2 px apart; the rest of the
+ *  track stays empty. A part that is not nothing is always seen. */
+export function PartsBar(props: { parts: { value: number; tone: string; label: string }[]; total: number; testID?: string; height?: number }) {
+  const total = () => Math.max(1, props.total);
+  const parts = () => props.parts.filter((p) => p.value > 0);
+  const rest = () => Math.max(0, total() - parts().reduce((n, p) => n + p.value, 0));
+  return (
+    <View testID={props.testID} class="flex-1 flex-row gap-0.5 overflow-hidden rounded-[4px] bg-muted" style={{ height: props.height ?? 12 }} accessibilityLabel={parts().map((p) => p.label).join(", ")}>
+      <Each of={parts()}>
+        {(p) => <View class={p().tone} style={{ flex: p().value / total(), minWidth: 3 }} tooltip={tip(p().label)} />}
+      </Each>
+      <View style={{ flex: rest() / total() }} />
+    </View>
+  );
+}
+
+/** What one query reads of the table: the bar's length is the share. */
+export function ReadBar(props: { bytes: number; total: number; label: string }) {
+  return <PartsBar parts={[{ value: props.bytes, tone: "bg-chart-1", label: props.label }]} total={props.total} height={12} />;
+}
+
+/** A query before and after its rewrite, on one scale: what was read (grey),
+ *  what is read now (solid), and what the plan predicted (outlined around
+ *  it). */
+export function BeforeAfterBars(props: { before: number | null; predicted: number | null; after: number | null }) {
+  const max = () => Math.max(1, props.before ?? 0, props.predicted ?? 0, props.after ?? 0);
+  const width = (v: number) => `${Math.max(0.4, (100 * v) / max())}%`;
+  const row = (label: string, v: number | null, tone: string, hollow: number | null) => (
+    <View class="flex-row items-center gap-3" tooltip={hollow !== null ? tip(`${t("proof.predicted")} ${bytes(hollow)}`) : undefined}>
+      <Text class="w-[52px] text-[12px] text-muted-foreground">{label}</Text>
+      <View class="h-[18px] flex-1 justify-center">
+        {hollow !== null ? <View class="absolute left-0 h-[18px] rounded-[4px] border border-chart-1" style={{ width: width(hollow) as `${number}%` }} /> : null}
+        {v !== null ? <View class={`h-[10px] rounded-r-[4px] ${tone}`} style={{ width: width(v) as `${number}%` }} /> : null}
+      </View>
+      <Text class="w-[84px] text-right text-[12px] tabular-nums text-foreground">{v === null ? "–" : bytes(v)}</Text>
+    </View>
+  );
+  return (
+    <View class="gap-1">
+      {row(t("proof.before"), props.before, "bg-chart-5", null)}
+      {row(t("proof.after"), props.after, "bg-chart-1", props.predicted)}
+    </View>
+  );
+}
+
+/** What an index covers, by rows and by bytes: what it leaves out is scanned
+ *  by every query that uses it. */
+export function IndexBars(props: { i: FragmentMatrix["indices"][number]; deletedRows: number; totalBytes: number }) {
+  const i = () => props.i;
+  const rows = () => (i().covered_rows ?? 0) + (i().uncovered_rows ?? 0);
+  const all = () => rows() + props.deletedRows;
+  const line = (label: string, bar: JSX.Element, value: string, testID: string) => (
+    <View class="flex-row items-center gap-3">
+      <Text class="w-[44px] text-[12px] text-muted-foreground">{label}</Text>
+      {bar}
+      <Text testID={testID} class="w-[190px] text-[12px] tabular-nums text-foreground line-clamp-1">{value}</Text>
+    </View>
+  );
+  const part = (key: "ix.indexed" | "ix.unindexed" | "ix.deleted", v: string) => `${t(key)} ${v}`;
+  return (
+    <View class="gap-1">
+      {line(
+        t("ix.rows"),
+        <PartsBar
+          total={all()}
+          parts={[
+            { value: i().covered_rows ?? 0, tone: "bg-chart-1", label: part("ix.indexed", count(i().covered_rows)) },
+            { value: i().uncovered_rows ?? 0, tone: "bg-chart-3", label: part("ix.unindexed", count(i().uncovered_rows)) },
+            { value: props.deletedRows, tone: "bg-chart-5", label: part("ix.deleted", count(props.deletedRows)) },
+          ]}
+        />,
+        t("ix.rowsOf", { share: share(rows() > 0 ? (i().covered_rows ?? 0) / rows() : 1), n: count(i().covered_rows), total: count(rows()) }),
+        `index-rows-${i().name}`,
+      )}
+      {i().uncovered_bytes !== null
+        ? line(
+            t("ix.bytes"),
+            <PartsBar
+              total={props.totalBytes}
+              parts={[
+                { value: Math.max(0, props.totalBytes - i().uncovered_bytes!), tone: "bg-chart-1", label: part("ix.indexed", bytes(Math.max(0, props.totalBytes - i().uncovered_bytes!))) },
+                { value: i().uncovered_bytes!, tone: "bg-chart-3", label: part("ix.unindexed", bytes(i().uncovered_bytes)) },
+              ]}
+            />,
+            i().uncovered_bytes! > 0 ? t("ix.scanned", { bytes: bytes(i().uncovered_bytes) }) : t("ix.scannedNone"),
+            `index-bytes-${i().name}`,
+          )
+        : null}
+    </View>
   );
 }
 
@@ -122,7 +212,7 @@ export function ColumnTreemap(props: { columns: ColumnStats[]; onPick: (c: Colum
       onMouseUp={() => at() && props.onPick(at()!.c)}
       tooltipPlacement="pointer"
       tooltipContent={at() ? <ChartTip title={at()!.id} lines={[`${bytes(at()!.value)} · ${share(at()!.c.share)}`, at()!.tone === "dead" ? t("chart.deadColumn") : at()!.tone === "plain" ? t("chart.plainColumn") : ""].filter((x) => x)} /> : undefined}
-      class="h-[220px] w-full focus-visible:ring-2 focus-visible:ring-ring rounded-md"
+      class="h-[140px] w-full focus-visible:ring-2 focus-visible:ring-ring rounded-md"
     >
       <Treemap
         id="id"
@@ -168,7 +258,7 @@ export function SizeHistogram(props: { buckets: Overview["file_sizes"]; targetMb
       onHoverChange={(e) => hover.set(e.index)}
       crossLineClass={CROSS}
       tooltipContent={at() ? <ChartTip title={`${bytes(at()!.lo)} – ${bytes(at()!.hi)}`} lines={[t("chart.files", { n: count(at()!.files) }), bytes(at()!.bytes), at()!.tone === "target" ? t("chart.target") : at()!.tone === "small" ? t("chart.small") : ""].filter((x) => x)} /> : undefined}
-      class="h-[140px] w-full pb-5 pl-8 focus-visible:ring-2 focus-visible:ring-ring rounded-md"
+      class="h-[140px] w-full pb-5 pl-12 focus-visible:ring-2 focus-visible:ring-ring rounded-md"
     >
       <Bar value="files" color="tone" cornerRadii={{ topLeft: 2, topRight: 2 }} inactiveOpacity={0.6} />
       <PlotAxis placement="bottom" ticks={6} labelClass={AXIS} format={(i) => rows()[i]?.label ?? ""} />
@@ -180,127 +270,71 @@ export function SizeHistogram(props: { buckets: Overview["file_sizes"]; targetMb
 const OP_FILLS = ["fill-chart-1", "fill-chart-2", "fill-chart-3", "fill-chart-4", "fill-chart-5"];
 
 /** Commits (or file times) over time: one bar per period, stacked by what
- *  the commits did; files written as a line on the right-hand axis. */
+ *  the commits did. A log that names no operation draws its commits, one
+ *  without commits the files written; with neither it says so. */
 export function OpsTimeline(props: { buckets: TimeBucket[]; when: (ms: number | null) => string }) {
+  const sum = (f: (b: TimeBucket) => number) => props.buckets.reduce((n, b) => n + f(b), 0);
   // The four most frequent operations by name, the rest together.
-  const ops = computed(() => {
+  const series = computed(() => {
     const tally: Record<string, number> = {};
     for (const b of props.buckets) for (const [k, v] of Object.entries(b.operations)) tally[k] = (tally[k] ?? 0) + v;
     const names = Object.entries(tally)
+      .filter(([, n]) => n > 0)
       .sort((a, b) => b[1] - a[1])
       .map(([k]) => k);
+    if (names.length === 0) return sum((b) => b.commits) > 0 ? ["commits"] : sum((b) => b.files) > 0 ? ["files"] : [];
     return names.length > 4 ? [...names.slice(0, 4), "other"] : names;
   });
   const rows = computed(() => {
-    const top = new Set(ops());
+    const names = series();
     return props.buckets.map((b, i) => {
-      const r: Record<string, number> = { i, files: b.files, bytes: b.bytes, commits: b.commits };
-      for (const name of ops()) r[`op:${name}`] = 0;
-      for (const [k, v] of Object.entries(b.operations)) {
-        const key = top.has(k) ? `op:${k}` : "op:other";
-        r[key] = (r[key] ?? 0) + v;
-      }
-      // Without operations (file times), the files written are the bars.
-      if (ops().length === 0) r["op:files"] = b.files;
+      const r: Record<string, number> = { i };
+      for (const name of names) r[`op:${name}`] = b.operations[name] ?? 0;
+      if (names[0] === "commits" && names.length === 1) r["op:commits"] = b.commits;
+      if (names[0] === "files" && names.length === 1) r["op:files"] = b.files;
+      if (names.includes("other")) r["op:other"] = Object.entries(b.operations).reduce((n, [k, v]) => (names.includes(k) ? n : n + v), 0);
       return r;
     });
   });
-  const series = () => (ops().length > 0 ? ops() : ["files"]);
+  const title = (name: string) => (name === "files" ? t("chart.filesSeries") : name === "commits" ? t("fx.commits") : name === "other" ? t("chart.otherOps") : name);
   const hover = signal<number | null>(null);
   const at = () => (hover() === null ? null : props.buckets[hover()!] ?? null);
+  const lines = (b: TimeBucket) => {
+    const ops = Object.entries(b.operations).map(([k, v]) => `${k} ${count(v)}`);
+    if (ops.length === 0 && b.commits > 0) ops.push(`${t("fx.commits")} ${count(b.commits)}`);
+    return b.files > 0 ? [...ops, t("chart.filesWritten", { n: count(b.files), bytes: bytes(b.bytes) })] : ops;
+  };
   return (
-    <View class="gap-1">
-      <Plot
-        testID="fx-timeline"
-        data={rows()}
-        xScale={{ type: "band", paddingInner: 0.15 }}
-        motion={MOTION}
-        appearGeneration={0}
-        accessibilityLabel={t("chart.timeline", { n: rows().length })}
-        accessibilityValue={at() ? { text: t("chart.period", { from: props.when(at()!.start_ms), commits: count(at()!.commits), files: count(at()!.files) }) } : null}
-        onHoverChange={(e) => hover.set(e.index)}
-        crossLineClass={CROSS}
-        dotClass="size-2 rounded-full bg-foreground border border-background"
-        tooltipContent={
-          at() ? (
-            <ChartTip
-              title={props.when(at()!.start_ms)}
-              lines={[...Object.entries(at()!.operations).map(([k, v]) => `${k} ${count(v)}`), t("chart.filesWritten", { n: count(at()!.files), bytes: bytes(at()!.bytes) })]}
-            />
-          ) : undefined
-        }
-        class="h-[150px] w-full rounded-md pb-5 pl-8 pr-8 focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        <Each of={series()}>{(name, i) => <Bar value={`op:${name()}`} stack="ops" class={OP_FILLS[i() % OP_FILLS.length]} inactiveOpacity={0.6} />}</Each>
-        <If when={ops().length > 0}>
-          <Line y="files" scale="y2" class="stroke-foreground/60" />
-          <PlotAxis placement="right" scale="y2" ticks={3} labelClass={AXIS} format={(v) => count(v)} />
-        </If>
-        <PlotAxis placement="left" ticks={3} labelClass={AXIS} format={(v) => count(v)} />
-        <PlotAxis placement="bottom" ticks={4} labelClass={AXIS} format={(i) => props.when(props.buckets[i]?.start_ms ?? null)} />
-      </Plot>
-      <View class="flex-row flex-wrap gap-x-3">
-        <Each of={series()}>
-          {(name, i) => (
-            <View class="flex-row items-center gap-1">
-              <View class={`size-1.5 rounded-full ${OP_FILLS[i() % OP_FILLS.length].replace("fill-", "bg-")}`} />
-              <Text class="text-[11px] text-muted-foreground">{name() === "files" ? t("chart.filesSeries") : name() === "other" ? t("chart.otherOps") : name()}</Text>
-            </View>
-          )}
-        </Each>
-        <If when={ops().length > 0}>
-          <View class="flex-row items-center gap-1">
-            <View class="h-px w-3 bg-foreground/60" />
-            <Text class="text-[11px] text-muted-foreground">{t("chart.filesSeries")}</Text>
-          </View>
-        </If>
+    <If when={series().length > 0} else={<Text testID="fx-timeline-none" class="py-6 text-center text-[12px] text-muted-foreground">{t("chart.timelineNone")}</Text>}>
+      <View class="gap-1">
+        <Plot
+          testID="fx-timeline"
+          data={rows()}
+          xScale={{ type: "band", paddingInner: 0.15 }}
+          motion={MOTION}
+          appearGeneration={0}
+          accessibilityLabel={t("chart.timeline", { n: rows().length })}
+          accessibilityValue={at() ? { text: t("chart.period", { from: props.when(at()!.start_ms), commits: count(at()!.commits), files: count(at()!.files) }) } : null}
+          onHoverChange={(e) => hover.set(e.index)}
+          crossLineClass={CROSS}
+          tooltipContent={at() ? <ChartTip title={props.when(at()!.start_ms)} lines={lines(at()!)} /> : undefined}
+          class="h-[150px] w-full rounded-md pb-5 pl-12 focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Each of={series()}>{(name, i) => <Bar value={`op:${name()}`} stack="ops" class={OP_FILLS[i() % OP_FILLS.length]} inactiveOpacity={0.6} />}</Each>
+          <PlotAxis placement="left" ticks={3} labelClass={AXIS} format={(v) => (Number.isInteger(v) ? count(v) : "")} />
+          <PlotAxis placement="bottom" ticks={3} labelClass={AXIS} format={(i) => props.when(props.buckets[i]?.start_ms ?? null)} />
+        </Plot>
+        <Legend items={series().map((name, i) => ({ label: title(name), swatch: OP_FILLS[i % OP_FILLS.length].replace("fill-", "bg-") }))} />
       </View>
-    </View>
+    </If>
   );
 }
 
-/** Writers as bubbles: how large their row groups are (x, log scale), how
- *  much their files overlap on the key (y), how much they wrote (area). */
-export function WriterBubbles(props: { cohorts: WriterCohort[]; onPick: (writer: string) => void }) {
-  const rows = computed(() =>
-    props.cohorts
-      .filter((c) => c.median_unit_bytes !== null && c.median_unit_bytes > 0)
-      .map((c) => ({ x: Math.log2(c.median_unit_bytes!), y: num(c.ebsf) ?? 0, r: c.bytes, codec: c.codecs[0] ?? "–", c })),
-  );
-  const codecs = () => [...new Set(rows().map((r) => r.codec))];
-  const hover = signal<number | null>(null);
-  const at = () => (hover() === null ? null : rows()[hover()!] ?? null);
-  return (
-    <Plot
-      testID="writer-bubbles"
-      data={rows()}
-      x="x"
-      xScale={{ type: "linear" }}
-      yScale={{ type: "linear", domain: [0, 1] }}
-      motion={MOTION}
-      appearGeneration={0}
-      colorScale={{ type: "ordinal", domain: codecs(), range: [ACCENT(), token("chart-2"), token("chart-3"), token("chart-4"), token("chart-5")] }}
-      accessibilityLabel={t("chart.writers", { n: rows().length })}
-      accessibilityValue={at() ? { text: at()!.c.writer } : null}
-      onHoverChange={(e) => hover.set(e.index)}
-      onMouseUp={() => at() && props.onPick(at()!.c.writer)}
-      tooltipPlacement="pointer"
-      tooltipContent={at() ? <ChartTip title={at()!.c.writer} lines={[t("chart.writerTip", { unit: bytes(at()!.c.median_unit_bytes ?? 0), overlap: share(at()!.c.ebsf), bytes: bytes(at()!.c.bytes) }), at()!.codec]} /> : undefined}
-      class="h-[150px] w-full rounded-md pb-5 pl-8 focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <Grid ticks={3} class="stroke-border" />
-      <Dot value="y" r="r" rScale={{ type: "sqrt", range: [4, 18] }} color="codec" inactiveOpacity={0.4} hitRadius={6} />
-      <PlotAxis placement="left" ticks={3} labelClass={AXIS} format={(v) => share(v)} />
-      <PlotAxis placement="bottom" ticks={4} labelClass={AXIS} format={(v) => bytes(2 ** v)} />
-    </Plot>
-  );
-}
-
-/** Snapshots over real time: the data size as an area, the health score as
- *  a line on the right-hand axis, a dot per snapshot (picked ones marked). */
+/** Snapshots over real time: the data size as an area, a dot per snapshot
+ *  (picked ones marked). Its health is in the tooltip and the table. */
 export function HistoryChart(props: { entries: HistoryEntry[]; picked: string[]; onPick: (path: string) => void; when: (ms: number | null) => string }) {
   const rows = computed(() =>
-    props.entries.map((e) => ({ x: e.created_at_ms, bytes: e.totals.active_data_bytes, health: e.health_score, tone: props.picked.includes(e.path) ? "picked" : "ok", e })),
+    props.entries.map((e) => ({ x: e.created_at_ms, bytes: e.totals.active_data_bytes, health: e.assessed ? String(e.health_score) : t("ov.notAssessed"), tone: props.picked.includes(e.path) ? "picked" : "ok", e })),
   );
   const span = () => {
     const xs = rows().map((r) => r.x);
@@ -316,7 +350,6 @@ export function HistoryChart(props: { entries: HistoryEntry[]; picked: string[];
       data={rows()}
       x="x"
       xScale={{ type: "linear", domain: span() }}
-      y2Scale={{ type: "linear", domain: [0, 100] }}
       motion={MOTION}
       appearGeneration={0}
       colorScale={{ type: "ordinal", domain: ["ok", "picked"], range: [ACCENT(), token("foreground")] }}
@@ -327,15 +360,13 @@ export function HistoryChart(props: { entries: HistoryEntry[]; picked: string[];
       crossLineClass="w-px bg-foreground/40"
       dotClass="size-2 rounded-full bg-chart-1 border border-background"
       tooltipContent={at() ? <ChartTip title={props.when(at()!.x)} lines={[t("chart.healthLine", { n: at()!.health }), bytes(at()!.bytes), t("chart.pickHint")]} /> : undefined}
-      class="h-[160px] w-full rounded-md pb-5 pl-10 pr-8 focus-visible:ring-2 focus-visible:ring-ring"
+      class="h-[160px] w-full rounded-md pb-5 pl-16 pr-2 focus-visible:ring-2 focus-visible:ring-ring"
     >
       <Grid ticks={3} class="stroke-border" />
       <Area y1="bytes" y0={0} curve="linear" class="fill-chart-1/25 stroke-chart-1" />
-      <Line y="health" scale="y2" curve="linear" class="stroke-good" />
       <Dot value="bytes" color="tone" r={3.5} hitRadius={8} />
       <PlotAxis placement="left" ticks={3} labelClass={AXIS} format={(v) => bytes(v)} />
-      <PlotAxis placement="right" scale="y2" ticks={3} labelClass={AXIS} format={(v) => String(Math.round(v))} />
-      <PlotAxis placement="bottom" ticks={4} labelClass={AXIS} format={(v) => props.when(v)} />
+      <PlotAxis placement="bottom" ticks={3} labelClass={AXIS} format={(v) => props.when(v)} />
     </Plot>
   );
 }
@@ -405,78 +436,6 @@ export function PartitionTreemap(props: { parts: ScopeChoice[]; picked: string |
       />
     </Plot>
     </View>
-  );
-}
-
-/** The pruning funnel: what a lookup reads at each stage, now and after. */
-export function FunnelChart(props: { stages: { stage: string; before: number; after: number }[]; label: (stage: string) => string }) {
-  const rows = () => props.stages.map((s) => ({ ...s, name: props.label(s.stage) }));
-  const hover = signal<number | null>(null);
-  const at = () => (hover() === null ? null : rows()[hover()!] ?? null);
-  return (
-    <Plot
-      testID="funnel-chart"
-      data={rows()}
-      xScale={{ type: "band", paddingInner: 0.3, groupPadding: 0.1 }}
-      motion={MOTION}
-      appearGeneration={0}
-      accessibilityLabel={t("chart.funnel", { n: rows().length })}
-      accessibilityValue={at() ? { text: `${at()!.name}: ${bytes(at()!.before)} → ${bytes(at()!.after)}` } : null}
-      onHoverChange={(e) => hover.set(e.index)}
-      crossLineClass={CROSS}
-      tooltipContent={at() ? <ChartTip title={at()!.name} lines={[t("chart.now", { bytes: bytes(at()!.before) }), t("chart.afterPlan", { bytes: bytes(at()!.after) })]} /> : undefined}
-      class="h-[140px] w-full rounded-md pb-5 pl-10 focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <Bar value="before" class="fill-chart-5" cornerRadii={{ topLeft: 2, topRight: 2 }} inactiveOpacity={0.6} />
-      <Bar value="after" class="fill-chart-2" cornerRadii={{ topLeft: 2, topRight: 2 }} inactiveOpacity={0.6} />
-      <PlotAxis placement="left" ticks={3} labelClass={AXIS} format={(v) => bytes(v)} />
-      <PlotAxis placement="bottom" labelClass={AXIS} format={(i) => rows()[i]?.name ?? ""} />
-    </Plot>
-  );
-}
-
-/** The surgical ranking: each partition's return (bars, best first) and how
- *  much of the whole benefit the first N partitions bring (the line). */
-export function RoiChart(props: { ranking: PartitionRoi[]; selected: number }) {
-  const rows = computed(() => {
-    const total = props.ranking.reduce((s, r) => s + r.excess_scan_bytes + r.reclaim_bytes, 0) || 1;
-    let acc = 0;
-    return props.ranking.map((r, i) => {
-      acc += r.excess_scan_bytes + r.reclaim_bytes;
-      return { i, label: r.label, scan: r.excess_scan_bytes, reclaim: r.reclaim_bytes, cum: acc / total, tone: i < props.selected ? "in" : "out", r };
-    });
-  });
-  const hover = signal<number | null>(null);
-  const at = () => (hover() === null ? null : rows()[hover()!] ?? null);
-  return (
-    <Plot
-      testID="roi-chart"
-      data={rows()}
-      xScale={{ type: "band", paddingInner: 0.2 }}
-      y2Scale={{ type: "linear", domain: [0, 1] }}
-      motion={MOTION}
-      appearGeneration={0}
-      accessibilityLabel={t("chart.roi", { n: rows().length, selected: props.selected })}
-      accessibilityValue={at() ? { text: `${at()!.label}: ${t("chart.cumulative", { share: share(at()!.cum) })}` } : null}
-      onHoverChange={(e) => hover.set(e.index)}
-      crossLineClass={CROSS}
-      dotClass="size-2 rounded-full bg-good border border-background"
-      tooltipContent={
-        at() ? (
-          <ChartTip
-            title={at()!.label}
-            lines={[t("chart.scanSaved", { bytes: bytes(at()!.scan) }), t("chart.reclaimed", { bytes: bytes(at()!.reclaim) }), t("chart.cumulative", { share: share(at()!.cum) })]}
-          />
-        ) : undefined
-      }
-      class="h-[130px] w-full rounded-md pb-1 pl-10 pr-8 focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <Bar value="scan" stack="roi" class="fill-chart-1" inactiveOpacity={0.5} />
-      <Bar value="reclaim" stack="roi" class="fill-chart-3" inactiveOpacity={0.5} />
-      <Line y="cum" scale="y2" curve="linear" class="stroke-good" />
-      <PlotAxis placement="left" ticks={3} labelClass={AXIS} format={(v) => bytes(v)} />
-      <PlotAxis placement="right" scale="y2" ticks={3} labelClass={AXIS} format={(v) => share(v)} />
-    </Plot>
   );
 }
 

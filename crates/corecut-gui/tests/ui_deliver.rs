@@ -58,6 +58,8 @@ fn copy_export_plans_history_and_rules() {
     assert!(!page.contains("<script"));
 
     // A plan from the finding, saved; another plan, compared, then the saved one again.
+    // Fixes are suggested for a query, not without one.
+    ask(&mut app, "id = 42");
     app.press("id:nav-simulator").unwrap();
     app.press("id:suggest-R3").unwrap();
     app.wait_for("id:save-plan").unwrap();
@@ -127,7 +129,8 @@ fn copy_export_plans_history_and_rules() {
     app.press(&format!("text:{}", rows[0])).unwrap();
     app.press(&format!("text:{}", rows[1])).unwrap();
     app.press("id:history-compare").unwrap();
-    app.wait_for("id:d-health").unwrap();
+    app.wait_for("id:d-files").unwrap();
+    app.wait_for("id:proof").unwrap();
 
     // A kept snapshot goes to the trash (where it can be put back), once
     // the user confirms.

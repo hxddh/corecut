@@ -43,9 +43,9 @@ fn drop_rescan_close_and_chinese() {
     );
 
     for label in [
+        "Your queries, one per line",
+        "Fix this first",
         "Health score",
-        "What needs attention",
-        "Where the bytes are",
     ] {
         app.wait_for(&format!("text:{label}")).unwrap();
     }

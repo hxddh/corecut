@@ -10,7 +10,7 @@ import { forensics, heat, sameScope, setScope, simulateScope, state, contextMenu
 import type { WriterCohort } from "../types";
 import { Btn, Card, EmptyState, PageHeader, Stat, TABLE_CLASSES, Keyed, stableRows, tip, TYPE } from "../ui";
 import { datasetLine } from "./Overview";
-import { OpsTimeline, PartitionHeatmap, WriterBubbles } from "../charts";
+import { OpsTimeline, PartitionHeatmap } from "../charts";
 import { Scroll } from "nsh";
 
 
@@ -77,10 +77,6 @@ export function Forensics() {
               <Btn label={t("fx.scope")} icon={I.ListFilter} size="sm" testID="writer-scope" disabled={!current()} onPress={() => current() && setScope({ kind: "writer", value: current()!.writer })} />
               <Btn label={t("parts.plan")} icon={I.Wrench} size="sm" testID="writer-plan" disabled={!current()} onPress={() => current() && simulateScope({ kind: "writer", value: current()!.writer })} />
             </View>
-            <If when={cohorts().length >= 2}>
-              <WriterBubbles cohorts={cohorts()} onPick={(w) => picked.set(w)} />
-              <Text class="text-[11px] text-muted-foreground">{t("chart.writersHint")}</Text>
-            </If>
             <View style={{ height: tableHeight() }}>
               <Keyed id={t("fx.writer")}>
                 {() => (
