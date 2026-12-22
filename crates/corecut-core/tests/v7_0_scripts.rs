@@ -289,7 +289,7 @@ async fn lance_script_measures_fixes_and_measures_again() {
     assert!(py.contains("SAMPLE_VALUES = [\"id\"]"), "{py}");
     // The user's own queries, as they wrote them.
     let o = ScriptOptions {
-        queries: vec!["name = 'O\"Brien'".into(), "vector(vec, 5)".into()],
+        queries: vec!["name = 'O\"Brien'".into(), "vector(id, 5)".into()],
         ..ScriptOptions::default()
     };
     let py = script(&s, &plan, Dialect::LanceMaintenance, &o);
@@ -298,10 +298,17 @@ async fn lance_script_measures_fixes_and_measures_again() {
         "{py}"
     );
     assert!(
-        py.contains(r#"("vector(vec, 5)", "vector", "vec", 5)"#),
+        py.contains(r#"("vector(id, 5)", "vector", "id", 5)"#),
         "{py}"
     );
     assert!(py.contains("SAMPLE_VALUES = []"), "{py}");
+    let p = project(&s, &plan, None).unwrap();
+    let o = ScriptOptions {
+        queries: vec!["vector(nope, 5)".into()],
+        ..ScriptOptions::default()
+    };
+    let e = emit(Dialect::LanceMaintenance, &s, &plan, &p, &o).unwrap_err();
+    assert!(e.to_string().contains("no column `nope`"), "{e}");
 }
 
 /// The dirty partitions of a table partitioned by day are named by a range,

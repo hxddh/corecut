@@ -647,6 +647,11 @@ pub fn emit(
         proj.surgical.as_ref(),
     );
     let fmt = s.dataset.meta.format;
+    if !opts.queries.is_empty() && dialect != Dialect::LanceMaintenance {
+        return Err(CoreError::InvalidArgument(
+            "only the Lance script measures queries: `corecut prove` compares the scans before and after the others".into(),
+        ));
+    }
     let target = plan.target_file_mb.max(1) << 20;
     let retention = opts.retention_hours.unwrap_or(168);
     let scanned = s.dataset.meta.scanned_at_ms;
@@ -1031,12 +1036,12 @@ fn duckdb_parquet(
     } else {
         format!("\n  ORDER BY {}", order.join(", "))
     };
-    // Row groups as projected: the target, at most 128 MiB each.
-    let t = &s.assessment.totals;
-    let row_bytes = proj.after.data_bytes as f64 / t.rows.max(1) as f64;
-    let group = (plan.target_file_mb.max(1) << 20).min(128 << 20);
-    let group_rows =
-        ((group as f64 / row_bytes.max(0.01)) as u64).clamp(2048, 1 << 24) / 2048 * 2048;
+    let group_rows = super::row_group_rows(
+        s,
+        proj.after.data_bytes as f64,
+        plan.target_file_mb.max(1) << 20,
+    )
+    .unwrap_or(super::DUCKDB_GROUP_ROWS);
     // COPY makes a directory, not the ones above it.
     if nested && !loc.contains("://") {
         let mut above = std::collections::BTreeSet::from([dest.clone()]);
@@ -1125,17 +1130,22 @@ fn duckdb_parquet(
 
 /// A query of the user's as the Lance script runs it: `vector(col, k)` or a
 /// filter.
-fn lance_query(text: &str) -> String {
+fn lance_query(ds: &crate::model::Dataset, text: &str) -> Result<String> {
     let nearest = text
         .trim()
         .strip_prefix("vector(")
         .and_then(|r| r.strip_suffix(')'))
         .and_then(|r| r.rsplit_once(','))
         .and_then(|(c, k)| Some((c.trim(), k.trim().parse::<u32>().ok()?)));
-    match nearest {
+    Ok(match nearest {
+        Some((c, _)) if !ds.fields.iter().any(|f| f.path == c) => {
+            return Err(CoreError::InvalidArgument(format!(
+                "`{text}`: the table has no column `{c}`"
+            )));
+        }
         Some((c, k)) => format!("({}, \"vector\", {}, {k})", py_str(text), py_str(c)),
         None => format!("({}, \"filter\", None, None)", py_str(text)),
-    }
+    })
 }
 
 /// The Python script that maintains a Lance dataset and proves it: it
@@ -1190,15 +1200,15 @@ fn lance_python(
     );
     if !other.is_empty() {
         out.push_str(&format!(
-            "# Not measured (no single value to look up): {}. Pass --query to measure them.\n",
+            "# Not measured (no single value to look up): {}. Name a query with --measure to measure them.\n",
             comment_line(&other.join(", "))
         ));
     }
     let queries = opts
         .queries
         .iter()
-        .map(|q| format!("    {},\n", lance_query(q)))
-        .collect::<String>();
+        .map(|q| Ok(format!("    {},\n", lance_query(&s.dataset, q)?)))
+        .collect::<Result<String>>()?;
     out.push_str(&format!(
         "import json\nimport sys\nfrom datetime import date, datetime, timedelta\n\nimport lance\n\n\
          URI = {}\n\

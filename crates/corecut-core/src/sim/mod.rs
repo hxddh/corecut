@@ -496,6 +496,25 @@ struct PartAfter {
     units: u64,
 }
 
+/// DuckDB's own row group size: small enough to skip well.
+const DUCKDB_GROUP_ROWS: u64 = 122_880;
+
+/// Rows per row group of a plain Parquet rewrite, whose script (DuckDB)
+/// sets them: what the table has today, at least DuckDB's default, and at
+/// most `target` or 128 MiB. Merging row groups further would leave a
+/// lookup less to skip. `None` where the engine fills row groups by bytes.
+fn row_group_rows(s: &Snapshot, data_bytes: f64, target: u64) -> Option<u64> {
+    let t = &s.assessment.totals;
+    if s.dataset.meta.format != Format::Parquet || t.rows == 0 {
+        return None;
+    }
+    let fit = target.min(128 * MIB) as f64 / (data_bytes / t.rows as f64).max(0.01);
+    let today = t.rows / t.units.max(1);
+    // DuckDB fills row groups in vectors of 2,048 rows.
+    let rows = (fit as u64).min(today.max(DUCKDB_GROUP_ROWS)).max(2048);
+    Some(rows.div_ceil(2048) * 2048)
+}
+
 /// `data_bytes` rewritten to `target`-byte files: each partition on its own,
 /// at least one file (and row group) each. An unpartitioned table is one
 /// partition.
@@ -514,7 +533,10 @@ fn parts_after<'a>(
         by.insert("", 1);
     }
     let total = by.values().sum::<u64>().max(1) as f64;
-    let rg_target = target.min(128 * MIB) as f64;
+    let rg_target = row_group_rows(s, data_bytes, target)
+        .map_or(target.min(128 * MIB) as f64, |rows| {
+            rows as f64 * data_bytes / s.assessment.totals.rows.max(1) as f64
+        });
     by.into_iter()
         .map(|(p, b)| {
             let bytes = data_bytes * b as f64 / total;

@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use corecut_testkit::{GenFile, iceberg_gen, parquet_gen, write_dir};
+use corecut_testkit::{GenFile, iceberg_gen, lance_gen, parquet_gen, write_dir};
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_corecut");
@@ -157,7 +157,11 @@ fn scan_inspect_sql_contract() {
         String::from_utf8_lossy(&o.stderr)
     );
     let env = json_of(&o);
-    assert_eq!(env["data"]["projection"]["surgical"]["selected_files"], 8);
+    // Without partitions no script can name the dirty files: the plan is
+    // projected as the full rewrite it would run (7.0).
+    let pr = &env["data"]["projection"];
+    assert!(pr["surgical"].is_null());
+    assert!(pr["notes"].to_string().contains("full rewrite"), "{pr}");
     assert_eq!(
         env["data"]["projection"]["funnel"]["stages"]
             .as_array()
@@ -1930,4 +1934,56 @@ fn sim_auto_chooses_the_plan_for_the_query() {
             .unwrap()
             .contains("unknown column `nope`")
     );
+}
+
+/// The command a scan ends with is one that runs, in the table's own
+/// dialect.
+#[test]
+fn the_suggested_next_command_runs() {
+    for lance in [false, true] {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("tbl");
+        if lance {
+            let (files, _) = lance_gen::reference_dataset(lance_gen::DatasetOpts::default());
+            write_dir(&data, &files);
+        } else {
+            shuffled(&data);
+        }
+        let arc = t.path().join("a.corecut");
+        let o = run(&["scan", &p(&data), "-o", &p(&arc), "--key", "id"]);
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        let next = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Next: corecut "))
+            .unwrap_or_else(|| panic!("no next step:\n{text}"));
+        let args: Vec<&str> = next.split_whitespace().collect();
+        let i = args.iter().position(|a| *a == "--emit-sql").unwrap();
+        let dialect = if lance { "lance-maintenance" } else { "duckdb" };
+        assert_eq!(args[i + 1], dialect, "{next}");
+        assert_eq!(args.contains(&"--order-by"), !lance, "{next}");
+        let o = Command::new(BIN)
+            .args(&args)
+            .current_dir(t.path())
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{next}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        // Queries to measure go into the Lance script, and only there.
+        let o = run(&[
+            "sim",
+            &p(&arc),
+            "--emit-sql",
+            dialect,
+            "--measure",
+            "id = 7",
+        ]);
+        assert_eq!(o.status.success(), lance);
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).contains("(\"id = 7\", \"filter\""),
+            lance
+        );
+    }
 }

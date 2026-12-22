@@ -404,6 +404,21 @@ async fn lance_is_maintained_not_sorted() {
         let e = project(&s, &bad, None).unwrap_err().to_string();
         assert!(e.contains("index"), "{e}");
     }
+    // Two healthy fragments could be merged into one: not worth a rewrite.
+    let d = tempfile::tempdir().unwrap();
+    let s = lance_snap(d.path(), |ds| {
+        for f in &mut ds.fragments {
+            f.deleted_rows = 0;
+            f.has_index_coverage = Some(true);
+        }
+        for i in &mut ds.indices {
+            i.uncovered_fragments = 0;
+            i.uncovered_rows = Some(0);
+            i.uncovered_bytes = Some(0);
+        }
+    })
+    .await;
+    assert!(!lance::helps(&s, 512));
     // Everything indexed, nothing deleted, full fragments: nothing to do.
     let d = tempfile::tempdir().unwrap();
     let s = lance_snap(d.path(), |ds| {

@@ -10,7 +10,7 @@ use super::funnel::{self, Funnel, FunnelStage, QueryOp};
 use super::{Basis, ColumnProjection, Freed, Layout, Projection, SimPlan};
 use crate::archive::Snapshot;
 use crate::model::{Dataset, TableIndexRow};
-use crate::rules::ColumnStats;
+use crate::rules::{ColumnStats, RuleId};
 
 /// Entries on one page of a Lance BTREE index.
 pub const INDEX_PAGE_ROWS: u64 = 4096;
@@ -259,13 +259,18 @@ pub(super) fn project(s: &Snapshot, plan: &SimPlan) -> Projection {
     p
 }
 
-/// Whether maintenance changes anything: fragments to rewrite or rows to
-/// index.
+/// Whether maintenance is worth running: rows to index, or a finding on
+/// small fragments or deleted rows that `compact_files` acts on. (Merging
+/// the last two healthy fragments is possible, and not worth a rewrite.)
 pub fn helps(s: &Snapshot, target_file_mb: u64) -> bool {
-    !compaction(&s.dataset, target_file_mb.max(1) << 20)
-        .fragments
-        .is_empty()
-        || s.dataset.indices.iter().any(|i| i.uncovered_fragments > 0)
+    s.dataset.indices.iter().any(|i| i.uncovered_fragments > 0)
+        || s.assessment
+            .findings
+            .iter()
+            .any(|f| matches!(f.rule, RuleId::R4 | RuleId::R6))
+            && !compaction(&s.dataset, target_file_mb.max(1) << 20)
+                .fragments
+                .is_empty()
 }
 
 /// Share of the rows (or fragments, where rows were not counted) an index
