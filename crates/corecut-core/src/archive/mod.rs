@@ -14,11 +14,16 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 use std::path::Path;
+use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, RecordBatch};
+use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use serde::{Deserialize, Serialize};
@@ -381,9 +386,84 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a table whose pages inflate past `budget`, before any row is
+/// decoded: pages are decompressed one at a time and dropped.
+fn check_pages(
+    bytes: Bytes,
+    budget: u64,
+    corrupt: &dyn Fn(&dyn std::fmt::Display) -> CoreError,
+) -> Result<()> {
+    use parquet::basic::Encoding;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    /// What a decoded string costs beside its bytes.
+    const VALUE: u64 = 16;
+    let r = SerializedFileReader::new(bytes).map_err(|e| corrupt(&e))?;
+    let mut total = 0u64;
+    for g in 0..r.num_row_groups() {
+        let group = r.get_row_group(g).map_err(|e| corrupt(&e))?;
+        for c in 0..group.num_columns() {
+            // A flat column holds a value a row; a list, any number.
+            let list = group.metadata().column(c).column_descr().max_rep_level() > 0;
+            let mut pages = group.get_column_page_reader(c).map_err(|e| corrupt(&e))?;
+            while let Some(p) = pages.get_next_page().map_err(|e| corrupt(&e))? {
+                // Each value repeats a prefix of the one before: a few bytes
+                // a value can stand for a page of them. Corecut writes none.
+                if p.encoding() == Encoding::DELTA_BYTE_ARRAY {
+                    return Err(corrupt(&"unexpected DELTA_BYTE_ARRAY pages"));
+                }
+                total = total.saturating_add(p.buffer().len() as u64);
+                if list {
+                    total = total.saturating_add(u64::from(p.num_values()) * VALUE);
+                }
+                if total > budget {
+                    return Err(CoreError::ArchiveTooLarge {
+                        needed: total,
+                        budget,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The type a column is decoded as: strings as views, so a dictionary
+/// value repeated a million times is held once.
+fn as_views(t: &DataType) -> DataType {
+    match t {
+        DataType::Utf8 => DataType::Utf8View,
+        DataType::Binary => DataType::BinaryView,
+        DataType::List(f) => DataType::List(Arc::new(
+            f.as_ref().clone().with_data_type(as_views(f.data_type())),
+        )),
+        t => t.clone(),
+    }
+}
+
+/// Bytes the strings of a column decoded as views take once each value is
+/// its own.
+fn string_bytes(a: &dyn Array) -> u64 {
+    match a.data_type() {
+        DataType::Utf8View => {
+            let v = a.as_string_view();
+            v.iter().flatten().map(|s| s.len() as u64).sum()
+        }
+        DataType::BinaryView => {
+            let v = a.as_binary_view();
+            v.iter().flatten().map(|s| s.len() as u64).sum()
+        }
+        DataType::List(_) => {
+            let v = a.as_list::<i32>().values();
+            string_bytes(v.as_ref())
+                .saturating_add(v.len() as u64 * std::mem::size_of::<String>() as u64)
+        }
+        _ => 0,
+    }
+}
+
 /// Decode one table into `into`, batch by batch (one batch is held at a
 /// time, never the table). `used` counts what stays in memory against
-/// `budget`: the rows of `chunks`, the decoded batches of the small tables.
+/// `budget`: the rows and their strings, checked before they are built.
 fn read_parquet(
     bytes: Bytes,
     spec: &tables::TableSpec,
@@ -393,39 +473,67 @@ fn read_parquet(
     into: &mut tables::DatasetBuilder,
 ) -> Result<()> {
     let corrupt = |e: &dyn std::fmt::Display| CoreError::ArchiveCorrupt(format!("{path}: {e}"));
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(|e| corrupt(&e))?;
-    let schema = builder.schema().clone();
-    let chunks = spec.name == tables::CHUNKS.name;
-    let row_bytes = std::mem::size_of::<crate::model::ChunkRow>() as u64;
     let too_large = |needed: u64| CoreError::ArchiveTooLarge { needed, budget };
-    if chunks {
-        // Room for the rows the file says it holds, once (when they fit).
-        let declared = u64::try_from(builder.metadata().file_metadata().num_rows()).unwrap_or(0);
-        let needed = used.saturating_add(declared.saturating_mul(row_bytes));
-        if needed > budget {
-            return Err(too_large(needed));
-        }
-        into.reserve(spec, usize::try_from(declared).unwrap_or(0));
+    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    let md = ArrowReaderMetadata::load(&bytes, options).map_err(|e| corrupt(&e))?;
+    let schema = md.schema().clone();
+    let chunks = spec.name == tables::CHUNKS.name;
+    let row_bytes = tables::row_bytes(spec);
+    // Room for the rows the file says it holds, once (when they fit).
+    let declared = u64::try_from(md.metadata().file_metadata().num_rows()).unwrap_or(0);
+    let needed = used.saturating_add(declared.saturating_mul(row_bytes));
+    if needed > budget {
+        return Err(too_large(needed));
     }
-    let reader = builder
-        .with_batch_size(READ_BATCH_ROWS)
+    check_pages(bytes.clone(), budget, &corrupt)?;
+    into.reserve(spec, usize::try_from(declared).unwrap_or(0));
+    let views = Arc::new(Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone().with_data_type(as_views(f.data_type())))
+            .collect::<Vec<_>>(),
+    ));
+    let options = ArrowReaderOptions::new().with_schema(views);
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, options)
+        .map_err(|e| corrupt(&e))?
+        .with_batch_size(if chunks {
+            READ_BATCH_ROWS
+        } else {
+            READ_JSON_BATCH_ROWS
+        })
         .build()
         .map_err(|e| corrupt(&e))?;
     let mut any = false;
     for b in reader {
         let batch = b.map_err(|e| corrupt(&e))?;
+        // What the batch's rows take is checked while their strings are
+        // still shared.
+        let strings: u64 = batch
+            .columns()
+            .iter()
+            .map(|c| string_bytes(c.as_ref()))
+            .fold(0, u64::saturating_add);
+        let rows = (batch.num_rows() as u64).saturating_mul(row_bytes);
+        let next = used.saturating_add(rows).saturating_add(strings);
+        if next > budget || strings > MAX_BATCH_STRINGS {
+            return Err(too_large(next.max(budget.saturating_add(1))));
+        }
+        let columns = batch
+            .columns()
+            .iter()
+            .zip(schema.fields())
+            .map(|(c, f)| arrow_cast::cast(c, f.data_type()))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| corrupt(&e))?;
+        let batch = RecordBatch::try_new(schema.clone(), columns).map_err(|e| corrupt(&e))?;
         let held = if chunks {
-            // The rows, plus what their long keys and labels allocate.
-            (batch.num_rows() as u64)
-                .saturating_mul(row_bytes)
-                .saturating_add(chunk_table::spilled_bytes(&batch)?)
+            // Short keys, names and labels live in the row itself.
+            rows.saturating_add(chunk_table::spilled_bytes(&batch)?)
         } else {
-            batch.get_array_memory_size() as u64
+            rows.saturating_add(strings)
         };
         *used = used.saturating_add(held);
-        if *used > budget {
-            return Err(too_large(*used));
-        }
         into.push(spec, &batch)?;
         any = true;
     }
@@ -436,6 +544,10 @@ fn read_parquet(
     Ok(())
 }
 
+/// The strings of one batch: an Arrow string column holds under 2 GiB.
+const MAX_BATCH_STRINGS: u64 = 1 << 30;
+/// Rows decoded at a time of the tables read through their JSON form.
+const READ_JSON_BATCH_ROWS: usize = 8 * 1024;
 /// Rows decoded at a time when an archive is read.
 const READ_BATCH_ROWS: usize = 64 * 1024;
 
@@ -791,6 +903,15 @@ pub struct RankedDataset {
 /// Inspect every `.corecut` archive in `dir` via [`peek`], keep the newest
 /// snapshot of each dataset, and rank them by `sort` (most urgent first).
 pub fn rank_dir(dir: &Path, sort: RankSort) -> Result<Vec<RankedDataset>> {
+    rank_dir_where(dir, sort, &|_| true)
+}
+
+/// [`rank_dir`] of the files `allow` accepts, asked before one is opened.
+pub fn rank_dir_where(
+    dir: &Path,
+    sort: RankSort,
+    allow: &dyn Fn(&Path) -> bool,
+) -> Result<Vec<RankedDataset>> {
     let rd = std::fs::read_dir(dir).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => CoreError::not_found(&dir.display().to_string()),
         std::io::ErrorKind::PermissionDenied => {
@@ -805,6 +926,7 @@ pub fn rank_dir(dir: &Path, sort: RankSort) -> Result<Vec<RankedDataset>> {
             || !p
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("corecut"))
+            || !allow(&p)
         {
             continue;
         }

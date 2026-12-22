@@ -99,6 +99,8 @@ export interface QueryKeys {
   unknown?: string[];
   /** With no key known: columns worth declaring. */
   candidates?: string[];
+  /** With no key known: the column the data is written by (order is not judged on it). */
+  layout?: { field_id: number; path: string; source: KeySource };
 }
 
 /** One predicate of a query on named columns. */

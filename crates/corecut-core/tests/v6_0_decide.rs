@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::{file_uri, scan_local};
 use corecut_core::archive::Snapshot;
+use corecut_core::model::Format;
 use corecut_core::report;
 use corecut_core::rules::RuleConfig;
 use corecut_core::scan::ScanOptions;
@@ -334,13 +335,15 @@ async fn auto_plan_sorts_by_the_query_key_and_writes_its_script() {
     // The projection is the chosen plan's.
     assert_eq!(a.projection.as_ref().unwrap().plan.order_by, ["id"]);
 
-    // A lookup on uid, Spark: Bloom filters can be written, and the plan
+    // A lookup on uid, Iceberg: Bloom filters can be written, and the plan
     // sorts by the column the query names.
     let base = SimPlan {
         target_file_mb: 1,
         query: "point:uid".parse().unwrap(),
         ..SimPlan::default()
     };
+    let mut s = s;
+    s.dataset.meta.format = Format::Iceberg;
     let a = auto_plan(&s, &base, Some(Dialect::Spark), &ScriptOptions::default()).unwrap();
     let plan = a.plan.clone().unwrap();
     assert_eq!(plan.order_by, ["uid"], "{:#?}", a.top);
@@ -381,7 +384,7 @@ async fn auto_plan_says_when_there_is_nothing_to_do() {
     let d = tempfile::tempdir().unwrap();
     shuffled_two(d.path());
     let mut s = snap(d.path(), &[]).await;
-    s.assessment.keys.keys.clear();
+    s.assessment.keys = Default::default();
     let a = auto_plan(&s, &SimPlan::default(), None, &ScriptOptions::default()).unwrap();
     assert!(a.plan.is_none());
     assert!(
@@ -473,6 +476,9 @@ async fn auto_plan_is_interactive_at_scale() {
         ..SimPlan::default()
     };
     let opts = ScriptOptions::default();
+    // Iceberg, whose scripts write curves and Bloom filters.
+    let mut s = s;
+    s.dataset.meta.format = Format::Iceberg;
     auto_plan(&s, &base, Some(Dialect::Spark), &opts).unwrap();
     let t = Instant::now();
     let a = auto_plan(&s, &base, Some(Dialect::Spark), &opts).unwrap();
@@ -544,7 +550,10 @@ async fn auto_plan_on_the_scale_benchmark_tables() {
             ..SimPlan::default()
         };
         let opts = ScriptOptions::default();
-        for dialect in [None, Some(Dialect::Spark)] {
+        let mut s = s;
+        for format in [Format::Parquet, Format::Iceberg] {
+            s.dataset.meta.format = format;
+            let dialect = None;
             auto_plan(&s, &base, dialect, &opts).unwrap();
             let t = Instant::now();
             let a = auto_plan(&s, &base, dialect, &opts).unwrap();

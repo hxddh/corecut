@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 mod commands;
 mod human;
 mod mcp;
+mod sql_worker;
 
 /// Exit codes (spec §8.3).
 pub mod exit {
@@ -255,10 +256,11 @@ pub enum Command {
         /// Source location for sampling (defaults to the archive's location).
         #[arg(long)]
         source: Option<String>,
-        /// Emit a script: duckdb, spark, iceberg, trino, lance-maintenance.
+        /// Emit a script: duckdb (Parquet), iceberg, spark (Delta, Iceberg),
+        /// lance-maintenance.
         #[arg(long)]
         emit_sql: Option<String>,
-        /// Catalog table identifier for iceberg/trino scripts (optional for
+        /// Catalog table identifier for iceberg scripts (optional for
         /// Delta spark scripts, which otherwise name the table by its path).
         #[arg(long)]
         table: Option<String>,
@@ -358,6 +360,14 @@ pub enum Command {
 }
 
 fn main() -> ExitCode {
+    // The MCP server's own child, not a command: before anything else runs.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == sql_worker::ARG)
+    {
+        sql_worker::worker();
+        return ExitCode::from(exit::OK);
+    }
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {

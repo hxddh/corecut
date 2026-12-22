@@ -5,9 +5,11 @@
 //! precedence, from the user (`RuleConfig::keys`), from the table's own
 //! declarations (an Iceberg sort order or identifier fields, Parquet
 //! `sorting_columns`, Lance scalar indices; recorded at scan time in
-//! [`DatasetMeta::table_keys`](crate::model::DatasetMeta::table_keys)), or
-//! from the layout itself: a column the data is visibly written by. Without
-//! any, R3 judges nothing and the assessment names candidates instead.
+//! [`DatasetMeta::table_keys`](crate::model::DatasetMeta::table_keys)).
+//! Without any, R3 judges nothing and the assessment names candidates
+//! instead. A column the data is visibly written by is the first
+//! candidate and no more: that the layout follows it does not say queries
+//! filter on it, so it neither earns nor costs score, nor picks a plan.
 
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +31,8 @@ pub enum KeySource {
     Index,
     /// A Delta table's liquid clustering columns (`delta.clustering`).
     Clustering,
-    /// The data is visibly written in this column's order.
+    /// The data is visibly written in this column's order: only ever
+    /// [`QueryKeys::layout`], never a key order is judged on.
     Inferred,
 }
 
@@ -63,6 +66,10 @@ pub struct QueryKeys {
     /// columns first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<String>,
+    /// With no key known: the column the data is visibly written by. A
+    /// rewrite keeps this order unless told otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<QueryKey>,
 }
 
 impl QueryKeys {
@@ -188,14 +195,11 @@ pub fn resolve(ds: &Dataset, cfg: &RuleConfig, cols: &[ColumnStats]) -> QueryKey
                 .then((b.key_kind == KeyKind::Temporal).cmp(&(a.key_kind == KeyKind::Temporal)))
                 .then(a.field_id.cmp(&b.field_id))
         });
-    if let Some((c, _)) = best {
-        out.keys.push(QueryKey {
-            field_id: c.field_id,
-            path: c.path.clone(),
-            source: KeySource::Inferred,
-        });
-        return out;
-    }
+    out.layout = best.map(|(c, _)| QueryKey {
+        field_id: c.field_id,
+        path: c.path.clone(),
+        source: KeySource::Inferred,
+    });
     let mut cands: Vec<&ColumnStats> = cols.iter().filter(|c| orderable(c, cfg)).collect();
     cands.sort_by_key(|c| {
         (
@@ -204,6 +208,13 @@ pub fn resolve(ds: &Dataset, cfg: &RuleConfig, cols: &[ColumnStats]) -> QueryKey
             std::cmp::Reverse(c.compressed_bytes),
         )
     });
-    out.candidates = cands.into_iter().take(3).map(|c| c.path.clone()).collect();
+    let layout = out.layout.as_ref().map(|k| k.path.clone());
+    let others = cands.into_iter().map(|c| c.path.clone());
+    out.candidates = layout
+        .iter()
+        .cloned()
+        .chain(others.filter(|p| Some(p) != layout.as_ref()))
+        .take(3)
+        .collect();
     out
 }

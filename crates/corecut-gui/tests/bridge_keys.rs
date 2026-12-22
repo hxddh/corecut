@@ -31,12 +31,17 @@ fn declared_keys_judge_order_and_rescans_check_the_plan() {
         wait(b.scan(data.display().to_string(), ScanRequest::default())),
         Outcome::Applied
     );
-    // Each file is written in `id` order, so `id` is inferred as the key;
-    // the files overlap one another, which R3 reports.
+    // Each file is written in `id` order: a candidate, and no key (7.0), so
+    // order is not judged until one is declared.
     let keys = b.current().unwrap().snapshot.assessment.keys.clone();
-    assert_eq!(keys.keys[0].path, "id");
-    assert_eq!(keys.keys[0].source, KeySource::Inferred);
-    assert!(rules(&b).contains(&RuleId::R3), "{:?}", rules(&b));
+    assert!(keys.is_empty());
+    assert_eq!(keys.candidates[0], "id");
+    let layout = keys.layout.unwrap();
+    assert_eq!(
+        (layout.path.as_str(), layout.source),
+        ("id", KeySource::Inferred)
+    );
+    assert!(!rules(&b).contains(&RuleId::R3), "{:?}", rules(&b));
 
     // Queries filter on `tag` (a handful of values): order is not a problem.
     assert_eq!(

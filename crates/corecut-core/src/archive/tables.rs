@@ -67,6 +67,7 @@ pub const DATASET_META: TableSpec = TableSpec {
         ("partial", Bool),
         ("redaction", Str),
         ("table_keys", Json),
+        ("maintenance", Json),
     ],
 };
 
@@ -167,6 +168,9 @@ pub const TABLE_INDICES: TableSpec = TableSpec {
         ("covered_fragments", U64),
         ("uncovered_fragments", U64),
         ("size_bytes", U64),
+        ("covered_rows", U64),
+        ("uncovered_rows", U64),
+        ("uncovered_bytes", U64),
     ],
 };
 
@@ -430,6 +434,10 @@ fn cell(spec: &TableSpec, name: &str, col: Col, a: &dyn Array, i: usize) -> Resu
 /// archives lack.
 const ADDED_COLUMNS: &[(&str, &str)] = &[
     ("dataset_meta", "table_keys"),
+    ("dataset_meta", "maintenance"),
+    ("table_indices", "covered_rows"),
+    ("table_indices", "uncovered_rows"),
+    ("table_indices", "uncovered_bytes"),
     ("fields", "extra_bytes"),
     ("chunks", "unencoded_bytes"),
 ];
@@ -448,7 +456,12 @@ pub fn from_batch<T: DeserializeOwned>(spec: &TableSpec, batch: &RecordBatch) ->
                 }
                 return Err(bad(spec.name, name, "missing column"));
             };
-            m.insert((*name).to_string(), cell(spec, name, *col, a.as_ref(), i)?);
+            let v = cell(spec, name, *col, a.as_ref(), i)?;
+            // The same for one written as null: nothing to say then.
+            if v.is_null() && ADDED_COLUMNS.contains(&(spec.name, *name)) {
+                continue;
+            }
+            m.insert((*name).to_string(), v);
         }
         out.push(serde_json::from_value(Value::Object(m)).map_err(|e| bad(spec.name, "*", e))?);
     }
@@ -512,6 +525,22 @@ pub fn dataset_from_batches(get: impl Fn(&str) -> Option<RecordBatch>) -> Result
         b.push(&spec, &batch)?;
     }
     b.finish()
+}
+
+/// Memory one row of `spec`'s table takes, without its strings.
+pub fn row_bytes(spec: &TableSpec) -> u64 {
+    use crate::model::*;
+    use std::mem::size_of;
+    (match spec.name {
+        "dataset_meta" => size_of::<DatasetMeta>(),
+        "snapshots" => size_of::<SnapshotRow>(),
+        "fields" => size_of::<FieldRow>(),
+        "fragments" => size_of::<FragmentRow>(),
+        "files" => size_of::<FileRow>(),
+        "chunks" => size_of::<ChunkRow>(),
+        "table_indices" => size_of::<TableIndexRow>(),
+        _ => size_of::<ChunkPages>(),
+    }) as u64
 }
 
 /// A dataset rebuilt from its tables, batch by batch (a table may come in

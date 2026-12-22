@@ -472,9 +472,22 @@ pub struct IndexCoverage {
     pub columns: Vec<String>,
     pub covered_fragments: u64,
     pub uncovered_fragments: u64,
+    /// Share covered: of the live rows, or of the fragments in archives
+    /// that do not count rows.
     #[serde(with = "fixed6")]
     pub coverage: f64,
     pub size_bytes: Option<u64>,
+    /// Live rows inside and outside the index.
+    #[serde(default)]
+    pub covered_rows: Option<u64>,
+    #[serde(default)]
+    pub uncovered_rows: Option<u64>,
+    /// Bytes a query through the index scans beside it.
+    #[serde(default)]
+    pub uncovered_bytes: Option<u64>,
+    /// A vector (or other non-scalar) index.
+    #[serde(default)]
+    pub vector: bool,
 }
 
 /// View 2's matrix mode.
@@ -565,19 +578,25 @@ pub fn fragment_matrix(s: &Snapshot) -> FragmentMatrix {
         .indices
         .iter()
         .map(|i| {
-            let n = i.covered_fragments + i.uncovered_fragments;
+            let (inside, n) = match (i.covered_rows, i.uncovered_rows) {
+                (Some(c), Some(u)) if c + u > 0 => (c, c + u),
+                _ => (
+                    i.covered_fragments,
+                    i.covered_fragments + i.uncovered_fragments,
+                ),
+            };
             IndexCoverage {
                 name: i.name.clone(),
                 kind: i.kind.clone(),
                 columns: i.fields.iter().map(name_of).collect(),
                 covered_fragments: i.covered_fragments,
                 uncovered_fragments: i.uncovered_fragments,
-                coverage: if n > 0 {
-                    i.covered_fragments as f64 / n as f64
-                } else {
-                    0.0
-                },
+                coverage: if n > 0 { inside as f64 / n as f64 } else { 0.0 },
                 size_bytes: i.size_bytes,
+                covered_rows: i.covered_rows,
+                uncovered_rows: i.uncovered_rows,
+                uncovered_bytes: i.uncovered_bytes,
+                vector: crate::sim::funnel::is_vector_index(&i.kind),
             }
         })
         .collect();
