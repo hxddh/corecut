@@ -367,7 +367,7 @@ function Result() {
               <If when={state().sample}>
                 {(s) => <Text testID="sample-report" class="text-[12px] text-muted-foreground">{t("sim.sampled", { rgs: s().sampled_row_groups, files: s().sampled_files, rows: count(s().sample_rows), bytes: bytes(s().sample_wire_bytes) })}</Text>}
               </If>
-              <Each of={sentences(p().notes, p().note_codes).filter((n) => n !== defaultOrder())}>
+              <Each of={sentences(p().notes, p().note_codes).filter((n) => n !== defaultOrder()?.why)}>
                 {(n) => (
                   <View class="flex-row items-start gap-1.5">
                     <Icon icon={I.Info} size={13} class="mt-0.5 text-muted-foreground" />

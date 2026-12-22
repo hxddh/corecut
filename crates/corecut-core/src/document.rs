@@ -1330,7 +1330,10 @@ mod tests {
 
     #[test]
     fn a_warning_reads_in_the_language_of_the_labels() {
-        let w = crate::error::Warning::new("W_X", "3 file(s) not probed: E_HTTP");
+        let w = crate::error::Warning::new(
+            crate::error::warn::FILE_PROBE_FAILED,
+            "3 file(s) not probed: E_HTTP",
+        );
         let code = crate::sim::coded::of_warnings(&[w])[0].clone().unwrap();
         let labels = [("warning.not_probed".into(), "%{n} 个：%{error}".into())].into();
         assert_eq!(L(&labels).warning(&code).unwrap(), "3 个：E_HTTP");
