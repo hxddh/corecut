@@ -22,6 +22,8 @@ pub struct FieldRegistry {
     by_path: BTreeMap<String, i32>,
     rows: BTreeMap<i32, FieldRow>,
     next_synthetic: i32,
+    /// Ids files declare for a path without a table schema to back them.
+    claims: BTreeMap<String, BTreeSet<i32>>,
 }
 
 impl FieldRegistry {
@@ -74,7 +76,30 @@ impl FieldRegistry {
         id < SYNTHETIC_BASE
     }
 
-    /// Renumber the made-up ids in the order `key` gives (fields without a
+    /// Note that a file gives the column at `path` the id `id`.
+    pub fn claim(&mut self, path: String, id: i32) {
+        self.claims.entry(path).or_default().insert(id);
+    }
+
+    /// The claimed ids that name one column in every file declaring them.
+    fn agreed(&self) -> BTreeMap<&str, i32> {
+        let mut paths: BTreeMap<i32, usize> = BTreeMap::new();
+        for id in self.claims.values().flatten() {
+            *paths.entry(*id).or_default() += 1;
+        }
+        self.claims
+            .iter()
+            .filter_map(|(p, ids)| Some((p.as_str(), *ids.first().filter(|_| ids.len() == 1)?)))
+            .filter(|(_, id)| {
+                (0..SYNTHETIC_BASE).contains(id)
+                    && paths.get(id) == Some(&1)
+                    && !self.rows.contains_key(id)
+            })
+            .collect()
+    }
+
+    /// Give fields the ids their files agree on ([`Self::claim`]), and
+    /// renumber the other made-up ids in the order `key` gives (fields without a
     /// key last, by path), so they do not depend on the order footers
     /// arrived in. Returns the ids that changed, old to new.
     pub fn renumber_synthetic(
@@ -89,10 +114,14 @@ impl FieldRegistry {
             .map(|r| (key(r.field_id), r.path.clone(), r.field_id))
             .collect();
         synthetic.sort_by(|a, b| (a.0.is_none(), a.0, &a.1).cmp(&(b.0.is_none(), b.0, &b.1)));
+        let agreed = self.agreed();
+        let mut next = SYNTHETIC_BASE..;
         let map: BTreeMap<i32, i32> = synthetic
             .iter()
-            .enumerate()
-            .map(|(i, (_, _, old))| (*old, SYNTHETIC_BASE + i as i32))
+            .filter_map(|(_, path, old)| {
+                let id = agreed.get(path.as_str()).copied();
+                Some((*old, id.or_else(|| next.next())?))
+            })
             .filter(|(old, new)| old != new)
             .collect();
         if map.is_empty() {

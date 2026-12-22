@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::archive::Snapshot;
 use crate::error::{CoreError, Result};
 use crate::metrics::{self, fixed6};
-use crate::model::{ChunkRow, Dataset, FileKind, Reachability};
+use crate::model::{ChunkRow, Dataset, FileKind, Format, Reachability};
 use crate::rules::{self, Assessment, RuleId};
 
 /// Which part of a dataset to look at.
@@ -644,15 +644,25 @@ pub fn file_ids(s: &Snapshot, scope: &Scope) -> Result<BTreeSet<u64>> {
         Scope::All => active_data(ds).map(|f| f.file_id).collect(),
         Scope::Partition(p) => {
             let parts = rules::file_partitions(ds);
-            let want_label = partition_label(p);
-            active_data(ds)
-                .filter(|f| {
-                    parts.get(&f.file_id).is_some_and(|x| {
-                        x == p || (!x.is_empty() && partition_label(x) == want_label)
+            let pick = |label: &dyn Fn(&str) -> String| -> BTreeSet<u64> {
+                let want = label(p);
+                active_data(ds)
+                    .filter(|f| {
+                        parts
+                            .get(&f.file_id)
+                            .is_some_and(|x| x == p || (!x.is_empty() && label(x) == want))
                     })
-                })
-                .map(|f| f.file_id)
-                .collect()
+                    .map(|f| f.file_id)
+                    .collect()
+            };
+            let ids = pick(&partition_label);
+            // Archives before 7.0 hold the ordinals of Iceberg time
+            // transforms; either spelling selects the partition.
+            if ids.is_empty() && ds.meta.format == Format::Iceberg {
+                pick(&ordinal_label)
+            } else {
+                ids
+            }
         }
         Scope::Writer(w) => active_data(ds)
             .filter(|f| f.writer.as_deref().unwrap_or(UNKNOWN_WRITER) == w)
@@ -819,6 +829,40 @@ pub fn partition_label(json: &str) -> String {
     }
 }
 
+/// [`partition_label`] with dates, months and hours as the ordinals Iceberg
+/// stores for them (`day=2026-01-02` → `day=20455`).
+fn ordinal_label(json: &str) -> String {
+    let ordinal = |v: &str| -> Option<i64> {
+        let n: Vec<i64> = v
+            .split('-')
+            .map(|x| x.parse().ok())
+            .collect::<Option<_>>()?;
+        let days = |y: i64, m: i64, d: i64| {
+            let d = chrono::NaiveDate::from_ymd_opt(
+                y.try_into().ok()?,
+                m.try_into().ok()?,
+                d.try_into().ok()?,
+            )?;
+            Some((d - chrono::NaiveDate::default()).num_days())
+        };
+        match n[..] {
+            [y, m] if (1..=12).contains(&m) => Some((y - 1970) * 12 + m - 1),
+            [y, m, d] => days(y, m, d),
+            [y, m, d, h] if (0..24).contains(&h) => Some(days(y, m, d)? * 24 + h),
+            _ => None,
+        }
+    };
+    let Ok(serde_json::Value::Object(mut m)) = serde_json::from_str(json) else {
+        return partition_label(json);
+    };
+    for v in m.values_mut() {
+        if let Some(n) = v.as_str().and_then(ordinal) {
+            *v = n.into();
+        }
+    }
+    partition_label(&serde_json::Value::Object(m).to_string())
+}
+
 /// Summary of a scope over the whole snapshot `s`.
 pub fn summary(s: &Snapshot, scope: &Scope) -> Result<ScopeSummary> {
     summary_with(s, scope, &dirty_files(&s.dataset, &s.assessment))
@@ -834,11 +878,22 @@ fn summary_with(
         Scope::Dirty => dirty.keys().copied().collect(),
         _ => file_ids(s, scope)?,
     };
+    let deleted: BTreeMap<u64, u64> = s
+        .dataset
+        .fragments
+        .iter()
+        .filter(|f| f.deleted_rows > 0)
+        .map(|f| (f.fragment_id, f.deleted_rows))
+        .collect();
     let total: u64 = active_data(&s.dataset).map(|f| f.size_bytes).sum();
     let (mut bytes, mut rows, mut dirty_files, mut dirty_bytes) = (0, 0, 0, 0);
     for f in active_data(&s.dataset).filter(|f| ids.contains(&f.file_id)) {
         bytes += f.size_bytes;
-        rows += f.row_count.unwrap_or(0);
+        rows += f.row_count.unwrap_or(0).saturating_sub(
+            f.fragment_id
+                .and_then(|id| deleted.get(&id))
+                .map_or(0, |d| *d),
+        );
         if dirty.contains_key(&f.file_id) {
             dirty_files += 1;
             dirty_bytes += f.size_bytes;

@@ -183,7 +183,36 @@ async fn load_json(ctx: &ScanCtx<'_>, key: &str) -> Result<Json> {
     serde_json::from_slice(&b).map_err(|e| CoreError::corrupt("iceberg", key, e))
 }
 
+/// Pick the current metadata file, and turn orphan analysis off unless it
+/// descends from every other one in its log window: files that only a newer
+/// or forked commit (another branch, a stale hint, an older `--metadata`)
+/// references would look like orphans.
 async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String, Json)> {
+    let (key, j) = pick_metadata(ctx, b).await?;
+    let number = |k: &str| {
+        ctx.rel(k)
+            .and_then(|r| r.strip_prefix("metadata/"))
+            .and_then(metadata_file_number)
+    };
+    let mut others = ctx
+        .listing
+        .iter()
+        .filter(|e| e.key != key && ctx.rel(&e.key).is_some_and(is_metadata_json))
+        .peekable();
+    if others.peek().is_some() && !descends_from_all(ctx, &key, &j) {
+        let newer = number(&key).is_some_and(|n| others.any(|e| number(&e.key) > Some(n)));
+        b.disable_orphans(if newer {
+            "a newer metadata file than the one read exists: files its snapshots added would look like orphans"
+        } else if ctx.opts.metadata.is_some() {
+            "metadata files outside the chosen file's history were found (another branch, catalog or failed commit?)"
+        } else {
+            "metadata files outside the chosen file's history were found (another branch, catalog or failed commit?); pass --metadata or open the table through its catalog for orphan analysis"
+        });
+    }
+    Ok((key, j))
+}
+
+async fn pick_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String, Json)> {
     if let Some(m) = &ctx.opts.metadata {
         let key = ctx.resolve(m).ok_or_else(|| {
             CoreError::Unsupported(format!("metadata file {} is in another store", scrub(m)))
@@ -196,21 +225,37 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
     if ctx.listed(&hint_key).is_some() {
         let raw = read_whole(ctx, &hint_key).await?;
         let text = String::from_utf8_lossy(&raw).trim().to_string();
-        let mut names = Vec::new();
-        if text.chars().all(|c| c.is_ascii_digit()) && !text.is_empty() {
-            names.push(format!("metadata/v{text}.metadata.json"));
-            names.push(format!("metadata/v{text}.gz.metadata.json"));
-            names.push(format!("metadata/v{text}.metadata.json.gz"));
+        let versioned = |v: u64| {
+            ["metadata.json", "gz.metadata.json", "metadata.json.gz"]
+                .iter()
+                .map(|ext| ctx.key(&format!("metadata/v{v}.{ext}")))
+                .find(|k| ctx.listed(k).is_some())
+        };
+        let mut found = None;
+        if let Ok(hinted) = text.parse::<u64>() {
+            // The hint is written after the commit and may lag: roll forward
+            // while a next version exists, as Iceberg does.
+            let mut v = hinted;
+            found = versioned(v);
+            while let Some(next) = found.as_ref().and_then(|_| versioned(v + 1)) {
+                found = Some(next);
+                v += 1;
+            }
+            b.metadata_resolution = Some(if v == hinted {
+                "metadata/version-hint.text".into()
+            } else {
+                format!("metadata/version-hint.text (stale: names v{hinted}, v{v} is newer)")
+            });
         } else {
-            names.push(format!("metadata/{text}"));
-        }
-        for n in names {
-            let k = ctx.key(&n);
+            let k = ctx.key(&format!("metadata/{text}"));
             if ctx.listed(&k).is_some() {
                 b.metadata_resolution = Some("metadata/version-hint.text".into());
-                let j = load_json(ctx, &k).await?;
-                return Ok((k, j));
+                found = Some(k);
             }
+        }
+        if let Some(k) = found {
+            let j = load_json(ctx, &k).await?;
+            return Ok((k, j));
         }
     }
     // Heuristic: highest numbered metadata files, then last-sequence-number.
@@ -231,7 +276,6 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
             .and_then(|r| r.strip_prefix("metadata/"))
             .and_then(metadata_file_number)
     };
-    let ambiguous = candidates.len() > 1;
     let max_num = candidates.iter().filter_map(|e| num(e)).max();
     let pick: Vec<&crate::probe::ListEntry> = match max_num {
         Some(m) => candidates
@@ -263,15 +307,6 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
         warn::METADATA_HEURISTIC,
         "current metadata chosen heuristically; pass --metadata for catalog-managed tables",
     );
-    // Another branch or catalog may own a commit in the same place: files
-    // only it references would look like orphans. Orphan analysis stays on
-    // only when the chosen file descends from every other metadata file in
-    // its log window (none newer, none forked off).
-    if ambiguous && !descends_from_all(ctx, &key, &j) {
-        b.disable_orphans(
-            "metadata files outside the chosen file's history were found (another branch, catalog or failed commit?); pass --metadata or open the table through its catalog for orphan analysis",
-        );
-    }
     Ok((key, j))
 }
 
@@ -782,6 +817,138 @@ fn parse_snapshots(md: &Json) -> Vec<Snap> {
         .collect()
 }
 
+/// The time transforms of each partition spec: partition field name to
+/// `year`, `month`, `day` or `hour`. Specs without one are absent.
+#[derive(Debug, Default)]
+struct TimeTransforms {
+    by_spec: HashMap<i32, HashMap<String, String>>,
+    /// The spec of a table that never had another: what manifests that do
+    /// not record a spec id use.
+    only: Option<HashMap<String, String>>,
+}
+
+fn time_transforms(md: &Json) -> TimeTransforms {
+    let list = |v: &Json| -> HashMap<String, String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| {
+                let t = f.get("transform")?.as_str()?.to_ascii_lowercase();
+                matches!(t.as_str(), "year" | "month" | "day" | "hour")
+                    .then(|| Some((f.get("name")?.as_str()?.to_string(), t)))?
+            })
+            .collect()
+    };
+    let mut specs: Vec<(i32, HashMap<String, String>)> = md
+        .get("partition-specs")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| Some((s.get("spec-id")?.as_i64()? as i32, list(s.get("fields")?))))
+        .collect();
+    if specs.is_empty()
+        && let Some(s) = md.get("partition-spec")
+    {
+        specs.push((0, list(s)));
+    }
+    let only = match specs.as_slice() {
+        [(_, t)] if !t.is_empty() => Some(t.clone()),
+        _ => None,
+    };
+    TimeTransforms {
+        only,
+        by_spec: specs.into_iter().filter(|(_, t)| !t.is_empty()).collect(),
+    }
+}
+
+/// Partition JSON with the ordinals of time transforms (days since 1970)
+/// written as Iceberg shows them: `2026`, `2026-01`, `2026-01-02`,
+/// `2026-01-02-15`.
+fn show_time_partition(json: &str, transforms: &HashMap<String, String>) -> String {
+    let Ok(Json::Object(mut m)) = serde_json::from_str::<Json>(json) else {
+        return json.to_string();
+    };
+    for (k, v) in &mut m {
+        if let (Some(t), Some(n)) = (transforms.get(k), v.as_i64())
+            && let Some(shown) = show_ordinal(t, n)
+        {
+            *v = Json::String(shown);
+        }
+    }
+    Json::Object(m).to_string()
+}
+
+fn show_ordinal(transform: &str, n: i64) -> Option<String> {
+    let secs = |s: i64, fmt: &str| {
+        n.checked_mul(s)
+            .and_then(|x| chrono::DateTime::from_timestamp(x, 0))
+            .map(|d| d.format(fmt).to_string())
+    };
+    match transform {
+        "year" => Some(format!("{:04}", n.checked_add(1970)?)),
+        "month" => Some(format!(
+            "{:04}-{:02}",
+            n.div_euclid(12).checked_add(1970)?,
+            n.rem_euclid(12) + 1
+        )),
+        "day" => secs(86_400, "%Y-%m-%d"),
+        "hour" => secs(3_600, "%Y-%m-%d-%H"),
+        _ => None,
+    }
+}
+
+/// One level of `schema.name-mapping.default`: a name to its field id and
+/// the names below it.
+#[derive(Debug, Default)]
+struct NameMapping(HashMap<String, (Option<i32>, NameMapping)>);
+
+impl NameMapping {
+    fn parse(v: &Json) -> Self {
+        let mut m = HashMap::new();
+        for f in v.as_array().into_iter().flatten() {
+            let id = f
+                .get("field-id")
+                .and_then(Json::as_i64)
+                .and_then(|i| i32::try_from(i).ok());
+            for n in f
+                .get("names")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(n) = n.as_str() {
+                    let below = f.get("fields").map(Self::parse).unwrap_or_default();
+                    m.insert(n.to_string(), (id, below));
+                }
+            }
+        }
+        Self(m)
+    }
+
+    /// The field id of a leaf, from its Parquet path. Between a list or map
+    /// and its `element`, `key` or `value` Parquet has a repeated group.
+    fn id(&self, path: &[String]) -> Option<i32> {
+        let (first, rest) = path.split_first()?;
+        let at = |(id, below): &(Option<i32>, NameMapping), rest: &[String]| {
+            if rest.is_empty() { *id } else { below.id(rest) }
+        };
+        if let Some(f) = self.0.get(first) {
+            return at(f, rest);
+        }
+        if self.0.len() == 1
+            && let Some(element) = self.0.get("element")
+        {
+            // Writers name the element as they like (`item`, `array`).
+            let grouped = matches!(first.as_str(), "list" | "bag") && !rest.is_empty();
+            return at(element, if grouped { &rest[1..] } else { rest });
+        }
+        if self.0.contains_key("key") && self.0.contains_key("value") {
+            return self.0.get(rest.first()?).and_then(|f| at(f, &rest[1..]));
+        }
+        None
+    }
+}
+
 /// Paths of referenced metadata-type files.
 fn metadata_refs(md: &Json) -> Vec<String> {
     let mut out = Vec::new();
@@ -898,6 +1065,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
             Err(e) => {
                 incomplete = true;
+                b.partial = true;
                 b.warn(
                     warn::FILE_PROBE_FAILED,
                     format!("manifest list {} unreadable: {}", scrub(&p), e.code()),
@@ -1015,6 +1183,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
             Err(e) => {
                 incomplete = true;
+                b.partial = true;
                 b.warn(
                     warn::FILE_PROBE_FAILED,
                     format!("manifest {} unreadable: {}", scrub(&p), e.code()),
@@ -1065,6 +1234,8 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             f.1 |= is_cur;
         }
     }
+    let transforms = time_transforms(&md);
+    let mut shown: HashMap<(Option<i32>, String), String> = HashMap::new();
     // Entries are moved out of the manifests, not copied (a large table has
     // millions). A file listed by several manifests keeps the copy from a
     // current manifest (which has statistics and current partition spec).
@@ -1086,6 +1257,16 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                 e.snapshot_id = added_by;
             }
             e.spec_id = spec;
+            if let Some(t) = spec.map_or(transforms.only.as_ref(), |s| transforms.by_spec.get(&s))
+                && let Some(p) = e.partition.take()
+            {
+                e.partition = Some(
+                    shown
+                        .entry((spec, p))
+                        .or_insert_with_key(|(_, p)| show_time_partition(p, t))
+                        .clone(),
+                );
+            }
             // Only the current table's files become chunks: statistics of
             // historical entries would only take memory.
             if !is_cur {
@@ -1351,6 +1532,12 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     let page_keys = &page_keys;
+    // How files written without field ids (`add_files`) name the fields.
+    let names: Option<NameMapping> = props
+        .and_then(|o| o.get("schema.name-mapping.default"))
+        .and_then(Json::as_str)
+        .and_then(|s| serde_json::from_str::<Json>(s).ok())
+        .map(|j| NameMapping::parse(&j));
     ctx.probe_each(
         probes,
         |(_, key, size)| {
@@ -1360,7 +1547,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         |(id, _, _), r| match r {
             Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
             Ok(Some((size, footer, pages))) => {
-                super::parquet::add_footer(b, id, size, footer, pages);
+                super::parquet::add_footer_with(b, id, size, footer, pages, &|md, reg| {
+                    super::parquet::register_fields(md, reg, &|p| names.as_ref()?.id(p))
+                });
             }
             Err(e) => b.record_failure(id, &e),
         },
