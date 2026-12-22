@@ -330,11 +330,6 @@ export function fromQueries(k: { path: string; source: string }): boolean {
   return !!d && k.source === "declared" && queriesKey().trim() !== "" && !savedKeys(d.dataset.dataset_id).includes(k.path);
 }
 
-/** The query keys order is judged on. */
-export function queryKeys(): string[] {
-  return (dataset()?.keys.keys ?? []).map((k) => k.path);
-}
-
 /** Judges the dataset with `keys` as its query keys and keeps them for it
  *  (an empty list goes back to the table's own keys or its layout). */
 export function setKeys(keys: string[]) {

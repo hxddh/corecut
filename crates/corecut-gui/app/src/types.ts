@@ -301,7 +301,7 @@ export interface ScopeChoice { scope: Scope; label: string; files: number; bytes
 
 export interface Hotspot { partition: string; label: string; rules: string[]; columns: string[]; files: number; bytes: number }
 
-export interface Assumption { key: string; value: string; measured: boolean code?: Coded; }
+export interface Assumption { key: string; value: string; measured: boolean; code?: Coded; }
 export interface ScopeChoices { dirty: ScopeChoice | null; partitions: ScopeChoice[]; partition_count: number; writers: ScopeChoice[]; recent: ScopeChoice[] }
 
 export interface WriterCohort {

@@ -6,7 +6,7 @@ import { DataTable, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, fixed, num, share } from "../format";
 import * as I from "../icons";
-import { columnDrag, contextMenu, copyText, dataset, declaredKeys, fromQueries, inspectChunks, isLance, openColumn, sortable, sortBy, state, toggleKey } from "../store";
+import { columnDrag, contextMenu, copyText, dataset, declaredKeys, fromQueries, inspectChunks, isLance, openColumn, sortable, sortBy, toggleKey } from "../store";
 import type { ColumnStats } from "../types";
 import { Btn, DragChip, INPUT, PageHeader, TABLE_CLASSES, Keyed, stableRows } from "../ui";
 import { ColumnTreemap } from "../charts";
