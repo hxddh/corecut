@@ -64,6 +64,7 @@ fn scopes_forensics_matrix_and_surgery() {
         bridge().state().scope == Scope::Partition(r#"{"dt":"2026-01-01"}"#.into())
     })
     .unwrap();
+    app.wait_for("id:scope-reset").unwrap();
     app.press("id:scope-reset").unwrap();
     app.wait_for_gone("id:scope-reset", Duration::from_secs(5))
         .unwrap();
@@ -75,6 +76,7 @@ fn scopes_forensics_matrix_and_surgery() {
     })
     .unwrap();
     app.wait_for("text:dt=2026-01-04").unwrap();
+    app.wait_for("id:scope-reset").unwrap();
     app.press("id:scope-reset").unwrap();
     app.wait_for_gone("id:scope-reset", Duration::from_secs(5))
         .unwrap();
@@ -88,6 +90,7 @@ fn scopes_forensics_matrix_and_surgery() {
         bridge().state().scope == Scope::Partition(r#"{"dt":"2026-01-03"}"#.into())
     })
     .unwrap();
+    app.wait_for("id:scope-reset").unwrap();
     app.press("id:scope-reset").unwrap();
     app.wait_for_gone("id:scope-reset", Duration::from_secs(5))
         .unwrap();
@@ -105,6 +108,7 @@ fn scopes_forensics_matrix_and_surgery() {
         bridge().state().scope == Scope::Writer("spark 3.5".into())
     })
     .unwrap();
+    app.wait_for("id:scope-reset").unwrap();
     app.press("id:scope-reset").unwrap();
     app.wait_until("whole table", Duration::from_secs(5), |_| {
         bridge().state().scope == Scope::All
@@ -123,6 +127,7 @@ fn scopes_forensics_matrix_and_surgery() {
         bridge().state().scope == Scope::Partition(frag.partition.clone().unwrap())
     })
     .unwrap();
+    app.wait_for("id:scope-reset").unwrap();
     app.press("id:scope-reset").unwrap();
     app.wait_for_gone("id:scope-reset", Duration::from_secs(5))
         .unwrap();
@@ -158,6 +163,7 @@ fn scopes_forensics_matrix_and_surgery() {
     app.press("id:partition-dt=2026-01-01").unwrap();
     app.wait_for("text:Current scope").unwrap();
     app.wait_for("id:sim-scope").unwrap();
+    app.wait_for("id:scope-reset").unwrap();
     app.press("id:scope-reset").unwrap();
     app.wait_for("text:Whole table").unwrap();
 
