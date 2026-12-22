@@ -228,20 +228,26 @@ pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
     s
 }
 
-/// The command worth running next, from the findings.
-/// A shell word: as it is when it is safe, else in single quotes.
+/// A shell word: as it is when it is safe, else quoted.
 fn sh_quote(s: &str) -> String {
     let s = one_line(s);
     if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c))
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || "-_./=:@%+,".contains(c)
+                || cfg!(windows) && "\\~".contains(c)
+        })
     {
         s.to_string()
+    } else if cfg!(windows) {
+        // cmd knows no single quotes; a file name holds no double ones.
+        format!("\"{s}\"")
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 
+/// The command worth running next, from the findings.
 fn next_step(o: &Overview, archive: Option<&std::path::Path>) -> Option<String> {
     use corecut_core::model::Format;
     use corecut_core::rules::RuleId;
