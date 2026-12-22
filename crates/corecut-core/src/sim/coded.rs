@@ -390,7 +390,8 @@ mod tests {
             if p.is_dir() {
                 rust_files(&p, out);
             } else if p.extension().is_some_and(|x| x == "rs") {
-                let text = std::fs::read_to_string(&p).unwrap();
+                // Windows checks the sources out with CRLF.
+                let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
                 out.push(text.split("#[cfg(test)]").next().unwrap().to_string());
             }
         }
