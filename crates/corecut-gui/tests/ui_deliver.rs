@@ -45,6 +45,19 @@ fn copy_export_plans_history_and_rules() {
     app.press("text:File").unwrap();
     app.press("text:Open Recent").unwrap();
     app.wait_for("text:Clear Menu").unwrap();
+    // It stays open while the app works: state news is no reason to close it.
+    let before = b.state().revision;
+    assert_eq!(
+        wait(b.set_keys(vec!["v".into(), "id".into()]).unwrap()),
+        Outcome::Applied
+    );
+    assert_eq!(
+        wait(b.set_keys(vec!["id".into()]).unwrap()),
+        Outcome::Applied
+    );
+    assert!(b.state().revision > before);
+    let _ = app.wait_for_gone("text:Clear Menu", Duration::from_secs(1));
+    assert!(app.screen().shows("Clear Menu"));
     app.press_key("escape").unwrap();
     app.press_key("escape").unwrap();
 

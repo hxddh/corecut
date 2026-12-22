@@ -142,9 +142,18 @@ function closeInMain() {
 }
 
 function menus() {
+  // What the menus show of the state, each apart: setting the menus closes an
+  // open submenu, so a job's progress alone must not.
+  const hasData = computed(() => state().dataset !== null);
+  const hasAny = computed(() => hasData() || state().diff !== null);
+  const content = computed(hasContent);
+  const canRescan = computed(() => state().can_rescan);
+  const view = computed(() => state().view);
+  const pages = computed(() => JSON.stringify(visiblePages().map((p) => [p.view, p.label()])));
+  const recent = computed(() => prefs().recent);
   effect(() => {
-    const has = state().dataset !== null;
-    const open_ = has || state().diff !== null;
+    const has = hasData();
+    const open_ = hasAny();
     const settings = { label: t("menu.settings"), shortcut: shortcutOf("corecut::Settings"), onSelect: () => openSettings() };
     Menu.setApplicationMenu([
       IS_MAC && {
@@ -159,16 +168,16 @@ function menus() {
           {
             label: t("menu.openRecent"),
             submenu: [
-              ...prefs().recent.map((r) => ({ label: r.label, onSelect: () => reopen(r) })),
-              prefs().recent.length > 0 && { type: "separator" as const },
-              { label: t("menu.clearRecent"), disabled: prefs().recent.length === 0, onSelect: clearRecent },
+              ...recent().map((r) => ({ label: r.label, onSelect: () => reopen(r) })),
+              recent().length > 0 && { type: "separator" as const },
+              { label: t("menu.clearRecent"), disabled: recent().length === 0, onSelect: clearRecent },
             ],
           },
           { label: t("menu.scanFolder"), shortcut: shortcutOf("corecut::ScanFolder"), onSelect: scanFolder },
           { type: "separator" },
           { label: t("menu.compare"), shortcut: shortcutOf("corecut::Compare"), onSelect: compare },
-          { label: t("menu.rescan"), shortcut: shortcutOf("corecut::Rescan"), disabled: !state().can_rescan, onSelect: rescan },
-          { label: t("menu.rescanCompare"), shortcut: shortcutOf("corecut::RescanCompare"), disabled: !state().can_rescan, onSelect: rescanAndCompare },
+          { label: t("menu.rescan"), shortcut: shortcutOf("corecut::Rescan"), disabled: !canRescan(), onSelect: rescan },
+          { label: t("menu.rescanCompare"), shortcut: shortcutOf("corecut::RescanCompare"), disabled: !canRescan(), onSelect: rescanAndCompare },
           { type: "separator" },
           { label: t("menu.export"), disabled: !has, onSelect: () => void run(Corecut.export(false, "")) },
           { label: t("menu.exportRedacted"), disabled: !has, onSelect: () => void run(Corecut.export(true, saltPath())) },
@@ -206,15 +215,15 @@ function menus() {
       {
         label: t("menu.view"),
         submenu: [
-          ...visiblePages().map((p, i) => ({
-            label: p.label(),
+          ...(JSON.parse(pages()) as [ReturnType<typeof view>, string][]).map(([v, label], i) => ({
+            label,
             shortcut: pageAction(i) ? shortcutOf(pageAction(i)!) : undefined,
-            checked: state().view === p.view,
-            disabled: !has && p.view !== "diff",
-            onSelect: () => show(p.view),
+            checked: view() === v,
+            disabled: !has && v !== "diff",
+            onSelect: () => show(v),
           })),
           { type: "separator" },
-          { label: sidebarOpen() ? t("menu.hideSidebar") : t("menu.showSidebar"), shortcut: shortcutOf("corecut::ToggleSidebar"), disabled: !hasContent(), onSelect: () => sidebarOpen.update((o) => !o) },
+          { label: sidebarOpen() ? t("menu.hideSidebar") : t("menu.showSidebar"), shortcut: shortcutOf("corecut::ToggleSidebar"), disabled: !content(), onSelect: () => sidebarOpen.update((o) => !o) },
           { label: t("menu.drawer"), shortcut: shortcutOf("corecut::ToggleEvidence"), checked: drawerOpen(), disabled: !has, onSelect: () => drawerOpen.update((o) => !o) },
           { type: "separator" },
           { role: "toggleFullScreen" },
