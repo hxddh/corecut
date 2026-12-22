@@ -2274,9 +2274,13 @@ impl AppBridge {
     }
 
     /// Scan the current dataset's location again with `req`'s options.
-    pub fn rescan(&self, req: ScanRequest) -> Result<oneshot::Receiver<Outcome>> {
+    /// Judged with the keys it was judged with, unless `req` names others.
+    pub fn rescan(&self, mut req: ScanRequest) -> Result<oneshot::Receiver<Outcome>> {
         let uri = {
             let s = lock(&self.state);
+            if let Some(a) = s.current.as_ref().filter(|_| req.keys.is_empty()) {
+                req.keys = a.snapshot.assessment.config.keys.clone();
+            }
             s.current.as_ref().and(s.scan_uri.clone())
         };
         match uri {
@@ -2381,6 +2385,20 @@ impl StateHandle<'_> {
             let column = s.column.clone().filter(|_| s.column_picked);
             (s.view, column, s.plan.clone(), s.planned)
         });
+        // Judged with the same keys again: those only the queries name stay
+        // the queries', not declared.
+        let keys_of = |a: &Archive| a.snapshot.assessment.config.keys.clone();
+        let same = again
+            && self
+                .0
+                .current
+                .as_ref()
+                .is_some_and(|c| keys_of(c) == keys_of(&a));
+        let declared = if same {
+            self.0.declared.clone()
+        } else {
+            req.keys.clone()
+        };
         self.set_current(a, Some(corecut_core::redact::scrub(uri)));
         if let Some((view, column, plan, planned)) = kept {
             let s = &mut *self.0;
@@ -2399,10 +2417,13 @@ impl StateHandle<'_> {
         }
         let s = &mut *self.0;
         s.partial = partial;
-        s.declared = req.keys.clone();
         s.store = req.store().unwrap_or_default();
         s.scan_uri = Some(uri.to_string());
-        s.scan_options = req.clone();
+        s.scan_options = ScanRequest {
+            keys: declared.clone(),
+            ..req.clone()
+        };
+        s.declared = declared;
     }
 
     /// The same dataset, completed (a scan's second phase): keep the view,

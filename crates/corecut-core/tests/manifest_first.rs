@@ -213,9 +213,11 @@ async fn a_million_files_scan_from_their_manifests() {
         bytes.len() >> 20
     );
     assert_eq!(s.assessment.totals.active_data_files, files as u64);
-    let keys = &s.assessment.keys.keys;
+    // Written in `ts` order: a candidate, since nobody named a query key.
+    let keys = &s.assessment.keys;
+    assert!(keys.keys.is_empty(), "{keys:?}");
     assert_eq!(
-        keys.first().map(|k| k.path.as_str()),
+        keys.layout.as_ref().map(|k| k.path.as_str()),
         Some("ts"),
         "{keys:?}"
     );

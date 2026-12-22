@@ -126,10 +126,11 @@ def parquet_case(cc, w, name):
     parts = {"plain": [""], "partitioned": [f"/month={m:02d}" for m in range(1, 9)] + ["/month=__HIVE_DEFAULT_PARTITION__"]}.get(name, [""])
     os.makedirs(src)
     seen = None
+    many = name == "many"
     for p in parts:
         os.makedirs(src + p, exist_ok=True)
-        for i in range(6):
-            t = events(60_000, i, skew=name == "skewed", extra=name == "evolved" and i >= 3)
+        for i in range(1_200 if many else 6):
+            t = events(300 if many else 60_000, i % 6, skew=name == "skewed", extra=name == "evolved" and i >= 3)
             seen = t
             pq.write_table(t, f"{src}{p}/{i}.parquet", compression="snappy", row_group_size=30_000)
     q = [f"user_id = {42 if name == 'skewed' else user_of(seen)}"]
@@ -253,7 +254,7 @@ def spark_case(cc, w, fmt, name):
     before = spark_rows(sp, table)
     v = next(u for u in iter(lambda: user_of(last), None) if u % 7 != 1)
     q = [f"user_id = {42 if name == 'skewed' else v}"]
-    plan = ["--order-by", "user_id", "--target-file-mb", "2"]
+    plan = ["--order-by", "user_id", "--target-file-mb", "1" if part else "2"]
     sample = ["--sample-mb", "64"] if name == "skewed" else []
     cc.scan(loc, f"{w}/b.corecut", "--key", "user_id")
     dialect = "iceberg" if fmt == "iceberg" else "spark"
@@ -268,7 +269,7 @@ def spark_case(cc, w, fmt, name):
 
 
 CASES = {
-    "parquet": [(n, parquet_case) for n in ("plain", "partitioned", "skewed", "evolved")],
+    "parquet": [(n, parquet_case) for n in ("plain", "partitioned", "skewed", "evolved", "many")],
     "lance": [(n, lance_case) for n in ("scalar", "vector", "deleted", "blob")],
     "iceberg": [(n, lambda cc, w, n: spark_case(cc, w, "iceberg", n)) for n in ("plain", "partitioned", "days", "skewed", "deleted", "evolved")],
     "delta": [(n, lambda cc, w, n: spark_case(cc, w, "delta", n)) for n in ("plain", "partitioned", "skewed", "deleted", "evolved")],

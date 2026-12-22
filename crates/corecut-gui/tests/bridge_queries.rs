@@ -48,6 +48,17 @@ fn queries_plan_and_proof() {
     let keys = b.current().unwrap().snapshot.assessment.config.keys.clone();
     assert_eq!(keys, ["id"]);
 
+    // Scanned again without naming keys: judged the same at once, and the
+    // query's column is still the query's, not a declared key.
+    assert_eq!(
+        wait(b.rescan(ScanRequest::default()).unwrap()),
+        Outcome::Applied
+    );
+    let keys = b.current().unwrap().snapshot.assessment.config.keys.clone();
+    assert_eq!(keys, ["id"]);
+    assert_eq!(b.state().queries, text);
+    assert!(b.state().scan_options.keys.is_empty());
+
     // One payback: what is rewritten over what one round saves.
     let plan = SimPlan {
         order_by: vec!["id".into()],

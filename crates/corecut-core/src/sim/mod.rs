@@ -560,13 +560,12 @@ pub(crate) fn parts_after<'a>(
         .map(|(p, b)| {
             let bytes = data_bytes * b as f64 / total;
             let files = bytes / target as f64;
-            // OPTIMIZE rounds down.
-            let files = if s.dataset.meta.format == Format::Delta {
-                files.floor()
-            } else {
-                files.ceil()
-            };
+            // OPTIMIZE rounds down, so a file may pass the target and still
+            // hold one row group.
+            let delta = s.dataset.meta.format == Format::Delta;
+            let files = if delta { files.floor() } else { files.ceil() };
             let files = (files as u64).max(1);
+            let rg_target = if delta { 128.0 * MIB as f64 } else { rg_target };
             let units = ((bytes / rg_target).ceil() as u64).max(files);
             (p, PartAfter { files, units })
         })

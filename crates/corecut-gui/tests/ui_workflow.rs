@@ -25,6 +25,14 @@ fn drop_rescan_close_and_chinese() {
     app.drop_files("id:workbench", vec![format!("file://{}", data.display())])
         .unwrap();
     app.wait_for("id:telemetry").unwrap();
+    // Declare the column queries filter on: the layout alone names none (7.0).
+    app.press("id:nav-columns").unwrap();
+    app.press("id:columns-table >> text:id").unwrap();
+    app.press("id:col-key").unwrap();
+    app.press("id:nav-findings").unwrap();
+    app.wait_for("id:finding-R3").unwrap();
+    app.wait_for("text:Out-of-order data: overlapping zone maps")
+        .unwrap();
     let opts = corecut_gui::bridge().state().scan_options;
     assert_eq!(opts.max_requests, Some(5000));
 
@@ -42,6 +50,13 @@ fn drop_rescan_close_and_chinese() {
         Some(5000)
     );
 
+    // Still judged by that key: the finding never goes away.
+    let snap = corecut_gui::bridge().current().unwrap();
+    assert_eq!(snap.snapshot.assessment.config.keys, ["id"]);
+    app.wait_for("text:Out-of-order data: overlapping zone maps")
+        .unwrap();
+    app.press("id:nav-overview").unwrap();
+
     for label in [
         "Your queries, one per line",
         "Fix this first",
@@ -57,6 +72,7 @@ fn drop_rescan_close_and_chinese() {
     close_settings(&mut app);
     app.wait_for("text:健康分").unwrap();
     app.wait_for("text:概要").unwrap();
+    app.press("id:nav-findings").unwrap();
     app.wait_for("text:数据乱序：Zone Map 区间重叠").unwrap();
     app.wait_for("text:文件").unwrap(); // the File menu
     assert_finite_layout(&app);

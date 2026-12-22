@@ -141,7 +141,9 @@ fn scopes_forensics_matrix_and_surgery() {
     app.press("id:rewrite-dirty").unwrap();
     app.wait_for("id:surgical").unwrap();
     let sql = bridge().script("duckdb", None).unwrap();
-    assert!(sql.contains("WHERE (\"dt\" = "), "{sql}");
+    // The partitions rewritten are the directories copied (7.0).
+    assert!(sql.contains("/dt=2026-01-01/**/*.parquet'"), "{sql}");
+    assert!(!sql.contains("/dt=2026-01-03/"), "{sql}");
     let cmd = bridge().repro_command();
     assert!(cmd.contains("--rewrite dirty"), "{cmd}");
     assert_finite_layout(&app);

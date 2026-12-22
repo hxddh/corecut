@@ -24,6 +24,11 @@ fn copy_export_plans_history_and_rules() {
         ),
         Outcome::Applied
     );
+    // Declared: the layout alone names no query key (7.0).
+    assert_eq!(
+        wait(b.set_keys(vec!["id".into()]).unwrap()),
+        Outcome::Applied
+    );
     let mut app = linux_app();
     app.wait_for("id:telemetry").unwrap();
 
