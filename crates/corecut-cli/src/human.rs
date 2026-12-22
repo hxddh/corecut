@@ -1318,7 +1318,9 @@ pub fn auto_plan(a: &AutoPlan) -> String {
             );
         }
     }
-    let _ = writeln!(s, "  assumes:");
+    if !a.assumptions.is_empty() {
+        let _ = writeln!(s, "  assumes:");
+    }
     for x in &a.assumptions {
         let _ = writeln!(s, "    {}", one_line(x));
     }
