@@ -17,6 +17,7 @@ pub mod location;
 pub mod metrics;
 pub mod model;
 pub mod probe;
+pub mod prove;
 pub mod redact;
 pub mod report;
 pub mod rules;
@@ -25,6 +26,7 @@ pub mod scope;
 pub mod sim;
 pub mod sql;
 pub mod thrift_lite;
+pub mod workload;
 
 pub use error::{CoreError, ErrorInfo, Result, Warning};
 pub use location::Location;

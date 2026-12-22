@@ -15,26 +15,23 @@ import { Badge, Btn, Card, FOCUS_RING, Icon, PageHeader, TABLE_CLASSES, Keyed, s
 /** The plan in view, held against the rescan: predicted and actual. */
 function PredictionCard() {
   const c = () => state().prediction!;
-  const row = (label: string, k: { predicted: number; actual: number; error: string | null; in_points?: boolean }, f: (v: number) => string, testID: string) => (
-    <View testID={testID} class="flex-row items-center gap-3">
-      <Text class="w-[200px] text-[13px] text-muted-foreground line-clamp-1">{label}</Text>
-      <Text class="w-[110px] text-right text-[13px] tabular-nums text-foreground">{f(k.predicted)}</Text>
-      <Text class="w-[110px] text-right text-[13px] tabular-nums text-foreground">{f(k.actual)}</Text>
-      <Text class="w-[70px] text-right text-[12px] tabular-nums text-muted-foreground">{k.error === null ? "–" : k.in_points ? t("diff.points", { v: `${Number(k.error) >= 0 ? "+" : ""}${(Number(k.error) * 100).toFixed(1)}` }) : signed(Math.round(Number(k.error) * 100)) + "%"}</Text>
-    </View>
-  );
+  const within = () => c().passed && c().prediction_ok !== false;
+  const cell = (b: number | null) => <Text class="w-[110px] text-right text-[13px] tabular-nums text-foreground">{b === null ? "–" : bytes(b)}</Text>;
   return (
-    <Card title={t("diff.predTitle")} testID="prediction" action={<Badge label={c().within ? t("diff.predWithin") : t("diff.predOff")} tone={c().within ? "text-good" : "text-high"} testID="prediction-verdict" />}>
+    <Card title={t("diff.predTitle")} testID="prediction" action={<Badge label={within() ? t("diff.predWithin") : t("diff.predOff")} tone={within() ? "text-good" : "text-high"} testID="prediction-verdict" />}>
       <Text class="text-[12px] text-muted-foreground">{t("diff.predHint")}</Text>
       <View class="flex-row items-center gap-3">
         <Text class="w-[200px] text-[12px] text-muted-foreground" />
         <Text class="w-[110px] text-right text-[12px] text-muted-foreground">{t("diff.predicted")}</Text>
         <Text class="w-[110px] text-right text-[12px] text-muted-foreground">{t("diff.actual")}</Text>
-        <Text class="w-[70px]" />
       </View>
-      {row(t("diff.files"), c().files, (v) => count(v), "pred-files")}
-      {row(t("diff.data"), c().data_bytes, (v) => bytes(v), "pred-bytes")}
-      <If when={c().key_read && c().key}>{row(t("diff.predRead", { key: c().key ?? "" }), c().key_read!, (v) => pct(v), "pred-read")}</If>
+      {c().queries.map((q) => (
+        <View testID="pred-read" class="flex-row items-center gap-3">
+          <Text class="w-[200px] text-[13px] text-muted-foreground line-clamp-1">{q.text}</Text>
+          {cell(q.predicted_bytes)}
+          {cell(q.after_bytes)}
+        </View>
+      ))}
     </Card>
   );
 }

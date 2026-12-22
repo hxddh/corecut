@@ -351,7 +351,7 @@ export interface State {
   sample: SampleReport | null;
   diff: DiffReport | null;
   /** The plan in view held against the rescan (after Rescan and Compare). */
-  prediction: PredictionCheck | null;
+  prediction: Proof | null;
   diff_paths: [string | null, string | null];
   busy: Busy[];
   last_error: ErrorInfo | null;
@@ -466,20 +466,21 @@ export interface ColumnPhysics {
   structural_encodings?: Record<string, number>;
 }
 
-export interface Checked {
-  predicted: number;
-  actual: number;
-  error: string | null;
-  /** `error` is in points of a share (actual − predicted), not relative. */
-  in_points?: boolean;
+/** One query of a proof (`ProofQuery` in Rust). */
+export interface ProofQuery {
+  text: string;
+  before_bytes: number | null;
+  predicted_bytes: number | null;
+  after_bytes: number | null;
+  times_less: number | null;
+  verdict: "delivered" | "partly" | "not_delivered" | "unchanged" | "worse" | "less" | "more" | "unknown";
 }
 
-export interface PredictionCheck {
-  files: Checked;
-  data_bytes: Checked;
-  key_read?: Checked;
-  key?: string;
-  within: boolean;
+/** What a rewrite delivered (`Proof` in Rust). */
+export interface Proof {
+  queries: ProofQuery[];
+  prediction_ok: boolean | null;
+  passed: boolean;
 }
 
 /** Small files per partition per time bucket (`PartitionHeat` in Rust). */

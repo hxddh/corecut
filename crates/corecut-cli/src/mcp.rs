@@ -34,6 +34,7 @@ use corecut_core::scan::{ScanOptions, scan_with};
 use corecut_core::scope::{self, Scope};
 use corecut_core::sim::{self, SimPlan};
 use corecut_core::sql::{Exposure, SandboxOptions, SandboxSession};
+use corecut_core::workload::Query;
 use corecut_core::{Location, redact::Redactor};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -242,6 +243,7 @@ fn tools() -> Value {
         props
     };
     let scope = json!({"type": "string", "description": "Part of the dataset: all, dirty, partition=k=v[/k=v], writer=<created_by>, recent=24h"});
+    let queries = json!({"type": "array", "items": {"type": "string"}, "description": "Queries the table serves, each its conditions joined with AND, e.g. \"user_id = 42 AND ts >= '2026-01-01'\" (=, <, <=, >, >=, BETWEEN a AND b, IN (…); on Lance also vector(col, k)). Results show ? for every value"});
     let mut list = json!([
         {
             "name": "scan_dataset",
@@ -261,8 +263,8 @@ fn tools() -> Value {
         },
         {
             "name": "get_overview_and_findings",
-            "description": "Health score, totals, findings with evidence SQL ids, and per-column physics summary of an archive.",
-            "inputSchema": {"type": "object", "properties": {"archive": archive, "scope": scope}, "required": ["archive"]}
+            "description": "Health score, totals, findings with evidence SQL ids, and per-column physics summary of an archive. With `queries`, also what each one reads now and which of its columns skip nothing.",
+            "inputSchema": {"type": "object", "properties": {"archive": archive, "scope": scope, "queries": queries}, "required": ["archive"]}
         },
         {
             "name": "inspect_forensics",
@@ -285,6 +287,21 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {"before": archive, "after": archive}, "required": ["before", "after"]}
         },
         {
+            "name": "prove_rewrite",
+            "description": "Did a rewrite deliver? For each query: the bytes it read before, what the plan predicted (when order_by etc. repeat it) and the bytes it reads after, with a verdict; and whether live rows and columns are all still there. Bytes, not time; metadata, not contents. Works whoever ran the rewrite.",
+            "inputSchema": {"type": "object", "properties": {
+                "before": archive,
+                "after": archive,
+                "queries": queries,
+                "order_by": {"type": "array", "items": {"type": "string"}},
+                "curve": {"type": "string", "enum": ["none", "zorder", "z-order", "z_order", "hilbert"]},
+                "codec": {"type": "string", "description": "e.g. zstd:3"},
+                "bloom": {"type": "array", "items": {"type": "string"}},
+                "target_file_mb": {"type": "integer", "minimum": 1},
+                "rewrite": {"type": "string", "enum": ["full", "dirty"]}
+            }, "required": ["before", "after", "queries"]}
+        },
+        {
             "name": "rank_datasets",
             "description": "Rank every dataset of a history folder (snapshots kept with --keep-history) by waste or health, using each dataset's latest snapshot: which tables to maintain first.",
             "inputSchema": {"type": "object", "properties": {
@@ -305,6 +322,7 @@ fn tools() -> Value {
                 "target_file_mb": {"type": "integer", "minimum": 1},
                 "scope": scope,
                 "rewrite": {"type": "string", "enum": ["full", "dirty"], "description": "dirty: rewrite only the partitions (files) a finding points at, best return first"},
+                "queries": queries,
                 "query": {"type": "string", "description": "Query shape for the pruning funnel: point or range:<percent> on the key column, or predicates on named columns combined with AND (point:user_id,range:ts:5); optionally +partition"},
                 "auto": {"type": "boolean", "description": "Choose the plan for `query` (with target_file_mb, scope, emit_sql, table); not with order_by, curve, codec, bloom, rewrite or sample_mb"},
                 "sample_mb": {"type": "integer", "minimum": 1, "maximum": MAX_SAMPLE_MB},
@@ -355,6 +373,7 @@ fn tool_traits(name: &str) -> (&'static str, bool, bool) {
         "inspect_forensics" => ("Writer forensics", true, false),
         "inspect_column_physics" => ("Column physics", true, false),
         "diff_snapshots" => ("Compare snapshots", true, false),
+        "prove_rewrite" => ("Prove a rewrite", true, false),
         "rank_datasets" => ("Rank datasets", true, false),
         "simulate_relayout" => ("Simulate relayout", true, true),
         "run_evidence_sql" => ("Run evidence SQL", true, false),
@@ -427,6 +446,14 @@ fn output_schema(name: &str) -> Value {
         }),
         &["rule", "title", "severity", "affected_bytes"],
     );
+    let reads = json!({"type": ["object", "null"], "properties": {
+        "files": int, "units": int, "bytes": int, "total_bytes": int,
+        "delete_bytes": int, "unpruned": arr(string.clone()), "basis": string
+    }});
+    let views = arr(obj(
+        json!({"text": string, "reads": reads, "predicted": reads, "reason": string}),
+        &["text"],
+    ));
     let overview = obj(
         json!({
             "dataset": dataset,
@@ -447,7 +474,8 @@ fn output_schema(name: &str) -> Value {
                 json!({"lo": int, "hi": int, "files": int, "bytes": int}),
                 &["lo", "hi", "files", "bytes"],
             )),
-            "scope": object
+            "scope": object,
+            "queries": views
         }),
         &[
             "dataset",
@@ -642,6 +670,54 @@ fn output_schema(name: &str) -> Value {
                 ],
             )
         }
+        "prove_rewrite" => {
+            let side = obj(
+                json!({"location": string, "format": string, "scanned_at_ms": int, "files": int, "units": int, "data_bytes": int}),
+                &["location", "format"],
+            );
+            let query = obj(
+                json!({
+                    "text": string,
+                    "before_bytes": nullable("integer"),
+                    "predicted_bytes": nullable("integer"),
+                    "after_bytes": nullable("integer"),
+                    "times_less": nullable("number"),
+                    "verdict": {"type": "string", "enum": [
+                        "delivered", "partly", "not_delivered", "unchanged", "worse", "less", "more", "unknown"
+                    ]},
+                    "measured": boolean,
+                    "before": reads,
+                    "predicted": reads,
+                    "after": reads,
+                    "reason": string
+                }),
+                &["text", "verdict"],
+            );
+            let names = arr(string.clone());
+            obj(
+                json!({
+                    "before": side,
+                    "after": side,
+                    "queries": arr(query),
+                    "integrity": obj(
+                        json!({
+                            "rows_before": nullable("integer"),
+                            "rows_after": nullable("integer"),
+                            "rows_match": nullable("boolean"),
+                            "columns_missing": names,
+                            "columns_added": names,
+                            "columns_retyped": names,
+                            "note": string
+                        }),
+                        &["rows_match", "columns_missing"],
+                    ),
+                    "prediction_ok": nullable("boolean"),
+                    "passed": boolean,
+                    "basis_notes": arr(obj(json!({"code": string, "text": string}), &["code", "text"]))
+                }),
+                &["queries", "integrity", "passed", "basis_notes"],
+            )
+        }
         "rank_datasets" => obj(
             json!({"datasets": arr(obj(
                 json!({
@@ -716,7 +792,8 @@ fn output_schema(name: &str) -> Value {
                         "sample_rows": int,
                         "sample_wire_bytes": int
                     }},
-                    "script": nullable("string")
+                    "script": nullable("string"),
+                    "queries": views
                 }),
                 &["projection", "sample", "script"],
             )
@@ -826,6 +903,48 @@ fn str_arg<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
 
 fn need<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
     str_arg(args, k).ok_or_else(|| CoreError::InvalidArgument(format!("missing argument `{k}`")))
+}
+
+/// The `queries` argument.
+fn queries_arg(args: &Value) -> Result<Vec<Query>> {
+    str_list(args, "queries")
+        .iter()
+        .map(|q| Query::parse(q))
+        .collect()
+}
+
+/// A plan from the tool's arguments; the funnel follows `query`, else the
+/// first of `queries`.
+fn plan_arg(args: &Value, queries: &[Query]) -> Result<SimPlan> {
+    Ok(SimPlan {
+        order_by: str_list(args, "order_by"),
+        curve: str_arg(args, "curve").unwrap_or("none").parse()?,
+        codec: str_arg(args, "codec").map(str::parse).transpose()?,
+        bloom: str_list(args, "bloom"),
+        target_file_mb: args
+            .get("target_file_mb")
+            .and_then(Value::as_u64)
+            .unwrap_or(512),
+        rewrite: str_arg(args, "rewrite").unwrap_or("full").parse()?,
+        query: match str_arg(args, "query") {
+            Some(q) => q.parse()?,
+            None => queries.iter().find_map(Query::shape).unwrap_or_default(),
+        },
+    })
+}
+
+/// What each query reads, its values left out: they never leave here.
+fn views(
+    s: &Snapshot,
+    queries: &[Query],
+    plan: Option<&SimPlan>,
+    measured: Option<&sim::Measured>,
+) -> Result<Value> {
+    if queries.is_empty() {
+        return Ok(json!([]));
+    }
+    let v = corecut_core::workload::view(s, queries, plan.map(|p| (p, measured)), false)?;
+    Ok(serde_json::to_value(v).unwrap_or_default())
 }
 
 impl Server {
@@ -990,6 +1109,10 @@ impl Server {
                     v["scope"] =
                         serde_json::to_value(scope::summary(&a.snapshot, &sc)?).unwrap_or_default();
                 }
+                let queries = queries_arg(args)?;
+                if !queries.is_empty() {
+                    v["queries"] = views(&s, &queries, None, None)?;
+                }
                 Ok(v)
             }
             "inspect_forensics" => {
@@ -1031,28 +1154,8 @@ impl Server {
             "simulate_relayout" => {
                 let a = self.archive(need(args, "archive")?)?;
                 let (snap, sc) = scoped(&a.snapshot, args)?;
-                let strings = |k: &str| -> Vec<String> {
-                    args.get(k)
-                        .and_then(Value::as_array)
-                        .map(|v| {
-                            v.iter()
-                                .filter_map(|x| x.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                let plan = SimPlan {
-                    order_by: strings("order_by"),
-                    curve: str_arg(args, "curve").unwrap_or("none").parse()?,
-                    codec: str_arg(args, "codec").map(str::parse).transpose()?,
-                    bloom: strings("bloom"),
-                    target_file_mb: args
-                        .get("target_file_mb")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(512),
-                    rewrite: str_arg(args, "rewrite").unwrap_or("full").parse()?,
-                    query: str_arg(args, "query").unwrap_or("point").parse()?,
-                };
+                let queries = queries_arg(args)?;
+                let plan = plan_arg(args, &queries)?;
                 if args.get("auto").and_then(Value::as_bool) == Some(true) {
                     if let Some(k) = [
                         "order_by",
@@ -1084,9 +1187,7 @@ impl Server {
                         },
                     )?;
                     let mut data = crate::commands::auto_data(&a);
-                    if let Some(m) = data.as_object_mut() {
-                        m.remove("check");
-                    }
+                    data["queries"] = views(&snap, &queries, a.plan.as_ref(), None)?;
                     return Ok(data);
                 }
                 let (projection, sample) = match args.get("sample_mb").and_then(Value::as_u64) {
@@ -1145,7 +1246,40 @@ impl Server {
                         )
                     })
                     .transpose()?;
-                Ok(json!({ "projection": projection, "sample": sample, "script": script }))
+                let queries = views(
+                    &snap,
+                    &queries,
+                    Some(&plan),
+                    sample.as_ref().map(|r| &r.measured),
+                )?;
+                Ok(
+                    json!({ "projection": projection, "sample": sample, "script": script, "queries": queries }),
+                )
+            }
+            "prove_rewrite" => {
+                let b = self.archive(need(args, "before")?)?;
+                let a = self.archive(need(args, "after")?)?;
+                let queries = queries_arg(args)?;
+                let planned = [
+                    "order_by",
+                    "curve",
+                    "codec",
+                    "bloom",
+                    "target_file_mb",
+                    "rewrite",
+                ]
+                .iter()
+                .any(|k| args.get(*k).is_some_and(|v| !v.is_null()));
+                let plan = planned.then(|| plan_arg(args, &queries)).transpose()?;
+                let p = corecut_core::prove::prove(
+                    &b.snapshot,
+                    &a.snapshot,
+                    &queries,
+                    plan.as_ref(),
+                    None,
+                    false,
+                )?;
+                Ok(serde_json::to_value(p).unwrap_or_default())
             }
             "run_evidence_sql" => {
                 let a = self.archive(need(args, "archive")?)?;

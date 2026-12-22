@@ -23,6 +23,7 @@ pub use corecut_core::forensics::{
     HEAT_BUCKETS, HEAT_PARTITIONS, HeatCell, HeatPartition, PartitionHeat, partition_heat,
 };
 use corecut_core::probe::{Budget, ProbeCx, ProbeTelemetry, StoreOptions, reader_for};
+use corecut_core::prove::{Proof, prove};
 use corecut_core::redact::Redactor;
 use corecut_core::report::{self, ColumnPhysics};
 use corecut_core::rules::RuleConfig;
@@ -32,6 +33,7 @@ use corecut_core::sim::sample::{SampleOptions, SampleReport};
 use corecut_core::sim::scripts::{Dialect, ScriptOptions};
 use corecut_core::sim::{self, AutoPlan, Projection, SimPlan};
 use corecut_core::sql::{QueryResult, SandboxOptions, SandboxSession};
+use corecut_core::workload::Query;
 use corecut_core::{Location, keycodec::KeyKind};
 use futures::channel::oneshot;
 use serde::{Deserialize, Serialize};
@@ -255,7 +257,7 @@ pub struct StateView {
     pub diff: Option<report::DiffReport>,
     /// The plan in view held against the rescan (what it predicted, what
     /// the table shows now); only after Rescan and Compare.
-    pub prediction: Option<sim::PredictionCheck>,
+    pub prediction: Option<Proof>,
     pub diff_paths: (Option<String>, Option<String>),
     pub busy: Vec<Busy>,
     pub last_error: Option<ErrorInfo>,
@@ -313,7 +315,7 @@ struct State {
     before: Option<Slot>,
     after: Option<Slot>,
     diff: Option<report::DiffReport>,
-    prediction: Option<sim::PredictionCheck>,
+    prediction: Option<Proof>,
     running: BTreeMap<JobKind, Running>,
     last_error: Option<ErrorInfo>,
     drawer: Option<Drawer>,
@@ -403,9 +405,20 @@ fn show_rescan(
     // The plan in view, if one was made, against what the table shows now.
     let plan = s.0.plan.clone();
     let prediction = (plan != SimPlan::default())
-        .then(|| sim::project(&before.snapshot, &plan, None).ok())
-        .flatten()
-        .map(|p| sim::check(&p, &after.snapshot));
+        .then(|| {
+            let filled = sim::project(&before.snapshot, &plan, None).ok()?.plan;
+            let q = Query::lookup_in(&before.snapshot, filled.order_by.first()?)?;
+            prove(
+                &before.snapshot,
+                &after.snapshot,
+                &[q],
+                Some(&plan),
+                None,
+                false,
+            )
+            .ok()
+        })
+        .flatten();
     s.show_scan(Arc::clone(&after), partial, uri, req);
     let st = &mut *s.0;
     st.diff = Some(report::diff(before, &after));

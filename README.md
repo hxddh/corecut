@@ -102,7 +102,9 @@ corecut sim events.corecut --order-by event_time --rewrite dirty --query range:5
   --emit-sql iceberg --table prod.db.events
 corecut scan s3://bucket/warehouse/events --key event_time  # the column queries filter on
 corecut sim events.corecut --auto --query point:user_id,range:event_time:5   # the plan that pays back soonest
-corecut sim before.corecut --order-by event_time --check after.corecut   # did the rewrite do what it said?
+corecut inspect events.corecut --query "user_id = 42 AND event_time >= '2026-01-01'"   # what your query reads now
+corecut sim events.corecut --auto --queries queries.txt --emit-sql iceberg --table prod.db.events   # the fix, and what they will read
+corecut prove before.corecut after.corecut --queries queries.txt --order-by event_time -o proof.html   # did it deliver?
 corecut diff before.corecut after.corecut --annotations github   # what got worse, and which writer/partition did it
 corecut report events.corecut -o events.html            # or .md: the diagnosis to share
 corecut scan s3://bucket/warehouse/events --fail-on high --annotations github   # a CI gate
@@ -151,10 +153,31 @@ names the columns queries filter on; order is judged on them only. Without
 it, the table's own sort order or its layout decides, and the overview says
 which.
 
-`sim … --check after.corecut` holds a fix plan against the snapshot taken
-after the rewrite ran, whoever ran it (Spark, S3 Tables, Glue, a managed
-optimizer): predicted and actual files, data and what a lookup on the sort
-key reads. In the app, Rescan and Compare shows the same next to the plan.
+**Your queries.** `--query "…"` (repeatable) and `--queries <file>` (one a
+line, `#` for comments) take the conditions your queries filter on, joined
+with AND: `=`, `<`, `<=`, `>`, `>=`, `BETWEEN a AND b`, `IN (…)`; text and
+dates in `'…'`, unusual column names in `"…"`; on Lance also
+`vector(col, k)`. `inspect` shows what each one reads now (bytes, row
+groups, and the columns that skip nothing), `sim` what it will read after
+the plan, `prove` what it read before, was predicted to read and reads
+after the rewrite, whoever ran it (Spark, S3 Tables, Glue, a managed
+optimizer). `prove` repeats the plan's flags (`--order-by …`) to hold the
+result to its prediction, checks that live rows and columns are all still
+there, writes the proof as one HTML page or Markdown (`-o`), and with
+`--fail-on-undelivered` exits with status 6 when a predicted gain did not
+come, a query reads more than before, or rows or columns do not match.
+A query that gained only part of what was predicted is reported as partly
+delivered and does not fail.
+
+Reads are replayed on recorded min/max values: bytes with every column
+selected, not time, and before a page index or Bloom filter skips more.
+Predictions sort by the first `--order-by` column; there is none (and the
+reason is given) for Z-order, for values that own much of the data unless
+sampled (`sim --sample-mb`), and for vector searches. Lance keeps no
+min/max: lookups are modelled from index coverage, and `prove --measured`
+takes the numbers its maintenance script measured. Values in queries show
+as `?` in every output unless `--show-values` is given, are never written
+to a snapshot, and are never returned over MCP.
 
 `--keep-history <dir>` keeps every scan's snapshot in a folder, named after
 the dataset, the scan time (to the millisecond) and the dataset id, never

@@ -67,12 +67,14 @@ fn declared_keys_judge_order_and_rescans_check_the_plan() {
         Outcome::Applied
     );
     let s = b.state();
-    let c = s.prediction.expect("a prediction check");
-    assert_eq!(c.key.as_deref(), Some("id"));
-    // Nothing was rewritten: the files are as they were, not as predicted.
+    let c = s.prediction.expect("a proof");
+    assert_eq!(c.queries[0].text, "id = ?");
+    // Nothing was rewritten: the lookup reads what it read, rows unchanged.
+    assert_eq!(c.queries[0].before_bytes, c.queries[0].after_bytes);
+    assert_eq!(c.integrity.rows_match, Some(true));
     assert_eq!(
-        c.files.actual,
-        s.diff.unwrap().after.totals.active_data_files as f64
+        c.after.files,
+        s.diff.unwrap().after.totals.active_data_files
     );
     // The rescan was judged with the same keys.
     assert_eq!(

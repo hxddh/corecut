@@ -17,7 +17,8 @@ pub mod exit {
     pub const PARTIAL: u8 = 3;
     pub const CANCELLED: u8 = 4;
     pub const SQL_DENIED: u8 = 5;
-    /// A finding at or above `--fail-on`'s severity.
+    /// A finding at or above `--fail-on`'s severity, or a rewrite that did
+    /// not deliver (`prove --fail-on-undelivered`).
     pub const FINDINGS: u8 = 6;
 }
 
@@ -69,6 +70,52 @@ pub struct StoreArgs {
     /// AWS profile to sign with (wins over AWS_ACCESS_KEY_ID and AWS_PROFILE).
     #[arg(long)]
     pub profile: Option<String>,
+}
+
+/// The queries a table serves.
+#[derive(Debug, clap::Args, Clone, Default)]
+pub struct QueryArgs {
+    /// A query: conditions joined with AND, e.g. "user_id = 42 AND ts >= '2026-01-01'"
+    /// (=, <, <=, >, >=, BETWEEN a AND b, IN (…); on Lance also vector(col, k)). Repeatable.
+    /// `sim` also takes one shape without values: point, range:5, or on
+    /// named columns point:user_id,range:ts:5; +partition adds a partition filter.
+    #[arg(long, value_name = "QUERY")]
+    pub query: Vec<String>,
+    /// A file with one query a line (# for comments).
+    #[arg(long, value_name = "FILE")]
+    pub queries: Option<PathBuf>,
+    /// Keep the queries' values in the output (by default each shows as ?).
+    #[arg(long)]
+    pub show_values: bool,
+}
+
+/// A rewrite plan.
+#[derive(Debug, clap::Args, Clone, Default)]
+pub struct PlanArgs {
+    /// Sort columns, comma separated.
+    #[arg(long, value_delimiter = ',')]
+    pub order_by: Vec<String>,
+    /// Clustering curve over the sort columns: zorder or hilbert.
+    #[arg(long)]
+    pub curve: Option<String>,
+    /// Target codec, e.g. zstd:3, snappy.
+    #[arg(long)]
+    pub codec: Option<String>,
+    /// Bloom filter columns, comma separated.
+    #[arg(long, value_delimiter = ',')]
+    pub bloom: Vec<String>,
+    /// Target file size in MiB (default: 512).
+    #[arg(long)]
+    pub target_file_mb: Option<u64>,
+    /// full (default), or dirty: only the partitions (files) a finding points at.
+    #[arg(long)]
+    pub rewrite: Option<String>,
+    /// Choose the plan: the query keys sorted alone or on a curve, a
+    /// Bloom filter or not, a full or surgical rewrite (ZSTD where a
+    /// rule asks for it), ranked by the queries the rewrite takes to
+    /// pay back for the first --query.
+    #[arg(long, conflicts_with_all = ["order_by", "curve", "codec", "bloom", "rewrite"])]
+    pub auto: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -134,7 +181,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show the overview, one column, or one file of a snapshot.
+    /// Show the overview, what your queries read, one column, or one file of a snapshot.
     Inspect {
         archive: PathBuf,
         /// Column name, path or field id.
@@ -160,6 +207,8 @@ pub enum Command {
         /// The scopes this dataset offers.
         #[arg(long, conflicts_with_all = ["column", "file_id"])]
         scopes: bool,
+        #[command(flatten)]
+        workload: QueryArgs,
         #[arg(long)]
         price_profile: Option<PathBuf>,
         #[command(flatten)]
@@ -191,39 +240,17 @@ pub enum Command {
         /// `--order-by` is not given.
         #[arg(long = "key", value_name = "COLUMN")]
         keys: Vec<String>,
-        /// Sort columns, comma separated.
-        #[arg(long, value_delimiter = ',')]
-        order_by: Vec<String>,
-        /// Clustering curve over the sort columns: zorder or hilbert.
-        #[arg(long, default_value = "none")]
-        curve: String,
-        /// Target codec, e.g. zstd:3, snappy.
-        #[arg(long)]
-        codec: Option<String>,
-        /// Bloom filter columns, comma separated.
-        #[arg(long, value_delimiter = ',')]
-        bloom: Vec<String>,
-        #[arg(long, default_value_t = 512)]
-        target_file_mb: u64,
+        #[command(flatten)]
+        plan: PlanArgs,
         /// Simulate on part of the dataset (see inspect --scope).
         #[arg(long)]
         scope: Option<String>,
-        /// full, or dirty: only the partitions (files) a finding points at.
-        #[arg(long, default_value = "full")]
-        rewrite: String,
-        /// The query the pruning funnel follows: point or range:5 on the
-        /// key column, or predicates on named columns combined with AND
-        /// (point:user_id,range:ts:5); +partition adds a partition filter.
-        #[arg(long, default_value = "point")]
-        query: String,
-        /// Choose the plan: the query keys sorted alone or on a curve, a
-        /// Bloom filter or not, a full or surgical rewrite (ZSTD where a
-        /// rule asks for it), ranked by the queries the rewrite takes to
-        /// pay back for --query. Prints the plan and its script.
-        #[arg(long, conflicts_with_all = ["order_by", "curve", "codec", "bloom", "rewrite", "sample_mb", "check"])]
-        auto: bool,
+        // Here one of them may be a shape the pruning funnel follows:
+        // point:user_id,range:ts:5 (+partition adds a partition filter).
+        #[command(flatten)]
+        workload: QueryArgs,
         /// Stage 2: read up to this many MiB of row groups and measure.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "auto")]
         sample_mb: Option<u64>,
         /// Source location for sampling (defaults to the archive's location).
         #[arg(long)]
@@ -238,13 +265,38 @@ pub enum Command {
         /// Snapshot retention used by expiry statements.
         #[arg(long, default_value_t = 168)]
         retention_hours: u64,
-        /// The snapshot taken after the rewrite ran: compare the projection
-        /// with what it shows (files, bytes, what a query on the sort column
-        /// reads).
-        #[arg(long, value_name = "AFTER.corecut")]
-        check: Option<PathBuf>,
         #[command(flatten)]
         store: StoreArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prove a rewrite: for each query, what it read before, what the plan
+    /// predicted and what it reads after; and that no row or column is
+    /// missing. Works whoever ran the rewrite.
+    Prove {
+        /// The snapshot taken before the rewrite.
+        before: PathBuf,
+        /// The snapshot taken after it.
+        after: PathBuf,
+        #[command(flatten)]
+        workload: QueryArgs,
+        /// A column queries filter on (repeatable), as given to sim.
+        #[arg(long = "key", value_name = "COLUMN")]
+        keys: Vec<String>,
+        /// The plan that was carried out, to hold the result to its prediction.
+        #[command(flatten)]
+        plan: PlanArgs,
+        /// What the Lance maintenance script measured (its JSON file).
+        /// Without --query, its queries are the ones proven.
+        #[arg(long, value_name = "FILE")]
+        measured: Option<PathBuf>,
+        /// Write the proof as a document: .html or .md.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Exit with status 6 when a predicted gain was not delivered, a
+        /// query reads more than before, or rows or columns are missing.
+        #[arg(long)]
+        fail_on_undelivered: bool,
         #[arg(long)]
         json: bool,
     },
