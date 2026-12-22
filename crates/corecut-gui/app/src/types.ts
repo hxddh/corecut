@@ -384,6 +384,7 @@ export interface State {
   reconciling: boolean;
   /** When the open snapshot was taken. */
   snapshot_at_ms?: number | null;
+  opened: number;
 }
 
 export interface DryRunEstimate {

@@ -10,26 +10,27 @@ import type { Finding } from "../types";
 import { Badge, Bar, Btn, Card, DragPill, EmptyState, Icon, PageHeader, SectionTitle, severityText, severityTone, FOCUS_RING } from "../ui";
 import { ReclaimBar, SizeHistogram } from "../charts";
 import { datasetLine, impact } from "./Overview";
+import { ruleTitle } from "../words";
 
 /** Rules a rewrite fixes: these findings offer "Plan a fix". */
 export const FIXABLE = new Set(["R1", "R2", "R3", "R4", "R5", "R6", "R7"]);
 
 function ListRow(props: { f: Finding; on: boolean }) {
-  const f = props.f;
+  const f = () => props.f;
   return (
     <View
       role="button" focusable focusVisibleStyle={FOCUS_RING()}
-      testID={`finding-${f.rule}`}
-      accessibilityLabel={`${f.rule} ${t(`rule.${f.rule}` as "rule.R1")}`}
+      testID={`finding-${f().rule}`}
+      accessibilityLabel={`${f().rule} ${ruleTitle(f().rule)}`}
       accessibilityState={{ selected: props.on }}
-      onPress={() => selectedFinding.set(f.rule)}
+      onPress={() => selectedFinding.set(f().rule)}
       class={`gap-1 rounded-lg px-3 py-2.5 ${props.on ? "bg-accent" : "hover:bg-accent"}`}
     >
       <View class="flex-row items-center gap-2">
-        <View class={`size-2 rounded-full ${severityTone[f.severity]}`} />
-        <Text class="flex-1 text-[13px] font-medium text-foreground line-clamp-1">{t(`rule.${f.rule}` as "rule.R1")}</Text>
+        <View class={`size-2 rounded-full ${severityTone[f().severity]}`} />
+        <Text class="flex-1 text-[13px] font-medium text-foreground line-clamp-1">{ruleTitle(f().rule)}</Text>
       </View>
-      <Text class="pl-4 text-[12px] tabular-nums text-muted-foreground line-clamp-1">{impact(f)}</Text>
+      <Text class="pl-4 text-[12px] tabular-nums text-muted-foreground line-clamp-1">{impact(f())}</Text>
     </View>
   );
 }
@@ -45,7 +46,7 @@ function Detail(props: { f: Finding }) {
             <Badge label={t(`severity.${f().severity}` as "severity.low")} tone={severityText[f().severity]} />
             <Badge label={f().rule} mono />
           </View>
-          <Text testID="finding-title" class="text-[18px] font-semibold text-foreground">{t(`rule.${f().rule}` as "rule.R1")}</Text>
+          <Text testID="finding-title" class="text-[18px] font-semibold text-foreground">{ruleTitle(f().rule)}</Text>
           <Text class="text-[13px] leading-5 text-foreground">{tk(`why.${f().rule}`)}</Text>
         </View>
 

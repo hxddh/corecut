@@ -39,6 +39,10 @@ fn queries_to_proof() {
     })
     .unwrap();
     assert_eq!(app.screen().count("id:health-only"), Ok(0));
+    // The first finding shown is the first one there is now.
+    let first = b.state().dataset.unwrap().findings[0].rule.clone();
+    app.wait_for(&format!("id:attention >> id:finding-{first}"))
+        .unwrap();
     ask(&mut app, "id = 7777");
     app.wait_for_gone("id:query-error-2", Duration::from_secs(5))
         .unwrap();
@@ -53,6 +57,24 @@ fn queries_to_proof() {
         b.state().queries == "id = 7777"
     })
     .unwrap();
+
+    // The same snapshot file opened twice: judged by them both times.
+    let file = archive_of(&data, &t.path().join("a.corecut"));
+    for _ in 0..2 {
+        assert_eq!(
+            wait(
+                b.open_paths(vec![file.clone()], ScanRequest::default())
+                    .unwrap()
+            ),
+            Outcome::Applied
+        );
+        app.wait_until("judged by the query", Duration::from_secs(10), |_| {
+            b.current()
+                .is_some_and(|a| a.snapshot.assessment.config.keys == ["id"])
+        })
+        .unwrap();
+    }
+    assert_eq!(open(), Outcome::Applied);
 
     // Rewritten sorted, scanned and compared: the proof.
     std::fs::remove_dir_all(&data).unwrap();

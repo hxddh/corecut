@@ -67,7 +67,7 @@
   "cols.h.overlapIntra": "查找读取（分区内）",
   "cols.h.ratio": "压缩比",
   "cols.h.share": "占比",
-  "cols.hint": "重叠度是按该列查找时无法跳过的数据比例：列排序成 N 个行组时为 1/N，每个行组都覆盖整个值域时为 1。只有查询键（查询用来过滤的列）的重叠度才有意义。",
+  "cols.hint": "“查找读取”是按该列查找时无法跳过的数据比例，只有查询用来过滤的列才有。",
   "cols.none": "没有匹配的列。",
   "cols.sortBy": "按它排序",
   "common.cancel": "取消",
@@ -483,6 +483,7 @@
   "rule.R2": "未压缩或不可压缩的大列",
   "rule.R3": "数据乱序：Zone Map 区间重叠",
   "rule.R4": "小文件 / 小行组",
+  "rule.R4.lance": "小 Fragment",
   "rule.R5": "索引覆盖缺口",
   "rule.R6": "删除文件堆积",
   "rule.R7": "废弃列字节（已删除或墓碑列）",
@@ -814,7 +815,7 @@
   "note.sort": "%{column} 在每个分区内排序：查找会在范围包含该值的每个分区中打开一个行组",
   "note.no_key": "没有查询按已知的列过滤",
   "note.cannot_sort": "%{dialect} 脚本无法对 %{format} 表排序；请换一种方言",
-  "note.nothing_to_maintain": "无需维护：索引覆盖所有行，也没有需要合并的 Fragment",
+  "note.nothing_to_maintain": "无需维护：索引覆盖所有行，也没有小到或删除多到值得合并的 Fragment",
   "note.none_one_unit": "整张表只有一个行组（%{table}），每次查询都要读它",
   "note.none_served": "现有布局已经够用：%{query} 只读 %{table} 中的 %{now}，约为 %{units} 个行组中的一个",
   "note.none_small": "表太小：改写后每个文件只有一个行组，%{query} 仍要逐个读取",
@@ -863,5 +864,8 @@
   "note.lance_no_partitions": "Lance 数据集没有分区：分区条件不能跳过数据",
   "note.page_index": "在行组内部，查找只读最小/最大值包含该值的页",
   "note.lance_index_page": "Lance BTREE 索引每次读一页，共 %{n} 个条目",
-  "common.listSep": "、"
+  "common.listSep": "、",
+  "ov.recommendedNever": "不推荐任何方案：改写后这些查询读取的数据量和现在差不多。",
+  "q.readsNone": "没有任何数据块的范围包含这些值，因此什么都不用读。请填写真实存在的值，才能看出实际查询的开销。",
+  "time.seconds": "%{n} 秒"
 }

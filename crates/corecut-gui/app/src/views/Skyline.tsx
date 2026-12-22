@@ -7,7 +7,7 @@ import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { tail, bytes, count, fixed, num, share } from "../format";
 import * as I from "../icons";
-import { act, dataset, physics, sortable, state } from "../store";
+import { act, dataset, isLance, physics, sortable, state } from "../store";
 import type { ChunkView } from "../types";
 import { Card, EmptyState, Icon, PageHeader, Picker, Segmented, Stat, FOCUS_RING } from "../ui";
 import { Matrix } from "./Matrix";
@@ -67,6 +67,8 @@ export function Skyline() {
             <If when={mode() === "zones"}>
               <ColumnPicker />
             </If>
+            {/* Lance stores no zone maps. */}
+            <If when={!isLance()}>
             <Segmented
               label={t("sky.mode")}
               items={[
@@ -76,6 +78,7 @@ export function Skyline() {
               value={mode()}
               onChange={(m) => modePick.set({ id: id(), mode: m })}
             />
+            </If>
           </View>
         }
       />
@@ -150,7 +153,7 @@ function ZoneMaps() {
   return (
     <If when={p()} else={sortable().length > 0 ? <EmptyState testID="zones-choose" icon={I.ChartNoAxesGantt} title={t("sky.chooseColumn")} hint={t("sky.chooseHint")} /> : <EmptyState icon={I.ChartNoAxesGantt} title={t("sky.noStats")} hint={t("sky.intro")} />}>
       <View class="flex-1 gap-4 px-6 pb-4">
-        <View class="flex-row flex-wrap items-end gap-x-8 gap-y-2">
+        <View class="flex-row flex-wrap items-start gap-x-8 gap-y-2">
           <Stat testID="skyline-ebsf" label={t("sky.overlap")} value={fixed(p()!.overlap.ebsf)} hint={t("sky.overlapHint")} tone={(num(p()!.overlap.ebsf) ?? 0) > 0.5 ? "text-high" : undefined} />
           <If when={p()!.column.intra}>
             {(i) => <Stat testID="skyline-intra" label={t("sky.overlapIntra", { n: count(i().partitions) })} value={fixed(i().ebsf)} sub={t("sky.ideal", { v: fixed(i().ideal_ebsf) })} tone={(num(i().ebsf) ?? 0) > 0.5 ? "text-high" : undefined} />}

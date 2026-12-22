@@ -105,7 +105,7 @@ function IndexRow(props: { i: Index; deleted: number }) {
     <View testID={`index-${i().name}`} class="gap-1.5">
       <View class="flex-row items-center gap-2">
         <Text class="text-[13px] font-medium text-foreground line-clamp-1">{i().name}</Text>
-        <Badge label={i().kind} />
+        <Badge label={i().kind.replace(/IndexDetails$/, "")} />
         <Text class="flex-1 text-[12px] text-muted-foreground line-clamp-1">{i().columns.join(", ")}</Text>
         <Text class="text-[12px] tabular-nums text-muted-foreground">
           {t("mx.coverage", { covered: count(i().covered_fragments), total: count(i().covered_fragments + i().uncovered_fragments) })}
@@ -163,7 +163,7 @@ export function Matrix() {
   return (
     <View testID="matrix" class="flex-1 gap-4 px-6 pb-4">
       <If when={m()}>
-        <View class="flex-row flex-wrap items-end gap-8 px-1">
+        <View class="flex-row flex-wrap items-start gap-8 px-1">
           <Stat label={t("mx.fragments")} value={count(m()!.fragment_count)} testID="mx-fragments" />
           <Stat label={t("mx.rows")} value={count(m()!.rows)} />
           <Stat label={t("mx.deleted")} value={`${count(m()!.deleted_rows)} (${pct(m()!.rows ? m()!.deleted_rows / m()!.rows : 0)})`} tone={m()!.rows && m()!.deleted_rows / m()!.rows >= 0.1 ? "text-high" : undefined} />

@@ -6,7 +6,7 @@ import { accentColor, computed, signal, Text, token, View } from "nsh";
 import type { JSX } from "nsh";
 import { Area, Bar, Cell, Dot, Grid, Plot, PlotAxis, Treemap } from "nsh/base/plot";
 import { t } from "nsh/i18n";
-import { bytes, count, num, share } from "./format";
+import { bytes, count, num, share, whenSecond } from "./format";
 import { DragPill, tip } from "./ui";
 import type { ColumnDiff, ColumnStats, DragItem, HistoryEntry, Overview, FragmentMatrix, PartitionHeat, ScopeChoice, TimeBucket } from "./types";
 
@@ -223,7 +223,7 @@ export function ColumnTreemap(props: { columns: ColumnStats[]; onPick: (c: Colum
         inactiveOpacity={0.55}
         label="id"
         valueLabel={(_d, v) => bytes(v)}
-        labelClass="text-[11px] text-white"
+        labelClass="px-1.5 py-1 text-[11px] text-white"
       />
     </Plot>
     </View>
@@ -258,7 +258,7 @@ export function SizeHistogram(props: { buckets: Overview["file_sizes"]; targetMb
       onHoverChange={(e) => hover.set(e.index)}
       crossLineClass={CROSS}
       tooltipContent={at() ? <ChartTip title={`${bytes(at()!.lo)} – ${bytes(at()!.hi)}`} lines={[t("chart.files", { n: count(at()!.files) }), bytes(at()!.bytes), at()!.tone === "target" ? t("chart.target") : at()!.tone === "small" ? t("chart.small") : ""].filter((x) => x)} /> : undefined}
-      class="h-[140px] w-full pb-5 pl-12 focus-visible:ring-2 focus-visible:ring-ring rounded-md"
+      class="h-[140px] mb-5 ml-12 focus-visible:ring-2 focus-visible:ring-ring rounded-md"
     >
       <Bar value="files" color="tone" cornerRadii={{ topLeft: 2, topRight: 2 }} inactiveOpacity={0.6} />
       <PlotAxis placement="bottom" ticks={6} labelClass={AXIS} format={(i) => rows()[i]?.label ?? ""} />
@@ -297,6 +297,9 @@ export function OpsTimeline(props: { buckets: TimeBucket[]; when: (ms: number | 
     });
   });
   const title = (name: string) => (name === "files" ? t("chart.filesSeries") : name === "commits" ? t("fx.commits") : name === "other" ? t("chart.otherOps") : name);
+  // Minutes apart, the ticks need seconds to differ.
+  const short = () => (props.buckets[props.buckets.length - 1]?.start_ms ?? 0) - (props.buckets[0]?.start_ms ?? 0) < 600_000;
+  const tick = (i: number) => (short() ? whenSecond : props.when)(props.buckets[i]?.start_ms ?? null);
   const hover = signal<number | null>(null);
   const at = () => (hover() === null ? null : props.buckets[hover()!] ?? null);
   const lines = (b: TimeBucket) => {
@@ -318,13 +321,15 @@ export function OpsTimeline(props: { buckets: TimeBucket[]; when: (ms: number | 
           onHoverChange={(e) => hover.set(e.index)}
           crossLineClass={CROSS}
           tooltipContent={at() ? <ChartTip title={props.when(at()!.start_ms)} lines={lines(at()!)} /> : undefined}
-          class="h-[150px] w-full rounded-md pb-5 pl-12 focus-visible:ring-2 focus-visible:ring-ring"
+          class="h-[150px] mb-5 ml-12 rounded-md focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Each of={series()}>{(name, i) => <Bar value={`op:${name()}`} stack="ops" class={OP_FILLS[i() % OP_FILLS.length]} inactiveOpacity={0.6} />}</Each>
           <PlotAxis placement="left" ticks={3} labelClass={AXIS} format={(v) => (Number.isInteger(v) ? count(v) : "")} />
-          <PlotAxis placement="bottom" ticks={3} labelClass={AXIS} format={(i) => props.when(props.buckets[i]?.start_ms ?? null)} />
+          <PlotAxis placement="bottom" ticks={3} labelClass={AXIS} format={tick} />
         </Plot>
-        <Legend items={series().map((name, i) => ({ label: title(name), swatch: OP_FILLS[i % OP_FILLS.length].replace("fill-", "bg-") }))} />
+        <If when={series().length > 1}>
+          <Legend items={series().map((name, i) => ({ label: title(name), swatch: OP_FILLS[i % OP_FILLS.length].replace("fill-", "bg-") }))} />
+        </If>
       </View>
     </If>
   );
@@ -360,7 +365,7 @@ export function HistoryChart(props: { entries: HistoryEntry[]; picked: string[];
       crossLineClass="w-px bg-foreground/40"
       dotClass="size-2 rounded-full bg-chart-1 border border-background"
       tooltipContent={at() ? <ChartTip title={props.when(at()!.x)} lines={[t("chart.healthLine", { n: at()!.health }), bytes(at()!.bytes), t("chart.pickHint")]} /> : undefined}
-      class="h-[160px] w-full rounded-md pb-5 pl-16 pr-2 focus-visible:ring-2 focus-visible:ring-ring"
+      class="h-[160px] mb-5 ml-16 mr-2 rounded-md focus-visible:ring-2 focus-visible:ring-ring"
     >
       <Grid ticks={3} class="stroke-border" />
       <Area y1="bytes" y0={0} curve="linear" class="fill-chart-1/25 stroke-chart-1" />
@@ -430,7 +435,7 @@ export function PartitionTreemap(props: { parts: ScopeChoice[]; picked: string |
         cornerRadii={2}
         inactiveOpacity={0.55}
         label="name"
-        labelClass="text-[11px] text-white"
+        labelClass="px-1.5 py-1 text-[11px] text-white"
         leafClass={(d: { id: string; parent: string; name: string; value: number; dirty: number; p: ScopeChoice | null }) => (props.picked && d.p && d.p.label === props.picked ? "border-2 border-foreground" : "")}
         groupClass="fill-muted"
       />
@@ -467,7 +472,7 @@ export function DeltaBars(props: { columns: ColumnDiff[] }) {
         onHoverChange={(e) => hover.set(e.index)}
         crossLineClass="h-full bg-accent/60"
         tooltipContent={at() ? <ChartTip title={at()!.path} lines={[`${bytes(at()!.c.before_bytes ?? 0)} → ${bytes(at()!.c.after_bytes ?? 0)}`]} /> : undefined}
-        class="w-full rounded-md pl-[160px] focus-visible:ring-2 focus-visible:ring-ring"
+        class="ml-[160px] rounded-md focus-visible:ring-2 focus-visible:ring-ring"
         style={{ height: Math.max(60, rows().length * 18 + 8) }}
       >
         <Bar base={0} value="delta" color="tone" cornerRadii={2} inactiveOpacity={0.5} />
@@ -512,7 +517,7 @@ export function PartitionHeatmap(props: { heat: PartitionHeat; when: (ms: number
       onMouseUp={() => at() && props.onPick(at()!.p.partition, at()!.p.label)}
       tooltipPlacement="pointer"
       tooltipContent={at() ? <ChartTip title={at()!.p.label} lines={[props.when(at()!.at), t("chart.filesWritten", { n: count(at()!.files), bytes: bytes(at()!.bytes) })]} /> : undefined}
-      class="w-full rounded-md pb-5 pl-[132px] focus-visible:ring-2 focus-visible:ring-ring"
+      class="mb-5 ml-[132px] rounded-md focus-visible:ring-2 focus-visible:ring-ring"
       style={{ height: Math.min(420, Math.max(96, parts().length * 14 + 28)) }}
     >
       <Cell x="x" y="y" value="files" cornerRadii={2} inactiveOpacity={0.55} hoverCellClass="rounded-sm outline-2 outline-foreground" />

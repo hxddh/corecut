@@ -195,7 +195,7 @@ async fn fragment_tree_flag_fuses_retention_and_orphans() {
     let (files, truth) = lance_gen::reference_dataset(DatasetOpts {
         reader_flags: 1 | (1 << 12),
         writer_flags: 1 | (1 << 12),
-        v1_naming: false,
+        ..DatasetOpts::default()
     });
     write_dir(d.path(), &files);
     let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
@@ -227,7 +227,7 @@ async fn unknown_flag_is_reported_and_fuses() {
     let (files, truth) = lance_gen::reference_dataset(DatasetOpts {
         reader_flags: 1 << 23,
         writer_flags: 0,
-        v1_naming: false,
+        ..DatasetOpts::default()
     });
     write_dir(d.path(), &files);
     let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
@@ -244,7 +244,7 @@ async fn managed_blobs_fuse_orphans_only() {
     let (files, truth) = lance_gen::reference_dataset(DatasetOpts {
         reader_flags: 1 | (1 << 14),
         writer_flags: 1 | (1 << 14),
-        v1_naming: false,
+        ..DatasetOpts::default()
     });
     write_dir(d.path(), &files);
     let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
@@ -351,4 +351,28 @@ async fn tagged_versions_are_not_history() {
             .iter()
             .any(|s| s.snapshot_id == 1 && s.refs == vec!["release".to_string()])
     );
+}
+
+/// `optimize_indices` adds a segment that covers only the new fragments: the
+/// index covers what its segments do together.
+#[tokio::test]
+async fn an_index_covers_what_its_segments_cover() {
+    for (delta_segment, covered) in [(false, 1), (true, 2)] {
+        let d = tempfile::tempdir().unwrap();
+        let (files, _) = lance_gen::reference_dataset(DatasetOpts {
+            delta_segment,
+            ..DatasetOpts::default()
+        });
+        write_dir(d.path(), &files);
+        let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
+        let ds = &out.dataset;
+        assert_eq!(ds.indices.len(), 1);
+        assert_eq!(ds.indices[0].covered_fragments, covered);
+        let marked = ds
+            .fragments
+            .iter()
+            .filter(|f| f.has_index_coverage == Some(true))
+            .count();
+        assert_eq!(marked as u64, covered);
+    }
 }

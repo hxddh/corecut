@@ -90,8 +90,11 @@ export function WastedReads() {
                     <View class="gap-1">
                       <View class="flex-row items-center gap-3">
                         <ReadBar bytes={r().bytes} total={r().total_bytes} label={readText(r())} />
-                        <Text testID={`reads-text-${l().line}`} class="text-[12px] tabular-nums text-foreground">{readText(r())}</Text>
+                        <Text testID={`reads-text-${l().line}`} class="w-[210px] text-right text-[12px] tabular-nums text-foreground">{readText(r())}</Text>
                       </View>
+                      <If when={r().bytes === 0}>
+                        <Text testID={`reads-none-${l().line}`} class={`${TYPE.caption} text-muted-foreground`}>{t("q.readsNone")}</Text>
+                      </If>
                       <If when={r().unpruned.length > 0}>
                         <Text testID={`reads-unpruned-${l().line}`} class={`${TYPE.caption} text-muted-foreground`}>{t("q.unpruned", { columns: r().unpruned.join(", ") })}</Text>
                       </If>
@@ -115,6 +118,9 @@ function HealthOnly() {
     </If>
   );
 }
+
+/** Whether the queries are known to gain nothing by the plan. */
+export const paysNever = (e: PlanEffect | null) => e !== null && e.known > 0 && e.payback_queries === null;
 
 /** When a rewrite pays back: the bytes it reads and writes over what one
  *  round of the queries saves. The only payback the app shows. */

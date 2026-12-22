@@ -3,6 +3,7 @@
 // stable codes. Anything not known shows as the core sent it.
 import { t } from "nsh/i18n";
 import { tk } from "./i18n";
+import { isLance } from "./store";
 import type { AutoPlan, Coded, Integrity, QueryView } from "./types";
 
 /** `t(key)`, or `null` when this language has no such key. */
@@ -10,6 +11,9 @@ function known(key: string, params: Record<string, string | number> = {}): strin
   const v = tk(key, params);
   return v.endsWith(key) ? null : v;
 }
+
+/** A rule's name; Lance has fragments where others have row groups. */
+export const ruleTitle = (rule: string): string => t(rule === "R4" && isLance() ? "rule.R4.lance" : (`rule.${rule}` as "rule.R1"));
 
 /** A warning's headline by its code (`tests/locales.rs` checks every code
  *  the core emits has one); the detail stays as sent. */

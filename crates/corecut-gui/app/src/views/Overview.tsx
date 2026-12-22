@@ -8,10 +8,10 @@ import * as I from "../icons";
 import { contextMenu, copyText, dataset, effectOf, hasQueries, isLance, openFinding, recommended, show, simulateFix, state, useRecommended } from "../store";
 import type { Finding, PlanEffect } from "../types";
 import { Btn, Card, EmptyState, Icon, PageHeader, severityText, severityTone, tip, FOCUS_RING, TYPE } from "../ui";
-import { sentence, warningTitle } from "../words";
+import { sentence, warningTitle, ruleTitle } from "../words";
 import { scopeTitle } from "./ScopeMenu";
 import { exportReport } from "../report";
-import { paybackText, QueryBox, WastedReads } from "./Queries";
+import { paybackText, paysNever, QueryBox, WastedReads } from "./Queries";
 import { FIXABLE } from "./Findings";
 import { planSummary } from "./Simulator";
 
@@ -38,31 +38,32 @@ export function datasetLine(): string {
 }
 
 function FindingRow(props: { f: Finding }) {
-  const f = props.f;
+  // Read where it is used: the row stays when another finding becomes first.
+  const f = () => props.f;
   return (
     <View
       role="button" focusable focusVisibleStyle={FOCUS_RING()}
-      testID={`finding-${f.rule}`}
-      accessibilityLabel={`${f.rule} ${t(`rule.${f.rule}` as "rule.R1")}`}
-      onPress={() => openFinding(f.rule)}
+      testID={`finding-${f().rule}`}
+      accessibilityLabel={`${f().rule} ${ruleTitle(f().rule)}`}
+      onPress={() => openFinding(f().rule)}
       onContextMenu={() =>
         contextMenu([
-          { label: t("ctx.openFinding"), onSelect: () => openFinding(f.rule) },
-          ...(canPlan(f) ? [{ label: t("ctx.planFix"), onSelect: () => simulateFix(f) }] : []),
-          { label: t("ctx.copyName"), onSelect: () => void copyText(`${f.rule} ${t(`rule.${f.rule}` as "rule.R1")}`) },
+          { label: t("ctx.openFinding"), onSelect: () => openFinding(f().rule) },
+          ...(canPlan(f()) ? [{ label: t("ctx.planFix"), onSelect: () => simulateFix(f()) }] : []),
+          { label: t("ctx.copyName"), onSelect: () => void copyText(`${f().rule} ${ruleTitle(f().rule)}`) },
         ])
       }
       class="flex-row items-center gap-3 rounded-lg px-2 py-2 hover:bg-accent"
     >
-      <View class={`size-2 rounded-full ${severityTone[f.severity]}`} />
+      <View class={`size-2 rounded-full ${severityTone[f().severity]}`} />
       <View class="flex-1 gap-0.5">
-        <Text class="text-[13px] font-medium text-foreground line-clamp-1">{t(`rule.${f.rule}` as "rule.R1")}</Text>
-        <Text class="text-[12px] tabular-nums text-muted-foreground line-clamp-1">{impact(f)}</Text>
+        <Text class="text-[13px] font-medium text-foreground line-clamp-1">{ruleTitle(f().rule)}</Text>
+        <Text class="text-[12px] tabular-nums text-muted-foreground line-clamp-1">{impact(f())}</Text>
       </View>
-      <If when={canPlan(f)}>
-        <Btn label={t("fd.plan")} size="sm" testID={`plan-${f.rule}`} onPress={() => simulateFix(f)} />
+      <If when={canPlan(f())}>
+        <Btn label={t("fd.plan")} size="sm" testID={`plan-${f().rule}`} onPress={() => simulateFix(f())} />
       </If>
-      <Text class={`text-[11px] font-medium ${severityText[f.severity]}`}>{t(`severity.${f.severity}` as "severity.low")}</Text>
+      <Text class={`text-[11px] font-medium ${severityText[f().severity]}`}>{t(`severity.${f().severity}` as "severity.low")}</Text>
       <Icon icon={I.ChevronRight} size={14} class="text-muted-foreground" />
     </View>
   );
@@ -74,11 +75,14 @@ function Recommended() {
   const a = () => recommended();
   const plan = () => a()?.plan ?? null;
   const effect = computed(async () => (plan() ? effectOf(plan()) : null), { initialValue: null as PlanEffect | null });
+  // A plan that gains these queries nothing is not recommended to them.
+  const worth = () => (paysNever(effect()) ? null : plan());
+  const none = () => (plan() ? t("ov.recommendedNever") : t("ov.recommendedNone", { reason: sentence(a()!.reason, a()!.reason_code) }));
   return (
-    <If when={a() && (plan() || a()!.reason)}>
+    <If when={a() && (plan() ? effect() : a()!.reason)}>
       <View testID="recommended" class="flex-row items-center gap-3 border-t border-border pt-3">
         <Icon icon={I.Wrench} size={14} class="text-muted-foreground" />
-        <If when={plan()} else={<Text testID="recommended-none" class={`flex-1 ${TYPE.caption} text-muted-foreground`}>{t("ov.recommendedNone", { reason: sentence(a()!.reason, a()!.reason_code) })}</Text>}>
+        <If when={worth()} else={<Text testID="recommended-none" class={`flex-1 ${TYPE.caption} text-muted-foreground`}>{none()}</Text>}>
           {(p) => (
             <View class="flex-1 flex-row items-center gap-3">
               <View class="flex-1 gap-0.5">

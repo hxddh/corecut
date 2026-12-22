@@ -350,9 +350,9 @@ function queriesOf(): string | null {
   return dataset()?.dataset.dataset_id ?? diffReport()?.after.dataset.dataset_id ?? null;
 }
 
-/** What a table is judged with: its snapshot, and the queries and keys kept
+/** What a table is judged with: the time it was opened, and the queries and keys kept
  *  for it. */
-const attemptOf = (id: string) => `${id}|${state().snapshot_at_ms ?? ""}|${savedQueries(id)}|${JSON.stringify(savedKeys(id))}`;
+const attemptOf = (id: string) => `${id}|${state().opened}|${savedQueries(id)}|${JSON.stringify(savedKeys(id))}`;
 let tried = "";
 
 /** Keeps the queries typed for the table and judges it by them. */
@@ -365,7 +365,7 @@ export function setQueries(text: string) {
 }
 
 /** A table that opens is judged with the queries and keys kept for it
- *  (once per snapshot: a name that matches nothing is not retried). */
+ *  (once each time: a name that matches nothing is not retried). */
 export function applySaved() {
   const id = queriesOf();
   if (id === null) {

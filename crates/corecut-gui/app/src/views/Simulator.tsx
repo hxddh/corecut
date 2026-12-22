@@ -17,7 +17,7 @@ import { FIXABLE } from "./Findings";
 import { datasetLine } from "./Overview";
 import { PlanReads } from "./Queries";
 import { scopeTitle } from "./ScopeMenu";
-import { assumptionsOf, sentence, sentences } from "../words";
+import { assumptionsOf, sentence, sentences, ruleTitle } from "../words";
 
 const CODECS: (string | null)[] = [null, "ZSTD:3", "ZSTD:9", "SNAPPY", "GZIP:6", "LZ4_RAW", "UNCOMPRESSED"];
 const SIZES = [128, 256, 512, 1024];
@@ -84,7 +84,7 @@ function Suggestions() {
           {(p) => <Btn label={t("sim.useRecommended", { plan: planSummary(p()) })} variant="primary" size="sm" testID="suggest-auto" onPress={() => setPlan(() => p())} />}
         </If>
         <Each of={fixable()}>
-          {(f) => <Btn label={t(`rule.${f().rule}` as "rule.R1")} size="sm" testID={`suggest-${f().rule}`} onPress={() => simulateFix(f())} />}
+          {(f) => <Btn label={ruleTitle(f().rule)} size="sm" testID={`suggest-${f().rule}`} onPress={() => simulateFix(f())} />}
         </Each>
       </View>
     </If>
@@ -113,7 +113,7 @@ function Recommended() {
   const a = () => recommended();
   const effects = effectsOf(() => a()?.top.map((c) => c.plan) ?? []);
   return (
-    <If when={!isLance() && a() && (a()!.top.length > 0 || a()!.reason)}>
+    <If when={!isLance() && a() && (a()!.top.length > 1 || (a()!.top.length === 1 && !blank(state().plan) && !isPlan(a()!.top[0].plan)) || (a()!.top.length === 0 && a()!.reason))}>
       <View testID="auto-plans" class="gap-1.5">
         <Text class="text-[13px] font-semibold text-foreground">{t("sim.autoTitle", { n: a()!.evaluated })}</Text>
         <If when={a()!.top.length > 0} else={<Text testID="auto-reason" class="text-[12px] text-muted-foreground">{sentence(a()!.reason, a()!.reason_code)}</Text>}>
@@ -151,6 +151,13 @@ function Recommended() {
 /** Whether the plan's less common options show. */
 const moreOptions = signal(false);
 
+/** With no column chosen, what the rewrite sorts by, in words. */
+function defaultOrder(): string | null {
+  const p = projection();
+  const i = p?.note_codes?.findIndex((c) => c?.code === "key_order") ?? -1;
+  return i >= 0 ? sentence(p!.notes[i], p!.note_codes![i]) : null;
+}
+
 function PlanForm() {
   const lance = isLance;
   const plan = () => state().plan;
@@ -164,7 +171,7 @@ function PlanForm() {
             <Text testID="lance-note" class="text-[13px] leading-5 text-foreground">{t("sim.lanceNote")}</Text>
           </If>
           <If when={!lance()}>
-          <Field label={t("sim.sortBy")} hint={t("sim.sortByHint")}>
+          <Field label={t("sim.sortBy")} hint={defaultOrder() ?? t("sim.sortByHint")}>
             <ColumnChooser
               prefix="order"
               selected={plan().order_by}
@@ -360,7 +367,7 @@ function Result() {
               <If when={state().sample}>
                 {(s) => <Text testID="sample-report" class="text-[12px] text-muted-foreground">{t("sim.sampled", { rgs: s().sampled_row_groups, files: s().sampled_files, rows: count(s().sample_rows), bytes: bytes(s().sample_wire_bytes) })}</Text>}
               </If>
-              <Each of={sentences(p().notes, p().note_codes)}>
+              <Each of={sentences(p().notes, p().note_codes).filter((n) => n !== defaultOrder())}>
                 {(n) => (
                   <View class="flex-row items-start gap-1.5">
                     <Icon icon={I.Info} size={13} class="mt-0.5 text-muted-foreground" />
@@ -451,7 +458,7 @@ function ScriptPanel() {
   };
   return (
     <Card class="mx-6 mb-4 gap-2" testID="script-card" style={scriptOpen() ? { height: 220 } : {}} pad={false}>
-      <View class="flex-row items-center gap-2 px-4 pt-3">
+      <View class={`flex-row items-center gap-2 px-4 pt-3 ${scriptOpen() ? "" : "pb-3"}`}>
         <Btn label={scriptOpen() ? t("sim.collapse") : t("sim.expand")} icon={scriptOpen() ? I.ChevronDown : I.ChevronRight} iconOnly variant="ghost" size="sm" testID="script-toggle" onPress={() => scriptOpen.update((o) => !o)} />
         <Text class="text-[13px] font-semibold text-foreground">{t("sim.script")}</Text>
         <Picker testID="dialect" label={t("sim.dialect")} items={dialects().map((d) => ({ value: d, title: DIALECT_TITLE[d] ?? d }))} value={dialect()} onChange={(d) => dialect.set(d)} size="sm" width={200} />

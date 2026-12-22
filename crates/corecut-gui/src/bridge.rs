@@ -284,6 +284,9 @@ pub struct StateView {
     /// When the open snapshot was taken: a new scan changes it even when
     /// its overview reads the same.
     pub snapshot_at_ms: Option<i64>,
+    /// How many times a table was opened: the same file opened again is
+    /// judged again by the queries kept for it.
+    pub opened: u64,
 }
 
 /// The evidence drawer's content.
@@ -308,6 +311,7 @@ struct Running {
 
 #[derive(Debug)]
 struct State {
+    opened: u64,
     revision: u64,
     view: View,
     current: Option<Arc<Archive>>,
@@ -566,6 +570,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             revision: 0,
+            opened: 0,
             view: View::Overview,
             current: None,
             source: None,
@@ -1964,6 +1969,7 @@ impl AppBridge {
                 .running
                 .get(&JobKind::Load)
                 .is_some_and(|r| r.phase.as_deref() == Some("reconcile")),
+            opened: s.opened,
             snapshot_at_ms: s.current.as_ref().map(|a| a.manifest.created_at_ms),
         }
     }
@@ -2302,11 +2308,13 @@ impl AppBridge {
             std::mem::take(&mut s.scan_options),
             std::mem::take(&mut s.store),
             s.revision,
+            s.opened,
         );
         *s = State {
             scan_options: keep.0,
             store: keep.1,
             revision: keep.2 + 1,
+            opened: keep.3,
             ..State::default()
         };
         CHANGED.notify_waiters();
@@ -2355,6 +2363,7 @@ impl StateHandle<'_> {
         if s.current.as_ref().is_none_or(|c| id(c) != id(&a)) {
             s.queries = String::new();
         }
+        s.opened += 1;
         s.declared = a.snapshot.assessment.config.keys.clone();
         s.column = default_column(&a.snapshot, &s.queries);
         s.column_picked = false;
