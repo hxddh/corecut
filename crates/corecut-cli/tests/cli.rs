@@ -1041,13 +1041,23 @@ fn keep_history_names_each_scan() {
 fn queries_are_inspected_simulated_and_proven() {
     let t = tempfile::tempdir().unwrap();
     let (before, after) = (t.path().join("before"), t.path().join("after"));
-    shuffled(&before);
+    let files: Vec<GenFile> = (0..8i64)
+        .map(|i| {
+            let ids: Vec<i64> = (0..1000).map(|r| r * 8 + i).collect();
+            GenFile::new(
+                &format!("p{i}.parquet"),
+                parquet_gen::keyed_file(&ids, &ids, 1000),
+            )
+        })
+        .collect();
+    write_dir(&before, &files);
     // What the rewrite left: one file, sorted by id, in eight row groups.
+    let sorted: Vec<i64> = (0..8000).collect();
     write_dir(
         &after,
         &[GenFile::new(
             "p0.parquet",
-            parquet_gen::int_file(&(0..8000).collect::<Vec<_>>(), 4, 1000),
+            parquet_gen::keyed_file(&sorted, &sorted, 1000),
         )],
     );
     let (ba, aa) = (t.path().join("b.corecut"), t.path().join("a.corecut"));

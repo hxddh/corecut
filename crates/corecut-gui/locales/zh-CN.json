@@ -834,6 +834,7 @@
   "reason.vector_search": "向量检索读多少取决于索引内容，需要实测",
   "reason.curve": "Z-order 或 Hilbert 布局的最小/最大值无法提前推算",
   "reason.no_sort_column": "方案没有排序列，无法知道哪些行会放在一起",
+  "reason.wide_key": "排序列占全表很大一部分，排序能让它缩小多少是未知的：请抽样测量",
   "reason.few_values": "少数几个值占了大部分数据，而元数据没有记录占多少：请抽样测量",
   "reason.no_min_max": "很多行没有排序列的最小/最大值",
   "reason.index_matches": "这个索引中一个值匹配多少行是未知的，需要实测",

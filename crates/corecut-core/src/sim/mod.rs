@@ -410,6 +410,12 @@ fn assumptions(s: &Snapshot, p: &Projection, measured: Option<&Measured>) -> Vec
     out
 }
 
+/// How far out of order a column is inside its partitions, 0 to 1.
+pub(crate) fn disorder(c: &ColumnStats) -> f64 {
+    let intra = c.intra.as_ref().and_then(|p| p.ebsf);
+    intra.or(c.overlap.ebsf).unwrap_or(0.0)
+}
+
 fn find<'a>(cols: &'a [ColumnStats], name: &str) -> Option<&'a ColumnStats> {
     cols.iter()
         .find(|c| c.path == name || c.path.rsplit('.').next() == Some(name))

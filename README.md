@@ -188,8 +188,9 @@ delivered and does not fail.
 Reads are replayed on recorded min/max values: bytes with every column
 selected, not time, and before a page index or Bloom filter skips more.
 Predictions sort by the first `--order-by` column; there is none (and the
-reason is given) for Z-order, for values that own much of the data unless
-sampled (`sim --sample-mb`), and for vector searches. Lance keeps no
+reason is given) for Z-order and for vector searches, and, unless sampled
+(`sim --sample-mb`), for values that own much of the data and for an
+unordered key that is over a quarter of the table's bytes. Lance keeps no
 min/max: lookups are modelled from index coverage, and `prove --measured`
 takes the numbers its maintenance script measured. Values in queries show
 as `?` in every output unless `--show-values` is given, are never written

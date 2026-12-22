@@ -62,7 +62,7 @@ fn interleaved(dir: &std::path::Path) {
             let uids: Vec<i64> = ids.iter().map(|v| (v * 7_919) % 1_000_003).collect();
             GenFile::new(
                 &format!("p{i}.parquet"),
-                parquet_gen::two_int_file(&ids, &uids, 100_000),
+                parquet_gen::keyed_file(&ids, &uids, 100_000),
             )
         })
         .collect();

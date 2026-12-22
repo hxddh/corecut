@@ -14,8 +14,10 @@ use corecut_core::redact::Redactor;
 use corecut_core::report;
 use corecut_core::rules::RuleConfig;
 use corecut_core::scan::ScanOptions;
-use corecut_core::sim::{Curve, SimPlan};
-use corecut_core::workload::{Query, QueryReads, ReadsBasis, parse_file, predict, reads};
+use corecut_core::sim::{Curve, Measured, SimPlan};
+use corecut_core::workload::{
+    Query, QueryReads, ReadsBasis, parse_file, predict, reads, reason_code,
+};
 use corecut_testkit::{GenFile, iceberg_gen, parquet_gen, write_dir};
 use parquet::basic::Compression;
 
@@ -316,7 +318,7 @@ fn partitioned(dir: &Path, parts: i64, rows: i64, sorted: bool) -> Vec<GenFile> 
             .collect();
         out.push(GenFile::new(
             &format!("dt=2026-01-{:02}/a.parquet", p + 1),
-            parquet_gen::two_int_file(&ids, &ids, (rows / 8) as usize),
+            parquet_gen::keyed_file(&ids, &ids, (rows / 8) as usize),
         ));
     }
     write_dir(dir, &out);
@@ -389,7 +391,7 @@ async fn a_prediction_is_what_the_sorted_table_reads() {
         for (i, c) in ids.chunks((rows / per_part) as usize + 1).enumerate() {
             out.push(GenFile::new(
                 &format!("dt=2026-01-{:02}/{i}.parquet", p + 1),
-                parquet_gen::two_int_file(c, c, c.len()),
+                parquet_gen::keyed_file(c, c, c.len()),
             ));
         }
     }
@@ -413,6 +415,33 @@ async fn a_prediction_is_what_the_sorted_table_reads() {
     }
 }
 
+/// Sorting may shrink the key to nearly nothing: where it is much of the
+/// table, only a sample says what is left to read.
+#[tokio::test]
+async fn a_wide_key_is_predicted_from_a_sample_only() {
+    let t = tempfile::tempdir().unwrap();
+    let ids: Vec<i64> = (0..80_000).map(|r| (r * 7919) % 80_000).collect();
+    write_dir(
+        t.path(),
+        &[GenFile::new(
+            "a.parquet",
+            parquet_gen::two_int_file(&ids, &ids, 10_000),
+        )],
+    );
+    let s = snap(t.path()).await;
+    let plan = SimPlan {
+        order_by: vec!["id".into()],
+        target_file_mb: 1,
+        ..SimPlan::default()
+    };
+    let why = refused(predict(&s, &plan, &q("id = 7"), None));
+    assert_eq!(reason_code(&why), "wide_key", "{why}");
+    let m = Measured::default();
+    assert!(predict(&s, &plan, &q("id = 7"), Some(&m)).is_ok());
+    // What no row group holds costs nothing, whatever its size.
+    assert_eq!(predict(&s, &plan, &q("id = -5"), None).unwrap().bytes, 0);
+}
+
 #[tokio::test]
 async fn no_number_where_the_metadata_cannot_tell() {
     let t = tempfile::tempdir().unwrap();
@@ -424,7 +453,7 @@ async fn no_number_where_the_metadata_cannot_tell() {
         t.path(),
         &[GenFile::new(
             "a.parquet",
-            parquet_gen::two_int_file(&ids, &ids, 10_000),
+            parquet_gen::keyed_file(&ids, &ids, 10_000),
         )],
     );
     let s = snap(t.path()).await;

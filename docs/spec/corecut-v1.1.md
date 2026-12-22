@@ -232,7 +232,7 @@
 | 旧快照 | `Assessment.rules_version`（3）。打开或 peek 2.x 归档时按 3.0 规则重新评估（沿用其阈值）。归档表新增列（`dataset_meta.table_keys`、`fields.extra_bytes`）在旧归档中缺失时取默认值 |
 | 大表 | 数据文件超过 1000 个的 Iceberg 表（按 manifest list 的文件计数）默认由 manifest 建模：对查询键与至多 6 个时间、整数列，按 manifest 的 `lower_bounds`/`upper_bounds`/`column_sizes`/`null_value_counts` 每个文件建一个列块（与 footer 同样的键编码，时间统一为微秒）；其他列的字节累计到 `fields.extra_bytes`；footer 只读按路径 FNV 哈希抽出的约 200 个文件（`--full-footers` 全读），文件 `probe` 记为 `skipped:manifest`，警告 `W_FOOTER_SAMPLE`。R1、R2 与小行组在有 footer 的文件上测量后按字节外推；写入方分组只含有 footer 的文件（`Forensics.writers_sampled`）。footer 改为流式处理（`ScanCtx::probe_each`），fragment 查找用索引。规模门禁：100 万文件 × 50 列、仅元数据，扫描加评估加归档 < 5 分钟、峰值 RSS < 4 GB。Delta（6.0）：活跃数据文件超过 1000 个时同样只读约 200 个抽样文件的 footer，其余文件由 `add.stats`（或检查点的 `stats_parsed`）建模：`numRecords` 为行数，查询键与至多 6 个时间、整数、小数列取 `minValues`/`maxValues`/`nullCount`（按列映射的物理名查找）；日志不记列大小，按抽样 footer 中各列占文件字节的比例分摊，其余列累计到 `fields.extra_bytes`。截断的字符串最大值按前缀加 `0xFF` 作上界，毫秒精度的时间戳最大值扩到该毫秒末；字符串前缀短于 64 个字符（`delta.dataSkippingStringPrefixLength`，默认 32）的列与日志里没有统计的查询键（`delta.dataSkippingNumIndexedCols`，默认前 32 列，或 `delta.dataSkippingStatsColumns`）退回抽样 footer 判断，警告 `W_DELTA_STATS_LIMITED` |
 | 投射 | 编解码器系数按每种 codec 实际持有的字节加权；只有排序首列的读取比例（分区表取分区内）降到原来的 90% 以下才给出回本次数，否则说明不会减少读取；只合并文件的方案说明全表扫描打开的文件数变化 |
-| 预测与实际 | `prove::prove(before, after, queries, plan, measured, show_values)`：逐条查询给出改写前、预测、改写后读取的字节数与结论（实际不超过预测 +25% 或多出不超过全表 2 个百分点为 `delivered`；预测有收益但实际仍读原来的 90% 以上为 `not_delivered`），并从元数据核对存活行数与列。读取量由 `workload::reads` 在记录的 min/max 上重放，预测由 `workload::predict` 按分区推演。CLI `prove`；App 的“重新扫描并对比”在有计划时于对比页显示 |
+| 预测与实际 | `prove::prove(before, after, queries, plan, measured, show_values)`：逐条查询给出改写前、预测、改写后读取的字节数与结论（实际不超过预测 +25% 或多出不超过全表 2 个百分点为 `delivered`；预测有收益但实际仍读原来的 90% 以上为 `not_delivered`），并从元数据核对存活行数与列。读取量由 `workload::reads` 在记录的 min/max 上重放，预测由 `workload::predict` 按分区推演；未抽样时，若乱序的排序列超过全表字节的 25%（`prove::TOLERANCE`），排序能让它缩小多少未知，不给预测（`wide_key`）。CLI `prove`；App 的“重新扫描并对比”在有计划时于对比页显示 |
 | 减法 | CLI 列表只对查询键显示读取比例与文件比例，并附图例；`scan` 末尾给出下一步命令；修复计划输出改为“按 X 查找读取 A → B”，不适用的漏斗阶段不显示。App 修复计划默认只显示排序列、codec 与目标文件大小，其余收进“更多选项”；结果首格为读取比例 |
 
 ### 0.18 v3.1：全面加固、多表分诊与清理安全护栏（2026-12-05）
@@ -705,7 +705,7 @@ $x_r \in [0, 1]$ 为该规则的受影响字节占比（定义见 §6 各条）�
 1. 分层抽样：按文件大小和排序列区间分位分层，**只读取被选中行组的列块**（Range 读取，计入预算），最多 M MiB。
 2. 用 parquet-rs 解码为 Arrow，装入内存 DuckDB；Z-Order / Hilbert 键在 Rust 中计算后作为列注入。
 3. 写出两个版本：
-   - $P_{base}$：沿用原 codec、行组大小、排序；
+   - $P_{base}$：沿用原 codec、行组大小、排序；原表没有字典的列在两个版本里都不用字典，否则 $\gamma$ 会低估排序的收益；
    - $P_{opt}$：用 parquet-rs `ArrowWriter` 按 `ORDER BY` / 曲线键排序，设置目标 codec（例如 `ZSTD(3)`）和按列 Bloom。
 4. 按列计算 $\gamma_j = \text{bytes}_{opt,j} / \text{bytes}_{base,j}$，外推到全表；查询扫描削减率由 $P_{opt}$ 的 zone map 重新计算 EBSF。
 5. 抽样数据只存在于进程内存，不写盘、不进入 `.corecut`，也不通过 MCP 返回。

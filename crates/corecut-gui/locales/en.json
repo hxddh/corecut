@@ -834,6 +834,7 @@
   "reason.vector_search": "what a vector search reads depends on the index's contents: measure it",
   "reason.curve": "a Z-order or Hilbert layout's min/max values cannot be known in advance",
   "reason.no_sort_column": "the plan sorts by no column, so which rows end up together is unknown",
+  "reason.wide_key": "the sort column is much of the table, and how far sorting shrinks it is unknown: measure on a sample",
   "reason.few_values": "a few values own much of the data, and the metadata does not say how much: measure on a sample",
   "reason.no_min_max": "many rows have no min/max values of the sort column",
   "reason.index_matches": "how many rows a value matches in this index is unknown: measure it",

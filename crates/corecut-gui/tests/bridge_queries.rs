@@ -111,6 +111,32 @@ fn queries_plan_and_proof() {
     assert_eq!(b.state().queries, "");
 }
 
+/// A key that is half the table: what sorting makes of it is not guessed,
+/// and a sample gives the number.
+#[test]
+fn a_wide_key_gets_its_number_from_a_sample() {
+    let t = tempfile::tempdir().unwrap();
+    let ids: Vec<i64> = (0..80_000).map(|r| (r * 7919) % 80_000).collect();
+    let file = parquet_gen::two_int_file(&ids, &ids, 10_000);
+    write_dir(t.path(), &[GenFile::new("a.parquet", file)]);
+    let b = scanned(t.path());
+    assert_eq!(
+        wait(b.set_queries("id = 7".into(), vec![])),
+        Outcome::Applied
+    );
+    b.set_plan(SimPlan {
+        order_by: vec!["id".into()],
+        target_file_mb: 1,
+        ..SimPlan::default()
+    })
+    .unwrap();
+    let e = b.plan_effect(None).unwrap();
+    assert_eq!((e.known, e.payback_queries), (0, None));
+    assert_eq!(e.queries[0].reason_code.as_deref(), Some("wide_key"));
+    assert_eq!(wait(b.sample(64).unwrap()), Outcome::Applied);
+    assert_eq!(b.plan_effect(None).unwrap().known, 1);
+}
+
 /// A row check that fails says so in the words the caller sent.
 #[test]
 fn a_proof_document_translates_its_row_check() {

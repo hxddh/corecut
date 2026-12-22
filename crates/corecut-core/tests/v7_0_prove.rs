@@ -25,18 +25,23 @@ async fn snap(dir: &Path) -> Snapshot {
 }
 
 /// `ids` in 8 files of one row group each.
-fn table(dir: &Path, ids: &[i64]) {
+fn files_of(dir: &Path, ids: &[i64], file: impl Fn(&[i64]) -> Vec<u8>) {
     let files: Vec<GenFile> = ids
         .chunks(ids.len().div_ceil(8))
         .enumerate()
-        .map(|(i, c)| {
-            GenFile::new(
-                &format!("{i}.parquet"),
-                parquet_gen::two_int_file(c, c, c.len()),
-            )
-        })
+        .map(|(i, c)| GenFile::new(&format!("{i}.parquet"), file(c)))
         .collect();
     write_dir(dir, &files);
+}
+
+/// Nothing but keys: half the table is `id`.
+fn table(dir: &Path, ids: &[i64]) {
+    files_of(dir, ids, |c| parquet_gen::two_int_file(c, c, c.len()));
+}
+
+/// The key beside a payload.
+fn keyed(dir: &Path, ids: &[i64]) {
+    files_of(dir, ids, |c| parquet_gen::keyed_file(c, c, c.len()));
 }
 
 fn shuffled() -> Vec<i64> {
@@ -65,15 +70,14 @@ fn verdicts(p: &Proof) -> Vec<Verdict> {
 async fn a_sorted_rewrite_delivers_and_a_no_op_does_not() {
     let t = tempfile::tempdir().unwrap();
     let (b, a) = (t.path().join("b"), t.path().join("a"));
-    table(&b, &shuffled());
-    table(&a, &(0..ROWS).collect::<Vec<_>>());
+    keyed(&b, &shuffled());
+    keyed(&a, &(0..ROWS).collect::<Vec<_>>());
     let (sb, sa) = (snap(&b).await, snap(&a).await);
     let queries = [q("id = 123456"), q("id >= 0")];
     let pl = plan(&sb);
 
     let p = prove(&sb, &sa, &queries, Some(&pl), None, false).unwrap();
-    // Sorted ids also compress better: even a full scan reads less.
-    assert_eq!(verdicts(&p), [Verdict::Delivered, Verdict::Less]);
+    assert_eq!(verdicts(&p), [Verdict::Delivered, Verdict::Unchanged]);
     assert_eq!((p.passed, p.prediction_ok), (true, Some(true)));
     assert_eq!(p.integrity.rows_match, Some(true));
     assert!(p.queries[0].times_less.unwrap() > 6.0, "{p:?}");
@@ -88,11 +92,28 @@ async fn a_sorted_rewrite_delivers_and_a_no_op_does_not() {
 
     // Backwards, without a plan: more, and that is no pass.
     let p = prove(&sa, &sb, &queries, None, None, true).unwrap();
-    assert_eq!(verdicts(&p), [Verdict::More, Verdict::More]);
+    assert_eq!(verdicts(&p), [Verdict::More, Verdict::Unchanged]);
     assert!(!p.passed && p.prediction_ok.is_none());
     assert_eq!(p.queries[0].text, "id = 123456");
     let p = prove(&sb, &sa, &queries, None, None, false).unwrap();
+    assert_eq!(verdicts(&p), [Verdict::Less, Verdict::Unchanged]);
+}
+
+/// Sorted ids compress better: on a table of ids even a full scan reads
+/// less, and how much a lookup would was not predicted.
+#[tokio::test]
+async fn a_table_of_keys_reads_less_without_a_prediction() {
+    let t = tempfile::tempdir().unwrap();
+    let (b, a) = (t.path().join("b"), t.path().join("a"));
+    table(&b, &shuffled());
+    table(&a, &(0..ROWS).collect::<Vec<_>>());
+    let (sb, sa) = (snap(&b).await, snap(&a).await);
+    let queries = [q("id = 123456"), q("id >= 0")];
+    let p = prove(&sb, &sa, &queries, Some(&plan(&sb)), None, false).unwrap();
     assert_eq!(verdicts(&p), [Verdict::Less, Verdict::Less]);
+    assert_eq!((p.passed, p.queries[0].predicted_bytes), (true, None));
+    let back = prove(&sa, &sb, &queries, None, None, false).unwrap();
+    assert_eq!(verdicts(&back), [Verdict::More, Verdict::More]);
 }
 
 #[tokio::test]
@@ -164,8 +185,8 @@ async fn measured_numbers_win_over_replayed_ones() {
 async fn the_proof_is_one_page_without_scripts() {
     let t = tempfile::tempdir().unwrap();
     let (b, a) = (t.path().join("b"), t.path().join("a"));
-    table(&b, &shuffled());
-    table(&a, &(0..ROWS).collect::<Vec<_>>());
+    keyed(&b, &shuffled());
+    keyed(&a, &(0..ROWS).collect::<Vec<_>>());
     let (sb, sa) = (snap(&b).await, snap(&a).await);
     let p = prove(&sb, &sa, &[q("id = 123456")], Some(&plan(&sb)), None, false).unwrap();
     let none = BTreeMap::new();

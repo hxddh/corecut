@@ -11,6 +11,7 @@
 //!
 //! The sample only lives in memory; nothing is written to disk or returned.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
@@ -494,6 +495,8 @@ pub async fn run(
     let mut batches: Vec<RecordBatch> = Vec::new();
     let mut schema = None;
     let mut base_codecs: BTreeMap<String, Compression> = BTreeMap::new();
+    // Columns the table's own writer gave no dictionary.
+    let mut plain: BTreeSet<String> = BTreeSet::new();
     let (mut sampled_files, mut sampled_rgs, mut skipped) = (0u64, 0u64, 0u64);
     // At most four decoded bytes per sampled byte, within 64–768 MiB.
     let max_decoded = (opts.sample_mb.max(1) << 22).clamp(64 << 20, 768 << 20);
@@ -551,9 +554,13 @@ pub async fn run(
         }
         if let Some(rg0) = md.row_groups().first() {
             for c in rg0.columns() {
-                base_codecs
-                    .entry(c.column_path().string())
-                    .or_insert(c.compression());
+                let path = c.column_path().string();
+                if let Entry::Vacant(e) = base_codecs.entry(path) {
+                    if c.dictionary_page_offset().is_none() {
+                        plain.insert(e.key().clone());
+                    }
+                    e.insert(c.compression());
+                }
             }
         }
         let sparse = Sparse {
@@ -605,6 +612,18 @@ pub async fn run(
         .into_iter()
         .map(|(path, c)| (rename_path(&path, &renames), c))
         .collect();
+    // Both copies are encoded as the table is: a dictionary of nearly unique
+    // values hides what sorting them saves.
+    let as_encoded = |mut props: WriterPropertiesBuilder| {
+        for path in &plain {
+            let path = rename_path(path, &renames);
+            props = props.set_column_dictionary_enabled(
+                ColumnPath::from(path.split('.').map(str::to_string).collect::<Vec<_>>()),
+                false,
+            );
+        }
+        props
+    };
     let groups = sampled_rgs.max(2) as usize;
     let rows_per_group = (sample.num_rows() / groups).max(1);
 
@@ -619,7 +638,7 @@ pub async fn run(
             *codec,
         );
     }
-    let base_bytes = write(&sample, base_props.build())?;
+    let base_bytes = write(&sample, as_encoded(base_props).build())?;
 
     // Target layout.
     cx.check_cancel()?;
@@ -651,7 +670,7 @@ pub async fn run(
             true,
         );
     }
-    let opt_bytes = write(&sorted, opt_props.build())?;
+    let opt_bytes = write(&sorted, as_encoded(opt_props).build())?;
 
     // Measure.
     let (_, base_chunks, base_reg) = written_chunks(&base_bytes)?;

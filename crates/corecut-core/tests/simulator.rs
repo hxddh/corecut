@@ -158,6 +158,56 @@ async fn stage2_measures_the_rewrite() {
     assert!(id.ebsf_after.unwrap() < id.ebsf_before.unwrap());
 }
 
+/// The sample is written the way the table is: values stored without a
+/// dictionary shrink, once sorted, as much as they do in the table.
+#[tokio::test]
+async fn stage2_encodes_the_sample_as_the_table_is() {
+    use parquet::file::properties::WriterProperties;
+    let write = |ids: &[i64]| {
+        let col: arrow_array::ArrayRef =
+            std::sync::Arc::new(arrow_array::Int64Array::from(ids.to_vec()));
+        let batch = arrow_array::RecordBatch::try_from_iter([("id", col)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
+            .set_max_row_group_row_count(Some(50_000))
+            .build();
+        let mut out = Vec::new();
+        let mut w =
+            parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        out
+    };
+    let bytes = |f: &[u8]| -> i64 {
+        let md = parquet_gen::metadata(f);
+        md.row_groups().iter().map(|g| g.compressed_size()).sum()
+    };
+    let mut ids: Vec<i64> = (0..200_000i64)
+        .map(|r| (r * 48_271 * 7_919) % 1_000_000_007)
+        .collect();
+    let before = write(&ids);
+    ids.sort_unstable();
+    let want = bytes(&write(&ids)) as f64 / bytes(&before) as f64;
+    assert!(want < 0.9, "{want}");
+    let d = tempfile::tempdir().unwrap();
+    write_dir(d.path(), &[GenFile::new("a.parquet", before)]);
+    let s = snap(d.path()).await;
+    let opts = SampleOptions {
+        sample_mb: 64,
+        source: None,
+    };
+    let cx = ProbeCx::unlimited();
+    let (p, _) = run(&s, &plan(&["id"]), &opts, &LocalReader, &cx)
+        .await
+        .unwrap();
+    let got = p.columns[0].gamma;
+    assert!(
+        (got - want).abs() < 0.03,
+        "{got} measured, {want} in the table"
+    );
+}
+
 #[tokio::test]
 async fn stage2_budget_limits_the_sample() {
     let d = tempfile::tempdir().unwrap();

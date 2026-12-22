@@ -8,7 +8,8 @@ Each case checks what the release promises:
   1. no file the table still reads is called an orphan;
   2. the rows are the same before and after, value by value;
   3. a predicted read is within 25% (or two points of the table) of the one
-     the snapshot after shows, or no prediction is given;
+     the snapshot after shows, or no prediction is given; where only a sample can tell, its
+     prediction is held to the same;
   4. where the reads can be computed independently (Parquet footers), they
      are exactly Corecut's.
 """
@@ -89,7 +90,13 @@ def prove(cc, before, after, queries, plan, *extra):
     for q in d["queries"]:
         b, p, a = q.get("before_bytes"), q.get("predicted_bytes"), q.get("after_bytes")
         check(b is not None and a is not None, f"no reads for {q}")
-        said = f"{q['text']}: {b:,} -> {a:,}" + (f" (predicted {p:,})" if p is not None else " (no prediction)")
+        sampled = p is None and plan and not q["measured"]
+        if sampled:
+            # Nothing said without a sample: what a sample says is held to
+            # the same tolerance.
+            v = json.loads(cc.run("sim", before, *plan, "--sample-mb", "64", "--query", q["text"], "--json", "--show-values"))["data"]["queries"][0]
+            p = (v.get("predicted") or {}).get("bytes")
+        said = f"{q['text']}: {b:,} -> {a:,}" + (f" ({'a sample ' if sampled else ''}predicted {p:,})" if p is not None else " (no prediction)")
         print("     ", said, "·", q["verdict"], "· measured" if q["measured"] else "")
         if p is not None and not q["measured"]:
             off = abs(a - p)
@@ -131,6 +138,9 @@ def parquet_case(cc, w, name):
         os.makedirs(src + p, exist_ok=True)
         for i in range(1_200 if many else 6):
             t = events(300 if many else 60_000, i % 6, skew=name == "skewed", extra=name == "evolved" and i >= 3)
+            if name == "plain":
+                # The key a small part of its table, as most are.
+                t = t.append_column("payload", pa.array([RNG.bytes(24) for _ in range(t.num_rows)], pa.binary()))
             seen = t
             pq.write_table(t, f"{src}{p}/{i}.parquet", compression="snappy", row_group_size=30_000)
     q = [f"user_id = {42 if name == 'skewed' else user_of(seen)}"]
@@ -147,6 +157,7 @@ def parquet_case(cc, w, name):
     read = lambda r: con.sql(f"SELECT * FROM read_parquet('{r}/**/*.parquet', union_by_name=true, hive_partitioning=true, hive_types_autocast=false)").to_arrow_table()
     check(digest(read(src)) == digest(read(dst)), "rows changed")
     d = prove(cc, f"{w}/b.corecut", f"{w}/a.corecut", q, plan)
+    check(name != "plain" or d["queries"][0]["verdict"] == "delivered", f"not delivered: {d['queries'][0]}")
     v = int(q[0].split("= ")[1])
     for root, side in ((src, "before"), (dst, "after")):
         mine, got = footer_reads(root, "user_id", v), d["queries"][0][side]

@@ -90,10 +90,11 @@ fn bad(msg: impl std::fmt::Display) -> CoreError {
 
 /// Why a query has no number: a stable code for translations, and the words
 /// only that reason has.
-pub const REASONS: [(&str, &str); 8] = [
+pub const REASONS: [(&str, &str); 9] = [
     ("vector_search", "a vector search reads"),
     ("curve", "Z-order or Hilbert layout"),
     ("no_sort_column", "sorts by no column"),
+    ("wide_key", "how far sorting shrinks it"),
     ("few_values", "a few values own much of the data"),
     ("no_min_max", "rows have no min/max of"),
     ("index_matches", "a value of a"),
@@ -1465,6 +1466,29 @@ impl<'a> Replay<'a> {
             units += read;
             files += read.div_ceil(pu.div_ceil(pf)).min(pf);
             bytes += b as f64 * per_byte * read as f64 / pu as f64;
+        }
+        // Sorting shrinks a column by anything from nothing to nearly all of
+        // it: without a sample, a wide one leaves the prediction too open.
+        let share = |c: &crate::rules::ColumnStats| {
+            sim::disorder(c) * c.compressed_bytes as f64
+                / self.s.assessment.totals.chunk_bytes.max(1) as f64
+        };
+        if bytes > 0.0
+            && measured.is_none()
+            && let Some(k) = self
+                .s
+                .assessment
+                .columns
+                .iter()
+                .find(|c| c.field_id == sort.field_id)
+                .map(share)
+            && k > crate::prove::TOLERANCE
+        {
+            return Err(no_estimate(format!(
+                "`{}` is {:.0}% of the table, and how far sorting shrinks it is unknown: --sample-mb measures it",
+                sort.path,
+                k * 100.0
+            )));
         }
         let mut open: Vec<String> = Vec::new();
         for (b, h) in bound.iter().zip(&hits) {
