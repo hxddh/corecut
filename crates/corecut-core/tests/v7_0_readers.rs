@@ -397,7 +397,7 @@ async fn a_stale_version_hint_rolls_forward() {
 #[tokio::test]
 async fn iceberg_file_paths_are_literal() {
     let t = tempfile::tempdir().unwrap();
-    let mut tb = Table::new(&format!("file://{}", t.path().display()));
+    let mut tb = Table::new(&file_uri(t.path()));
     tb.add("data/k=a%20b/a.parquet", ids(0));
     tb.commit(1, &[("data/k=a%20b/a.parquet", None)], |_| ());
     write_dir(t.path(), &tb.files);
@@ -729,7 +729,7 @@ async fn delta_absolute_file_uris_are_decoded() {
         serde_json::json!({"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}},
             "schemaString": r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{}}]}"#,
             "partitionColumns": [], "configuration": {}}}),
-        serde_json::json!({"add": {"path": format!("file://{}/a%20b.parquet", t.path().display()),
+        serde_json::json!({"add": {"path": format!("{}/a%20b.parquet", file_uri(t.path())),
             "partitionValues": {}, "size": data.len(), "modificationTime": 1, "dataChange": true}}),
     ]
     .map(|j| j.to_string())
