@@ -52,7 +52,7 @@ test in `corecut-core` (`error::tests::codes_are_documented`).
 | `W_ROW_LINEAGE` | an Iceberg v3 table tracks row lineage (`next-row-id`, `first_row_id`): script plans note whether a rewrite keeps row ids |
 | `W_ANONYMOUS_S3` | S3 requests were sent unsigned |
 | `W_RANGE_IGNORED` | a server ignored `Range` at least once |
-| `W_PARTIAL_RESULT` | the budget stopped probing early |
+| `W_PARTIAL_RESULT` | the result is incomplete: the budget stopped probing early, or a live file, a manifest or a manifest list could not be read (scan exits with 3) |
 | `W_DIFF_UNMATCHED_IDENTIFIERS` | redaction salts differ; columns not compared |
 | `W_DIFF_FORMAT_CHANGED` | the two snapshots have different table formats |
 | `W_DIFF_KEYS_ALIGNED` | `diff` judged the after snapshot on the before snapshot's query keys (they differed) |

@@ -430,7 +430,8 @@ fn output_schema(name: &str) -> Value {
     let overview = obj(
         json!({
             "dataset": dataset,
-            "health_score": {"type": "integer", "minimum": 0, "maximum": 100},
+            "health_score": {"type": "integer", "minimum": 0, "maximum": 100, "description": "0 and meaningless when assessed is false"},
+            "assessed": {"type": "boolean", "description": "false when nothing of the table could be read"},
             "totals": totals,
             "findings": arr(finding),
             "columns": arr(object.clone()),
@@ -566,7 +567,7 @@ fn output_schema(name: &str) -> Value {
         ),
         "diff_snapshots" => {
             let side = obj(
-                json!({"dataset": dataset, "health_score": int, "totals": totals}),
+                json!({"dataset": dataset, "health_score": int, "assessed": boolean, "totals": totals}),
                 &["dataset", "health_score", "totals"],
             );
             let rules = arr(string.clone());
@@ -649,6 +650,8 @@ fn output_schema(name: &str) -> Value {
                     "path": string,
                     "snapshots": int,
                     "health_score": int,
+                    "assessed": boolean,
+                    "partial": boolean,
                     "reclaimable_bytes": int
                 }),
                 &["dataset_id", "path", "health_score"],

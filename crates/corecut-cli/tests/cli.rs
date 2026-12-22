@@ -1933,3 +1933,66 @@ fn sim_auto_chooses_the_plan_for_the_query() {
             .contains("unknown column `nope`")
     );
 }
+
+/// What could not be read cannot pass a gate, and has no health score.
+#[test]
+fn unreadable_input_does_not_look_healthy() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let hist = t.path().join("history");
+    let good = parquet_gen::int_file(&(0..800).collect::<Vec<_>>(), 4, 200);
+    let bad = b"garbage, not a parquet file".to_vec();
+    write_dir(
+        &data,
+        &[
+            GenFile::new("a.parquet", good),
+            GenFile::new("b.parquet", bad.clone()),
+        ],
+    );
+    let arc = t.path().join("s.corecut");
+    let code = |args: &[&str]| run(args).status.code();
+    let o = scan_to(&data, &arc, &[]);
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(json_of(&o)["partial"], true);
+    assert_eq!(
+        scan_to(&data, &arc, &["--fail-on", "critical"])
+            .status
+            .code(),
+        Some(3)
+    );
+    // Looking at the archive is fine; gating on it is not.
+    let a = p(&arc);
+    assert_eq!(code(&["inspect", &a]), Some(0));
+    assert_eq!(code(&["inspect", &a, "--fail-on", "critical"]), Some(3));
+    assert_eq!(code(&["report", &a, "--fail-on", "critical"]), Some(3));
+
+    // Nothing readable at all.
+    write_dir(&data, &[GenFile::new("a.parquet", bad)]);
+    let o = run(&["scan", &p(&data), "--keep-history", &p(&hist)]);
+    assert_eq!(o.status.code(), Some(3));
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("Health not assessed"), "{text}");
+    assert!(!text.contains("/100"), "{text}");
+    assert_eq!(code(&["rank", &p(&hist)]), Some(0));
+    assert_eq!(code(&["rank", &p(&hist), "--fail-on", "critical"]), Some(3));
+    let env = json_of(&run(&["rank", &p(&hist), "--json"]));
+    assert_eq!(env["data"]["datasets"][0]["assessed"], false, "{env}");
+}
+
+/// `--fail-on` gates whichever view `inspect` prints.
+#[test]
+fn the_gate_works_with_every_inspect_view() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    shuffled(&data);
+    let arc = t.path().join("s.corecut");
+    scan_to(&data, &arc, &[]);
+    for view in [&["--forensics"][..], &["--column", "id"], &["--scopes"]] {
+        let a = p(&arc);
+        let mut args = vec!["inspect", a.as_str()];
+        args.extend(view);
+        assert_eq!(run(&args).status.code(), Some(0), "{view:?}");
+        args.extend(["--fail-on", "low"]);
+        assert_eq!(run(&args).status.code(), Some(6), "{view:?}");
+    }
+}

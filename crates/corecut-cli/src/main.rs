@@ -26,7 +26,9 @@ pub mod exit {
 /// GitHub Actions annotation (on stderr, so stdout stays the report).
 #[derive(Debug, clap::Args, Clone, Default)]
 pub struct GateArgs {
-    /// Exit with status 6 when a finding is at least this severe: low, medium, high or critical.
+    /// Exit with status 6 when a finding is at least this severe: low,
+    /// medium, high or critical; with status 3 when none is but part of the
+    /// table could not be read.
     #[arg(long, value_name = "SEVERITY")]
     pub fail_on: Option<String>,
     /// Report findings as CI annotations: github.

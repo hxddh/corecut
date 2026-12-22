@@ -160,10 +160,13 @@ fn gh_escape_data(s: &str) -> String {
     out
 }
 
-/// The gate's verdict on `findings`: `Some(exit::FINDINGS)` when one is at
-/// least `--fail-on`'s severity; annotations printed first when asked.
-fn gate(args: &crate::GateArgs, findings: &[corecut_core::rules::Finding]) -> Result<Option<u8>> {
+/// The gate's verdict on `ov`: `Some(exit::FINDINGS)` when a finding is at
+/// least `--fail-on`'s severity, else `Some(exit::PARTIAL)` when the table
+/// was not all read (what was not read cannot pass a gate); annotations
+/// printed first when asked.
+fn gate(args: &crate::GateArgs, ov: &report::Overview) -> Result<Option<u8>> {
     use corecut_core::rules::Severity;
+    let findings = &ov.findings;
     let (threshold, gh) = validate_gate(args.fail_on.as_deref(), args.annotations.as_deref())?;
     if gh {
         for f in findings {
@@ -190,9 +193,13 @@ fn gate(args: &crate::GateArgs, findings: &[corecut_core::rules::Finding]) -> Re
             eprintln!("::{level} title={title}::{msg}");
         }
     }
-    Ok(threshold
-        .filter(|t| findings.iter().any(|f| f.severity >= *t))
-        .map(|_| exit::FINDINGS))
+    Ok(threshold.and_then(|t| {
+        if findings.iter().any(|f| f.severity >= t) {
+            Some(exit::FINDINGS)
+        } else {
+            (ov.dataset.partial || !ov.assessed).then_some(exit::PARTIAL)
+        }
+    }))
 }
 
 fn emit(json: bool, env: &Envelope, text: impl FnOnce() -> String) {
@@ -372,7 +379,7 @@ pub async fn run(cli: Cli) -> u8 {
                     }
                     s
                 });
-                if let Some(code) = gate(&gate_args, &ov.findings)? {
+                if let Some(code) = gate(&gate_args, &ov)? {
                     return Ok(code);
                 }
                 Ok(if out.partial { exit::PARTIAL } else { exit::OK })
@@ -402,7 +409,6 @@ pub async fn run(cli: Cli) -> u8 {
                 )?;
                 let mut a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
                 a.snapshot.with_keys(&gate_args.keys);
-                let mut verdict = None;
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 let sliced = scope_mod::slice(&a.snapshot, &sc)?;
                 let s = &sliced;
@@ -462,9 +468,9 @@ pub async fn run(cli: Cli) -> u8 {
                         t.push_str(&human::overview(&ov, Some(&path)));
                         t
                     });
-                    verdict = gate(&gate_args, &ov.findings)?;
                 }
-                Ok(verdict.unwrap_or(exit::OK))
+                // Whatever view was asked for, the gate judges the scope.
+                Ok(gate(&gate_args, &report::overview(s, None))?.unwrap_or(exit::OK))
             }
             .await;
             r.unwrap_or_else(|e| fail("inspect", json, &e))
@@ -513,7 +519,7 @@ pub async fn run(cli: Cli) -> u8 {
                     }
                     None => print!("{}", terminal_safe(&doc)),
                 }
-                Ok(gate(&gate_args, &ov.findings)?.unwrap_or(exit::OK))
+                Ok(gate(&gate_args, &ov)?.unwrap_or(exit::OK))
             }
             .await;
             r.unwrap_or_else(|e| fail("report", false, &e))
@@ -700,6 +706,20 @@ pub async fn run(cli: Cli) -> u8 {
                 let (threshold, gh) = validate_gate(fail_on.as_deref(), annotations.as_deref())?;
                 let sort: archive::RankSort = sort.parse()?;
                 let mut rows = archive::rank_dir(&dir, sort)?;
+                // The gate looks at every dataset, listed or not.
+                let verdict = match threshold {
+                    Some(t)
+                        if rows
+                            .iter()
+                            .any(|r| r.peek.max_severity.is_some_and(|s| s >= t)) =>
+                    {
+                        exit::FINDINGS
+                    }
+                    Some(_) if rows.iter().any(|r| r.peek.partial || !r.peek.assessed) => {
+                        exit::PARTIAL
+                    }
+                    _ => exit::OK,
+                };
                 if let Some(n) = top {
                     rows.truncate(n);
                 }
@@ -727,23 +747,16 @@ pub async fn run(cli: Cli) -> u8 {
                             .map(|t| format!(" · {t}"))
                             .unwrap_or_default();
                         let msg = gh_escape_data(&format!(
-                            "{}: health {}/100, reclaimable {}, affected {}{top_msg}",
+                            "{}: health {}, reclaimable {}, affected {}{top_msg}",
                             r.label,
-                            r.peek.health_score,
+                            human::health(r.peek.assessed, r.peek.health_score),
                             corecut_core::document::bytes(r.peek.reclaimable_bytes),
                             corecut_core::document::bytes(r.peek.affected_bytes),
                         ));
                         eprintln!("::{level} title={title}::{msg}");
                     }
                 }
-                if let Some(t) = threshold
-                    && rows
-                        .iter()
-                        .any(|r| r.peek.max_severity.is_some_and(|s| s >= t))
-                {
-                    return Ok(exit::FINDINGS);
-                }
-                Ok(exit::OK)
+                Ok(verdict)
             })();
             r.unwrap_or_else(|e| fail("rank", json, &e))
         }

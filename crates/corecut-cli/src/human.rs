@@ -43,6 +43,15 @@ fn opt(v: Option<f64>) -> String {
     v.map(|x| format!("{x:.3}")).unwrap_or_else(|| "–".into())
 }
 
+/// A health score, or that there is none.
+pub fn health(assessed: bool, score: u32) -> String {
+    if assessed {
+        format!("{score}/100")
+    } else {
+        "not assessed".into()
+    }
+}
+
 /// The overview; `archive` is the snapshot's file, named in the next
 /// step (a scan without `-o` suggests writing one).
 pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
@@ -56,8 +65,8 @@ pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
     );
     let _ = writeln!(
         s,
-        "Health {}/100   Data {} in {} files   Rows {}   Probe read {} ({})",
-        o.health_score,
+        "Health {}   Data {} in {} files   Rows {}   Probe read {} ({})",
+        health(o.assessed, o.health_score),
         bytes(t.active_data_bytes),
         t.active_data_files,
         t.rows,
@@ -82,10 +91,15 @@ pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
     }
     let _ = writeln!(s, "{}", keys_line(&o.keys));
     if d.partial {
-        let _ = writeln!(s, "PARTIAL: the probe budget stopped the scan early");
+        let _ = writeln!(
+            s,
+            "PARTIAL: part of the table was not read (see warnings); the figures cover what was"
+        );
     }
     let _ = writeln!(s, "\nFindings");
-    if o.findings.is_empty() {
+    if !o.assessed {
+        let _ = writeln!(s, "  not assessed: nothing of the table could be read");
+    } else if o.findings.is_empty() {
         let _ = writeln!(s, "  none");
     }
     for f in &o.findings {
@@ -375,7 +389,9 @@ pub fn diff(d: &DiffReport) -> String {
     let _ = writeln!(
         s,
         "health {} → {} ({:+})",
-        d.before.health_score, d.after.health_score, d.delta.health_score
+        health(d.before.assessed, d.before.health_score),
+        health(d.after.assessed, d.after.health_score),
+        d.delta.health_score
     );
     let _ = writeln!(
         s,
@@ -1007,7 +1023,11 @@ pub fn rank(rows: &[corecut_core::archive::RankedDataset], dir: &std::path::Path
             s,
             "  {:<34} {:>6} {:>10} {:>10} {:>7} {:>8}  {}",
             truncate_tail(&r.label, 34),
-            format!("{}/100", r.peek.health_score),
+            if r.peek.assessed {
+                health(true, r.peek.health_score)
+            } else {
+                "–".into()
+            },
             bytes(r.peek.reclaimable_bytes),
             bytes(r.peek.affected_bytes),
             r.peek.surplus_files,
