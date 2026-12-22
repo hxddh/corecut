@@ -220,12 +220,14 @@ override it.
 
 ## Desktop app
 
-A native window in the order of an investigation. The sidebar runs from
-**Summary** and **Findings** (what is wrong, why it costs, where it is,
-how to fix it) through **Columns**, **Partitions**, **Zone Maps** (or
-Lance's fragments and indexes) and **Writers & History**, to the **Fix
-Plan** (a rewrite projected before it runs, with its maintenance script),
-**Compare** and **History**. The title bar holds the dataset (press it, or ⌘K, to
+A native window in the order of an investigation. **Summary** takes your
+queries, shows what each one reads for nothing, and names the first thing to
+fix. The sidebar goes on with **Findings** (what is wrong, why it costs,
+where it is, how to fix it), **Columns**, **Partitions**, **Zone Maps** (or
+Lance's fragments and indexes) and **Writers & History**, to the **Fix Plan**
+(a rewrite projected before it runs, with its maintenance script),
+**Compare** (each query before and after, and the proof to export) and
+**History**. The title bar holds the dataset (press it, or ⌘K, to
 open another), its scope (one partition, one writer, recent files, or only
 the files that need a rewrite) and the toolbar; the evidence pane shows
 the read-only SQL behind every number. Remote Iceberg and Lance tables
@@ -236,12 +238,10 @@ a maintenance run can be checked in one step. Drop a folder to scan it,
 one `.corecut` to open it, two to compare them in drop order, or a link
 from a browser (an `https://` object or a catalog's table URL) to scan it.
 
-Every chart is a native one: health as a gauge, where the bytes are (every
-column as a tile), file sizes against the target, each row group's span on
-the key as a Gantt with how many cover each value, commits over time by
-operation, writers as bubbles, partitions as a treemap shaded by what needs
-a rewrite, the fix plan's funnel and the return of each partition it
-rewrites, and per-column changes in Compare. Each one steps with the arrow
+The charts answer one question each: how much of the table a query reads,
+before and after; how much of a Lance table each index covers, in rows and
+bytes; which part of the query key's range every row group spans; where the
+bytes are, by column and by partition; commits over time. Each one steps with the arrow
 keys, reads to a screen reader, and scopes or selects what it shows when
 pressed. The app does no work while nothing changes; long lists draw only
 what is on screen.
