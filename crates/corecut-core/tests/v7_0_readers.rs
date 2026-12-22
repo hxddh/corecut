@@ -704,3 +704,44 @@ fn severity_bounds_the_penalty() {
         assert!(Severity::from_impact(x - 1e-9) == s, "{s:?}");
     }
 }
+
+#[tokio::test]
+async fn a_branch_is_followed_without_a_full_listing() {
+    let t = tempfile::tempdir().unwrap();
+    write_dir(t.path(), &branched(&t.path().to_string_lossy()));
+    let opts = ScanOptions {
+        skip_orphans: true,
+        ..ScanOptions::default()
+    };
+    let d = scan_local(t.path(), &opts).await.0.dataset;
+    let v1 = d.snapshots.iter().find(|s| s.snapshot_id == 1).unwrap();
+    assert!(v1.refs.iter().any(|r| r == "feat/x"), "{:?}", v1.refs);
+    assert_eq!(snap(d).assessment.totals.historical_bytes, 0);
+}
+
+/// Delta's paths are URI-encoded, absolute `file:` ones included.
+#[tokio::test]
+async fn delta_absolute_file_uris_are_decoded() {
+    let t = tempfile::tempdir().unwrap();
+    let data = ids(0);
+    let log = [
+        serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+        serde_json::json!({"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}},
+            "schemaString": r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{}}]}"#,
+            "partitionColumns": [], "configuration": {}}}),
+        serde_json::json!({"add": {"path": format!("file://{}/a%20b.parquet", t.path().display()),
+            "partitionValues": {}, "size": data.len(), "modificationTime": 1, "dataChange": true}}),
+    ]
+    .map(|j| j.to_string())
+    .join("\n");
+    write_dir(
+        t.path(),
+        &[
+            aged("a b.parquet", data),
+            aged("_delta_log/00000000000000000000.json", log.into_bytes()),
+        ],
+    );
+    let d = scan(t.path()).await;
+    assert_eq!(file(&d, "a b.parquet").reachability, Reachability::Active);
+    assert!(!d.meta.partial);
+}
