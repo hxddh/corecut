@@ -331,8 +331,8 @@ fn tools() -> Value {
                 "query": {"type": "string", "description": "Query shape for the pruning funnel: point or range:<percent> on the key column, or predicates on named columns combined with AND (point:user_id,range:ts:5); optionally +partition"},
                 "auto": {"type": "boolean", "description": "Choose the plan for `query` (with target_file_mb, scope, emit_sql, table); not with order_by, curve, codec, bloom, rewrite or sample_mb"},
                 "sample_mb": {"type": "integer", "minimum": 1, "maximum": MAX_SAMPLE_MB},
-                "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "trino", "lance-maintenance"]},
-                "table": {"type": "string", "description": "catalog.namespace.table for iceberg/trino scripts"}
+                "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "lance-maintenance"], "description": "duckdb for Parquet, iceberg for Iceberg, spark for Delta (or Iceberg), lance-maintenance for Lance"},
+                "table": {"type": "string", "description": "catalog.namespace.table for iceberg scripts"}
             })), "required": ["archive"]}
         },
         {
@@ -910,6 +910,17 @@ fn need<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
     str_arg(args, k).ok_or_else(|| CoreError::InvalidArgument(format!("missing argument `{k}`")))
 }
 
+/// The queries an emitted script measures: the Lance one does, the others are
+/// compared by their scans.
+pub fn script_queries(dialect: Option<&str>, queries: &[Query]) -> Vec<String> {
+    match dialect.and_then(|d| d.parse().ok()) {
+        Some(sim::scripts::Dialect::LanceMaintenance) => {
+            queries.iter().map(|q| q.text(true)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The `queries` argument.
 fn queries_arg(args: &Value) -> Result<Vec<Query>> {
     str_list(args, "queries")
@@ -1184,6 +1195,15 @@ impl Server {
                 let (snap, sc) = scoped(&a.snapshot, args)?;
                 let queries = queries_arg(args)?;
                 let plan = plan_arg(args, &queries)?;
+                let script_opts = sim::scripts::ScriptOptions {
+                    table: str_arg(args, "table").map(str::to_string),
+                    partitions: match &sc {
+                        Scope::Partition(p) => vec![p.clone()],
+                        _ => Vec::new(),
+                    },
+                    queries: script_queries(str_arg(args, "emit_sql"), &queries),
+                    ..Default::default()
+                };
                 if args.get("auto").and_then(Value::as_bool) == Some(true) {
                     if let Some(k) = [
                         "order_by",
@@ -1201,19 +1221,7 @@ impl Server {
                         )));
                     }
                     let dialect = str_arg(args, "emit_sql").map(str::parse).transpose()?;
-                    let a = sim::auto_plan(
-                        &snap,
-                        &plan,
-                        dialect,
-                        &sim::scripts::ScriptOptions {
-                            table: str_arg(args, "table").map(str::to_string),
-                            partitions: match &sc {
-                                Scope::Partition(p) => vec![p.clone()],
-                                _ => Vec::new(),
-                            },
-                            ..Default::default()
-                        },
-                    )?;
+                    let a = sim::auto_plan(&snap, &plan, dialect, &script_opts)?;
                     let mut data = crate::commands::auto_data(&a);
                     data["queries"] = views(&snap, &queries, a.plan.as_ref(), None)?;
                     return Ok(data);
@@ -1260,20 +1268,7 @@ impl Server {
                 };
                 let script = str_arg(args, "emit_sql")
                     .map(|d| -> Result<String> {
-                        sim::scripts::emit(
-                            d.parse()?,
-                            &snap,
-                            &plan,
-                            &projection,
-                            &sim::scripts::ScriptOptions {
-                                table: str_arg(args, "table").map(str::to_string),
-                                partitions: match &sc {
-                                    Scope::Partition(p) => vec![p.clone()],
-                                    _ => Vec::new(),
-                                },
-                                ..Default::default()
-                            },
-                        )
+                        sim::scripts::emit(d.parse()?, &snap, &plan, &projection, &script_opts)
                     })
                     .transpose()?;
                 let queries = views(

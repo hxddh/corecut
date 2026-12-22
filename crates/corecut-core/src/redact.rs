@@ -429,6 +429,8 @@ impl Redactor {
                 }
             }
         }
+        // Named after columns; scripts of a redacted archive go without.
+        ds.meta.maintenance.partition_fields.clear();
         for i in &mut ds.indices {
             i.index_id = self.h(&i.index_id);
             i.name = self.h(&i.name);

@@ -59,6 +59,18 @@ fn meta_rows(parquet: &[u8]) -> Vec<DatasetMeta> {
         .collect()
 }
 
+/// The rows of a `table_indices` table file.
+fn index_rows(parquet: &[u8]) -> Vec<corecut_core::model::TableIndexRow> {
+    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(Bytes::from(
+        parquet.to_vec(),
+    ))
+    .unwrap()
+    .build()
+    .unwrap()
+    .flat_map(|b| tables::from_batch(&tables::TABLE_INDICES, &b.unwrap()).unwrap())
+    .collect()
+}
+
 /// The keys of the first JSON object in `text` that starts at `file_id`,
 /// through `max_rank`, in order.
 fn row_keys(text: &str) -> Vec<String> {
@@ -92,6 +104,9 @@ fn a_5_0_archive_is_written_again_byte_for_byte() {
         // wrote it, the findings the rules of this version.
         if name == "tables/dataset_meta.parquet" {
             assert_eq!(meta_rows(o), meta_rows(n));
+        } else if name == "tables/table_indices.parquet" {
+            // 7.0 adds columns (rows in and out of each index).
+            assert_eq!(index_rows(o), index_rows(n));
         } else if name.starts_with("tables/") {
             assert!(o == n, "{name} differs");
         }
@@ -180,13 +195,18 @@ fn the_sql_tables_are_the_archive_tables() {
         .build()
         .unwrap();
         let parts: Vec<_> = reader.map(Result::unwrap).collect();
-        let on_disk = arrow_select::concat::concat_batches(&batch.schema(), &parts).unwrap();
         if spec.name == tables::DATASET_META.name {
             assert_eq!(
                 meta_rows(b),
                 meta_rows(&archive::parquet_bytes(&batch).unwrap())
             );
+        } else if spec.name == tables::TABLE_INDICES.name {
+            assert_eq!(
+                index_rows(b),
+                index_rows(&archive::parquet_bytes(&batch).unwrap())
+            );
         } else {
+            let on_disk = arrow_select::concat::concat_batches(&batch.schema(), &parts).unwrap();
             assert_eq!(on_disk, batch, "{path}");
         }
     }

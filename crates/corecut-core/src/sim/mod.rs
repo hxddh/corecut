@@ -22,6 +22,8 @@ pub use surgical::Surgical;
 pub mod auto;
 pub mod curve;
 pub mod funnel;
+pub mod lance;
+mod layout;
 pub mod sample;
 pub mod scripts;
 pub mod surgical;
@@ -30,6 +32,16 @@ const MIB: u64 = 1 << 20;
 
 /// Why a one-row-group layout scores EBSF 1.000 whatever its order.
 pub const SINGLE_UNIT_NOTE: &str = "the target layout is a single row group: every lookup reads it, so EBSF is 1.000 whatever the order; sorting pays off once the table spans several row groups";
+
+/// The same, partition by partition.
+pub const SINGLE_UNIT_PARTITIONS_NOTE: &str = "every partition ends up as one row group: a lookup without a partition filter still opens each of them, whatever the order";
+
+/// What statistics cannot say about a key, until a sample is read.
+pub const SKEW_NOTE: &str = "not calibrated: how many rows share one value is not visible in the statistics, and a value many rows share reads more than this (--sample-mb measures it)";
+
+/// A plan saving less than this share of what the query reads saves
+/// nothing.
+pub const MIN_SAVING: f64 = 0.01;
 
 /// Clustering strategy for the sort columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -224,7 +236,9 @@ pub struct ColumnProjection {
     pub ebsf_after: Option<f64>,
     pub sort_position: Option<usize>,
     pub bloom: bool,
-    /// EBSF inside partitions (row-weighted), on a partitioned table.
+    /// EBSF inside partitions (row-weighted), on a partitioned table: what a
+    /// lookup that also names its partition reads of it. `ebsf_*` is the
+    /// lookup without one.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "fixed6::opt")]
     pub intra_ebsf_before: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "fixed6::opt")]
@@ -252,10 +266,12 @@ pub struct Projection {
     pub columns: Vec<ColumnProjection>,
     /// Bytes read plus written by the rewrite.
     pub rewrite_bytes: u64,
-    /// Expected bytes scanned by an equality predicate on the first sort column.
+    /// Bytes the plan's query reads before and after: whole rows, what the
+    /// funnel leaves plus the delete files read with it.
     pub scan_bytes_before: Option<u64>,
     pub scan_bytes_after: Option<u64>,
-    /// Queries until the rewrite pays for itself (spec §5.4).
+    /// Queries until the rewrite pays for itself: `rewrite_bytes` over the
+    /// bytes each of the plan's queries saves (spec §5.4).
     pub payback_queries: Option<u64>,
     pub payback_note: Option<String>,
     pub notes: Vec<String>,
@@ -324,7 +340,7 @@ fn assumptions(s: &Snapshot, p: &Projection, measured: Option<&Measured>) -> Vec
         out.push(a(
             "sort",
             format!(
-                "`{c}` sorted: each row group holds a disjoint key range (EBSF → 1/row groups)"
+                "`{c}` sorted inside each partition: a lookup opens one row group of every partition whose range holds its value, and more where one value fills more than one"
             ),
             measured.is_some_and(|m| !m.ebsf_sample.is_empty()),
         ));
@@ -372,12 +388,12 @@ fn assumptions(s: &Snapshot, p: &Projection, measured: Option<&Measured>) -> Vec
                 false,
             ));
         }
-        if f.notes.iter().any(|n| n.contains("page granularity")) {
+        if lance && f.notes.iter().any(|n| n == lance::INDEXED_NOTE) {
             out.push(a(
                 "lance_page_rows",
                 format!(
-                    "a Lance scalar index reads {} rows a page",
-                    funnel::LANCE_PAGE_ROWS as u64
+                    "a Lance BTREE index reads one page of {} entries",
+                    lance::INDEX_PAGE_ROWS
                 ),
                 false,
             ));
@@ -423,10 +439,17 @@ pub fn validate(s: &Snapshot, plan: &SimPlan) -> Result<()> {
             "space-filling curves need at least two --order-by columns".into(),
         ));
     }
-    if s.dataset.meta.format == Format::Lance && plan.codec.is_some() {
-        return Err(CoreError::InvalidArgument(
-            "Lance files have per-page encodings; --codec applies to Parquet and Iceberg".into(),
-        ));
+    if s.dataset.meta.format == Format::Lance {
+        let why = if !plan.order_by.is_empty() {
+            "Lance has no in-place sort: lookups go through indexes, not row order, and a sorted copy would drop every index and version. Leave --order-by out: compact_files and optimize_indices are what make a Lance table read less"
+        } else if plan.codec.is_some() {
+            "Lance files have per-page encodings; --codec applies to Parquet, Iceberg and Delta"
+        } else if !plan.bloom.is_empty() {
+            "Lance keeps no Bloom filters in its files: create a scalar index instead of --bloom"
+        } else {
+            return Ok(());
+        };
+        return Err(CoreError::InvalidArgument(why.into()));
     }
     Ok(())
 }
@@ -459,25 +482,203 @@ pub struct SampleEbsf {
     pub groups: u64,
 }
 
-/// Project a sample measurement onto the full table.
+/// A sample measurement carried to the full table: what sorting `units` row
+/// groups costs a lookup (`cost`) and the share values of many rows add to
+/// it (`excess`).
 ///
 /// A sample written as `G` row groups cannot score below the ideal for `G`
-/// units (`G^(-1/k)`), however well it sorts, so its EBSF is not comparable to
-/// the table's `units` directly. The sample's excess over its own ideal
-/// (`eta >= 1`, from duplicate keys straddling groups or a weak curve) is what
-/// carries over: the table reaches `eta` times its own ideal.
-pub fn project_sampled_ebsf(m: &SampleEbsf, leading: bool, k: u32, units: u64, before: f64) -> f64 {
-    let units = units.max(1) as f64;
-    let groups = m.groups.max(1) as f64;
-    let before = before.clamp(0.0, 1.0);
-    if !leading {
-        // A secondary ORDER BY column only improves within ties of the first.
-        let f = if m.base > 0.0 { m.opt / m.base } else { 1.0 };
-        return (before * f).clamp(1.0 / units, before.max(1.0 / units));
+/// units, so its EBSF is not comparable to the table's directly. In a
+/// lexicographic sort what it scores above `1/G` is the share the values
+/// themselves own, which no number of row groups divides. On a curve the
+/// excess is the curve's own inefficiency, a factor on `units^(-1/k)`.
+fn carried(m: Option<&SampleEbsf>, k: u32, units: u64) -> (f64, f64) {
+    let ideal = |n: u64| (n.max(1) as f64).powf(-1.0 / f64::from(k.max(1)));
+    match m {
+        None => (ideal(units), 0.0),
+        Some(m) if k <= 1 => (ideal(units), (m.opt - ideal(m.groups)).clamp(0.0, 1.0)),
+        Some(m) => (ideal(units) * (m.opt / ideal(m.groups)).max(1.0), 0.0),
     }
-    let k = f64::from(k.max(1));
-    let eta = (m.opt / groups.powf(-1.0 / k)).max(1.0);
-    (units.powf(-1.0 / k) * eta).clamp(1.0 / units, before.max(1.0 / units))
+}
+
+/// A partition after the rewrite.
+#[derive(Debug, Clone, Copy)]
+struct PartAfter {
+    files: u64,
+    units: u64,
+}
+
+/// DuckDB's own row group size: small enough to skip well.
+const DUCKDB_GROUP_ROWS: u64 = 122_880;
+
+/// Rows per row group of a plain Parquet rewrite, whose script (DuckDB)
+/// sets them: what the table has today, at least DuckDB's default, and at
+/// most `target` or 128 MiB. Merging row groups further would leave a
+/// lookup less to skip. `None` where the engine fills row groups by bytes.
+fn row_group_rows(s: &Snapshot, data_bytes: f64, target: u64) -> Option<u64> {
+    let t = &s.assessment.totals;
+    if s.dataset.meta.format != Format::Parquet || t.rows == 0 {
+        return None;
+    }
+    let fit = target.min(128 * MIB) as f64 / (data_bytes / t.rows as f64).max(0.01);
+    let today = t.rows / t.units.max(1);
+    // DuckDB fills row groups in vectors of 2,048 rows.
+    let rows = (fit as u64).min(today.max(DUCKDB_GROUP_ROWS)).max(2048);
+    Some(rows.div_ceil(2048) * 2048)
+}
+
+/// `data_bytes` rewritten to `target`-byte files: each partition on its own,
+/// at least one file (and row group) each. An unpartitioned table is one
+/// partition.
+fn parts_after<'a>(
+    s: &Snapshot,
+    parts: &'a BTreeMap<u64, String>,
+    data_bytes: f64,
+    target: u64,
+) -> BTreeMap<&'a str, PartAfter> {
+    let mut by: BTreeMap<&str, u64> = BTreeMap::new();
+    for f in s.dataset.files.iter().filter(|f| f.is_live_data()) {
+        *by.entry(parts.get(&f.file_id).map_or("", String::as_str))
+            .or_default() += f.size_bytes;
+    }
+    if by.is_empty() {
+        by.insert("", 1);
+    }
+    let total = by.values().sum::<u64>().max(1) as f64;
+    let rg_target = row_group_rows(s, data_bytes, target)
+        .map_or(target.min(128 * MIB) as f64, |rows| {
+            rows as f64 * data_bytes / s.assessment.totals.rows.max(1) as f64
+        });
+    by.into_iter()
+        .map(|(p, b)| {
+            let bytes = data_bytes * b as f64 / total;
+            let files = ((bytes / target as f64).ceil() as u64).max(1);
+            let units = ((bytes / rg_target).ceil() as u64).max(files);
+            (p, PartAfter { files, units })
+        })
+        .collect()
+}
+
+/// Whether `other` rises with `lead` today, row group by row group: sorting
+/// by `lead` keeps the order `other` has.
+fn follows(lead: &[&ChunkRow], other: &[&ChunkRow]) -> bool {
+    let of: BTreeMap<(u64, u32), &[u8]> = other
+        .iter()
+        .filter_map(|c| Some(((c.file_id, c.unit_ordinal), c.min_sort_key.as_deref()?)))
+        .collect();
+    let mut both: Vec<(&[u8], &[u8])> = lead
+        .iter()
+        .filter_map(|c| {
+            let k = of.get(&(c.file_id, c.unit_ordinal))?;
+            Some((c.min_sort_key.as_deref()?, *k))
+        })
+        .collect();
+    both.sort_unstable();
+    let pairs = both.len().saturating_sub(1);
+    let up = both.windows(2).filter(|w| w[0].1 <= w[1].1).count();
+    pairs > 0 && up as f64 >= 0.95 * pairs as f64
+}
+
+/// The read shares of column `field` once `plan` is carried out: `after`
+/// holds the rewritten partitions, every other one stays as it is.
+fn column_after(
+    s: &Snapshot,
+    plan: &SimPlan,
+    measured: Option<&Measured>,
+    prep: &Prepared<'_>,
+    parts: &BTreeMap<u64, String>,
+    after: &BTreeMap<&str, PartAfter>,
+    c: &ColumnProjection,
+) -> Option<layout::ReadShare> {
+    let modelled = crate::rules::modelled_files(&s.dataset);
+    let of = |field: i32| -> Vec<&ChunkRow> {
+        crate::rules::units_of(prep.chunks_of(field).unwrap_or(&[]), &modelled)
+    };
+    let chunks = of(c.field_id);
+    let k = plan.order_by.len() as u32;
+    let leads = |c: &ColumnProjection| match (plan.curve, c.sort_position) {
+        (_, None) => false,
+        (Curve::None, Some(pos)) => pos == 0,
+        _ => true,
+    };
+    let kind = s
+        .assessment
+        .columns
+        .iter()
+        .find(|x| x.field_id == c.field_id)
+        .map_or(KeyKind::Unsupported, |x| x.key_kind);
+    let keeps = !leads(c) && {
+        let lead = plan
+            .order_by
+            .first()
+            .and_then(|o| find(&s.assessment.columns, o));
+        lead.is_none_or(|l| l.field_id != c.field_id && follows(&of(l.field_id), &chunks))
+    };
+    let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
+    for x in &chunks {
+        groups
+            .entry(parts.get(&x.file_id).map_or("", String::as_str))
+            .or_default()
+            .push(*x);
+    }
+    let groups: Vec<(Vec<&ChunkRow>, layout::After)> = groups
+        .into_iter()
+        .map(|(p, g)| {
+            let to = match after.get(p) {
+                None => layout::After::Keep,
+                Some(_) if keeps => layout::After::Keep,
+                Some(a) if leads(c) => {
+                    let k = if plan.curve == Curve::None { 1 } else { k };
+                    let m = measured.and_then(|m| m.ebsf_sample.get(&c.path));
+                    let (cost, excess) = carried(m, k, a.units);
+                    layout::After::Sorted {
+                        units: a.units,
+                        cost,
+                        excess,
+                    }
+                }
+                Some(_) => layout::After::Shuffled,
+            };
+            (g, to)
+        })
+        .collect();
+    layout::read_share(&groups, layout::known_distinct(&chunks, kind))
+}
+
+/// Sets what each ordered or queried column reads after the plan.
+fn set_reads(
+    s: &Snapshot,
+    plan: &SimPlan,
+    measured: Option<&Measured>,
+    prep: &Prepared<'_>,
+    parts: &BTreeMap<u64, String>,
+    after: &BTreeMap<&str, PartAfter>,
+    cols: &mut [ColumnProjection],
+) {
+    if plan.order_by.is_empty() {
+        return;
+    }
+    for c in cols.iter_mut() {
+        if prep.chunks_of(c.field_id).is_none() {
+            continue;
+        }
+        // A secondary ORDER BY column improves within ties of the first:
+        // by the factor a sample measured, else not at all.
+        let secondary = (plan.curve == Curve::None && c.sort_position.is_some_and(|p| p > 0))
+            .then(|| measured?.ebsf_sample.get(&c.path))
+            .flatten()
+            .filter(|m| m.base > 0.0)
+            .map(|m| m.opt / m.base);
+        if let Some(f) = secondary {
+            c.ebsf_after = c.ebsf_before.map(|e| (e * f).clamp(0.0, 1.0));
+            c.intra_ebsf_after = c.intra_ebsf_before.map(|e| (e * f).clamp(0.0, 1.0));
+            continue;
+        }
+        let Some(r) = column_after(s, plan, measured, prep, parts, after, c) else {
+            continue;
+        };
+        c.ebsf_after = Some(r.all);
+        c.intra_ebsf_after = c.intra_ebsf_before.map(|_| r.inside);
+    }
 }
 
 /// Stage 1 (or stage 1 with measured coefficients). A surgical plan is
@@ -535,6 +736,23 @@ impl<'a> Prepared<'a> {
         Self { codecs, chunks }
     }
 
+    /// For one plan: the columns it orders and the ones its query and the
+    /// table's keys filter on.
+    fn for_plan(s: &'a Snapshot, plan: &SimPlan) -> Self {
+        let cols = &s.assessment.columns;
+        let keys = &s.assessment.keys;
+        let mut fields: Vec<i32> = plan
+            .order_by
+            .iter()
+            .chain(plan.query.predicates.iter().map(|p| &p.column))
+            .filter_map(|n| find(cols, n).map(|c| c.field_id))
+            .chain(keys.keys.iter().chain(&keys.layout).map(|k| k.field_id))
+            .collect();
+        fields.sort_unstable();
+        fields.dedup();
+        Self::new(s, &fields)
+    }
+
     /// The chunks of `field`, when kept.
     pub(crate) fn chunks_of(&self, field: i32) -> Option<&[&'a ChunkRow]> {
         self.chunks.get(&field).map(Vec::as_slice)
@@ -550,10 +768,17 @@ pub(crate) fn project_with(
     prep: Option<&Prepared<'_>>,
 ) -> Result<Projection> {
     validate(s, plan)?;
+    if s.dataset.meta.format == Format::Lance {
+        let mut p = lance::project(s, plan);
+        p.assumptions = assumptions(s, &p, None);
+        settle(s, &mut p);
+        return Ok(p);
+    }
     let original = plan;
     // A rewrite without a sort column writes rows in whatever order the
-    // engine packs them, which loses the order queries rely on: it sorts
-    // by the first query key instead (Parquet and Iceberg).
+    // engine packs them, which loses the order the data has: it sorts by
+    // the first query key instead, else by the column the data is written
+    // by.
     let keyed;
     let plan = match default_order(s, plan) {
         Some(k) => {
@@ -565,22 +790,106 @@ pub(crate) fn project_with(
         }
         None => plan,
     };
+    let own;
+    let prep = match prep {
+        Some(p) => p,
+        None => {
+            own = Prepared::for_plan(s, plan);
+            &own
+        }
+    };
     let mut p = project_plan(s, plan, measured, prep)?;
     if let Some(k) = default_order(s, original) {
-        p.notes.push(format!(
-            "no --order-by: sorted by the query key `{k}`, so the rewrite keeps the order queries filter on"
-        ));
+        p.notes.push(if s.assessment.keys.is_empty() {
+            format!(
+                "no --order-by: `{k}` is the order the data is written in, and the rewrite keeps it; whether queries filter on it is not known (--key says so)"
+            )
+        } else {
+            format!(
+                "no --order-by: sorted by the query key `{k}`, so the rewrite keeps the order queries filter on"
+            )
+        });
     }
+    settle(s, &mut p);
     Ok(p)
 }
 
-/// The query key a plan without a sort column sorts by (none for Lance,
-/// whose compaction does not sort, or when no key is known).
+/// The one payback there is: the bytes the rewrite reads and writes over
+/// the bytes each query saves, both whole rows as the funnel counts them.
+fn settle(s: &Snapshot, p: &mut Projection) {
+    let Some(f) = &p.funnel else {
+        p.payback_note = Some("no column has bounds a query could prune by".into());
+        return;
+    };
+    let (before, after) = (f.read_before(), f.read_after());
+    p.scan_bytes_before = Some(before);
+    p.scan_bytes_after = Some(after);
+    let what = describe(&f.query, &f.column);
+    let known = !p.plan.order_by.is_empty()
+        || !f.query.predicates.is_empty()
+        || !s.assessment.keys.is_empty()
+        || !s.dataset.indices.is_empty();
+    if !known {
+        p.payback_note = Some(
+            "no query is known, so there is nothing to pay back: name one (--query) or a column queries filter on (--key)".into(),
+        );
+        return;
+    }
+    p.payback_queries = payback(p.rewrite_bytes, before, after);
+    if p.payback_queries.is_none() {
+        p.payback_note = Some(format!(
+            "{what} reads {} now and {} after: the rewrite does not pay back for it",
+            mib(before),
+            mib(after)
+        ));
+    }
+}
+
+/// Queries until `rewrite` bytes are saved, when a query saves enough to
+/// count ([`MIN_SAVING`]).
+pub fn payback(rewrite: u64, before: u64, after: u64) -> Option<u64> {
+    let saved = before.saturating_sub(after);
+    (saved > 0 && saved as f64 >= MIN_SAVING * before as f64).then(|| rewrite.div_ceil(saved))
+}
+
+/// The query in words, on `column` when it names none.
+fn describe(q: &QueryShape, column: &str) -> String {
+    let one = |c: &str, op: QueryOp, pct: u32| match op {
+        QueryOp::Point => format!("a lookup on `{c}`"),
+        QueryOp::Range => format!("a {pct}% range on `{c}`"),
+    };
+    let mut s = if q.predicates.is_empty() {
+        one(column, q.op, q.range_pct)
+    } else {
+        q.predicates
+            .iter()
+            .map(|p| one(&p.column, p.op, p.range_pct))
+            .collect::<Vec<_>>()
+            .join(" with ")
+    };
+    if q.partition_filter {
+        s.push_str(" in one partition");
+    }
+    s
+}
+
+pub(crate) fn mib(b: u64) -> String {
+    if b < MIB {
+        format!("{:.1} KiB", b as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", b as f64 / MIB as f64)
+    }
+}
+
+/// The column a plan without a sort column sorts by: the first query key,
+/// else the column the data is written by (none for Lance, whose compaction
+/// keeps row order, or when neither is known).
 pub fn default_order(s: &Snapshot, plan: &SimPlan) -> Option<String> {
     if !plan.order_by.is_empty() || s.dataset.meta.format == Format::Lance {
         return None;
     }
-    let k = s.assessment.keys.keys.first()?;
+    let keys = &s.assessment.keys;
+    let k = keys.keys.first().or(keys.layout.as_ref())?;
     s.assessment
         .columns
         .iter()
@@ -592,86 +901,124 @@ fn project_plan(
     s: &Snapshot,
     plan: &SimPlan,
     measured: Option<&Measured>,
-    prep: Option<&Prepared<'_>>,
+    prep: &Prepared<'_>,
 ) -> Result<Projection> {
-    match plan.rewrite {
-        Rewrite::Full => {
-            let mut p = project_layout(s, plan, measured, prep.map(|x| &x.codecs))?;
-            p.funnel = funnel::funnel_with(s, &p, plan, prep);
-            p.assumptions = assumptions(s, &p, measured);
-            Ok(p)
-        }
+    let sg = match plan.rewrite {
+        Rewrite::Full => None,
         Rewrite::Dirty => {
-            let mut sg = surgical::surgical(s, plan);
+            let sg = surgical::surgical(s, plan);
             if sg.file_ids.is_empty() {
                 return Err(CoreError::InvalidArgument(
-                    "no partition or file has a finding to fix: nothing to rewrite surgically"
+                    "no partition or file has a finding to fix: nothing to rewrite surgically (order counts only on query keys: --key names one)"
                         .into(),
                 ));
             }
-            let plan = &effective_plan(plan, Some(&sg));
-            let part = crate::scope::subset(s, &sg.file_ids);
-            let rewritten = project_layout(&part, plan, measured, None)?;
-            sg.files_after = rewritten.after.files;
-            let mut p = compose(s, &part, rewritten, plan, measured, prep.map(|x| &x.codecs))?;
-            if let Some(c) = sg.auto_order_by.first() {
-                p.notes.push(format!(
-                    "no --order-by: the selected partitions are sorted by `{c}`, the column most out of order in them"
-                ));
-            }
-            // What the selection removes, said only where the projection
-            // shows it: no "excess scan removed" next to reads that stay.
-            let mut gains = Vec::new();
-            if p.payback_queries.is_some() && sg.overlap_removed > 0.0 {
-                gains.push(format!(
-                    "{:.0}% of the excess scan",
-                    sg.overlap_removed * 100.0
-                ));
-            }
-            if sg.deleted_rows_removed > 0.0 {
-                gains.push(format!(
-                    "{:.0}% of the deleted rows",
-                    sg.deleted_rows_removed * 100.0
-                ));
-            }
-            p.notes.push(format!(
-                "surgical rewrite: {} {} ({} files, {:.1}% of the bytes){}",
-                sg.selected.len(),
-                if sg.partitioned {
-                    "partitions"
-                } else {
-                    "groups of dirty files"
-                },
-                sg.selected_files,
-                sg.share * 100.0,
-                if gains.is_empty() {
-                    String::new()
-                } else {
-                    format!(" remove {}", gains.join(" and "))
-                }
-            ));
-            p.surgical = Some(sg);
-            p.funnel = funnel::funnel_with(s, &p, plan, prep);
-            p.assumptions = assumptions(s, &p, measured);
-            Ok(p)
+            Some(sg)
         }
+    };
+    // A selection no statement can name is rewritten with everything else:
+    // the projection says what the script does.
+    if let Some(sg) = &sg
+        && let Some(why) = scripts::unnameable(s, sg)
+    {
+        let full = SimPlan {
+            rewrite: Rewrite::Full,
+            ..effective_plan(plan, Some(sg))
+        };
+        let mut p = project_plan(s, &full, measured, prep)?;
+        p.notes.push(format!(
+            "projected as a full rewrite, which is what the script does: {why}"
+        ));
+        return Ok(p);
     }
+    let Some(mut sg) = sg else {
+        let mut p = project_layout(s, plan, measured, prep)?;
+        p.funnel = funnel::funnel_with(s, &p, plan, Some(prep));
+        note_skew(s, &mut p, prep);
+        p.assumptions = assumptions(s, &p, measured);
+        return Ok(p);
+    };
+    let plan = &effective_plan(plan, Some(&sg));
+    // The automatic sort column may be one the caller did not gather.
+    let own;
+    let prep = if plan
+        .order_by
+        .iter()
+        .filter_map(|o| find(&s.assessment.columns, o))
+        .any(|c| prep.chunks_of(c.field_id).is_none())
+    {
+        own = Prepared::for_plan(s, plan);
+        &own
+    } else {
+        prep
+    };
+    let part = crate::scope::subset(s, &sg.file_ids);
+    let rewritten = project_layout(&part, plan, measured, &Prepared::for_plan(&part, plan))?;
+    sg.files_after = rewritten.after.files;
+    let mut p = compose(s, &part, rewritten, plan, measured, prep)?;
+    if let Some(c) = sg.auto_order_by.first() {
+        p.notes.push(format!(
+            "no --order-by: the selected partitions are sorted by `{c}`, the column most out of order in them"
+        ));
+    }
+    let of = format!(
+        "surgical rewrite: {} {} ({} files, {:.1}% of the bytes)",
+        sg.selected.len(),
+        if sg.partitioned {
+            "partitions"
+        } else {
+            "groups of dirty files"
+        },
+        sg.selected_files,
+        sg.share * 100.0,
+    );
+    let saved_ratio = (sg.overlap_removed, sg.deleted_rows_removed);
+    p.surgical = Some(sg);
+    p.funnel = funnel::funnel_with(s, &p, plan, Some(prep));
+    // What the selection removes, said only where the projection shows it:
+    // no "excess scan removed" next to reads that stay.
+    let mut gains = Vec::new();
+    let saves = p
+        .funnel
+        .as_ref()
+        .is_some_and(|f| payback(1, f.read_before(), f.read_after()).is_some());
+    if saves && saved_ratio.0 > 0.0 {
+        gains.push(format!("{:.0}% of the excess scan", saved_ratio.0 * 100.0));
+    }
+    if saved_ratio.1 > 0.0 {
+        gains.push(format!("{:.0}% of the deleted rows", saved_ratio.1 * 100.0));
+    }
+    p.notes.push(if gains.is_empty() {
+        of
+    } else {
+        format!("{of} remove {}", gains.join(" and "))
+    });
+    note_skew(s, &mut p, prep);
+    p.assumptions = assumptions(s, &p, measured);
+    Ok(p)
 }
 
-/// Each partition's share of the active data bytes (empty without
-/// partitions).
-fn partition_shares(s: &Snapshot) -> Vec<f64> {
-    let parts = crate::rules::file_partitions(&s.dataset);
-    let mut by: BTreeMap<&str, u64> = BTreeMap::new();
-    for f in s.dataset.files.iter().filter(|f| f.is_live_data()) {
-        *by.entry(parts.get(&f.file_id).map_or("", String::as_str))
-            .or_default() += f.size_bytes;
+/// Says that skew is unknown where the projection leans on a column whose
+/// statistics hold no count of distinct values and no sample was read.
+fn note_skew(s: &Snapshot, p: &mut Projection, prep: &Prepared<'_>) {
+    if p.basis == Basis::Measured || p.after.units < 2 {
+        return;
     }
-    let total: u64 = by.values().sum();
-    if by.len() < 2 || total == 0 {
-        return Vec::new();
+    let unknown = p.columns.iter().any(|c| {
+        (c.bloom || c.sort_position == Some(0))
+            && prep.chunks_of(c.field_id).is_none_or(|v| {
+                let kind = s
+                    .assessment
+                    .columns
+                    .iter()
+                    .find(|x| x.field_id == c.field_id)
+                    .map_or(KeyKind::Unsupported, |x| x.key_kind);
+                layout::known_distinct(v, kind).is_none()
+            })
+    });
+    if unknown {
+        p.notes.push(SKEW_NOTE.into());
     }
-    by.values().map(|b| *b as f64 / total as f64).collect()
 }
 
 /// The plan a projection and its scripts follow: a surgical selection's
@@ -695,9 +1042,9 @@ fn compose(
     rewritten: Projection,
     plan: &SimPlan,
     measured: Option<&Measured>,
-    codecs: Option<&ByCodec<'_>>,
+    prep: &Prepared<'_>,
 ) -> Result<Projection> {
-    let whole = project_layout(s, plan, measured, codecs)?;
+    let whole = project_layout(s, plan, measured, prep)?;
     let (b, pb, pa) = (&whole.before, &rewritten.before, &rewritten.after);
     let keep = |w: u64, x: u64, y: u64| w.saturating_sub(x) + y;
     let after = Layout {
@@ -707,15 +1054,7 @@ fn compose(
         metadata_bytes: keep(b.metadata_bytes, pb.metadata_bytes, pa.metadata_bytes),
         footer_requests: keep(b.footer_requests, pb.footer_requests, pa.footer_requests),
     };
-    // Share of the table's rows rewritten: the weight of the selection in
-    // a row-weighted EBSF.
-    let rows = s.assessment.totals.rows;
-    let r = if rows > 0 {
-        (part.assessment.totals.rows as f64 / rows as f64).min(1.0)
-    } else {
-        pb.data_bytes as f64 / b.data_bytes.max(1) as f64
-    };
-    let columns = whole
+    let mut columns = whole
         .columns
         .iter()
         .map(|w| {
@@ -734,72 +1073,16 @@ fn compose(
             } else {
                 1.0
             };
-            // The selection's own EBSF inside its partitions, before and after.
-            let sel = |intra: Option<f64>, global: Option<f64>| intra.or(global);
-            let (sb, sa) = (
-                sel(x.intra_ebsf_before, x.ebsf_before),
-                sel(x.intra_ebsf_after, x.ebsf_after),
-            );
-            match (w.intra_ebsf_before, sb, sa) {
-                (Some(ib), Some(sb), Some(sa)) => {
-                    let ia = (ib + r * (sa - sb)).clamp(0.0, ib);
-                    c.intra_ebsf_after = Some(ia);
-                    c.ebsf_after = w.ebsf_before.map(|g| {
-                        if ib > 0.0 {
-                            (g * ia / ib).clamp(0.0, g)
-                        } else {
-                            g
-                        }
-                    });
-                }
-                (None, Some(sb), Some(sa)) => {
-                    c.ebsf_after = w.ebsf_before.map(|g| (g + r * (sa - sb)).clamp(0.0, g));
-                }
-                _ => c.ebsf_after = w.ebsf_before,
-            }
+            c.ebsf_after = w.ebsf_before;
+            c.intra_ebsf_after = w.intra_ebsf_before;
             c
         })
         .collect::<Vec<_>>();
-    let lead = columns.iter().find(|c| c.sort_position == Some(0));
-    let (scan_before, scan_after, payback, note) = match lead {
-        None => (
-            None,
-            None,
-            None,
-            Some("no --order-by column: scans do not change".to_string()),
-        ),
-        Some(c) => {
-            let sb = c.ebsf_before.unwrap_or(1.0) * c.bytes_before as f64 + b.metadata_bytes as f64;
-            let sa =
-                c.ebsf_after.unwrap_or(1.0) * c.bytes_after as f64 + after.metadata_bytes as f64;
-            let (fb, fa) = match (c.intra_ebsf_before, c.intra_ebsf_after) {
-                (Some(b), Some(a)) => (b, a),
-                _ => (c.ebsf_before.unwrap_or(1.0), c.ebsf_after.unwrap_or(1.0)),
-            };
-            if fa > 0.9 * fb {
-                (
-                    Some(sb as u64),
-                    Some(sa as u64),
-                    None,
-                    Some(format!(
-                        "sorting by `{}` does not reduce what a query on it reads (the target layout leaves {:.0}% of it to read)",
-                        c.path,
-                        fa * 100.0
-                    )),
-                )
-            } else if sb <= sa {
-                (
-                    Some(sb as u64),
-                    Some(sa as u64),
-                    None,
-                    Some("the target layout scans no fewer bytes".into()),
-                )
-            } else {
-                let q = (rewritten.rewrite_bytes as f64 / (sb - sa).max(1.0)).ceil() as u64;
-                (Some(sb as u64), Some(sa as u64), Some(q), None)
-            }
-        }
-    };
+    // The selected partitions rewritten, the others left as they are.
+    let parts = crate::rules::file_partitions(&s.dataset);
+    let target = plan.target_file_mb.max(1) * MIB;
+    let after_parts = parts_after(part, &parts, pa.data_bytes as f64, target);
+    set_reads(s, plan, measured, prep, &parts, &after_parts, &mut columns);
     // What maintenance frees: the selection's deletes and dead bytes, and
     // the table's orphans and history (snapshot expiry and orphan cleanup
     // run table-wide).
@@ -817,19 +1100,13 @@ fn compose(
         ..freed
     };
     let mut notes = rewritten.notes.clone();
-    if after.units > 1 {
-        notes.retain(|n| n != SINGLE_UNIT_NOTE);
-    }
+    notes.retain(|n| n != SINGLE_UNIT_NOTE && n != SINGLE_UNIT_PARTITIONS_NOTE);
     Ok(Projection {
         before: whole.before,
         after,
         columns,
         freed,
         notes,
-        scan_bytes_before: scan_before,
-        scan_bytes_after: scan_after,
-        payback_queries: payback,
-        payback_note: note,
         ..rewritten
     })
 }
@@ -838,7 +1115,7 @@ fn project_layout(
     s: &Snapshot,
     plan: &SimPlan,
     measured: Option<&Measured>,
-    codecs: Option<&ByCodec<'_>>,
+    prep: &Prepared<'_>,
 ) -> Result<Projection> {
     let ds = &s.dataset;
     let t = &s.assessment.totals;
@@ -850,11 +1127,7 @@ fn project_layout(
     let meta_files: u64 = data.iter().filter(|f| f.meta_bytes.is_some()).count() as u64;
     let before = Layout {
         files: data.len() as u64,
-        units: if ds.meta.format == Format::Lance {
-            ds.fragments.len() as u64
-        } else {
-            t.units
-        },
+        units: t.units,
         data_bytes: t.active_data_bytes,
         metadata_bytes: meta_before,
         footer_requests: data.len() as u64,
@@ -881,14 +1154,7 @@ fn project_layout(
         .collect();
     // Each column's bytes by codec (where footers say), so a rewrite to
     // ZSTD shrinks only what is uncompressed today.
-    let counted;
-    let by_codec = match codecs {
-        Some(c) => c,
-        None => {
-            counted = by_codec(s, &[]).0;
-            &counted
-        }
-    };
+    let by_codec = &prep.codecs;
     let mut cols = Vec::new();
     let mut after_bytes_total = 0f64;
     let extra_total: u64 = ds.fields.iter().map(|f| f.extra_bytes).sum();
@@ -896,7 +1162,7 @@ fn project_layout(
     let chunk_total = accounted_chunks.max(1) as f64;
     let non_chunk = t.active_data_bytes.saturating_sub(accounted_chunks) as f64;
     for c in &s.assessment.columns {
-        if c.is_dead || (c.is_system_lineage && ds.meta.format != Format::Lance) {
+        if c.is_dead || c.is_system_lineage {
             continue;
         }
         let gamma = match measured.and_then(|m| m.gamma.get(&c.path)) {
@@ -906,7 +1172,7 @@ fn project_layout(
                     Some(k) => codec_factor(&k.name) / codec_factor(current),
                     // Without --codec the scripts write ZSTD: uncompressed
                     // bytes shrink, compressed ones are left as they are.
-                    None if current == "UNCOMPRESSED" && ds.meta.format != Format::Lance => {
+                    None if current == "UNCOMPRESSED" => {
                         codec_factor("ZSTD") / codec_factor(current)
                     }
                     None => 1.0,
@@ -942,82 +1208,47 @@ fn project_layout(
     // Footers, page indexes and other non-chunk bytes scale with the file count.
     let after_data =
         after_bytes_total + non_chunk * keep * (after_bytes_total / chunk_total).min(1.0);
-    let rg_target = target.min(128 * MIB) as f64;
-    // A rewrite writes each partition on its own: at least one file (and
-    // row group) per partition, each partition's bytes over the target.
-    let shares = partition_shares(s);
-    let (files_after, units_after) = if shares.len() >= 2 {
-        shares.iter().fold((0u64, 0u64), |(f, u), share| {
-            let b = after_data * share;
-            let pf = ((b / target as f64).ceil() as u64).max(1);
-            (f + pf, u + ((b / rg_target).ceil() as u64).max(pf))
-        })
-    } else {
-        let f = ((after_data / target as f64).ceil() as u64).max(1);
-        (f, ((after_data / rg_target).ceil() as u64).max(f))
-    };
+    // A rewrite writes each partition on its own.
+    let parts = crate::rules::file_partitions(ds);
+    let after_parts = parts_after(s, &parts, after_data, target);
+    let (files_after, units_after) = after_parts
+        .values()
+        .fold((0, 0), |(f, u), p| (f + p.files, u + p.units));
     let meta_after = meta_before
         .checked_div(meta_files)
         .map(|per| per * files_after)
         .unwrap_or(0);
 
-    // Sort effect: the leading column reaches ~1/N'; curves share it across k columns.
+    set_reads(s, plan, measured, prep, &parts, &after_parts, &mut cols);
     let k = plan.order_by.len();
-    let partitions = s
-        .assessment
-        .columns
-        .iter()
-        .find_map(|c| c.intra.as_ref().map(|p| p.partitions));
-    for c in &mut cols {
-        let Some(pos) = c.sort_position else { continue };
-        let ideal = match plan.curve {
-            Curve::None if pos == 0 => 1.0 / units_after as f64,
-            Curve::None => c.ebsf_before.unwrap_or(1.0),
-            _ => (units_after as f64).powf(-1.0 / k as f64),
-        };
-        let projected = match measured.and_then(|m| m.ebsf_sample.get(&c.path)) {
-            Some(m) => {
-                let (leading, kk) = match plan.curve {
-                    Curve::None => (pos == 0, 1),
-                    _ => (true, k as u32),
-                };
-                project_sampled_ebsf(m, leading, kk, units_after, c.ebsf_before.unwrap_or(1.0))
-            }
-            None => ideal,
-        };
-        c.ebsf_after = Some(projected.min(c.ebsf_before.unwrap_or(1.0)).clamp(0.0, 1.0));
-        // Inside partitions each one holds ~units/partitions units after the
-        // rewrite.
-        if let (Some(ib), Some(n)) = (c.intra_ebsf_before, partitions) {
-            let per = (units_after as f64 / n as f64).max(1.0);
-            let per_units = per.round().max(1.0) as u64;
-            let ideal = match plan.curve {
-                Curve::None if pos == 0 => 1.0 / per,
-                Curve::None => ib,
-                _ => per.powf(-1.0 / k as f64),
-            };
-            let projected = match measured.and_then(|m| m.ebsf_sample.get(&c.path)) {
-                Some(m) => {
-                    let (leading, kk) = match plan.curve {
-                        Curve::None => (pos == 0, 1),
-                        _ => (true, k as u32),
-                    };
-                    project_sampled_ebsf(m, leading, kk, per_units, ib)
-                }
-                None => ideal,
-            };
-            c.intra_ebsf_after = Some(projected.clamp(0.0, ib));
+    if plan.curve == Curve::None && k > 1 {
+        notes.push(
+            "secondary ORDER BY columns are assumed to order nothing on their own (conservative)"
+                .into(),
+        );
+    }
+    for c in &cols {
+        if let (Some(b), Some(a)) = (c.ebsf_before, c.ebsf_after)
+            && c.sort_position != Some(0)
+            && a > b + 0.05
+        {
+            notes.push(format!(
+                "`{}` loses the order it has today: a lookup on it goes from {:.0}% to {:.0}% of the data",
+                c.path,
+                b * 100.0,
+                a * 100.0
+            ));
         }
     }
-    if plan.curve == Curve::None && k > 1 {
-        notes.push("secondary ORDER BY columns are assumed unchanged (conservative)".into());
-    }
-    if units_after == 1 && k > 0 {
-        notes.push(SINGLE_UNIT_NOTE.into());
-    }
-    if ds.meta.format == Format::Lance && k > 0 {
-        notes
-            .push("Lance compaction does not sort; the script re-writes the dataset sorted".into());
+    if k > 0 && after_parts.values().all(|p| p.units == 1) {
+        notes.push(
+            if after_parts.len() == 1 {
+                SINGLE_UNIT_NOTE
+            } else {
+                SINGLE_UNIT_PARTITIONS_NOTE
+            }
+            .into(),
+        );
     }
 
     let freed = Freed {
@@ -1045,56 +1276,6 @@ fn project_layout(
         footer_requests: files_after,
     };
 
-    // Payback against the first sort column, only when a query on it reads
-    // a clearly smaller share (inside partitions when there are two or
-    // more): savings from compression alone are not a query getting faster.
-    let lead = cols.iter().find(|c| c.sort_position == Some(0));
-    let (scan_before, scan_after, payback, note) = match lead {
-        None => (
-            None,
-            None,
-            None,
-            Some(if files_after < before.files {
-                format!(
-                    "no sort column: what a query reads does not change; a full scan opens {} files instead of {}",
-                    files_after, before.files
-                )
-            } else {
-                "no sort column: what a query reads does not change".to_string()
-            }),
-        ),
-        Some(c) => {
-            let sb = c.ebsf_before.unwrap_or(1.0) * c.bytes_before as f64 + meta_before as f64;
-            let sa = c.ebsf_after.unwrap_or(1.0) * c.bytes_after as f64 + meta_after as f64;
-            let rewrite = (before.data_bytes + after.data_bytes) as f64;
-            let (fb, fa) = match (c.intra_ebsf_before, c.intra_ebsf_after) {
-                (Some(b), Some(a)) => (b, a),
-                _ => (c.ebsf_before.unwrap_or(1.0), c.ebsf_after.unwrap_or(1.0)),
-            };
-            if fa > 0.9 * fb {
-                (
-                    Some(sb as u64),
-                    Some(sa as u64),
-                    None,
-                    Some(format!(
-                        "sorting by `{}` does not reduce what a query on it reads (the target layout leaves {:.0}% of it to read)",
-                        c.path,
-                        fa * 100.0
-                    )),
-                )
-            } else if sb <= sa {
-                (
-                    Some(sb as u64),
-                    Some(sa as u64),
-                    None,
-                    Some("the target layout scans no fewer bytes".into()),
-                )
-            } else {
-                let q = (rewrite / (sb - sa).max(1.0)).ceil() as u64;
-                (Some(sb as u64), Some(sa as u64), Some(q), None)
-            }
-        }
-    };
     Ok(Projection {
         plan: plan.clone(),
         basis: if measured.is_some() {
@@ -1107,10 +1288,10 @@ fn project_layout(
         freed,
         columns: cols,
         rewrite_bytes: before.data_bytes + after.data_bytes,
-        scan_bytes_before: scan_before,
-        scan_bytes_after: scan_after,
-        payback_queries: payback,
-        payback_note: note,
+        scan_bytes_before: None,
+        scan_bytes_after: None,
+        payback_queries: None,
+        payback_note: None,
         notes,
         surgical: None,
         funnel: None,
@@ -1147,29 +1328,16 @@ mod tests {
             opt,
             groups,
         };
-        // A perfectly sorted 2-group sample scores 0.5; a 1000-unit table still
-        // reaches 1/1000, not 0.5.
-        let p = project_sampled_ebsf(&m(0.5, 2), true, 1, 1000, 1.0);
-        assert!((p - 0.001).abs() < 1e-12, "{p}");
-        let p = project_sampled_ebsf(&m(0.25, 4), true, 1, 1000, 1.0);
-        assert!((p - 0.001).abs() < 1e-12, "{p}");
-        // Overlap the sort cannot remove (duplicate keys) carries over as excess.
-        let p = project_sampled_ebsf(&m(1.0, 4), true, 1, 1000, 1.0);
-        assert!((p - 0.004).abs() < 1e-12, "{p}");
-        // Monotone in the measured EBSF, never above the current EBSF.
-        let mut last = 0.0;
-        for opt in [0.25, 0.3, 0.5, 0.8, 1.0] {
-            let p = project_sampled_ebsf(&m(opt, 4), true, 1, 1000, 1.0);
-            assert!(p >= last, "{opt}: {p} < {last}");
-            last = p;
-        }
-        assert_eq!(project_sampled_ebsf(&m(1.0, 4), true, 1, 3, 0.5), 0.5);
-        // Curves: the ideal is units^(-1/k).
-        let p = project_sampled_ebsf(&m(0.5, 4), true, 2, 10_000, 1.0);
-        assert!((p - 0.01).abs() < 1e-12, "{p}");
-        // Secondary columns keep the measured ratio.
-        let p = project_sampled_ebsf(&m(0.5, 4), false, 1, 1000, 0.8);
-        assert!((p - 0.4).abs() < 1e-12, "{p}");
+        // A perfectly sorted 2-group sample scores 0.5; a 1000-unit table
+        // still reaches 1/1000, not 0.5.
+        assert_eq!(carried(Some(&m(0.5, 2)), 1, 1000), (0.001, 0.0));
+        assert_eq!(carried(Some(&m(0.25, 4)), 1, 1000), (0.001, 0.0));
+        // What a sort cannot remove is the share the values own: a constant
+        // column reads everything however many row groups there are.
+        assert_eq!(carried(Some(&m(1.0, 4)), 1, 1000), (0.001, 0.75));
+        // Curves: the ideal is units^(-1/k), the sample's excess a factor.
+        let (cost, excess) = carried(Some(&m(0.6, 4)), 2, 10_000);
+        assert!((cost - 0.012).abs() < 1e-12 && excess == 0.0, "{cost}");
     }
 
     #[test]

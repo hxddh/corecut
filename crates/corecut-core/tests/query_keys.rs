@@ -74,9 +74,16 @@ async fn a_table_sorted_by_its_key_is_not_out_of_order() {
     let s = snap(d.path(), &[]).await;
     assert!(r3(&s).is_none(), "{:?}", s.assessment.findings);
     let keys = &s.assessment.keys;
-    assert_eq!(keys.keys.len(), 1);
-    assert_eq!(keys.keys[0].path, "id");
-    assert_eq!(keys.keys[0].source, KeySource::Inferred);
+    // Written by `id`: the first candidate, not a key (7.0) — nobody said
+    // queries filter on it.
+    assert!(keys.is_empty());
+    let layout = keys.layout.as_ref().unwrap();
+    assert_eq!(
+        (layout.path.as_str(), layout.source),
+        ("id", KeySource::Inferred)
+    );
+    assert_eq!(keys.candidates[0], "id");
+    assert!(r3(&snap(d.path(), &["id"]).await).is_none());
     // `uid` is as random as can be, and does not matter.
     let uid_col = s
         .assessment
@@ -175,7 +182,10 @@ async fn old_assessments_are_made_again() {
         a.snapshot.assessment.rules_version,
         corecut_core::rules::RULES_VERSION
     );
-    assert_eq!(a.snapshot.assessment.keys.keys[0].path, "id");
+    assert_eq!(
+        a.snapshot.assessment.keys.layout.as_ref().unwrap().path,
+        "id"
+    );
     let p = corecut_core::archive::peek(&path).unwrap();
     assert_eq!(p.health_score, a.snapshot.assessment.health_score);
 }
@@ -203,10 +213,8 @@ async fn diff_judges_both_sides_on_the_same_keys() {
         })
         .collect();
     write_dir(ad.path(), &files);
-    let b = snap(bd.path(), &[]).await;
+    let b = snap(bd.path(), &["id"]).await;
     let a = snap(ad.path(), &[]).await;
-    assert_eq!(b.assessment.keys.keys[0].path, "id");
-    assert_eq!(a.assessment.keys.keys[0].path, "uid", "inferred on its own");
     let arc = |s: &Snapshot| {
         corecut_core::archive::read(bytes::Bytes::from(
             corecut_core::archive::write(s, None).unwrap(),
@@ -217,6 +225,18 @@ async fn diff_judges_both_sides_on_the_same_keys() {
     assert!(d.introduced.contains(&RuleId::R3), "{d:?}");
     assert!(d.delta.health_score < 0, "{:?}", d.delta);
     assert!(d.warnings.iter().any(|w| w.code == "W_DIFF_KEYS_ALIGNED"));
+    // With no key declared the score stays, and the lost order is a warning.
+    let b = snap(bd.path(), &[]).await;
+    assert_eq!(b.assessment.keys.layout.as_ref().unwrap().path, "id");
+    let d = report::diff(&arc(&b), &arc(&a));
+    assert!(!d.introduced.contains(&RuleId::R3), "{d:?}");
+    assert!(
+        d.warnings
+            .iter()
+            .any(|w| w.code == "W_DIFF_ORDER_CHANGED" && w.message.contains("`id`")),
+        "{:?}",
+        d.warnings
+    );
 }
 
 /// A declared key of a handful of values cannot be judged for order: the

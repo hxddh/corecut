@@ -197,8 +197,10 @@ async fn surgical_rewrites_select_dirty_partitions() {
     assert_eq!(p.before.files, 4);
     assert_eq!(p.after.files, 2 + sg.files_after);
     let id = p.columns.iter().find(|c| c.path == "id").unwrap();
-    // Tiny partitions rewrite into one row group each: no better, no worse.
-    assert!(id.intra_ebsf_after.unwrap() <= id.intra_ebsf_before.unwrap());
+    // Tiny partitions rewrite into one row group each, which every lookup
+    // in them reads: no saving, and none is claimed (7.0).
+    assert_eq!(p.payback_queries, None);
+    assert!(id.intra_ebsf_after.unwrap() <= 1.0);
     assert!(
         p.notes
             .iter()
@@ -206,19 +208,16 @@ async fn surgical_rewrites_select_dirty_partitions() {
     );
 
     let sql = scripts::emit(Dialect::Duckdb, &s, &plan, &p, &ScriptOptions::default()).unwrap();
+    // One COPY per selected directory, spelled as it is.
+    for day in ["2026-01-01", "2026-01-02"] {
+        assert!(sql.contains(&format!("/dt={day}/**/*.parquet'")), "{sql}");
+        assert!(sql.contains(&format!("_relayout/dt={day}' (")), "{sql}");
+    }
     assert!(
-        sql.contains(r#"WHERE ("dt" = '2026-01-01') OR ("dt" = '2026-01-02')"#)
-            || sql.contains(r#"WHERE ("dt" = '2026-01-02') OR ("dt" = '2026-01-01')"#),
+        !sql.contains("dt=2026-01-03") && !sql.contains("PARTITION_BY"),
         "{sql}"
     );
-    assert!(sql.contains(r#"PARTITION_BY ("dt")"#), "{sql}");
     assert!(sql.contains("Surgical rewrite: 2 of 4 partitions"), "{sql}");
-    let py = scripts::emit(Dialect::Spark, &s, &plan, &p, &ScriptOptions::default()).unwrap();
-    assert!(
-        py.contains("df = df.where(") && py.contains("partitionBy(\"dt\")"),
-        "{py}"
-    );
-
     // A full rewrite has no selection; a clean table has nothing to fix.
     let full = sim::project(
         &s,
@@ -265,8 +264,9 @@ async fn the_funnel_narrows_stage_by_stage() {
     // One partition of four.
     let r = f.stages[1].before as f64 / f.stages[0].before as f64;
     assert!((r - 0.25).abs() < 0.05, "{r}");
-    // Each of the four partitions keeps a file of its own.
-    assert!(f.stages[3].after <= f.stages[3].before, "{f:?}");
+    // Each of the four partitions keeps a file of its own, of one row group
+    // now: all of it is read (7.0; before, "no worse" was assumed).
+    assert_eq!(f.stages[3].after, f.stages[1].after, "{f:?}");
     assert_eq!(p.after.files, 4);
     assert!(!p.notes.iter().any(|n| n.contains("single row group")));
 
@@ -380,40 +380,32 @@ async fn a_hot_partition_stays_dirty_under_clean_history() {
     );
     let r = f.stages[1].before as f64 / f.stages[0].before as f64;
     assert!(r < 0.15, "{r}");
-    let sql = scripts::emit(Dialect::Spark, &s, &plan, &p, &ScriptOptions::default()).unwrap();
-    assert!(sql.contains("sortWithinPartitions"), "{sql}");
-    assert!(
-        sql.contains("# Then replace each listed partition directory"),
-        "{sql}"
-    );
+    let sql = scripts::emit(Dialect::Duckdb, &s, &plan, &p, &ScriptOptions::default()).unwrap();
+    assert!(sql.contains("ORDER BY \"id\""), "{sql}");
+    assert!(sql.contains("whole directory for whole directory"), "{sql}");
 }
 
 #[tokio::test]
-async fn lance_scalar_indexes_prune_pages_after_compaction() {
+async fn lance_index_lookups_read_a_page_and_the_row() {
     let d = tempfile::tempdir().unwrap();
     let (files, _) = lance_gen::reference_dataset(lance_gen::DatasetOpts::default());
     write_dir(d.path(), &files);
     let (out, _) = scan_local(d.path(), &ScanOptions::default()).await;
-    // Scale the rows so the dataset spans many pages.
-    let mut ds = out.dataset;
-    for f in &mut ds.fragments {
-        f.row_count *= 100_000;
-        f.deleted_rows = 0;
-    }
-    for f in &mut ds.files {
-        f.row_count = f.row_count.map(|r| r * 100_000);
-    }
-    let s = report::snapshot(ds, &RuleConfig::default(), None);
-    assert!(s.dataset.fragments.len() >= 2);
+    let s = report::snapshot(out.dataset, &RuleConfig::default(), None);
     let p = sim::project(&s, &SimPlan::default(), None).unwrap();
     let f = p.funnel.as_ref().unwrap();
-    let ix = s.dataset.indices[0].fields[0];
-    let col = s.dataset.fields.iter().find(|x| x.field_id == ix).unwrap();
+    let ix = &s.dataset.indices[0];
+    let col = s
+        .dataset
+        .fields
+        .iter()
+        .find(|x| x.field_id == ix.fields[0])
+        .unwrap();
     assert_eq!(f.column, col.path);
-    let (zone, idx) = (&f.stages[2], &f.stages[3]);
-    assert!(idx.after <= idx.before, "{f:?}");
-    assert!(idx.after < zone.after, "{f:?}");
-    assert!(f.notes.iter().any(|n| n.contains("page granularity")));
+    // Today the uncovered fragment is scanned whole beside the index.
+    assert!(f.read_before() >= ix.uncovered_bytes.unwrap(), "{f:?}");
+    assert!(f.read_after() < f.read_before(), "{f:?}");
+    assert!(f.notes.iter().any(|n| n == sim::lance::INDEXED_NOTE));
 }
 
 #[test]

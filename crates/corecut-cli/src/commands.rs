@@ -700,6 +700,7 @@ pub async fn run(cli: Cli) -> u8 {
                         Scope::Partition(p) => vec![p.clone()],
                         _ => Vec::new(),
                     },
+                    queries: crate::mcp::script_queries(emit_sql.as_deref(), &queries),
                 };
                 if auto {
                     let snap = &a.snapshot;

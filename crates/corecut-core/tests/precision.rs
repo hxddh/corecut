@@ -304,7 +304,12 @@ async fn sampling_follows_the_surgical_plan() {
         ));
     }
     write_dir(d.path(), &files);
-    let s = snap(d.path(), &RuleConfig::default()).await;
+    // Declared: the layout alone names no query key (7.0).
+    let cfg = RuleConfig {
+        keys: vec!["id".into()],
+        ..RuleConfig::default()
+    };
+    let s = snap(d.path(), &cfg).await;
     let plan = SimPlan {
         rewrite: Rewrite::Dirty,
         ..SimPlan::default()

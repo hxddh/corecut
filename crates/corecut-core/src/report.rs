@@ -612,6 +612,26 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
     } else {
         &a.assessment
     };
+    // Without a key nobody said the order matters, but its loss is news.
+    if comparable_names
+        && b.assessment.keys.is_empty()
+        && let Some(k) = &b.assessment.keys.layout
+        && let Some(now) = aa.columns.iter().find(|c| c.path == k.path)
+        && let Some(was) = b.assessment.columns.iter().find(|c| c.path == k.path)
+        && let (Some(x), Some(y)) = (was.overlap.ebsf, now.overlap.ebsf)
+        && y > 2.0 * x
+        && now.overlap.intervals > 1
+    {
+        warnings.push(Warning::new(
+            warn::DIFF_ORDER_CHANGED,
+            format!(
+                "the data was written in `{}` order and no longer is: a lookup on it goes from {:.0}% to {:.0}% of the data. Declare it with --key if queries filter on it",
+                k.path,
+                x * 100.0,
+                y * 100.0
+            ),
+        ));
+    }
     let (bt, at) = (&b.assessment.totals, &aa.totals);
     if b.dataset.meta.format != a.dataset.meta.format {
         warnings.push(Warning::new(

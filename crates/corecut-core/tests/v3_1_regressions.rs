@@ -269,6 +269,7 @@ fn r3_does_not_false_positive_on_skewed_disjoint_files() {
             orphan_grace_hours: 72,
             metadata_resolution: None,
             table_keys: Vec::new(),
+            maintenance: Default::default(),
             warnings: Vec::new(),
             telemetry: ProbeTelemetry::default(),
             partial: false,
@@ -408,17 +409,7 @@ async fn scripts_guard_orphans_sanitize_comments_and_emit_valid_dialects() {
         "Iceberg codec must be lowercase 'lz4':\n{ice}"
     );
 
-    let trino = scripts::emit(Dialect::Trino, &snap, &plan, &proj, &opts).unwrap();
-    assert!(
-        !trino.contains("EXECUTE remove_orphan_files"),
-        "Trino must omit EXECUTE remove_orphan_files when disabled:\n{trino}"
-    );
-    assert!(
-        trino.contains("compression_codec = 'LZ4'"),
-        "Trino codec must be 'LZ4':\n{trino}"
-    );
-
-    // 2. Partitioned Parquet full rewrite preserves PARTITION_BY in DuckDB.
+    // 2. Partitioned Parquet full rewrite preserves the partition directories in DuckDB.
     let dp = tempfile::tempdir().unwrap();
     write_dir(
         dp.path(),
@@ -450,8 +441,8 @@ async fn scripts_guard_orphans_sanitize_comments_and_emit_valid_dialects() {
     )
     .unwrap();
     assert!(
-        duck.contains("PARTITION_BY (\"dt\")"),
-        "Full rewrite of partitioned Parquet must preserve PARTITION_BY:\n{duck}"
+        duck.contains("_relayout/dt=2026-01-01' (") && duck.contains("_relayout/dt=2026-01-02' ("),
+        "Full rewrite of partitioned Parquet must preserve its partitions:\n{duck}"
     );
 }
 
