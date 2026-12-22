@@ -344,9 +344,12 @@ impl Corecut {
 
     /// The keys of a report's labels (the app passes them translated).
     pub fn report_label_keys() -> Vec<String> {
-        corecut_core::document::LABELS
+        use corecut_core::{document::LABELS, sim::coded::WARNINGS};
+        let warnings = WARNINGS.iter().map(|(c, _)| format!("warning.{c}"));
+        LABELS
             .iter()
-            .map(|(k, _)| (*k).to_string())
+            .map(|(k, _)| k.to_string())
+            .chain(warnings)
             .collect()
     }
 

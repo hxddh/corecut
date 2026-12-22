@@ -351,6 +351,13 @@ impl L<'_> {
         said.filter(|v| !v.is_empty()).map(|v| v.join("; "))
     }
 
+    /// A warning's text in the report's language, when it has one.
+    fn warning(&self, c: &crate::sim::coded::Coded) -> Option<String> {
+        let key = format!("warning.{}", c.code);
+        let args: Vec<(&str, String)> = c.params.iter().map(|(k, v)| (&**k, v.clone())).collect();
+        self.0.contains_key(&key).then(|| self.fill(&key, &args))
+    }
+
     fn fill(&self, key: &str, args: &[(&str, String)]) -> String {
         let mut s = self.get(key);
         for (k, v) in args {
@@ -830,7 +837,12 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
         out.push(Block::Facts(
             o.warnings
                 .iter()
-                .map(|w| (w.code.clone(), w.message.clone()))
+                .enumerate()
+                .map(|(i, w)| {
+                    let code = o.warning_codes.get(i).and_then(Option::as_ref);
+                    let text = code.and_then(|c| l.warning(c));
+                    (w.code.clone(), text.unwrap_or_else(|| w.message.clone()))
+                })
                 .collect(),
         ));
     }
@@ -1315,6 +1327,15 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_warning_reads_in_the_language_of_the_labels() {
+        let w = crate::error::Warning::new("W_X", "3 file(s) not probed: E_HTTP");
+        let code = crate::sim::coded::of_warnings(&[w])[0].clone().unwrap();
+        let labels = [("warning.not_probed".into(), "%{n} 个：%{error}".into())].into();
+        assert_eq!(L(&labels).warning(&code).unwrap(), "3 个：E_HTTP");
+        assert_eq!(L(&BTreeMap::new()).warning(&code), None);
+    }
 
     #[test]
     fn rule_keys_resolve() {

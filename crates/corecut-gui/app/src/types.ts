@@ -84,6 +84,8 @@ export interface Overview {
   columns: ColumnStats[];
   reclaimable: { orphan_bytes: number; historical_bytes: number; dead_column_bytes: number; total_bytes: number };
   warnings: Warning[];
+  /** Each warning's text by its code; null for one an older version worded. */
+  warning_codes?: (Coded | null)[];
   hotspots?: Hotspot[];
   /** The query keys order was judged on. */
   keys: QueryKeys;
@@ -245,6 +247,8 @@ export interface DiffReport {
   introduced: string[];
   persisting: string[];
   warnings: Warning[];
+  /** Each warning's text by its code; null for one an older version worded. */
+  warning_codes?: (Coded | null)[];
   /** Who made it worse: the writers and partitions of the files added. */
   attribution?: Attribution | null;
 }

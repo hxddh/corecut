@@ -1,6 +1,7 @@
 // What the core says in English sentences, in the app's language: warnings,
 // reasons, proof notes and the planner's sentences by their
 // stable codes. Anything not known shows as the core sent it.
+import { locale } from "nsh";
 import { t } from "nsh/i18n";
 import { tk } from "./i18n";
 import { isLance } from "./store";
@@ -16,9 +17,17 @@ function known(key: string, params: Record<string, string | number> = {}): strin
 export const ruleTitle = (rule: string): string => t(rule === "R4" && isLance() ? "rule.R4.lance" : (`rule.${rule}` as "rule.R1"));
 
 /** A warning's headline by its code (`tests/locales.rs` checks every code
- *  the core emits has one); the detail stays as sent. */
+ *  the core emits has one). */
 export function warningTitle(code: string): string {
   return known(`warn.${code}`) ?? code;
+}
+
+/** What a warning says, by its text's code. One an older version worded has
+ *  none: English shows it as sent, another language only its headline. */
+export function warningText(message: string, code: Coded | null | undefined): string {
+  const params = { ...code?.params };
+  if (params.error) params.error = known(`err.${params.error}`)?.replace(/[.。]$/, "") ?? params.error;
+  return (code && known(`warning.${code.code}`, params)) || (locale().startsWith("en") ? message : "");
 }
 
 /** Why a query has no number. */

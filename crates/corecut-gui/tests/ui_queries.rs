@@ -48,6 +48,13 @@ fn queries_to_proof() {
         .unwrap();
     app.press("id:nav-skyline").unwrap();
     app.wait_for("id:zone-strip").unwrap();
+    // The plan sorts by the query key: its column looks chosen.
+    app.press("id:nav-simulator").unwrap();
+    app.wait_until("the sort column is on", Duration::from_secs(5), |s| {
+        s.accessibility_state("id:order-id")
+            .is_ok_and(|a| a.pressed == Some(nsh_core::Checked::True))
+    })
+    .unwrap();
 
     // Closed and opened again: the table's queries are back.
     b.close();

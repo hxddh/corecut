@@ -91,6 +91,29 @@ fn drop_rescan_close_and_chinese() {
         Some(5000)
     );
 
+    // A warning says what it means in Chinese alone.
+    let ice = t.path().join("ice");
+    let root = format!("file://{}", ice.display());
+    let (files, _) = corecut_testkit::iceberg_gen::reference_table_v2(&root);
+    corecut_testkit::write_dir(&ice, &files);
+    std::fs::remove_file(ice.join("metadata/version-hint.text")).unwrap();
+    let file = archive_of(&ice, &t.path().join("ice.corecut"));
+    let b = corecut_gui::bridge();
+    assert_eq!(wait(b.open(file)), corecut_gui::bridge::Outcome::Applied);
+    let view = b.state().dataset.unwrap();
+    assert!(!view.warnings.is_empty());
+    app.wait_for("id:warnings").unwrap();
+    app.wait_until("no English warning", Duration::from_secs(5), |s| {
+        !view.warnings.iter().any(|w| s.shows(&w.message))
+            && s.texts()
+                .iter()
+                .any(|t| t.contains("元数据文件当作当前版本"))
+    })
+    .unwrap();
+    app.press("text:文件").unwrap();
+    app.press("text:关闭").unwrap();
+    app.wait_for("id:empty").unwrap();
+
     // Settings › Language › English.
     app.press_key("mod+,").unwrap();
     app.press("id:language").unwrap();

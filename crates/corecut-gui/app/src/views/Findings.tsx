@@ -103,7 +103,7 @@ function Detail(props: { f: Finding }) {
                 <Text class="text-[12px] text-muted-foreground">{t("fd.partitions")}</Text>
                 <Each of={where()}>
                   {(h) => (
-                    <View role="button" focusable focusVisibleStyle={FOCUS_RING()} testID={`finding-partition-${h().label}`} accessibilityLabel={t("mx.scopeTo", { partition: h().label })} onPress={() => setScope({ kind: "partition", value: h().partition })} dragValue={partitionDrag(h().partition, h().label)} dragPreview={<DragPill label={h().label} />} class="h-7 w-[420px] flex-row items-center gap-2 rounded-md px-2 hover:bg-accent">
+                    <View role="button" focusable focusVisibleStyle={FOCUS_RING()} testID={`finding-partition-${h().label}`} accessibilityLabel={t("mx.scopeTo", { partition: h().label })} onPress={() => setScope({ kind: "partition", value: h().partition })} dragValue={partitionDrag(h().partition, h().label)} dragPreview={<DragPill label={h().label} />} class="h-7 w-full max-w-[420px] flex-row items-center gap-2 rounded-md px-2 hover:bg-accent">
                       <Icon icon={I.ListFilter} size={13} class="text-muted-foreground" />
                       <Text class="flex-1 font-mono text-[12px] text-foreground line-clamp-1">{h().label}</Text>
                       <Text class="text-[12px] tabular-nums text-muted-foreground">{`${plural("ov.files", h().files)} · ${bytes(h().bytes)}`}</Text>

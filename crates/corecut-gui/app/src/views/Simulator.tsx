@@ -151,11 +151,11 @@ function Recommended() {
 /** Whether the plan's less common options show. */
 const moreOptions = signal(false);
 
-/** With no column chosen, what the rewrite sorts by, in words. */
-function defaultOrder(): string | null {
+/** With no column chosen, the query key the rewrite sorts by, and why in words. */
+function defaultOrder(): { columns: string[]; why: string } | null {
   const p = projection();
-  const i = p?.note_codes?.findIndex((c) => c?.code === "key_order") ?? -1;
-  return i >= 0 ? sentence(p!.notes[i], p!.note_codes![i]) : null;
+  const i = state().plan.order_by.length > 0 ? -1 : p?.note_codes?.findIndex((c) => c?.code === "key_order") ?? -1;
+  return i >= 0 ? { columns: [p!.note_codes![i].params!.column], why: sentence(p!.notes[i], p!.note_codes![i]) } : null;
 }
 
 function PlanForm() {
@@ -171,10 +171,10 @@ function PlanForm() {
             <Text testID="lance-note" class="text-[13px] leading-5 text-foreground">{t("sim.lanceNote")}</Text>
           </If>
           <If when={!lance()}>
-          <Field label={t("sim.sortBy")} hint={defaultOrder() ?? t("sim.sortByHint")}>
+          <Field label={t("sim.sortBy")} hint={defaultOrder()?.why ?? t("sim.sortByHint")}>
             <ColumnChooser
               prefix="order"
-              selected={plan().order_by}
+              selected={defaultOrder()?.columns ?? plan().order_by}
               badge={(c) => (plan().order_by.includes(c) ? String(plan().order_by.indexOf(c) + 1) : undefined)}
               onPick={(c) => setPlan((p) => ({ ...p, order_by: toggle(p.order_by, c) }))}
             />

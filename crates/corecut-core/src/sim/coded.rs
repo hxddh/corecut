@@ -130,9 +130,172 @@ pub const SHAPES: &[(&str, &str)] = &[
     ),
 ];
 
+/// [`SHAPES`] for the texts of warnings.
+pub const WARNINGS: &[(&str, &str)] = &[
+    (
+        "foreign_format",
+        "{names} detected; files are analysed as plain Parquet …",
+    ),
+    (
+        "encrypted_footers",
+        "encrypted Parquet footers were recorded …",
+    ),
+    (
+        "plaintext_footers",
+        "plaintext-footer encrypted Parquet files found",
+    ),
+    ("alp", "columns use the ALP encoding …"),
+    (
+        "lance_format",
+        "data files use the Lance {version} file format, …",
+    ),
+    ("lance_feature", "feature bit {bit} is not known to Corecut"),
+    (
+        "fuse_retention",
+        "retention and orphan analysis disabled by {features}",
+    ),
+    ("fuse_orphans", "orphan analysis disabled by {features}"),
+    (
+        "features_not_traversed",
+        "Lance features not traversed: {features}",
+    ),
+    (
+        "manifest_list_unreadable",
+        "manifest list {path} unreadable: {error}",
+    ),
+    ("manifest_unreadable", "manifest {path} unreadable: {error}"),
+    ("not_probed", "{n} file(s) not probed: {error}"),
+    (
+        "mixed_versions",
+        "data files of {n} Lance file format versions ({versions}): …",
+    ),
+    (
+        "delta_sample",
+        "{n} data files modelled from their Delta log statistics; footers read for a {pct}% sample …",
+    ),
+    (
+        "manifest_sample",
+        "{n} data files modelled from their manifests; footers read for a {pct}% sample …",
+    ),
+    (
+        "key_no_stats",
+        "query key `{column}` has no statistics in the Delta log (statistics are kept for {kept}): …",
+    ),
+    (
+        "key_short_bounds",
+        "query key `{column}`: the log keeps its bounds cut to {n} characters …",
+    ),
+    (
+        "metadata_heuristic",
+        "current metadata chosen heuristically; …",
+    ),
+    ("path_outside", "{path} points outside the table location"),
+    (
+        "delta_outside",
+        "the Delta log references files outside the table location …",
+    ),
+    (
+        "format_not_probed",
+        "{format} data files are listed but not probed",
+    ),
+    (
+        "mixed_deletes",
+        "v2 position delete files remain beside deletion vectors: …",
+    ),
+    (
+        "table_encrypted",
+        "the table is encrypted ({_} encryption keys in its metadata, {n} files with key metadata): …",
+    ),
+    (
+        "row_lineage",
+        "row lineage is tracked (next-row-id {_}; {n} live data files carry first_row_id): …",
+    ),
+    (
+        "checkpoint_incomplete",
+        "_last_checkpoint names version {version}, which has no complete checkpoint; …",
+    ),
+    (
+        "checkpoint_unreadable",
+        "checkpoint {version} unreadable ({error}); …",
+    ),
+    ("variant", "variant columns are recognised but not analysed"),
+    (
+        "salts_differ",
+        "column names are not comparable (redaction salts differ); …",
+    ),
+    (
+        "keys_aligned_none",
+        "the after snapshot is judged on the before snapshot's query keys ({keys}); on its own it was judged on none",
+    ),
+    (
+        "keys_aligned",
+        "the after snapshot is judged on the before snapshot's query keys ({keys}); on its own it was judged on {own}",
+    ),
+    (
+        "order_changed",
+        "the data was written in `{column}` order and no longer is: a lookup on it goes from {before}% to {after}% of the data. …",
+    ),
+    (
+        "format_changed",
+        "the two snapshots have different table formats",
+    ),
+    ("budget", "probe budget exhausted; …"),
+    ("partial", "some of the table could not be read; …"),
+    ("range_ignored", "the server ignored HTTP Range …"),
+    ("orphans_skipped", "orphan listing skipped (--no-orphans)"),
+    (
+        "newer_metadata",
+        "a newer metadata file than the one read exists: …",
+    ),
+    (
+        "other_metadata",
+        "metadata files outside the chosen file's history were found …",
+    ),
+    (
+        "location_differs",
+        "table location differs from the scanned location",
+    ),
+    (
+        "manifests_missing",
+        "not every manifest list and manifest could be read",
+    ),
+    ("manifests_unreadable", "{n} manifest(s) could not be read"),
+    (
+        "fragment_trees",
+        "manifest contains fragment trees or overlays",
+    ),
+    ("tag_unreadable", "tag {name} could not be read"),
+    ("branch_unreadable", "branch {name} could not be read"),
+    ("branch_no_manifest", "branch {name} has no manifest …"),
+    (
+        "branch_manifest",
+        "a manifest of branch {name} is unreadable",
+    ),
+    (
+        "branch_files",
+        "branch {name} references files that could not be resolved",
+    ),
+    (
+        "base_path",
+        "base path {path} is outside the scanned location",
+    ),
+];
+
 /// The code and the values of `text`; `None` for a sentence no shape fits.
 pub fn coded(text: &str) -> Option<Coded> {
-    SHAPES.iter().find_map(|(code, shape)| {
+    find(SHAPES, text)
+}
+
+/// The code of each warning's text; `None` where an older version worded it.
+pub fn of_warnings(warnings: &[crate::error::Warning]) -> Vec<Option<Coded>> {
+    warnings
+        .iter()
+        .map(|w| find(WARNINGS, &w.message))
+        .collect()
+}
+
+fn find(shapes: &[(&str, &str)], text: &str) -> Option<Coded> {
+    shapes.iter().find_map(|(code, shape)| {
         Some(Coded {
             code: (*code).into(),
             params: fit(shape, text)?,
@@ -219,5 +382,60 @@ mod tests {
         );
         assert_eq!(coded(super::super::SKEW_NOTE).unwrap().code, "skew");
         assert_eq!(coded("something new"), None);
+    }
+
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                rust_files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                out.push(text.split("#[cfg(test)]").next().unwrap().to_string());
+            }
+        }
+    }
+
+    /// Reads the texts out of the sources, so one added without a shape
+    /// fails here and not in front of a reader.
+    #[test]
+    fn every_warning_text_has_a_code() {
+        let mut files = Vec::new();
+        rust_files(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let mut seen = 0;
+        for f in &files {
+            for call in [
+                ".warn(",
+                "Warning::new(",
+                "disable_orphans(",
+                "unresolved = Some(",
+            ] {
+                for site in f.split(call).skip(1) {
+                    let end = [");\n", "),\n"].iter().filter_map(|e| site.find(e)).min();
+                    let site = &site[..end.unwrap_or(0)];
+                    for lit in site.split('"').skip(1).step_by(2).filter(|l| l.len() > 12) {
+                        // Any value for a placeholder, but the one reason
+                        // that is a sentence of its own.
+                        let mut parts = lit.split('{');
+                        let mut text = parts.next().unwrap().to_string();
+                        for p in parts {
+                            let (name, rest) = p.split_once('}').unwrap();
+                            text += if name == "why" {
+                                "the log keeps its bounds cut to 7 characters"
+                            } else {
+                                "7"
+                            };
+                            text += rest;
+                        }
+                        assert!(find(WARNINGS, &text).is_some(), "no shape: {text}");
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen >= 40, "{seen}");
     }
 }

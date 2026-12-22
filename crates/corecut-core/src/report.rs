@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::sim::coded::{self, Coded};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +101,10 @@ pub struct Overview {
     pub reclaimable: Reclaimable,
     pub cost: Option<CostEstimate>,
     pub warnings: Vec<Warning>,
+    /// Each warning's text by its code, for a client in another language;
+    /// `None` where an older version worded it (7.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warning_codes: Vec<Option<Coded>>,
     /// Partitions where rules fire on their own (the table-wide findings
     /// may not show them), most bytes first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -242,6 +247,7 @@ pub fn overview(s: &Snapshot, prices: Option<&PriceProfile>) -> Overview {
         cost: prices.map(|p| p.estimate(t, &s.dataset.meta.telemetry)),
         reclaimable: r,
         warnings: s.dataset.meta.warnings.clone(),
+        warning_codes: coded::of_warnings(&s.dataset.meta.warnings),
         hotspots: hotspots(s),
         keys: a.keys.clone(),
         file_sizes: file_sizes(&s.dataset),
@@ -536,6 +542,10 @@ pub struct DiffReport {
     pub introduced: Vec<RuleId>,
     pub persisting: Vec<RuleId>,
     pub warnings: Vec<Warning>,
+    /// Each warning's text by its code, for a client in another language;
+    /// `None` where an older version worded it (7.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warning_codes: Vec<Option<Coded>>,
     /// Who made it worse: the writers and partitions of the files the
     /// after snapshot added, per metric that got worse (6.0). `None` when
     /// nothing got worse or file paths are not comparable.
@@ -744,6 +754,7 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
         resolved: br.difference(&ar).copied().collect(),
         introduced: ar.difference(&br).copied().collect(),
         persisting: br.intersection(&ar).copied().collect(),
+        warning_codes: coded::of_warnings(&warnings),
         warnings,
         attribution,
     }

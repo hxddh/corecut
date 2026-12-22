@@ -8,7 +8,7 @@ import * as I from "../icons";
 import { contextMenu, copyText, dataset, effectOf, hasQueries, isLance, openFinding, recommended, show, simulateFix, state, useRecommended } from "../store";
 import type { Finding, PlanEffect } from "../types";
 import { Btn, Card, EmptyState, Icon, PageHeader, severityText, severityTone, tip, FOCUS_RING, TYPE } from "../ui";
-import { sentence, warningTitle, ruleTitle } from "../words";
+import { sentence, warningText, warningTitle, ruleTitle } from "../words";
 import { scopeTitle } from "./ScopeMenu";
 import { exportReport } from "../report";
 import { paybackText, paysNever, QueryBox, WastedReads } from "./Queries";
@@ -168,12 +168,12 @@ export function Overview() {
           <If when={o().warnings.length > 0}>
             <Card title={t("ov.notes", { n: o().warnings.length })} testID="warnings">
               <Each of={o().warnings}>
-                {(w) => (
+                {(w, i) => (
                   <View class="flex-row items-start gap-2">
                     <Icon icon={I.Info} size={14} class="mt-0.5 text-muted-foreground" />
                     <View class="flex-1 gap-0.5">
                       <Text class="text-[12px] font-medium text-foreground">{warningTitle(w().code)}</Text>
-                      <Text class="text-[12px] text-muted-foreground select-text">{w().message}</Text>
+                      <If when={warningText(w().message, o().warning_codes?.[i()])}>{(text) => <Text class="text-[12px] text-muted-foreground select-text">{text()}</Text>}</If>
                     </View>
                   </View>
                 )}

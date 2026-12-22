@@ -1,7 +1,7 @@
 // Compare: two snapshots as a proof — what each query read before and reads
 // after, whether it is still the same table — then what else changed.
 import { computed, Scroll, signal, Text, View } from "nsh";
-import { basisNote, integrityNotes, reasonText, warningTitle } from "../words";
+import { basisNote, integrityNotes, reasonText, warningText, warningTitle } from "../words";
 import { BeforeAfterBars, DeltaBars, Legend } from "../charts";
 import { exportProof } from "../report";
 import { healthText } from "./Overview";
@@ -393,10 +393,10 @@ export function Diff() {
               </Card>
               <If when={r().attribution}>{(a) => <AttributionCard a={a()} />}</If>
               <Each of={r().warnings}>
-                {(w) => (
+                {(w, i) => (
                   <View class="flex-row items-center gap-2">
                     <Icon icon={I.Info} size={13} class="text-medium" />
-                    <Text class="text-[12px] text-medium select-text">{`${warningTitle(w().code)}: ${w().message}`}</Text>
+                    <Text class="text-[12px] text-medium select-text">{warningText(w().message, r().warning_codes?.[i()]) || warningTitle(w().code)}</Text>
                   </View>
                 )}
               </Each>

@@ -94,7 +94,7 @@ fn every_code_of_the_core_has_words() {
 /// The planner's sentences: every shape's words use only the values it has.
 #[test]
 fn every_sentence_of_the_planner_has_words() {
-    use corecut_core::sim::coded::SHAPES;
+    use corecut_core::sim::coded::{SHAPES, WARNINGS};
     for (code, _) in SHAPES {
         let key = format!("note.{code}");
         assert_translated(&key);
@@ -103,6 +103,13 @@ fn every_sentence_of_the_planner_has_words() {
             for p in placeholders(&load("en")[&key]) {
                 assert!(shape.contains(&format!("{{{p}}}")), "{key}: %{{{p}}}");
             }
+        }
+    }
+    for (code, shape) in WARNINGS {
+        let key = format!("warning.{code}");
+        assert_translated(&key);
+        for p in placeholders(&load("en")[&key]) {
+            assert!(shape.contains(&format!("{{{p}}}")), "{key}: %{{{p}}}");
         }
     }
 }

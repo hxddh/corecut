@@ -90,7 +90,7 @@ export function WastedReads() {
                     <View class="gap-1">
                       <View class="flex-row items-center gap-3">
                         <ReadBar bytes={r().bytes} total={r().total_bytes} label={readText(r())} />
-                        <Text testID={`reads-text-${l().line}`} class="w-[210px] text-right text-[12px] tabular-nums text-foreground">{readText(r())}</Text>
+                        <Text testID={`reads-text-${l().line}`} class="w-[240px] text-right text-[12px] tabular-nums text-foreground">{readText(r())}</Text>
                       </View>
                       <If when={r().bytes === 0}>
                         <Text testID={`reads-none-${l().line}`} class={`${TYPE.caption} text-muted-foreground`}>{t("q.readsNone")}</Text>
