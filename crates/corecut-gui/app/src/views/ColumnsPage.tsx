@@ -6,7 +6,7 @@ import { DataTable, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, fixed, num, share } from "../format";
 import * as I from "../icons";
-import { columnDrag, contextMenu, copyText, dataset, declaredKeys, fromQueries, inspectChunks, isLance, openColumn, sortable, sortBy, toggleKey } from "../store";
+import { columnDrag, contextMenu, copyText, dataset, declaredKeys, fromQueries, inspectChunks, isLance, openColumn, sortable, sortBy, state, toggleKey } from "../store";
 import type { ColumnStats } from "../types";
 import { Btn, DragChip, INPUT, PageHeader, TABLE_CLASSES, Keyed, stableRows } from "../ui";
 import { ColumnTreemap } from "../charts";
@@ -62,7 +62,7 @@ export function columnMenu(c: ColumnStats) {
   contextMenu([
     ...(canSort
       ? [
-          { label: t("ctx.openZones"), onSelect: () => openColumn(c.path) },
+          ...(isLance() ? [] : [{ label: t("ctx.openZones"), onSelect: () => openColumn(c.path) }]),
           ...(isLance() ? [] : [{ label: t("ctx.sortBy"), onSelect: () => sortBy(c.path) }]),
         ]
       : []),
@@ -97,7 +97,7 @@ export function ColumnsPage() {
     keep(rows().map((c) => [c.path, {
       path: c.path,
       key: keyLabel(c) || "–",
-      kind: c.key_kind,
+      kind: state().vector_types[c.path] ?? (c.key_kind === "unsupported" ? t("cols.otherType") : c.key_kind),
       bytes: bytes(c.compressed_bytes),
       share: share(c.share),
       ratio: c.compression_ratio === null ? "–" : `${fixed(c.compression_ratio, 2)}×`,
@@ -124,15 +124,15 @@ export function ColumnsPage() {
   const picked = () => (dataset()?.columns ?? []).find((c) => c.path === pickedColumn()) ?? null;
   const canSort = () => !!picked() && sortable().includes(picked()!.path);
   const columns = () => [
-    { key: "path", title: t("cols.h.column"), width: 184, fixed: true, sortable: true, minWidth: 120 },
-    { key: "key", title: t("cols.h.key"), width: 108, sortable: true },
-    { key: "kind", title: t("cols.h.kind"), width: 72, sortable: true },
+    { key: "path", title: t("cols.h.column"), width: 160, fixed: true, sortable: true, minWidth: 120, grow: isLance() ? 1 : undefined },
+    { key: "key", title: t("cols.h.key"), width: 104, sortable: true },
+    { key: "kind", title: t("cols.h.kind"), width: 68, sortable: true },
     { key: "bytes", title: t("cols.h.bytes"), width: 88, align: "end" as const, sortable: true },
     { key: "share", title: t("cols.h.share"), width: 70, align: "end" as const, sortable: true },
-    { key: "ratio", title: t("cols.h.ratio"), width: 112, align: "end" as const, sortable: true },
-    { key: "encoding", title: t("cols.h.encoding"), width: 106, sortable: true, grow: 1 },
-    { key: "ebsf", title: partitioned() ? t("cols.h.overlapAll") : t("cols.h.overlap"), width: 136, align: "end" as const, sortable: true },
-    { key: "intra", title: t("cols.h.overlapIntra"), width: 150, align: "end" as const, sortable: true, hidden: !partitioned() },
+    { key: "ratio", title: t("cols.h.ratio"), width: 120, align: "end" as const, sortable: true, hidden: isLance() },
+    { key: "encoding", title: t("cols.h.encoding"), width: 112, sortable: true, grow: 1, hidden: isLance() },
+    { key: "ebsf", title: partitioned() ? t("cols.h.overlapAll") : t("cols.h.overlap"), width: 126, align: "end" as const, sortable: true, hidden: isLance() },
+    { key: "intra", title: t("cols.h.overlapIntra"), width: 146, align: "end" as const, sortable: true, hidden: !partitioned() },
   ];
   return (
     <View testID="page-columns" class="flex-1">
@@ -146,14 +146,16 @@ export function ColumnsPage() {
         }
       />
       <View class="flex-row items-center gap-2 px-6 pb-2">
-        <If when={picked()} else={<Text class="flex-1 text-[12px] text-muted-foreground line-clamp-2">{t("cols.hint")}</Text>}>
+        <If when={picked()} else={<Text class="flex-1 text-[12px] text-muted-foreground line-clamp-2">{isLance() ? "" : t("cols.hint")}</Text>}>
           {(c) => (
             <View class="flex-1 flex-row items-center gap-2">
               <DragChip testID="col-drag" label={c().path} value={columnDrag(c())} hint={t("drag.columnHint")} />
             </View>
           )}
         </If>
-        <Btn label={t("ctx.openZones")} icon={I.ChartNoAxesGantt} size="sm" testID="col-open" disabled={!canSort()} onPress={() => picked() && openColumn(picked()!.path)} />
+        <If when={!isLance()}>
+          <Btn label={t("ctx.openZones")} icon={I.ChartNoAxesGantt} size="sm" testID="col-open" disabled={!canSort()} onPress={() => picked() && openColumn(picked()!.path)} />
+        </If>
         <Btn label={t("cols.chunks")} icon={I.SquareTerminal} size="sm" testID="col-chunks" disabled={!picked()} onPress={() => picked() && inspectChunks(picked()!)} />
         <Btn
           label={picked() && declaredKeys().includes(picked()!.path) ? t("keys.unmark") : t("keys.mark")}

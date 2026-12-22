@@ -94,11 +94,12 @@ fn scopes_forensics_matrix_and_surgery() {
     app.wait_for_gone("id:scope-reset", Duration::from_secs(5))
         .unwrap();
 
-    // Writers & history: both writers, no pinned refs; one writer alone.
+    // Writers & history: both writers; one writer alone. Plain Parquet has
+    // no refs, so nothing speaks of them (7.0).
     app.press("id:nav-forensics").unwrap();
     app.wait_for("id:forensics").unwrap();
-    app.wait_for("id:fx-no-pins").unwrap();
     app.wait_for("text:duckdb 1.4").unwrap();
+    assert_eq!(app.screen().count("id:fx-pins"), Ok(0));
     assert_eq!(bridge().forensics().unwrap().cohorts.len(), 2);
     app.press("text:spark 3.5").unwrap();
     app.press("id:writer-scope").unwrap();

@@ -56,7 +56,7 @@ function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
       <Text class="w-[64px] text-[12px] tabular-nums text-muted-foreground">{`#${f.fragment_id}`}</Text>
       <View class="flex-1 flex-row overflow-hidden rounded-sm bg-muted" style={{ height: 10 }}>
         <View class="bg-chart-1" style={{ flex: Math.max(0, 1 - del()) * (f.data_bytes / props.maxBytes) }} />
-        <View class="bg-high" style={{ flex: del() * (f.data_bytes / props.maxBytes) }} />
+        <View class="bg-chart-5" style={{ flex: del() * (f.data_bytes / props.maxBytes) }} />
         <View style={{ flex: Math.max(0, 1 - f.data_bytes / props.maxBytes) }} />
       </View>
       <If when={f.partition}>
@@ -87,7 +87,7 @@ function FragmentRow(props: { f: FragmentCell; maxBytes: number }) {
       <Text class="w-[72px] text-right text-[12px] tabular-nums text-muted-foreground">{bytes(f.data_bytes)}</Text>
       <Text class={`w-[72px] text-right text-[12px] tabular-nums ${f.tombstoned_bytes > 0 ? "text-dead" : "text-muted-foreground"}`}>{f.tombstoned_bytes > 0 ? bytes(f.tombstoned_bytes) : "–"}</Text>
       <Text class={`w-[40px] text-right font-mono text-[11px] ${f.file_versions.length > 1 ? "text-high" : "text-muted-foreground"}`} tooltip={f.file_versions.length > 0 ? tip(t("mx.fileVersions", { v: f.file_versions.join(", ") })) : undefined}>{f.file_versions.join("·")}</Text>
-      <View class={`size-2 rounded-full ${f.index_covered === null ? "bg-muted" : f.index_covered ? "bg-good" : "bg-critical"}`} />
+      <View class={`size-2 rounded-full ${f.index_covered === false ? "bg-chart-3" : ""}`} tooltip={f.index_covered === false ? tip(t("mx.notIndexed")) : undefined} />
     </View>
   );
 }
@@ -99,13 +99,20 @@ function indexedBytes(i: Index): number {
   return dataset()?.totals.active_data_bytes ?? 0;
 }
 
+/** An index's kind as Lance spells it in `create_index`: the manifest names
+ *  its details' type, which does not say which vector index it is. */
+function indexKind(i: Index): string {
+  if (/^VectorIndexDetails$|^unknown$/.test(i.kind)) return i.vector ? t("ix.kindVector") : t("ix.kindOther");
+  return i.kind.replace(/IndexDetails$/, "").replace(/([a-z])([A-Z])/g, "$1_$2").toUpperCase();
+}
+
 function IndexRow(props: { i: Index; deleted: number }) {
   const i = () => props.i;
   return (
     <View testID={`index-${i().name}`} class="gap-1.5">
       <View class="flex-row items-center gap-2">
         <Text class="text-[13px] font-medium text-foreground line-clamp-1">{i().name}</Text>
-        <Badge label={i().kind.replace(/IndexDetails$/, "")} />
+        <Badge label={indexKind(i())} />
         <Text class="flex-1 text-[12px] text-muted-foreground line-clamp-1">{i().columns.join(", ")}</Text>
         <Text class="text-[12px] tabular-nums text-muted-foreground">
           {t("mx.coverage", { covered: count(i().covered_fragments), total: count(i().covered_fragments + i().uncovered_fragments) })}
@@ -165,13 +172,17 @@ export function Matrix() {
       <If when={m()}>
         <View class="flex-row flex-wrap items-start gap-8 px-1">
           <Stat label={t("mx.fragments")} value={count(m()!.fragment_count)} testID="mx-fragments" />
-          <Stat label={t("mx.rows")} value={count(m()!.rows)} />
+          <Stat label={t("mx.rows")} value={count(m()!.rows - m()!.deleted_rows)} />
           <Stat label={t("mx.deleted")} value={`${count(m()!.deleted_rows)} (${pct(m()!.rows ? m()!.deleted_rows / m()!.rows : 0)})`} tone={m()!.rows && m()!.deleted_rows / m()!.rows >= 0.1 ? "text-high" : undefined} />
           <Stat label={t("mx.dead")} value={bytes(m()!.tombstoned_bytes)} tone={m()!.tombstoned_bytes > 0 ? "text-dead" : undefined} />
         </View>
         <Indexes m={m()!} />
         <View class="min-h-[180px] flex-1">
-          <Card title={t("mx.title")} class="flex-1">
+          <Card
+            title={t("mx.title")}
+            class="flex-1"
+            action={m()!.fragments.some((f) => f.index_covered === false) ? <Legend testID="mx-not-indexed" items={[{ label: t("mx.notIndexed"), swatch: "bg-chart-3" }]} /> : undefined}
+          >
             <View class="flex-row items-center gap-2 px-1.5">
               <Text class="w-[64px] text-[11px] text-muted-foreground">{t("mx.fragment")}</Text>
               <Text class="flex-1 text-[11px] text-muted-foreground">{t("mx.bar")}</Text>

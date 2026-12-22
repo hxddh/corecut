@@ -385,6 +385,8 @@ export interface State {
   /** When the open snapshot was taken. */
   snapshot_at_ms?: number | null;
   opened: number;
+  /** Vector columns by path, as `float[64]`. */
+  vector_types: Record<string, string>;
 }
 
 export interface DryRunEstimate {

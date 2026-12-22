@@ -40,8 +40,8 @@ fn queries_to_proof() {
     .unwrap();
     assert_eq!(app.screen().count("id:health-only"), Ok(0));
     // The first finding shown is the first one there is now.
-    let first = b.state().dataset.unwrap().findings[0].rule.clone();
-    app.wait_for(&format!("id:attention >> id:finding-{first}"))
+    let first = b.state().dataset.unwrap().findings[0].rule;
+    app.wait_for(&format!("id:attention >> id:finding-{first:?}"))
         .unwrap();
     ask(&mut app, "id = 7777");
     app.wait_for_gone("id:query-error-2", Duration::from_secs(5))

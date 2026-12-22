@@ -287,6 +287,8 @@ pub struct StateView {
     /// How many times a table was opened: the same file opened again is
     /// judged again by the queries kept for it.
     pub opened: u64,
+    /// Vector columns by path, as `float[64]`.
+    pub vector_types: BTreeMap<String, String>,
 }
 
 /// The evidence drawer's content.
@@ -1970,6 +1972,11 @@ impl AppBridge {
                 .get(&JobKind::Load)
                 .is_some_and(|r| r.phase.as_deref() == Some("reconcile")),
             opened: s.opened,
+            vector_types: s
+                .current
+                .as_ref()
+                .map(|a| vector_types(a))
+                .unwrap_or_default(),
             snapshot_at_ms: s.current.as_ref().map(|a| a.manifest.created_at_ms),
         }
     }
@@ -2327,14 +2334,35 @@ impl Default for AppBridge {
     }
 }
 
-/// `s` as one POSIX shell word: unchanged when it is plain, else in single
-/// quotes.
+/// Lance's vector columns (`fixed_size_list:float:64`) as `float[64]`.
+fn vector_types(a: &Archive) -> BTreeMap<String, String> {
+    let fields = a.snapshot.dataset.fields.iter();
+    fields
+        .filter_map(|f| {
+            let list = f
+                .logical_type
+                .as_deref()?
+                .strip_prefix("fixed_size_list:")?;
+            let (item, n) = list.rsplit_once(':')?;
+            let item = item.rsplit('.').next()?;
+            Some((f.path.clone(), format!("{item}[{n}]")))
+        })
+        .collect()
+}
+
+/// `s` as one shell word: unchanged when it is plain, else quoted.
 pub fn sh_quote(s: &str) -> String {
     let plain = !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_-./:=,@%+".contains(c));
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || "_-./:=,@%+".contains(c)
+                || cfg!(windows) && "\\~".contains(c)
+        });
     if plain {
         s.to_string()
+    } else if cfg!(windows) {
+        // cmd knows no single quotes; a file name holds no double ones.
+        format!("\"{s}\"")
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }

@@ -16,7 +16,7 @@ import { Scroll } from "nsh";
 
 function span(ms: number | null): string {
   if (ms === null) return "–";
-  if (ms < 60_000) return t("time.seconds", { n: Math.max(0, Math.round(ms / 1000)) });
+  if (ms < 60_000) return t("time.seconds", { n: ms < 1000 ? "<1" : Math.round(ms / 1000) });
   const h = ms / 3_600_000;
   return h >= 48 ? t("time.days", { n: Math.round(h / 24) }) : h >= 1 ? t("time.hours", { n: Math.round(h) }) : t("time.minutes", { n: Math.round(ms / 60_000) });
 }

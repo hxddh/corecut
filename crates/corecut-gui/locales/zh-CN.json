@@ -322,7 +322,7 @@
   "nav.explore": "探查",
   "nav.findings": "发现",
   "nav.forensics": "写入方与历史",
-  "nav.fragments": "片段与索引",
+  "nav.fragments": "Fragment 与索引",
   "nav.history": "历史",
   "nav.noDataset": "未打开数据集",
   "nav.overview": "概要",
@@ -617,7 +617,7 @@
   "sky.intervals": "有边界的行组",
   "sky.intro": "按文件顺序展示每个行组在该列上的 min/max 区间：区间越宽、叠得越深，过滤就越难跳过行组。",
   "sky.mode": "视图",
-  "sky.modeMatrix": "片段与索引",
+  "sky.modeMatrix": "Fragment 与索引",
   "sky.modeZones": "Zone Map",
   "sky.noBounds": "没有边界",
   "sky.noStats": "该数据集没有带 Zone Map 统计的列。",
@@ -867,5 +867,9 @@
   "common.listSep": "、",
   "ov.recommendedNever": "不推荐任何方案：改写后这些查询读取的数据量和现在差不多。",
   "q.readsNone": "没有任何数据块的范围包含这些值，因此什么都不用读。请填写真实存在的值，才能看出实际查询的开销。",
-  "time.seconds": "%{n} 秒"
+  "time.seconds": "%{n} 秒",
+  "mx.notIndexed": "未被所有索引覆盖",
+  "ix.kindVector": "向量",
+  "ix.kindOther": "其他",
+  "cols.otherType": "其他"
 }

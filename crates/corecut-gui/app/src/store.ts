@@ -189,8 +189,9 @@ const physicsLoad = computed(
 );
 export const physics = computed<ColumnPhysics | null>(() => (dataset() && columnKey() ? physicsLoad() : null));
 
-/** The dataset and scope in view, as a key (`"none"` without a dataset). */
-const viewKey = computed(() => (dataset() ? `${dataset()!.dataset.dataset_id}|${scopeKey()}` : "none"));
+/** The dataset and scope in view and the keys they are judged by, as a key
+ *  (`"none"` without a dataset). */
+const viewKey = computed(() => (dataset() ? `${dataset()!.dataset.dataset_id}|${state().opened}|${JSON.stringify(dataset()!.keys.keys)}|${scopeKey()}` : "none"));
 
 /** A report of the scope in view, loaded off the UI thread whenever the
  *  dataset or the scope changes (`null` without a dataset). */
@@ -277,9 +278,8 @@ const proofLoad = computed(
 export const proof = computed<Proof | null>(() => (diffReport() ? proofLoad() : null));
 
 /** What the recommendation is judged by besides the scope in view: the
- *  plan's query and file size, and the query keys (a key change judges
- *  the dataset again). */
-const autoKey = computed(() => `${viewKey()}|${queriesKey()}|${state().query_text}|${state().plan.target_file_mb}|${JSON.stringify(dataset()?.keys.keys ?? [])}`);
+ *  plan's query and file size. */
+const autoKey = computed(() => `${viewKey()}|${queriesKey()}|${state().query_text}|${state().plan.target_file_mb}`);
 const autoLoad = computed(
   async () => {
     if (autoKey().startsWith("none|")) return null;

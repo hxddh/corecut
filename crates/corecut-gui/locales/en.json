@@ -59,7 +59,7 @@
   "cols.filter": "Filter columns",
   "cols.h.bytes": "Size",
   "cols.h.column": "Column",
-  "cols.h.encoding": "Encoding issues",
+  "cols.h.encoding": "Encoding",
   "cols.h.key": "Query key",
   "cols.h.kind": "Type",
   "cols.h.overlap": "Lookup reads",
@@ -867,5 +867,9 @@
   "common.listSep": ", ",
   "ov.recommendedNever": "No plan recommended: these queries would read about as much as now after a rewrite.",
   "q.readsNone": "No stored range holds these values, so nothing is read. Use values that exist to see what a real query costs.",
-  "time.seconds": "%{n} s"
+  "time.seconds": "%{n} s",
+  "mx.notIndexed": "Not in every index",
+  "ix.kindVector": "vector",
+  "ix.kindOther": "other",
+  "cols.otherType": "other"
 }
