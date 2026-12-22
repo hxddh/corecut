@@ -327,6 +327,30 @@ impl L<'_> {
         key.strip_prefix("severity.").unwrap_or(key).to_string()
     }
 
+    /// `key`'s label when the caller sent one, else `english`: for
+    /// sentences the core has only in English.
+    fn or(&self, key: &str, english: &str) -> String {
+        self.0
+            .get(key)
+            .map_or_else(|| english.to_string(), Clone::clone)
+    }
+
+    /// An integrity note from its codes, when every label is there.
+    fn integrity(&self, codes: &[String]) -> Option<String> {
+        let one = |c: &String| {
+            let Some((side, code)) = c.split_once('.') else {
+                return self.0.get(&format!("integrity.{c}")).cloned();
+            };
+            let why = self.0.get(&format!("integrity.{code}"))?.clone();
+            let side = self.get(&format!("proof.{side}"));
+            self.0
+                .contains_key("integrity.side")
+                .then(|| self.fill("integrity.side", &[("side", side), ("why", why)]))
+        };
+        let said: Option<Vec<String>> = codes.iter().map(one).collect();
+        said.filter(|v| !v.is_empty()).map(|v| v.join("; "))
+    }
+
     fn fill(&self, key: &str, args: &[(&str, String)]) -> String {
         let mut s = self.get(key);
         for (k, v) in args {
@@ -1175,7 +1199,10 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
         if q.measured {
             notes.push(l.get("proof.measured"));
         }
-        notes.extend(q.reason.clone());
+        notes.extend(q.reason.as_ref().map(|r| {
+            let code = q.reason_code.as_deref().unwrap_or_default();
+            l.or(&format!("reason.{code}"), r)
+        }));
         let open = q
             .after
             .as_ref()
@@ -1237,7 +1264,8 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
         }
     }
     if let Some(n) = &i.note {
-        facts.push((l.get("proof.note"), n.clone()));
+        let said = l.integrity(&i.note_codes).unwrap_or_else(|| n.clone());
+        facts.push((l.get("proof.note"), said));
     }
     out.push(Block::Facts(facts));
 
