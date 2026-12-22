@@ -243,11 +243,9 @@ fn scan_inspect_sql_contract() {
             .contains("ORDER BY \"id\"")
     );
     let o = run(&["sim", &p(&arc), "--emit-sql", "trino", "--json"]);
-    assert_eq!(
-        o.status.code(),
-        Some(2),
-        "trino does not apply to plain Parquet"
-    );
+    assert_eq!(o.status.code(), Some(2), "the trino dialect was removed");
+    let e = json_of(&o)["error"]["message"].to_string();
+    assert!(e.contains("iceberg") && e.contains("spark"), "{e}");
 
     let o = run(&["inspect", &p(&t.path().join("missing.corecut")), "--json"]);
     assert_eq!(o.status.code(), Some(1));

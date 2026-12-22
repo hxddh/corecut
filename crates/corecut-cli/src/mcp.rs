@@ -308,8 +308,9 @@ fn tools() -> Value {
                 "query": {"type": "string", "description": "Query shape for the pruning funnel: point or range:<percent> on the key column, or predicates on named columns combined with AND (point:user_id,range:ts:5); optionally +partition"},
                 "auto": {"type": "boolean", "description": "Choose the plan for `query` (with target_file_mb, scope, emit_sql, table); not with order_by, curve, codec, bloom, rewrite or sample_mb"},
                 "sample_mb": {"type": "integer", "minimum": 1, "maximum": MAX_SAMPLE_MB},
-                "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "trino", "lance-maintenance"]},
-                "table": {"type": "string", "description": "catalog.namespace.table for iceberg/trino scripts"}
+                "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "lance-maintenance"], "description": "duckdb for Parquet, iceberg for Iceberg, spark for Delta (or Iceberg), lance-maintenance for Lance"},
+                "table": {"type": "string", "description": "catalog.namespace.table for iceberg scripts"},
+                "measure": {"type": "array", "items": {"type": "string"}, "description": "Queries the Lance script measures before and after: filters (id = 42) or vector(col, 10); default: an existing value of each indexed column"}
             })), "required": ["archive"]}
         },
         {
@@ -1050,6 +1051,21 @@ impl Server {
                     rewrite: str_arg(args, "rewrite").unwrap_or("full").parse()?,
                     query: str_arg(args, "query").unwrap_or("point").parse()?,
                 };
+                let script_opts = sim::scripts::ScriptOptions {
+                    table: str_arg(args, "table").map(str::to_string),
+                    partitions: match &sc {
+                        Scope::Partition(p) => vec![p.clone()],
+                        _ => Vec::new(),
+                    },
+                    queries: args
+                        .get("measure")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|q| q.as_str().map(str::to_string))
+                        .collect(),
+                    ..Default::default()
+                };
                 if args.get("auto").and_then(Value::as_bool) == Some(true) {
                     if let Some(k) = [
                         "order_by",
@@ -1067,19 +1083,7 @@ impl Server {
                         )));
                     }
                     let dialect = str_arg(args, "emit_sql").map(str::parse).transpose()?;
-                    let a = sim::auto_plan(
-                        &snap,
-                        &plan,
-                        dialect,
-                        &sim::scripts::ScriptOptions {
-                            table: str_arg(args, "table").map(str::to_string),
-                            partitions: match &sc {
-                                Scope::Partition(p) => vec![p.clone()],
-                                _ => Vec::new(),
-                            },
-                            ..Default::default()
-                        },
-                    )?;
+                    let a = sim::auto_plan(&snap, &plan, dialect, &script_opts)?;
                     let mut data = crate::commands::auto_data(&a);
                     if let Some(m) = data.as_object_mut() {
                         m.remove("check");
@@ -1126,20 +1130,7 @@ impl Server {
                 };
                 let script = str_arg(args, "emit_sql")
                     .map(|d| -> Result<String> {
-                        sim::scripts::emit(
-                            d.parse()?,
-                            &snap,
-                            &plan,
-                            &projection,
-                            &sim::scripts::ScriptOptions {
-                                table: str_arg(args, "table").map(str::to_string),
-                                partitions: match &sc {
-                                    Scope::Partition(p) => vec![p.clone()],
-                                    _ => Vec::new(),
-                                },
-                                ..Default::default()
-                            },
-                        )
+                        sim::scripts::emit(d.parse()?, &snap, &plan, &projection, &script_opts)
                     })
                     .transpose()?;
                 Ok(json!({ "projection": projection, "sample": sample, "script": script }))

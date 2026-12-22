@@ -97,6 +97,8 @@ export interface QueryKeys {
   unknown?: string[];
   /** With no key known: columns worth declaring. */
   candidates?: string[];
+  /** With no key known: the column the data is written by (order is not judged on it). */
+  layout?: { field_id: number; path: string; source: KeySource };
 }
 
 /** One predicate of a query on named columns. */
@@ -331,7 +333,7 @@ export interface FragmentCell { fragment_id: number; partition: string | null; r
 export interface FragmentMatrix {
   fragments: FragmentCell[];
   fragment_count: number;
-  indices: { name: string; kind: string; columns: string[]; covered_fragments: number; uncovered_fragments: number; coverage: Ratio; size_bytes: number | null }[];
+  indices: { name: string; kind: string; columns: string[]; covered_fragments: number; uncovered_fragments: number; coverage: Ratio; size_bytes: number | null; covered_rows: number | null; uncovered_rows: number | null; uncovered_bytes: number | null; vector: boolean }[];
   deleted_rows: number;
   rows: number;
   tombstoned_bytes: number;

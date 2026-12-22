@@ -226,13 +226,19 @@ pub enum Command {
         /// Source location for sampling (defaults to the archive's location).
         #[arg(long)]
         source: Option<String>,
-        /// Emit a script: duckdb, spark, iceberg, trino, lance-maintenance.
+        /// Emit a script: duckdb (Parquet), iceberg, spark (Delta, Iceberg),
+        /// lance-maintenance.
         #[arg(long)]
         emit_sql: Option<String>,
-        /// Catalog table identifier for iceberg/trino scripts (optional for
+        /// Catalog table identifier for iceberg scripts (optional for
         /// Delta spark scripts, which otherwise name the table by its path).
         #[arg(long)]
         table: Option<String>,
+        /// A query the Lance script measures before and after (repeatable):
+        /// a filter ("id = 42") or "vector(col, 10)". Without one it looks
+        /// up an existing value of each indexed column.
+        #[arg(long, value_name = "QUERY")]
+        measure: Vec<String>,
         /// Snapshot retention used by expiry statements.
         #[arg(long, default_value_t = 168)]
         retention_hours: u64,

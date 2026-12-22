@@ -534,6 +534,7 @@ pub async fn run(cli: Cli) -> u8 {
             source,
             emit_sql,
             table,
+            measure,
             retention_hours,
             check,
             store,
@@ -562,6 +563,7 @@ pub async fn run(cli: Cli) -> u8 {
                         Scope::Partition(p) => vec![p.clone()],
                         _ => Vec::new(),
                     },
+                    queries: measure,
                 };
                 if auto {
                     let a = sim::auto_plan(&a.snapshot, &plan, dialect, &script_opts)?;

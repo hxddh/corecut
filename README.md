@@ -32,10 +32,11 @@ every format to one model of files, row groups (fragments) and column chunks.
   null). Each finding links to the SQL that proves it.
 - **Relayout simulation.** Projects a rewrite (ORDER BY, Z-order or Hilbert,
   codec, Bloom filters, target file size): stage 1 from statistics alone,
-  stage 2 calibrated on sampled row groups. Emits DuckDB, Spark, Iceberg,
-  Trino or Lance maintenance scripts (for Delta: Spark `OPTIMIZE`/`ZORDER BY`
-  or `CLUSTER BY`, `REORG … APPLY (PURGE)`, `VACUUM`; Trino `optimize` and
-  `vacuum`; DuckDB `delta_scan` checks).
+  stage 2 calibrated on sampled row groups. Emits the
+  maintenance script: DuckDB for Parquet, Spark procedures for Iceberg,
+  `OPTIMIZE`/`ZORDER BY` or `CLUSTER BY`, `REORG … APPLY (PURGE)` and
+  `VACUUM` for Delta, and for Lance a Python script that measures your
+  queries, runs `compact_files` and `optimize_indices`, and measures again.
 
 - **Scopes.** Any slice of a dataset — the files a finding points at, one
   partition, one writer, recent files — re-assessed in memory. A partition

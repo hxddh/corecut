@@ -23,11 +23,12 @@ const CODECS: (string | null)[] = [null, "ZSTD:3", "ZSTD:9", "SNAPPY", "GZIP:6",
 const SIZES = [128, 256, 512, 1024];
 /** The script dialects each format can use; the first is the default. */
 const DIALECTS: Record<string, string[]> = {
-  parquet: ["duckdb", "spark"],
-  iceberg: ["iceberg", "spark", "trino"],
+  parquet: ["duckdb"],
+  iceberg: ["iceberg"],
+  delta: ["spark", "duckdb"],
   lance: ["lance-maintenance"],
 };
-const DIALECT_TITLE: Record<string, string> = { duckdb: "DuckDB", spark: "Spark SQL", iceberg: "Iceberg (Spark procedures)", trino: "Trino", "lance-maintenance": "Lance (Python)" };
+const DIALECT_TITLE: Record<string, string> = { duckdb: "DuckDB", spark: "Spark SQL", iceberg: "Iceberg (Spark procedures)", "lance-maintenance": "Lance (Python)" };
 const dialectsOf = (format: string | undefined) => DIALECTS[format ?? "parquet"] ?? DIALECTS.parquet;
 
 function setPlan(change: (p: SimPlan) => SimPlan) {
@@ -617,7 +618,7 @@ function ScriptPanel() {
         <Btn label={scriptOpen() ? t("sim.collapse") : t("sim.expand")} icon={scriptOpen() ? I.ChevronDown : I.ChevronRight} iconOnly variant="ghost" size="sm" testID="script-toggle" onPress={() => scriptOpen.update((o) => !o)} />
         <Text class="text-[13px] font-semibold text-foreground">{t("sim.script")}</Text>
         <Picker testID="dialect" label={t("sim.dialect")} items={dialects().map((d) => ({ value: d, title: DIALECT_TITLE[d] ?? d }))} value={dialect()} onChange={(d) => dialect.set(d)} size="sm" width={200} />
-        <If when={dialect() === "iceberg" || dialect() === "trino"}>
+        <If when={dialect() === "iceberg"}>
           <Input testID="table" placeholder="catalog.db.table" value={table()} onChange={(e: { value: string }) => table.set(e.value)} class={`w-[180px] ${INPUT} h-7 text-[12px]`} />
         </If>
         <View class="flex-1" />

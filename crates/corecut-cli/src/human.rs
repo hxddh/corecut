@@ -193,27 +193,31 @@ fn sh_quote(s: &str) -> String {
 }
 
 fn next_step(o: &Overview, archive: Option<&std::path::Path>) -> Option<String> {
+    use corecut_core::model::Format;
     use corecut_core::rules::RuleId;
     let arc = archive
         .map(|p| sh_quote(&p.display().to_string()))
         .unwrap_or_else(|| "<archive written with -o>".into());
+    let found = |rules: &[RuleId]| o.findings.iter().any(|f| rules.contains(&f.rule));
+    // Lance is maintained, not sorted: no key is needed to plan it.
+    if o.dataset.format == Format::Lance {
+        return found(&[RuleId::R4, RuleId::R5, RuleId::R6, RuleId::R7])
+            .then(|| format!("corecut sim {arc} --emit-sql lance-maintenance"));
+    }
     if o.keys.keys.is_empty() && !o.keys.candidates.is_empty() {
         return Some(format!(
             "corecut inspect {arc} --key {}   (say which column queries filter on)",
-            o.keys.candidates[0]
+            sh_quote(&o.keys.candidates[0])
         ));
     }
-    let rewrite = [
+    if !found(&[
         RuleId::R1,
         RuleId::R2,
         RuleId::R3,
         RuleId::R4,
         RuleId::R6,
         RuleId::R7,
-    ]
-    .iter()
-    .any(|r| o.findings.iter().any(|f| f.rule == *r));
-    if !rewrite {
+    ]) {
         return None;
     }
     // The plan sorts by the query key (sim does by default): a compaction
@@ -222,7 +226,11 @@ fn next_step(o: &Overview, archive: Option<&std::path::Path>) -> Option<String> 
     if let Some(k) = o.keys.keys.first() {
         cmd.push_str(&format!(" --order-by {}", sh_quote(&k.path)));
     }
-    cmd.push_str(" --emit-sql spark");
+    cmd.push_str(match o.dataset.format {
+        Format::Parquet => " --emit-sql duckdb",
+        Format::Iceberg => " --emit-sql iceberg --table CATALOG.NAMESPACE.TABLE",
+        _ => " --emit-sql spark",
+    });
     Some(cmd)
 }
 
@@ -234,6 +242,12 @@ pub fn keys_line(k: &corecut_core::keys::QueryKeys) -> String {
             "Query keys: none known — order is not judged; declare them with --key".to_string();
         if !k.candidates.is_empty() {
             line.push_str(&format!(" (candidates: {})", k.candidates.join(", ")));
+        }
+        if let Some(l) = &k.layout {
+            line.push_str(&format!(
+                "; the data is written in {} order, which does not say queries filter on it",
+                l.path
+            ));
         }
         line
     } else {
@@ -569,26 +583,30 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
     }
     // What a query on the sort key reads: the number that matters.
     for c in p.columns.iter().filter(|c| c.sort_position.is_some()) {
-        let (b, a, inside) = match (c.intra_ebsf_before, c.intra_ebsf_after) {
-            (Some(b), Some(a)) => (Some(b), Some(a), " inside a partition"),
-            _ => (c.ebsf_before, c.ebsf_after, ""),
-        };
-        if let (Some(b), Some(a)) = (b, a) {
-            let _ = writeln!(
+        if let (Some(b), Some(a)) = (c.ebsf_before, c.ebsf_after) {
+            let _ = write!(
                 s,
-                "  a lookup on {}{} reads {} → {} of it",
+                "  a lookup on {} reads {} → {} of it",
                 c.path,
-                inside,
                 pct(b),
                 pct(a)
             );
+            if let (Some(b), Some(a)) = (c.intra_ebsf_before, c.intra_ebsf_after) {
+                let _ = write!(
+                    s,
+                    "; {} → {} of its partition when named too",
+                    pct(b),
+                    pct(a)
+                );
+            }
+            s.push('\n');
         }
     }
     match (p.payback_queries, &p.payback_note) {
         (Some(q), _) => {
             let _ = writeln!(
                 s,
-                "  the rewrite ({} read and written) pays back after ~{q} such lookups",
+                "  the rewrite ({} read and written) pays back after ~{q} such queries",
                 bytes(p.rewrite_bytes)
             );
         }
@@ -1057,16 +1075,29 @@ pub fn matrix(m: &FragmentMatrix) -> String {
     if !m.indices.is_empty() {
         let _ = writeln!(s, "Indexes");
         for i in &m.indices {
-            let _ = writeln!(
+            let _ = write!(
                 s,
-                "  {:<24} {:<10} on {:<20} covers {}/{} fragments ({})",
+                "  {:<24} {} {:<14} on {:<20} covers {}",
                 truncate(&i.name, 24),
-                i.kind,
+                if i.vector { "vector" } else { "scalar" },
+                truncate(&i.kind, 14),
                 truncate(&i.columns.join(","), 20),
-                i.covered_fragments,
-                i.covered_fragments + i.uncovered_fragments,
                 pct(i.coverage)
             );
+            let _ = match (i.covered_rows, i.uncovered_rows) {
+                (Some(c), Some(0)) => writeln!(s, " of the rows ({c})"),
+                (Some(c), Some(u)) => writeln!(
+                    s,
+                    " of the rows: {c} in, {u} out; every query through it scans {} more",
+                    bytes(i.uncovered_bytes.unwrap_or(0))
+                ),
+                _ => writeln!(
+                    s,
+                    " ({}/{} fragments)",
+                    i.covered_fragments,
+                    i.covered_fragments + i.uncovered_fragments
+                ),
+            };
         }
     }
     s
