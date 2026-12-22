@@ -67,6 +67,7 @@ pub const DATASET_META: TableSpec = TableSpec {
         ("partial", Bool),
         ("redaction", Str),
         ("table_keys", Json),
+        ("maintenance", Json),
     ],
 };
 
@@ -167,6 +168,9 @@ pub const TABLE_INDICES: TableSpec = TableSpec {
         ("covered_fragments", U64),
         ("uncovered_fragments", U64),
         ("size_bytes", U64),
+        ("covered_rows", U64),
+        ("uncovered_rows", U64),
+        ("uncovered_bytes", U64),
     ],
 };
 
@@ -430,6 +434,10 @@ fn cell(spec: &TableSpec, name: &str, col: Col, a: &dyn Array, i: usize) -> Resu
 /// archives lack.
 const ADDED_COLUMNS: &[(&str, &str)] = &[
     ("dataset_meta", "table_keys"),
+    ("dataset_meta", "maintenance"),
+    ("table_indices", "covered_rows"),
+    ("table_indices", "uncovered_rows"),
+    ("table_indices", "uncovered_bytes"),
     ("fields", "extra_bytes"),
     ("chunks", "unencoded_bytes"),
 ];
@@ -448,7 +456,12 @@ pub fn from_batch<T: DeserializeOwned>(spec: &TableSpec, batch: &RecordBatch) ->
                 }
                 return Err(bad(spec.name, name, "missing column"));
             };
-            m.insert((*name).to_string(), cell(spec, name, *col, a.as_ref(), i)?);
+            let v = cell(spec, name, *col, a.as_ref(), i)?;
+            // The same for one written as null: nothing to say then.
+            if v.is_null() && ADDED_COLUMNS.contains(&(spec.name, *name)) {
+                continue;
+            }
+            m.insert((*name).to_string(), v);
         }
         out.push(serde_json::from_value(Value::Object(m)).map_err(|e| bad(spec.name, "*", e))?);
     }

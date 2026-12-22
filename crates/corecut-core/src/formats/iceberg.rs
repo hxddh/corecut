@@ -364,6 +364,41 @@ fn walk_type(b: &mut Builder, ty: &Json, id: Option<i32>, name: &str, path: &str
     }
 }
 
+/// The settings a maintenance script respects: snapshot retention and the
+/// default partition spec.
+fn maintenance(md: &Json) -> crate::model::Maintenance {
+    let prop = |name: &str| -> Option<u64> {
+        let v = md.get("properties")?.get(name)?;
+        v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())
+    };
+    let default = md.get("default-spec-id").and_then(Json::as_i64);
+    let fields = md
+        .get("partition-specs")
+        .and_then(Json::as_array)
+        .and_then(|v| {
+            v.iter()
+                .find(|s| s.get("spec-id").and_then(Json::as_i64) == default)
+        })
+        .and_then(|s| s.get("fields"))
+        .or_else(|| md.get("partition-spec"))
+        .and_then(Json::as_array);
+    crate::model::Maintenance {
+        snapshot_max_age_ms: prop("history.expire.max-snapshot-age-ms"),
+        min_snapshots: prop("history.expire.min-snapshots-to-keep"),
+        partition_fields: fields
+            .into_iter()
+            .flatten()
+            .filter_map(|f| {
+                Some(crate::model::PartitionField {
+                    name: f.get("name")?.as_str()?.to_string(),
+                    source_id: f.get("source-id")?.as_i64()? as i32,
+                    transform: f.get("transform")?.as_str()?.to_ascii_lowercase(),
+                })
+            })
+            .collect(),
+    }
+}
+
 /// The query keys the table declares: the primary field of its default sort
 /// order (a lexicographic order guarantees global order on its leading field,
 /// not independently on secondary fields), else its identifier field when
@@ -844,6 +879,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     register_schema(b, &md);
     let schema_ids = b.fields.ids();
     b.table_keys = table_keys(&md);
+    b.maintenance = maintenance(&md);
 
     let snaps = parse_snapshots(&md);
     let mut refs: BTreeMap<i64, Vec<String>> = BTreeMap::new();

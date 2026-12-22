@@ -718,6 +718,8 @@ pub struct Builder {
     pub pending_pages: Vec<(u64, crate::formats::parquet::PendingPages)>,
     /// Query keys the table declares about itself.
     pub table_keys: Vec<crate::keys::TableKey>,
+    /// Table settings maintenance scripts respect.
+    pub maintenance: crate::model::Maintenance,
     /// Data files whose footer declares each field as its first sorting
     /// column.
     pub sort_votes: BTreeMap<i32, u64>,
@@ -760,6 +762,7 @@ impl Builder {
             pages: Vec::new(),
             pending_pages: Vec::new(),
             table_keys: Vec::new(),
+            maintenance: Default::default(),
             sort_votes: BTreeMap::new(),
             partial: false,
             retention_fused: false,
@@ -1023,6 +1026,7 @@ impl Builder {
             partial: self.partial,
             redaction: "safe".into(),
             table_keys: self.table_keys,
+            maintenance: self.maintenance,
         };
         ScanOutput {
             dataset: Dataset {

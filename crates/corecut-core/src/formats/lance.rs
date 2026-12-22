@@ -955,7 +955,7 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     for frag in &m.fragments {
         let in_index = index_frags
             .iter()
-            .any(|(_, bm)| u32::try_from(frag.id).is_ok_and(|id| bm.contains(id)));
+            .all(|(_, bm)| u32::try_from(frag.id).is_ok_and(|id| bm.contains(id)));
         b.fragments.push(FragmentRow {
             fragment_id: frag.id,
             partition: None,
@@ -1132,6 +1132,35 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             .iter()
             .filter(|f| u32::try_from(f.id).is_ok_and(|id| bm.contains(id)))
             .count() as u64;
+        let live = |f: &corecut_proto::table::DataFragment| {
+            f.physical_rows
+                .saturating_sub(f.deletion_file.as_ref().map_or(0, |d| d.num_deleted_rows))
+        };
+        let (mut rows_in, mut rows_out) = (0u64, 0u64);
+        let mut outside: BTreeSet<u64> = BTreeSet::new();
+        for f in &m.fragments {
+            if u32::try_from(f.id).is_ok_and(|id| bm.contains(id)) {
+                rows_in += live(f);
+            } else {
+                rows_out += live(f);
+                outside.insert(f.id);
+            }
+        }
+        let out_files: BTreeMap<u64, u64> = b
+            .files
+            .iter()
+            .filter(|f| f.is_live_data() && f.fragment_id.is_some_and(|x| outside.contains(&x)))
+            .map(|f| (f.file_id, f.size_bytes))
+            .collect();
+        let uncovered_bytes = if crate::sim::funnel::scalar_index_type(&kind).is_some() {
+            out_files.values().sum()
+        } else {
+            b.chunks
+                .iter()
+                .filter(|c| out_files.contains_key(&c.file_id) && fields.contains(&c.field_id))
+                .map(|c| c.compressed_bytes)
+                .sum()
+        };
         b.indices.push(TableIndexRow {
             index_id: uuid,
             name,
@@ -1140,6 +1169,9 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             covered_fragments: covered_n,
             uncovered_fragments: m.fragments.len() as u64 - covered_n,
             size_bytes: Some(size),
+            covered_rows: Some(rows_in),
+            uncovered_rows: Some(rows_out),
+            uncovered_bytes: Some(uncovered_bytes),
         });
     }
 
