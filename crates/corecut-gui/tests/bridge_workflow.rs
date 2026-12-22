@@ -68,7 +68,12 @@ fn a_session_scans_rescans_saves_and_closes() {
         )),
         "{cmd}"
     );
-    assert!(cmd.contains("'\\''"), "{cmd}");
+    let name = if cfg!(windows) {
+        "my snap's.corecut\""
+    } else {
+        "my snap'\\''s.corecut'"
+    };
+    assert!(cmd.contains(name), "{cmd}");
 
     // Close: back to empty, options kept.
     b.close();

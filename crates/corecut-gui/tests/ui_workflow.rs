@@ -93,7 +93,9 @@ fn drop_rescan_close_and_chinese() {
 
     // A warning says what it means in Chinese alone.
     let ice = t.path().join("ice");
-    let root = format!("file://{}", ice.display());
+    // As engines write it: `file:///C:/…` on Windows.
+    let path = ice.display().to_string().replace('\\', "/");
+    let root = format!("file:///{}", path.trim_start_matches('/'));
     let (files, _) = corecut_testkit::iceberg_gen::reference_table_v2(&root);
     corecut_testkit::write_dir(&ice, &files);
     std::fs::remove_file(ice.join("metadata/version-hint.text")).unwrap();
