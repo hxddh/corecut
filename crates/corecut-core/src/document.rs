@@ -148,7 +148,7 @@ pub fn rule_text(rule: RuleId) -> (&'static str, &'static str) {
             "Rewrite the affected files with a larger dictionary page limit (parquet.dictionary.page.size), so these chunks stay dictionary-encoded as the others are.",
         ),
         RuleId::R2 => (
-            "Large columns are stored uncompressed, or do not compress: they cost storage and every scan reads them in full.",
+            "Large columns are stored uncompressed, or under a codec that barely shrinks them: they cost storage and every scan reads them in full.",
             "Rewrite with ZSTD compression.",
         ),
         RuleId::R3 => (
@@ -156,16 +156,16 @@ pub fn rule_text(rule: RuleId) -> (&'static str, &'static str) {
             "Rewrite sorted by the column (or Z-ordered with others you filter on), only in the partitions that need it.",
         ),
         RuleId::R4 => (
-            "Many small files or row groups multiply footers, requests and planning time, and keep compression and zone maps from working well.",
+            "Many small files, row groups or fragments multiply footers, requests and planning time, and keep compression and zone maps from working well.",
             "Compact into files near the target size.",
         ),
         RuleId::R5 => (
-            "Part of the data is not covered by the table's index: lookups there fall back to scanning.",
-            "Rebuild or extend the index to cover the new data.",
+            "Rows added after an index was built are not in it: every query through the index also scans the fragments it misses.",
+            "Extend the index to the new rows (Lance: optimize_indices, after compact_files).",
         ),
         RuleId::R6 => (
             "Deleted rows are still stored and filtered out at read time: scans read and discard them.",
-            "Rewrite the affected files to drop the deleted rows.",
+            "Rewrite the affected files to drop the deleted rows (Lance: compact_files).",
         ),
         RuleId::R7 => (
             "Columns that were dropped, or are always null, still take space in old files.",

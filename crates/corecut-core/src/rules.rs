@@ -157,7 +157,7 @@ impl RuleId {
     pub fn title(self) -> &'static str {
         match self {
             Self::R1 => "Dictionary encoding degraded to PLAIN",
-            Self::R2 => "Uncompressed or incompressible large columns",
+            Self::R2 => "Large columns stored uncompressed or with a weak codec",
             Self::R3 => "Out-of-order data: overlapping zone maps",
             Self::R4 => "Small files / small row groups",
             Self::R5 => "Index coverage gap",
@@ -338,7 +338,7 @@ pub struct Assessment {
 /// severity by size (Corecut 3.0); 4 judges a composite sort order by its
 /// first column, reads overlapping files as opened (not read), counts
 /// only mergeable small files and leaves ref-pinned files out (3.2).
-pub const RULES_VERSION: u32 = 6;
+pub const RULES_VERSION: u32 = 7;
 
 /// Dataset-level byte and row totals.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -816,6 +816,15 @@ fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     (Some(with_files(f, hits.iter().map(|x| x.file_id))), ev)
 }
 
+/// Codecs ZSTD usually beats: a column they barely shrink may still
+/// compress. Under a strong codec (ZSTD, GZIP, BROTLI) a column that does
+/// not shrink is incompressible, and rewriting it gains nothing.
+const WEAK_CODECS: [&str; 5] = ["UNCOMPRESSED", "SNAPPY", "LZ4", "LZ4_RAW", "LZO"];
+
+/// Stored bytes over the values' own, above which an encoding costs space
+/// (page headers alone stay far below).
+const R2_INFLATED: f64 = 1.02;
+
 fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let cfg = c.cfg;
     let mut by_field: BTreeMap<i32, Vec<&ChunkRow>> = BTreeMap::new();
@@ -853,6 +862,9 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             .iter()
             .all(|x| x.codec.as_deref() == Some("UNCOMPRESSED"));
         let dict_only = cs.iter().all(|x| x.data_page_plain_ratio == Some(0.0));
+        let can_gain = cs
+            .iter()
+            .all(|x| x.codec.as_deref().is_some_and(|k| WEAK_CODECS.contains(&k)));
         // Size statistics give the values' real PLAIN size: compression
         // and encoding (a dictionary) are judged together on it. Without
         // them the encoded size is all there is, and a dictionary-only
@@ -862,7 +874,10 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             Some(r) => (r as f64) < cfg.r2_min_compression_ratio * comp as f64,
             None => (unc as f64) < cfg.r2_min_compression_ratio * comp as f64 && !dict_only,
         };
-        if (all_unc && !dict_only) || weak {
+        // More bytes than the bare values: whatever the codec, the encoding
+        // (a dictionary of values that never repeat) costs instead of saves.
+        let inflated = real.is_some_and(|r| comp as f64 > R2_INFLATED * r as f64);
+        if (all_unc && !dict_only) || (weak && (can_gain || inflated)) {
             hit_fields.push(*fid);
             bytes += col_bytes;
             files.extend(cs.iter().map(|x| x.file_id));
@@ -871,8 +886,7 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let min_measured = ((cfg.r2_min_column_bytes as f64) / scale.max(1.0)).floor() as u64;
     let ev = EvidenceQuery {
         id: RuleId::R2.evidence_id(),
-        title: "Large columns stored uncompressed or with a compression ratio below the threshold"
-            .into(),
+        title: "Large columns stored uncompressed, or barely smaller under a weak codec".into(),
         sql: format!(
             "SELECT f.path AS column_path, sum(c.compressed_bytes) AS compressed_bytes,\n       \
              sum(c.uncompressed_bytes) AS uncompressed_bytes, bool_and(c.codec = 'UNCOMPRESSED') AS all_uncompressed\n\
@@ -882,10 +896,14 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
              GROUP BY f.path, c.field_id\n\
              HAVING sum(c.compressed_bytes) >= {min_measured}\n   \
              AND ((bool_and(c.codec = 'UNCOMPRESSED') AND NOT bool_and(coalesce(c.data_page_plain_ratio = 0, false)))\n     \
-             OR CASE WHEN count(c.unencoded_bytes) = count(*) THEN sum(c.unencoded_bytes)::DOUBLE < {r} * sum(c.compressed_bytes)\n        \
+             OR (bool_and(c.codec IN ('{weak}'))\n         \
+             OR CASE WHEN count(c.unencoded_bytes) = count(*) THEN sum(c.compressed_bytes)::DOUBLE > {inflated} * sum(c.unencoded_bytes) ELSE false END)\n       \
+             AND CASE WHEN count(c.unencoded_bytes) = count(*) THEN sum(c.unencoded_bytes)::DOUBLE < {r} * sum(c.compressed_bytes)\n        \
              ELSE sum(c.uncompressed_bytes)::DOUBLE < {r} * sum(c.compressed_bytes) AND NOT bool_and(coalesce(c.data_page_plain_ratio = 0, false)) END)\n\
              ORDER BY compressed_bytes DESC",
-            r = cfg.r2_min_compression_ratio
+            r = cfg.r2_min_compression_ratio,
+            weak = WEAK_CODECS.join("', '"),
+            inflated = R2_INFLATED,
         ),
     };
     if hit_fields.is_empty() {
@@ -1268,7 +1286,121 @@ fn data_bytes_of_fragments(ds: &Dataset, frags: &BTreeSet<u64>) -> (u64, Vec<u64
     (bytes, ids)
 }
 
+/// Bytes a query scans beside its index before the gap is reported however
+/// few its rows are.
+const R5_MIN_SCAN: u64 = 16 * MIB;
+
+/// R5 where the scan counted each index's rows (7.0+): what a query through
+/// the worst index scans beside it, every time.
+fn r5_by_rows(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let ev = EvidenceQuery {
+        id: RuleId::R5.evidence_id(),
+        title: "Rows each index misses, and the bytes a query through it scans for them".into(),
+        sql: "SELECT name AS index_name, kind, covered_rows, uncovered_rows, uncovered_bytes AS data_bytes\n\
+              FROM table_indices\n\
+              WHERE uncovered_rows > 0\n\
+              ORDER BY data_bytes DESC, index_name"
+            .into(),
+    };
+    let share = |i: &crate::model::TableIndexRow| {
+        let u = i.uncovered_rows.unwrap_or(0);
+        ratio(u, u + i.covered_rows.unwrap_or(0))
+    };
+    let mut gaps: Vec<&crate::model::TableIndexRow> =
+        c.ds.indices
+            .iter()
+            .filter(|i| i.uncovered_rows.is_some_and(|r| r > 0))
+            .collect();
+    gaps.sort_by(|a, b| {
+        b.uncovered_bytes
+            .cmp(&a.uncovered_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let fires = |i: &&crate::model::TableIndexRow| {
+        share(i) >= c.cfg.r5_uncovered_row_ratio || i.uncovered_bytes.unwrap_or(0) >= R5_MIN_SCAN
+    };
+    let Some(worst) = gaps.first().filter(|_| gaps.iter().any(fires)) else {
+        return (None, ev);
+    };
+    let missed: BTreeSet<u64> =
+        c.ds.fragments
+            .iter()
+            .filter(|f| f.has_index_coverage == Some(false))
+            .map(|f| f.fragment_id)
+            .collect();
+    let (_, ids) = data_bytes_of_fragments(c.ds, &missed);
+    let scan = worst.uncovered_bytes.unwrap_or(0);
+    let mut f = finding(
+        RuleId::R5,
+        scan,
+        c.t.active_data_bytes,
+        ratio(scan, c.t.active_data_bytes),
+    );
+    // Not a one-time cost: every query through the index pays it.
+    f.severity = if scan < 16 * MIB {
+        Severity::Low
+    } else if scan < 256 * MIB {
+        Severity::Medium
+    } else if scan < 4 * GIB {
+        Severity::High
+    } else {
+        Severity::Critical
+    };
+    let mut fields: Vec<i32> = gaps.iter().flat_map(|i| i.fields.iter().copied()).collect();
+    fields.sort_unstable();
+    fields.dedup();
+    f.field_ids = fields;
+    f.detail = serde_json::json!({
+        "uncovered_fragments": missed.len(),
+        "uncovered_rows": gaps.iter().filter_map(|i| i.uncovered_rows).max(),
+        "rows": c.t.rows,
+        "scan_bytes_per_query": scan,
+        "indexes": gaps.iter().map(|i| serde_json::json!({
+            "name": i.name,
+            "kind": i.kind,
+            "vector": crate::sim::funnel::is_vector_index(&i.kind),
+            "covered_rows": i.covered_rows,
+            "uncovered_rows": i.uncovered_rows,
+            "scan_bytes_per_query": i.uncovered_bytes,
+        })).collect::<Vec<_>>(),
+    });
+    (Some(with_files(f, ids)), ev)
+}
+
+/// On Lance an index gap costs every query, deletes and small fragments
+/// what they add to a scan: the gap leads when it reads more.
+fn lead_with_index_gap(c: &Ctx<'_>, findings: &mut Vec<Finding>) {
+    let at = |r: RuleId, v: &[Finding]| v.iter().position(|f| f.rule == r);
+    let Some(gap) = at(RuleId::R5, findings) else {
+        return;
+    };
+    let count = |f: &Finding, k: &str| f.detail[k].as_u64().unwrap_or(0) as f64;
+    let cost = |f: &Finding| match f.rule {
+        RuleId::R4 => {
+            count(f, "surplus") * c.meta_share() * c.t.active_data_bytes as f64
+                / c.t.active_data_files.max(1) as f64
+        }
+        _ => count(f, "deleted_rows") / c.t.rows.max(1) as f64 * c.t.active_data_bytes as f64,
+    };
+    let others = [RuleId::R4, RuleId::R6].map(|r| at(r, findings));
+    let dearest = others
+        .iter()
+        .flatten()
+        .map(|i| cost(&findings[*i]))
+        .fold(0.0, f64::max);
+    if let Some(first) = others.into_iter().flatten().min()
+        && first < gap
+        && findings[gap].affected_bytes as f64 >= dearest
+    {
+        let f = findings.remove(gap);
+        findings.insert(first, f);
+    }
+}
+
 fn r5(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    if !c.ds.indices.is_empty() && c.ds.indices.iter().all(|i| i.uncovered_rows.is_some()) {
+        return r5_by_rows(c);
+    }
     let ev = EvidenceQuery {
         id: RuleId::R5.evidence_id(),
         title: "Fragments not covered by any index".into(),
@@ -1695,6 +1827,16 @@ pub fn assess_with(
             .total_cmp(&(a.rule.weight() * a.ratio))
             .then(a.rule.cmp(&b.rule))
     });
+    if ds.meta.format == Format::Lance {
+        for f in &mut findings {
+            match f.rule {
+                RuleId::R4 => f.title = "Small fragments".into(),
+                RuleId::R6 => f.title = "Deleted rows still stored in fragments".into(),
+                _ => {}
+            }
+        }
+        lead_with_index_gap(&ctx, &mut findings);
+    }
     Assessment {
         partitions: None,
         health_score: (100.0 * score).round().clamp(0.0, 100.0) as u32,
