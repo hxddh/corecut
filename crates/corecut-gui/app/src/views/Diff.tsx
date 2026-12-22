@@ -1,41 +1,152 @@
-// Compare: two snapshots, before and after — the health and bytes that
-// changed, the findings resolved or introduced, and each column's change.
-import { computed, signal, Text, View } from "nsh";
-import { warningTitle } from "./Overview";
-import { DeltaBars } from "../charts";
+// Compare: two snapshots as a proof — what each query read before and reads
+// after, whether it is still the same table — then what else changed.
+import { computed, Scroll, signal, Text, View } from "nsh";
+import { basisNote, integrityNotes, reasonText, warningText, warningTitle } from "../words";
+import { BeforeAfterBars, DeltaBars, Legend } from "../charts";
+import { exportProof } from "../report";
+import { healthText } from "./Overview";
+import { QueryBox } from "./Queries";
 import { DataTable } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
 import { baseName, bytes, count, fixed, num, pct, share, signed, signedBytes } from "../format";
-import type { Attribution, Cause, Scope, Share } from "../types";
+import type { Attribution, Cause, Integrity, ProofQuery, Scope, Share, Verdict } from "../types";
 import * as I from "../icons";
-import { act, asDragItem, dataset, diffColumn, diffReport, dropOnDiff, rescanAndCompare, run, setScope, state } from "../store";
+import { act, asDragItem, dataset, diffColumn, diffReport, dropOnDiff, proof, rescanAndCompare, run, setScope, state } from "../store";
 import { Badge, Btn, Card, FOCUS_RING, Icon, PageHeader, TABLE_CLASSES, Keyed, stableRows, tip, TYPE } from "../ui";
 
-/** The plan in view, held against the rescan: predicted and actual. */
-function PredictionCard() {
-  const c = () => state().prediction!;
-  const row = (label: string, k: { predicted: number; actual: number; error: string | null; in_points?: boolean }, f: (v: number) => string, testID: string) => (
-    <View testID={testID} class="flex-row items-center gap-3">
-      <Text class="w-[200px] text-[13px] text-muted-foreground line-clamp-1">{label}</Text>
-      <Text class="w-[110px] text-right text-[13px] tabular-nums text-foreground">{f(k.predicted)}</Text>
-      <Text class="w-[110px] text-right text-[13px] tabular-nums text-foreground">{f(k.actual)}</Text>
-      <Text class="w-[70px] text-right text-[12px] tabular-nums text-muted-foreground">{k.error === null ? "–" : k.in_points ? t("diff.points", { v: `${Number(k.error) >= 0 ? "+" : ""}${(Number(k.error) * 100).toFixed(1)}` }) : signed(Math.round(Number(k.error) * 100)) + "%"}</Text>
+const VERDICT_TONE: Record<Verdict, string> = {
+  delivered: "text-good",
+  less: "text-good",
+  partly: "text-medium",
+  unchanged: "text-muted-foreground",
+  unknown: "text-muted-foreground",
+  not_delivered: "text-high",
+  worse: "text-high",
+  more: "text-high",
+};
+
+/** How many times less or more, in words: a bar that shrank to a sliver
+ *  still says by how much. */
+function multiple(q: ProofQuery): string {
+  const x = q.times_less;
+  if (x === null) return q.after_bytes === 0 ? t("proof.nothing") : "";
+  if (x >= 0.9 && x <= 1 / 0.9) return t("proof.same");
+  const n = x >= 1 ? x : 1 / x;
+  const text = n < 9.95 ? n.toFixed(1) : count(Math.round(n));
+  return t(x >= 1 ? "proof.timesLess" : "proof.timesMore", { n: text });
+}
+
+/** One query, before and after. */
+function ProofRow(props: { q: ProofQuery; i: number }) {
+  const q = () => props.q;
+  return (
+    <View testID={`proof-query-${props.i}`} class="gap-1.5">
+      <View class="flex-row items-center gap-3">
+        <Text class={`flex-1 ${TYPE.mono} text-foreground line-clamp-1`} tooltip={tip(q().text)}>{q().text}</Text>
+        <If when={q().measured}><Badge label={t("proof.measured")} /></If>
+        <Text testID={`proof-times-${props.i}`} class="text-[15px] font-semibold tabular-nums text-foreground">{multiple(q())}</Text>
+        <Text testID={`proof-verdict-${props.i}`} class={`text-[12px] font-medium ${VERDICT_TONE[q().verdict]}`}>{t(`proof.verdict.${q().verdict}` as "proof.verdict.less")}</Text>
+      </View>
+      <BeforeAfterBars before={q().before_bytes} predicted={q().predicted_bytes} after={q().after_bytes} />
+      <If when={(q().after?.unpruned ?? []).length > 0}>
+        <Text class={`${TYPE.caption} text-muted-foreground`}>{t("proof.unpruned", { columns: q().after!.unpruned.join(", ") })}</Text>
+      </If>
+      <If when={q().reason}>
+        <Text class={`${TYPE.caption} text-muted-foreground`} tooltip={tip(q().reason!)}>{t("q.noNumber", { why: reasonText(q()) })}</Text>
+      </If>
+    </View>
+  );
+}
+
+/** Whether it is still the same table: live rows and columns. */
+function IntegrityBlock(props: { i: Integrity }) {
+  const i = () => props.i;
+  const rows = () =>
+    i().rows_match === null
+      ? t("proof.rowsUnknown")
+      : i().rows_match
+        ? t("proof.rowsMatch", { n: count(i().rows_after) })
+        : t("proof.rowsDiffer", { before: count(i().rows_before), after: count(i().rows_after) });
+  const lists = () =>
+    [
+      { label: t("proof.columnsMissing"), names: i().columns_missing, bad: true },
+      { label: t("proof.columnsRetyped"), names: i().columns_retyped, bad: true },
+      { label: t("proof.columnsAdded"), names: i().columns_added, bad: false },
+    ].filter((x) => x.names.length > 0);
+  const fact = (label: string, value: string, bad: boolean | null, testID: string) => (
+    <View class="flex-row items-start gap-2">
+      <Icon icon={bad === null ? I.CircleHelp : bad ? I.CircleAlert : I.CircleCheck} size={14} class={`mt-0.5 ${bad === null ? "text-muted-foreground" : bad ? "text-high" : "text-good"}`} />
+      <Text class="text-[13px] text-muted-foreground">{label}</Text>
+      <Text testID={testID} class="flex-1 text-[13px] tabular-nums text-foreground">{value}</Text>
     </View>
   );
   return (
-    <Card title={t("diff.predTitle")} testID="prediction" action={<Badge label={c().within ? t("diff.predWithin") : t("diff.predOff")} tone={c().within ? "text-good" : "text-high"} testID="prediction-verdict" />}>
-      <Text class="text-[12px] text-muted-foreground">{t("diff.predHint")}</Text>
-      <View class="flex-row items-center gap-3">
-        <Text class="w-[200px] text-[12px] text-muted-foreground" />
-        <Text class="w-[110px] text-right text-[12px] text-muted-foreground">{t("diff.predicted")}</Text>
-        <Text class="w-[110px] text-right text-[12px] text-muted-foreground">{t("diff.actual")}</Text>
-        <Text class="w-[70px]" />
-      </View>
-      {row(t("diff.files"), c().files, (v) => count(v), "pred-files")}
-      {row(t("diff.data"), c().data_bytes, (v) => bytes(v), "pred-bytes")}
-      <If when={c().key_read && c().key}>{row(t("diff.predRead", { key: c().key ?? "" }), c().key_read!, (v) => pct(v), "pred-read")}</If>
-    </Card>
+    <View testID="integrity" class="gap-1.5 border-t border-border pt-3">
+      <Text class={`${TYPE.headline} text-foreground`}>{t("proof.integrity")}</Text>
+      {fact(t("proof.rows"), rows(), i().rows_match === null ? null : !i().rows_match, "integrity-rows")}
+      <If when={lists().length > 0} else={fact(t("proof.columns"), t("proof.columnsMatch"), false, "integrity-columns")}>
+        <Each of={lists()}>{(l) => fact(l().label, l().names.join(", "), l().bad, "integrity-columns")}</Each>
+      </If>
+      <Each of={integrityNotes(i())}>{(n) => <Text class={`${TYPE.caption} text-muted-foreground`}>{n()}</Text>}</Each>
+    </View>
+  );
+}
+
+/** What the rewrite delivered: per query two bars, before and after, with
+ *  what the plan predicted outlined; and whether it is still the table. */
+function ProofCard() {
+  const p = () => proof();
+  const headline = () => {
+    const x = p()!;
+    if (!x.passed) return t("proof.failed");
+    if (x.queries.some((q) => q.verdict === "partly" || q.verdict === "unknown")) return t("proof.open");
+    return x.queries.some((q) => q.predicted_bytes !== null) ? t("proof.passed") : t("proof.passedNoPlan");
+  };
+  const lance = () => (diffReport()?.after.dataset.format ?? "") === "lance";
+  const measured = async () => {
+    const path = await Corecut.pickFile(t("proof.pickMeasured"));
+    if (path) act(() => Corecut.setMeasured(path));
+  };
+  return (
+    <If when={p()}>
+      <Card title={t("proof.queries")} testID="proof">
+        <If when={p()!.queries.length > 0} else={<Text testID="proof-no-queries" class={`${TYPE.caption} text-muted-foreground`}>{t("proof.noQueries")}</Text>}>
+          <View class="flex-row items-start gap-2">
+            <Icon icon={p()!.passed ? I.CircleCheck : I.CircleAlert} size={15} class={`mt-0.5 ${p()!.passed ? "text-good" : "text-high"}`} />
+            <Text testID="proof-headline" class="flex-1 text-[13px] font-medium text-foreground">{headline()}</Text>
+          </View>
+          <Legend
+            items={[
+              { label: t("proof.before"), swatch: "bg-chart-5" },
+              { label: t("proof.after"), swatch: "bg-chart-1" },
+              ...(p()!.queries.some((q) => q.predicted_bytes !== null) ? [{ label: t("proof.predicted"), swatch: "border border-chart-1" }] : []),
+            ]}
+          />
+          <View class="gap-4">
+            <Each of={p()!.queries}>{(q, i) => <ProofRow q={q()} i={i()} />}</Each>
+          </View>
+        </If>
+        <If when={lance()}>
+          <View class="flex-row items-center gap-2">
+            <Btn label={t("proof.useMeasured")} icon={I.FolderOpen} size="sm" testID="pick-measured" tooltip={t("proof.useMeasuredHint")} onPress={() => void measured()} />
+            <If when={state().measured}>
+              {(m) => (
+                <View class="flex-1 flex-row items-center gap-1">
+                  <Text testID="measured-file" class={`${TYPE.mono} text-muted-foreground line-clamp-1`}>{baseName(m())}</Text>
+                  <Btn label={t("proof.dropMeasured")} icon={I.X} iconOnly variant="ghost" size="sm" testID="drop-measured" onPress={() => act(() => Corecut.setMeasured(""))} />
+                </View>
+              )}
+            </If>
+          </View>
+        </If>
+        <IntegrityBlock i={p()!.integrity} />
+        <View testID="basis" class="gap-0.5 border-t border-border pt-3">
+          <Text class={`${TYPE.caption} font-medium text-foreground`}>{t("proof.basis")}</Text>
+          <Each of={p()!.basis_notes}>{(n) => <Text class={`${TYPE.caption} text-muted-foreground`}>{basisNote(n())}</Text>}</Each>
+        </View>
+      </Card>
+    </If>
   );
 }
 
@@ -234,6 +345,8 @@ export function Diff() {
               subtitle={`${baseName(state().diff_paths[0] ?? r().before.dataset.location)} → ${baseName(state().diff_paths[1] ?? r().after.dataset.location)}`}
               actions={
                 <View class="flex-row items-center gap-2">
+                  <Btn label={t("proof.exportHtml")} icon={I.Download} size="sm" testID="export-proof" tooltip={t("proof.exportHint")} onPress={() => void exportProof("html")} />
+                  <Btn label="Markdown" size="sm" variant="ghost" testID="export-proof-md" tooltip={t("proof.exportHint")} onPress={() => void exportProof("md")} />
                   <If when={state().can_rescan}>
                     <Btn label={t("diff.rescan")} icon={I.RefreshCw} size="sm" testID="rescan-diff" onPress={rescanAndCompare} />
                   </If>
@@ -241,13 +354,17 @@ export function Diff() {
                 </View>
               }
             />
-            <View class="flex-1 gap-4 px-6 pb-4">
+            <Scroll class="flex-1">
+            <View class="gap-4 px-6 pb-6">
               <View class="gap-0.5">
                 <Text testID="before-path" class="font-mono text-[11px] text-muted-foreground line-clamp-1" tooltip={tip(state().diff_paths[0] ?? r().before.dataset.location)}>{t("diff.before", { p: state().diff_paths[0] ?? r().before.dataset.location })}</Text>
                 <Text testID="after-path" class="font-mono text-[11px] text-muted-foreground line-clamp-1" tooltip={tip(state().diff_paths[1] ?? r().after.dataset.location)}>{t("diff.after", { p: state().diff_paths[1] ?? r().after.dataset.location })}</Text>
               </View>
+              <If when={!dataset()}>
+                <QueryBox />
+              </If>
+              <ProofCard />
               <View class="flex-row flex-wrap gap-2">
-                <Delta testID="d-health" label={t("diff.health")} value={`${r().before.health_score} → ${r().after.health_score}`} sub={r().delta.health_score !== 0 ? signed(r().delta.health_score) : undefined} good={better(r().delta.health_score, false)} />
                 <Delta testID="d-bytes" label={t("diff.data")} value={signedBytes(r().delta.active_data_bytes)} good={better(r().delta.active_data_bytes)} />
                 <Delta testID="d-files" label={t("diff.files")} value={signed(r().delta.active_data_files)} good={better(r().delta.active_data_files)} />
                 <If when={r().before.totals.orphan_bytes + r().after.totals.orphan_bytes > 0}>
@@ -262,9 +379,10 @@ export function Diff() {
                 <If when={r().before.totals.delete_bytes + r().after.totals.delete_bytes > 0}>
                   <Delta testID="d-deletes" label={t("diff.deletes")} value={signedBytes(r().delta.delete_bytes)} good={better(r().delta.delete_bytes)} />
                 </If>
+                <Delta testID="d-health" label={t("diff.health")} value={`${healthText(r().before)} → ${healthText(r().after)}`} good={null} />
               </View>
-              <If when={state().prediction}>
-                <PredictionCard />
+              <If when={r().before.dataset.partial || r().after.dataset.partial}>
+                <Text testID="d-partial" class={`${TYPE.caption} text-medium`}>{t("proof.note.partial")}</Text>
               </If>
               <Card>
                 <View class="flex-row gap-6">
@@ -275,14 +393,14 @@ export function Diff() {
               </Card>
               <If when={r().attribution}>{(a) => <AttributionCard a={a()} />}</If>
               <Each of={r().warnings}>
-                {(w) => (
+                {(w, i) => (
                   <View class="flex-row items-center gap-2">
                     <Icon icon={I.Info} size={13} class="text-medium" />
-                    <Text class="text-[12px] text-medium select-text">{`${warningTitle(w().code)}: ${w().message}`}</Text>
+                    <Text class="text-[12px] text-medium select-text">{warningText(w().message, r().warning_codes?.[i()]) || warningTitle(w().code)}</Text>
                   </View>
                 )}
               </Each>
-              <View class="flex-1 gap-2">
+              <View class="gap-2">
                 <View class="flex-row items-center gap-2">
                   <Text class={`flex-1 ${TYPE.headline} text-foreground`}>{t("diff.columns")}</Text>
                   <If when={focus()} else={<Text class={`${TYPE.caption} text-muted-foreground`}>{t("diff.dropHint")}</Text>}>
@@ -295,6 +413,7 @@ export function Diff() {
                   </If>
                 </View>
                 <DeltaBars columns={cols()} />
+                <View style={{ height: Math.min(420, 34 + 30 * Math.max(1, cols().length)) }}>
                 <Keyed id={`${t("diff.h.column")}:${intra()}`}>
                   {() => (
                     <DataTable
@@ -317,8 +436,10 @@ export function Diff() {
                     />
                   )}
                 </Keyed>
+                </View>
               </View>
             </View>
+            </Scroll>
           </View>
         )}
       </If>

@@ -17,6 +17,7 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use super::coded::{self, Coded};
 use super::scripts::{self, Dialect, ScriptOptions};
 use super::{CodecSpec, Curve, Projection, QueryOp, QueryShape, Rewrite, SimPlan};
 use crate::archive::Snapshot;
@@ -38,10 +39,6 @@ pub const SURGICAL_TRIES: usize = 1;
 /// A surgical selection holding at least this share of the bytes is the
 /// full rewrite under another name: not tried.
 pub const SURGICAL_MAX_SHARE: f64 = 0.9;
-
-/// A plan saving less than this share of what the query reads saves
-/// nothing.
-pub const MIN_SAVING: f64 = 0.01;
 
 /// Plans saving at least this share of the best saving compete on payback.
 pub const COMPETE: f64 = 0.5;
@@ -104,6 +101,12 @@ pub struct AutoPlan {
     pub reason: Option<String>,
     /// What the choice rests on, in words.
     pub assumptions: Vec<String>,
+    /// `reason` by its code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<Coded>,
+    /// `assumptions` by their codes, one for one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumption_codes: Vec<Coded>,
 }
 
 fn dialect_name(d: Dialect) -> &'static str {
@@ -111,7 +114,6 @@ fn dialect_name(d: Dialect) -> &'static str {
         Dialect::Duckdb => "DuckDB",
         Dialect::Spark => "Spark",
         Dialect::Iceberg => "Iceberg",
-        Dialect::Trino => "Trino",
         Dialect::LanceMaintenance => "Lance",
     }
 }
@@ -180,16 +182,13 @@ fn order<T>(all: Vec<(Candidate, T)>) -> Vec<(Candidate, T)> {
 fn candidate(plan: SimPlan, p: &Projection) -> Option<Candidate> {
     let f = p.funnel.as_ref()?;
     let (before, after) = (f.read_before(), f.read_after());
-    let saved = before.saturating_sub(after);
-    let payback = (saved > 0 && saved as f64 >= MIN_SAVING * before as f64)
-        .then(|| (p.rewrite_bytes as f64 / saved as f64).ceil() as u64);
     Some(Candidate {
         summary: summary(&plan),
         plan,
         read_before: before,
         read_after: after,
         rewrite_bytes: p.rewrite_bytes,
-        payback_queries: payback,
+        payback_queries: super::payback(p.rewrite_bytes, before, after),
     })
 }
 
@@ -227,8 +226,26 @@ fn sortable(c: &ColumnStats) -> bool {
 /// and the target file size are taken; everything else is chosen (an
 /// unknown column in the query is an error). A
 /// query on the key column (`point`, `range:5`) is pinned to the first
-/// query key, so every candidate is judged by the same query.
+/// query key, so every candidate is judged by the same query. Without a
+/// query and without a key there is no plan: that the data is written in a
+/// column's order does not say anyone filters on it.
+///
+/// Lance is never sorted: its one plan is `compact_files` and
+/// `optimize_indices`, recommended when fragments are small or deleted or
+/// an index misses rows.
 pub fn auto_plan(
+    s: &Snapshot,
+    base: &SimPlan,
+    dialect: Option<Dialect>,
+    opts: &ScriptOptions,
+) -> Result<AutoPlan> {
+    let mut a = choose(s, base, dialect, opts)?;
+    a.reason_code = a.reason.as_deref().map(coded::of);
+    a.assumption_codes = coded::all(&a.assumptions);
+    Ok(a)
+}
+
+fn choose(
     s: &Snapshot,
     base: &SimPlan,
     dialect: Option<Dialect>,
@@ -276,6 +293,8 @@ pub fn auto_plan(
         script_note: None,
         reason: None,
         assumptions: Vec::new(),
+        reason_code: None,
+        assumption_codes: Vec::new(),
     };
     if let Some(p) = query
         .predicates
@@ -287,18 +306,28 @@ pub fn auto_plan(
             p.column
         )));
     }
+    if format == Format::Lance {
+        return auto_lance(s, base, opts, out);
+    }
     if keys.is_empty() {
         let hint = &s.assessment.keys.candidates;
         out.reason = Some(if hint.is_empty() {
             "no query key is known: name the columns queries filter on (--key, or the query's columns)".into()
         } else {
             format!(
-                "no query key is known: name the columns queries filter on (--key, or the query's columns), e.g. {}",
+                "no query key is known: name the columns queries filter on (--key, or the query's columns), e.g. {}{}",
                 hint.iter()
                     .take(3)
                     .map(|c| format!("`{c}`"))
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join(", "),
+                match &s.assessment.keys.layout {
+                    Some(k) => format!(
+                        " (the data is written in `{}` order, which does not say queries filter on it)",
+                        k.path
+                    ),
+                    None => String::new(),
+                }
             )
         });
         return Ok(out);
@@ -319,7 +348,7 @@ pub fn auto_plan(
         .iter()
         .find(|f| matches!(f.rule, RuleId::R1 | RuleId::R2))
         .map(|f| f.rule);
-    let codec = (format != Format::Lance && codec_rule.is_some()).then(|| CodecSpec {
+    let codec = codec_rule.is_some().then(|| CodecSpec {
         name: "ZSTD".into(),
         level: Some(3),
     });
@@ -354,7 +383,9 @@ pub fn auto_plan(
     let fields: Vec<i32> = query
         .predicates
         .iter()
-        .filter_map(|p| super::find(cols, &p.column).map(|c| c.field_id))
+        .map(|p| &p.column)
+        .chain(keys.iter().map(|k| &k.column))
+        .filter_map(|p| super::find(cols, p).map(|c| c.field_id))
         .collect();
     let prep = super::Prepared::new(s, &fields);
     let mut evaluated = 0usize;
@@ -402,7 +433,10 @@ pub fn auto_plan(
                 return false;
             }
             let sg = super::surgical::surgical(s, p);
-            !sg.file_ids.is_empty() && sg.share < SURGICAL_MAX_SHARE
+            // A selection the script cannot name is the full rewrite.
+            !sg.file_ids.is_empty()
+                && sg.share < SURGICAL_MAX_SHARE
+                && scripts::unnameable(s, &sg).is_none()
         })
         .collect();
     for plan in tries {
@@ -410,6 +444,11 @@ pub fn auto_plan(
     }
     out.evaluated = evaluated;
 
+    // What the best plan would do, to say why none is recommended.
+    let best = all
+        .iter()
+        .min_by_key(|(c, _)| c.read_after)
+        .map(|(c, p)| (c.read_before, c.read_after, p.clone()));
     let viable = order(all);
 
     let shape = query.to_string();
@@ -469,9 +508,13 @@ pub fn auto_plan(
     }
 
     let Some((chosen, projection)) = viable.first().cloned() else {
-        out.reason = Some(format!(
-            "none of the {evaluated} plans tried makes `{shape}` read less: the layout already serves it"
-        ));
+        out.reason = Some(match best {
+            Some((now, after, p)) => format!(
+                "none of the {evaluated} plans tried makes `{shape}` read less: {}",
+                why_nothing(s, &p, now, after)
+            ),
+            None => format!("none of the {evaluated} plans can be projected for `{shape}`"),
+        });
         return Ok(out);
     };
     out.top = viable.iter().take(3).map(|(c, _)| c.clone()).collect();
@@ -481,6 +524,95 @@ pub fn auto_plan(
     }
     out.plan = Some(chosen.plan);
     out.projection = Some(projection);
+    Ok(out)
+}
+
+/// Why the best plan saves nothing: the true reason, not always that the
+/// layout is good.
+fn why_nothing(s: &Snapshot, best: &Projection, now: u64, after: u64) -> String {
+    let t = &s.assessment.totals;
+    let mib = super::mib;
+    let table = mib(t.active_data_bytes);
+    let (units, parts) = (best.after.units, best.after.files);
+    if t.units <= 1 {
+        format!("the table is one row group ({table}), and every query reads it")
+    } else if now as f64 <= 2.0 * t.active_data_bytes as f64 / t.units.max(1) as f64 {
+        format!(
+            "the layout already serves it: it reads {} of {table}, about one of {} row groups",
+            mib(now),
+            t.units
+        )
+    } else if best
+        .notes
+        .iter()
+        .any(|n| n == super::SINGLE_UNIT_NOTE || n == super::SINGLE_UNIT_PARTITIONS_NOTE)
+    {
+        format!(
+            "the table is too small: rewritten, its {table} fit {} (a smaller --target-file-mb makes more)",
+            if units == 1 {
+                "one row group, which every query reads".to_string()
+            } else {
+                format!(
+                    "one row group in each of {parts} partitions, and a query without a partition filter opens each"
+                )
+            }
+        )
+    } else {
+        format!(
+            "there is nothing to gain: it reads {} now and {} at best",
+            mib(now),
+            mib(after)
+        )
+    }
+}
+
+/// The one plan a Lance dataset has, when it changes anything.
+fn auto_lance(
+    s: &Snapshot,
+    base: &SimPlan,
+    opts: &ScriptOptions,
+    mut out: AutoPlan,
+) -> Result<AutoPlan> {
+    let plan = SimPlan {
+        target_file_mb: base.target_file_mb,
+        query: out.query.clone(),
+        ..SimPlan::default()
+    };
+    if !super::lance::helps(s, plan.target_file_mb) {
+        out.reason = Some(
+            "nothing to maintain: every index covers every row, and no fragment is small or deleted enough to compact".into(),
+        );
+        return Ok(out);
+    }
+    let p = super::project(s, &plan, None)?;
+    out.evaluated = 1;
+    let (before, after) = p
+        .funnel
+        .as_ref()
+        .map_or((0, 0), |f| (f.read_before(), f.read_after()));
+    out.query = p
+        .funnel
+        .as_ref()
+        .map_or(out.query, |f| f.query.on(&f.column));
+    out.top = vec![Candidate {
+        summary: "compact_files + optimize_indices".into(),
+        plan: plan.clone(),
+        read_before: before,
+        read_after: after,
+        rewrite_bytes: p.rewrite_bytes,
+        payback_queries: p.payback_queries,
+    }];
+    out.assumptions = p.notes.clone();
+    out.assumptions
+        .extend(p.funnel.iter().flat_map(|f| f.notes.clone()));
+    out.assumptions
+        .push("Lance is maintained, not sorted: lookups go through indexes, not row order".into());
+    match scripts::emit(Dialect::LanceMaintenance, s, &plan, &p, opts) {
+        Ok(sc) => out.script = Some(sc),
+        Err(e) => out.script_note = Some(e.to_string()),
+    }
+    out.plan = Some(plan);
+    out.projection = Some(p);
     Ok(out)
 }
 

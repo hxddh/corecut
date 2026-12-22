@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use corecut_testkit::{GenFile, iceberg_gen, parquet_gen, write_dir};
+use corecut_testkit::{GenFile, iceberg_gen, lance_gen, parquet_gen, write_dir};
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_corecut");
@@ -157,7 +157,11 @@ fn scan_inspect_sql_contract() {
         String::from_utf8_lossy(&o.stderr)
     );
     let env = json_of(&o);
-    assert_eq!(env["data"]["projection"]["surgical"]["selected_files"], 8);
+    // Without partitions no script can name the dirty files: the plan is
+    // projected as the full rewrite it would run (7.0).
+    let pr = &env["data"]["projection"];
+    assert!(pr["surgical"].is_null());
+    assert!(pr["notes"].to_string().contains("full rewrite"), "{pr}");
     assert_eq!(
         env["data"]["projection"]["funnel"]["stages"]
             .as_array()
@@ -243,11 +247,9 @@ fn scan_inspect_sql_contract() {
             .contains("ORDER BY \"id\"")
     );
     let o = run(&["sim", &p(&arc), "--emit-sql", "trino", "--json"]);
-    assert_eq!(
-        o.status.code(),
-        Some(2),
-        "trino does not apply to plain Parquet"
-    );
+    assert_eq!(o.status.code(), Some(2), "the trino dialect was removed");
+    let e = json_of(&o)["error"]["message"].to_string();
+    assert!(e.contains("iceberg") && e.contains("spark"), "{e}");
 
     let o = run(&["inspect", &p(&t.path().join("missing.corecut")), "--json"]);
     assert_eq!(o.status.code(), Some(1));
@@ -1033,13 +1035,142 @@ fn keep_history_names_each_scan() {
     assert_eq!(o.status.code(), Some(0));
 }
 
-/// A plan held against the snapshot taken after the rewrite ran.
+/// The loop: what a query reads now, what the plan predicts, and the proof
+/// after the rewrite ran.
 #[test]
-fn sim_checks_a_prediction_against_the_snapshot_after() {
+fn queries_are_inspected_simulated_and_proven() {
     let t = tempfile::tempdir().unwrap();
     let (before, after) = (t.path().join("before"), t.path().join("after"));
+    let files: Vec<GenFile> = (0..8i64)
+        .map(|i| {
+            let ids: Vec<i64> = (0..1000).map(|r| r * 8 + i).collect();
+            GenFile::new(
+                &format!("p{i}.parquet"),
+                parquet_gen::keyed_file(&ids, &ids, 1000),
+            )
+        })
+        .collect();
+    write_dir(&before, &files);
+    // What the rewrite left: one file, sorted by id, in eight row groups.
+    let sorted: Vec<i64> = (0..8000).collect();
+    write_dir(
+        &after,
+        &[GenFile::new(
+            "p0.parquet",
+            parquet_gen::keyed_file(&sorted, &sorted, 1000),
+        )],
+    );
+    let (ba, aa) = (t.path().join("b.corecut"), t.path().join("a.corecut"));
+    assert_eq!(scan_to(&before, &ba, &[]).status.code(), Some(0));
+    assert_eq!(scan_to(&after, &aa, &[]).status.code(), Some(0));
+    let (ba, aa) = (p(&ba), p(&aa));
+
+    // Now: every row group, and the values stay out unless asked for.
+    let o = run(&["inspect", &ba, "--query", "id = 4321", "--json"]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(!text.contains("4321"), "{text}");
+    let r = &json_of(&o)["data"]["queries"][0];
+    assert_eq!(r["text"], "id = ?");
+    assert_eq!(r["reads"]["units"], 8);
+    assert_eq!(r["reads"]["unpruned"], json!(["id"]));
+    let o = run(&["inspect", &ba, "--query", "id = 4321", "--show-values"]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        text.contains("id = 4321") && text.contains("skips nothing by id"),
+        "{text}"
+    );
+    let o = run(&["inspect", &ba, "--query", "id ~ 4321", "--json"]);
+    assert_eq!(o.status.code(), Some(2));
+
+    // A file of queries; the plan's script leaves their values out too.
+    let file = t.path().join("q.txt");
+    std::fs::write(&file, "# two lookups\nid = 1\nid BETWEEN 10 AND 20\n").unwrap();
+    let o = run(&[
+        "sim",
+        &ba,
+        "--order-by",
+        "id",
+        "--queries",
+        &p(&file),
+        "--query",
+        "id = 4321",
+        "--emit-sql",
+        "duckdb",
+        "--json",
+    ]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(!text.contains("4321"), "{text}");
+    let v = json_of(&o)["data"]["queries"].clone();
+    assert_eq!(v.as_array().unwrap().len(), 3);
+    assert_eq!(v[0]["predicted"]["files"], 1);
+    // Shapes still work, one at a time.
+    let o = run(&[
+        "sim",
+        &ba,
+        "--order-by",
+        "id",
+        "--query",
+        "point",
+        "--query",
+        "range:5",
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+
+    // The proof: less, all rows there, written as one page.
+    let html = t.path().join("proof.html");
+    let o = run(&[
+        "prove",
+        &ba,
+        &aa,
+        "--query",
+        "id = 4321",
+        "-o",
+        &p(&html),
+        "--fail-on-undelivered",
+        "--json",
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let d = json_of(&o)["data"].clone();
+    assert_eq!(d["queries"][0]["verdict"], "less");
+    assert_eq!(d["integrity"]["rows_match"], true);
+    assert_eq!(d["passed"], true);
+    let page = std::fs::read_to_string(&html).unwrap();
+    assert!(page.starts_with("<!doctype html>") && !page.contains("4321"));
+    // Without a query: a lookup on the sort column.
+    let o = run(&[
+        "prove",
+        &aa,
+        &ba,
+        "--order-by",
+        "id",
+        "--fail-on-undelivered",
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(6),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(text.contains("WORSE") && text.contains("id = ?"), "{text}");
+    let o = run(&["prove", &ba, &aa, "--query", "id = 1", "-o", "proof.txt"]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = run(&["prove", &ba, &aa]);
+    assert_eq!(o.status.code(), Some(2), "a proof needs a query");
+}
+
+/// The same over MCP, where no value comes back.
+#[test]
+fn mcp_proves_a_rewrite_without_returning_values() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("root");
+    let (before, after) = (root.join("before"), root.join("after"));
     shuffled(&before);
-    // What the rewrite left: one file, sorted by id.
     write_dir(
         &after,
         &[GenFile::new(
@@ -1047,28 +1178,36 @@ fn sim_checks_a_prediction_against_the_snapshot_after() {
             parquet_gen::int_file(&(0..8000).collect::<Vec<_>>(), 4, 1000),
         )],
     );
-    let (ba, aa) = (t.path().join("b.corecut"), t.path().join("a.corecut"));
+    let (ba, aa) = (root.join("b.corecut"), root.join("a.corecut"));
     assert_eq!(scan_to(&before, &ba, &[]).status.code(), Some(0));
     assert_eq!(scan_to(&after, &aa, &[]).status.code(), Some(0));
-    let o = run(&[
-        "sim",
-        &p(&ba),
-        "--order-by",
-        "id",
-        "--check",
-        &p(&aa),
-        "--json",
-    ]);
-    let env = json_of(&o);
-    let c = &env["data"]["check"];
-    assert_eq!(c["files"]["predicted"], 1.0, "{c}");
-    assert_eq!(c["files"]["actual"], 1.0, "{c}");
-    assert_eq!(c["key"], "id");
-    assert!(c["key_read"]["actual"].as_f64().unwrap() < 0.2, "{c}");
-    let o = run(&["sim", &p(&ba), "--order-by", "id", "--check", &p(&aa)]);
-    let text = String::from_utf8_lossy(&o.stdout);
-    assert!(text.contains("Prediction vs the snapshot after"), "{text}");
-    assert!(text.contains("a lookup on id reads"), "{text}");
+    let mut m = Mcp::start(&root);
+    let r = m.tool(
+        "prove_rewrite",
+        json!({"before": p(&ba), "after": p(&aa), "queries": ["id = 4321"]}),
+    );
+    assert!(!r.to_string().contains("4321"), "{r}");
+    let d = &r["structuredContent"];
+    assert_eq!(d["queries"][0]["text"], "id = ?");
+    assert_eq!(d["queries"][0]["verdict"], "less");
+    let r = m.tool(
+        "get_overview_and_findings",
+        json!({"archive": p(&ba), "queries": ["id = 4321"]}),
+    );
+    assert!(!r.to_string().contains("4321"), "{r}");
+    assert_eq!(r["structuredContent"]["queries"][0]["reads"]["units"], 8);
+    let r = m.tool(
+        "simulate_relayout",
+        json!({"archive": p(&ba), "order_by": ["id"], "queries": ["id = 4321"]}),
+    );
+    assert_eq!(r["structuredContent"]["queries"][0]["text"], "id = ?");
+    // Nor in an error.
+    let r = m.tool(
+        "prove_rewrite",
+        json!({"before": p(&ba), "after": p(&aa), "queries": ["id = 'top secret'"]}),
+    );
+    assert_eq!(r["isError"], true);
+    assert!(!r.to_string().contains("top secret"), "{r}");
 }
 
 #[test]
@@ -1932,4 +2071,112 @@ fn sim_auto_chooses_the_plan_for_the_query() {
             .unwrap()
             .contains("unknown column `nope`")
     );
+}
+
+/// What could not be read cannot pass a gate, and has no health score.
+#[test]
+fn unreadable_input_does_not_look_healthy() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let hist = t.path().join("history");
+    let good = parquet_gen::int_file(&(0..800).collect::<Vec<_>>(), 4, 200);
+    let bad = b"garbage, not a parquet file".to_vec();
+    write_dir(
+        &data,
+        &[
+            GenFile::new("a.parquet", good),
+            GenFile::new("b.parquet", bad.clone()),
+        ],
+    );
+    let arc = t.path().join("s.corecut");
+    let code = |args: &[&str]| run(args).status.code();
+    let o = scan_to(&data, &arc, &[]);
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(json_of(&o)["partial"], true);
+    assert_eq!(
+        scan_to(&data, &arc, &["--fail-on", "critical"])
+            .status
+            .code(),
+        Some(3)
+    );
+    // Looking at the archive is fine; gating on it is not.
+    let a = p(&arc);
+    assert_eq!(code(&["inspect", &a]), Some(0));
+    assert_eq!(code(&["inspect", &a, "--fail-on", "critical"]), Some(3));
+    assert_eq!(code(&["report", &a, "--fail-on", "critical"]), Some(3));
+
+    // Nothing readable at all.
+    write_dir(&data, &[GenFile::new("a.parquet", bad)]);
+    let o = run(&["scan", &p(&data), "--keep-history", &p(&hist)]);
+    assert_eq!(o.status.code(), Some(3));
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("Health not assessed"), "{text}");
+    assert!(!text.contains("/100"), "{text}");
+    assert_eq!(code(&["rank", &p(&hist)]), Some(0));
+    assert_eq!(code(&["rank", &p(&hist), "--fail-on", "critical"]), Some(3));
+    let env = json_of(&run(&["rank", &p(&hist), "--json"]));
+    assert_eq!(env["data"]["datasets"][0]["assessed"], false, "{env}");
+}
+
+/// `--fail-on` gates whichever view `inspect` prints.
+#[test]
+fn the_gate_works_with_every_inspect_view() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    shuffled(&data);
+    let arc = t.path().join("s.corecut");
+    scan_to(&data, &arc, &[]);
+    for view in [&["--forensics"][..], &["--column", "id"], &["--scopes"]] {
+        let a = p(&arc);
+        let mut args = vec!["inspect", a.as_str()];
+        args.extend(view);
+        assert_eq!(run(&args).status.code(), Some(0), "{view:?}");
+        args.extend(["--fail-on", "low"]);
+        assert_eq!(run(&args).status.code(), Some(6), "{view:?}");
+    }
+}
+
+/// The command a scan ends with is one that runs, in the table's own
+/// dialect.
+#[test]
+fn the_suggested_next_command_runs() {
+    for lance in [false, true] {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("tbl");
+        if lance {
+            let (files, _) = lance_gen::reference_dataset(lance_gen::DatasetOpts::default());
+            write_dir(&data, &files);
+        } else {
+            shuffled(&data);
+        }
+        let arc = t.path().join("a.corecut");
+        let o = run(&["scan", &p(&data), "-o", &p(&arc), "--key", "id"]);
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        let next = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Next: corecut "))
+            .unwrap_or_else(|| panic!("no next step:\n{text}"));
+        let args: Vec<&str> = next.split_whitespace().collect();
+        let i = args.iter().position(|a| *a == "--emit-sql").unwrap();
+        let dialect = if lance { "lance-maintenance" } else { "duckdb" };
+        assert_eq!(args[i + 1], dialect, "{next}");
+        assert_eq!(args.contains(&"--order-by"), !lance, "{next}");
+        let o = Command::new(BIN)
+            .args(&args)
+            .current_dir(t.path())
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{next}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        // Queries to measure go into the Lance script, and only there.
+        let o = run(&["sim", &p(&arc), "--emit-sql", dialect, "--query", "id = 7"]);
+        assert!(o.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).contains("(\"id = 7\", \"filter\""),
+            lance
+        );
+    }
 }

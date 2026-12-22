@@ -3,8 +3,10 @@
 //! Sandboxing:
 //! - local scans and archive files must lie under an `--allow-root`;
 //!   without any, only remote locations and in-session archives are usable;
-//! - SQL runs in an [`Exposure::Agent`] session: no raw statistic values and
-//!   no partition values; every other view drops display values too.
+//! - SQL runs in a process of its own ([`crate::sql_worker`]) as an agent
+//!   session: no raw statistic values and no `partition` column; every other
+//!   view drops display values too. Partition values do appear where the
+//!   dataset itself writes them: in file paths and partition labels.
 //!
 //! Concurrency: the reader answers `initialize`, `ping`, `tools/list` and
 //! `server/discover` itself, in order; each `tools/call` runs in its own task
@@ -33,7 +35,7 @@ use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{ScanOptions, scan_with};
 use corecut_core::scope::{self, Scope};
 use corecut_core::sim::{self, SimPlan};
-use corecut_core::sql::{Exposure, SandboxOptions, SandboxSession};
+use corecut_core::workload::Query;
 use corecut_core::{Location, redact::Redactor};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -67,11 +69,13 @@ const LIST_TTL_MS: u64 = 3_600_000;
 /// Approximate bytes of in-session archives kept before the least recently
 /// used ones are dropped.
 const ARCHIVE_CACHE_BYTES: u64 = 2 << 30;
+/// Queries running at once: each is a process with its own memory.
+const SQL_AT_ONCE: usize = 2;
 /// Minimum spacing of progress notifications (at most 5 per second).
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_SAMPLE_MB: u64 = 512;
 const MAX_LINE_BYTES: usize = 4 << 20;
-const INSTRUCTIONS: &str = "Corecut inspects the physical layout of Parquet, Iceberg and Lance datasets without reading row data. Scan a dataset, then read findings and run evidence SQL by evidence_id.";
+const INSTRUCTIONS: &str = "Corecut inspects the physical layout of Parquet, Iceberg and Lance datasets without reading row data. Statistic values are never returned; partition values appear as part of file paths and partition labels, and the reads reported for `queries` reveal whether a file may hold the value asked about. Scan a dataset, then read findings and run evidence SQL by evidence_id.";
 
 fn server_info() -> Value {
     json!({"name": "corecut", "version": env!("CARGO_PKG_VERSION")})
@@ -207,7 +211,9 @@ impl CallCx {
 
 struct Server {
     roots: Vec<PathBuf>,
-    archives: Mutex<ByteLru<Arc<Archive>>>,
+    /// In-session archives, each with its file form (what SQL runs on).
+    archives: Mutex<ByteLru<(Arc<Archive>, bytes::Bytes)>>,
+    sql: tokio::sync::Semaphore,
     next: AtomicU64,
     cancel: CancellationToken,
 }
@@ -242,6 +248,7 @@ fn tools() -> Value {
         props
     };
     let scope = json!({"type": "string", "description": "Part of the dataset: all, dirty, partition=k=v[/k=v], writer=<created_by>, recent=24h"});
+    let queries = json!({"type": "array", "items": {"type": "string"}, "description": "Queries the table serves, each its conditions joined with AND, e.g. \"user_id = 42 AND ts >= '2026-01-01'\" (=, <, <=, >, >=, BETWEEN a AND b, IN (…); on Lance also vector(col, k)). Results show ? for every value"});
     let mut list = json!([
         {
             "name": "scan_dataset",
@@ -261,8 +268,8 @@ fn tools() -> Value {
         },
         {
             "name": "get_overview_and_findings",
-            "description": "Health score, totals, findings with evidence SQL ids, and per-column physics summary of an archive.",
-            "inputSchema": {"type": "object", "properties": {"archive": archive, "scope": scope}, "required": ["archive"]}
+            "description": "Health score, totals, findings with evidence SQL ids, and per-column physics summary of an archive. With `queries`, also what each one reads now and which of its columns skip nothing.",
+            "inputSchema": {"type": "object", "properties": {"archive": archive, "scope": scope, "queries": queries}, "required": ["archive"]}
         },
         {
             "name": "inspect_forensics",
@@ -285,6 +292,21 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {"before": archive, "after": archive}, "required": ["before", "after"]}
         },
         {
+            "name": "prove_rewrite",
+            "description": "Did a rewrite deliver? For each query: the bytes it read before, what the plan predicted (when order_by etc. repeat it) and the bytes it reads after, with a verdict; and whether live rows and columns are all still there. Bytes, not time; metadata, not contents. Works whoever ran the rewrite.",
+            "inputSchema": {"type": "object", "properties": {
+                "before": archive,
+                "after": archive,
+                "queries": queries,
+                "order_by": {"type": "array", "items": {"type": "string"}},
+                "curve": {"type": "string", "enum": ["none", "zorder", "z-order", "z_order", "hilbert"]},
+                "codec": {"type": "string", "description": "e.g. zstd:3"},
+                "bloom": {"type": "array", "items": {"type": "string"}},
+                "target_file_mb": {"type": "integer", "minimum": 1},
+                "rewrite": {"type": "string", "enum": ["full", "dirty"]}
+            }, "required": ["before", "after", "queries"]}
+        },
+        {
             "name": "rank_datasets",
             "description": "Rank every dataset of a history folder (snapshots kept with --keep-history) by waste or health, using each dataset's latest snapshot: which tables to maintain first.",
             "inputSchema": {"type": "object", "properties": {
@@ -305,16 +327,17 @@ fn tools() -> Value {
                 "target_file_mb": {"type": "integer", "minimum": 1},
                 "scope": scope,
                 "rewrite": {"type": "string", "enum": ["full", "dirty"], "description": "dirty: rewrite only the partitions (files) a finding points at, best return first"},
+                "queries": queries,
                 "query": {"type": "string", "description": "Query shape for the pruning funnel: point or range:<percent> on the key column, or predicates on named columns combined with AND (point:user_id,range:ts:5); optionally +partition"},
                 "auto": {"type": "boolean", "description": "Choose the plan for `query` (with target_file_mb, scope, emit_sql, table); not with order_by, curve, codec, bloom, rewrite or sample_mb"},
                 "sample_mb": {"type": "integer", "minimum": 1, "maximum": MAX_SAMPLE_MB},
-                "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "trino", "lance-maintenance"]},
-                "table": {"type": "string", "description": "catalog.namespace.table for iceberg/trino scripts"}
+                "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "lance-maintenance"], "description": "duckdb for Parquet, iceberg for Iceberg, spark for Delta (or Iceberg), lance-maintenance for Lance"},
+                "table": {"type": "string", "description": "catalog.namespace.table for iceberg scripts"}
             })), "required": ["archive"]}
         },
         {
             "name": "run_evidence_sql",
-            "description": "Run a stored evidence query (evidence_id) or one read-only SELECT over the archive tables (dataset_meta, snapshots, fields, fragments, files, chunks, table_indices), restricted to a scope when given. Statistic values are not available.",
+            "description": "Run a stored evidence query (evidence_id) or one read-only SELECT over the archive tables (dataset_meta, snapshots, fields, fragments, files, chunks, table_indices), restricted to a scope when given. Statistic values are not available; partition values appear only inside `path`. At most two queries run at once, each stopped after 10 seconds.",
             "inputSchema": {"type": "object", "properties": {
                 "archive": archive,
                 "evidence_id": {"type": "string"},
@@ -355,6 +378,7 @@ fn tool_traits(name: &str) -> (&'static str, bool, bool) {
         "inspect_forensics" => ("Writer forensics", true, false),
         "inspect_column_physics" => ("Column physics", true, false),
         "diff_snapshots" => ("Compare snapshots", true, false),
+        "prove_rewrite" => ("Prove a rewrite", true, false),
         "rank_datasets" => ("Rank datasets", true, false),
         "simulate_relayout" => ("Simulate relayout", true, true),
         "run_evidence_sql" => ("Run evidence SQL", true, false),
@@ -427,10 +451,19 @@ fn output_schema(name: &str) -> Value {
         }),
         &["rule", "title", "severity", "affected_bytes"],
     );
+    let reads = json!({"type": ["object", "null"], "properties": {
+        "files": int, "units": int, "bytes": int, "total_bytes": int,
+        "delete_bytes": int, "unpruned": arr(string.clone()), "basis": string
+    }});
+    let views = arr(obj(
+        json!({"text": string, "reads": reads, "predicted": reads, "reason": string}),
+        &["text"],
+    ));
     let overview = obj(
         json!({
             "dataset": dataset,
-            "health_score": {"type": "integer", "minimum": 0, "maximum": 100},
+            "health_score": {"type": "integer", "minimum": 0, "maximum": 100, "description": "0 and meaningless when assessed is false"},
+            "assessed": {"type": "boolean", "description": "false when nothing of the table could be read"},
             "totals": totals,
             "findings": arr(finding),
             "columns": arr(object.clone()),
@@ -446,7 +479,8 @@ fn output_schema(name: &str) -> Value {
                 json!({"lo": int, "hi": int, "files": int, "bytes": int}),
                 &["lo", "hi", "files", "bytes"],
             )),
-            "scope": object
+            "scope": object,
+            "queries": views
         }),
         &[
             "dataset",
@@ -566,7 +600,7 @@ fn output_schema(name: &str) -> Value {
         ),
         "diff_snapshots" => {
             let side = obj(
-                json!({"dataset": dataset, "health_score": int, "totals": totals}),
+                json!({"dataset": dataset, "health_score": int, "assessed": boolean, "totals": totals}),
                 &["dataset", "health_score", "totals"],
             );
             let rules = arr(string.clone());
@@ -641,6 +675,54 @@ fn output_schema(name: &str) -> Value {
                 ],
             )
         }
+        "prove_rewrite" => {
+            let side = obj(
+                json!({"location": string, "format": string, "scanned_at_ms": int, "files": int, "units": int, "data_bytes": int}),
+                &["location", "format"],
+            );
+            let query = obj(
+                json!({
+                    "text": string,
+                    "before_bytes": nullable("integer"),
+                    "predicted_bytes": nullable("integer"),
+                    "after_bytes": nullable("integer"),
+                    "times_less": nullable("number"),
+                    "verdict": {"type": "string", "enum": [
+                        "delivered", "partly", "not_delivered", "unchanged", "worse", "less", "more", "unknown"
+                    ]},
+                    "measured": boolean,
+                    "before": reads,
+                    "predicted": reads,
+                    "after": reads,
+                    "reason": string
+                }),
+                &["text", "verdict"],
+            );
+            let names = arr(string.clone());
+            obj(
+                json!({
+                    "before": side,
+                    "after": side,
+                    "queries": arr(query),
+                    "integrity": obj(
+                        json!({
+                            "rows_before": nullable("integer"),
+                            "rows_after": nullable("integer"),
+                            "rows_match": nullable("boolean"),
+                            "columns_missing": names,
+                            "columns_added": names,
+                            "columns_retyped": names,
+                            "note": string
+                        }),
+                        &["rows_match", "columns_missing"],
+                    ),
+                    "prediction_ok": nullable("boolean"),
+                    "passed": boolean,
+                    "basis_notes": arr(obj(json!({"code": string, "text": string}), &["code", "text"]))
+                }),
+                &["queries", "integrity", "passed", "basis_notes"],
+            )
+        }
         "rank_datasets" => obj(
             json!({"datasets": arr(obj(
                 json!({
@@ -649,6 +731,8 @@ fn output_schema(name: &str) -> Value {
                     "path": string,
                     "snapshots": int,
                     "health_score": int,
+                    "assessed": boolean,
+                    "partial": boolean,
                     "reclaimable_bytes": int
                 }),
                 &["dataset_id", "path", "health_score"],
@@ -713,7 +797,8 @@ fn output_schema(name: &str) -> Value {
                         "sample_rows": int,
                         "sample_wire_bytes": int
                     }},
-                    "script": nullable("string")
+                    "script": nullable("string"),
+                    "queries": views
                 }),
                 &["projection", "sample", "script"],
             )
@@ -762,12 +847,13 @@ fn archive_output(p: &Path) -> Result<()> {
 }
 
 /// http(s) locations an agent names must be public: not this machine, a
-/// private network or a cloud metadata service.
-fn refuse_internal_host(uri: &str) -> Result<()> {
-    if corecut_core::location::public_only() && corecut_core::location::is_internal_http(uri) {
+/// private network or a cloud metadata service. Takes the parsed URL that
+/// is then read, so what is checked is what is used.
+fn refuse_internal_host(u: &corecut_core::location::Url) -> Result<()> {
+    if corecut_core::location::public_only() && corecut_core::location::is_internal_http(u) {
         return Err(CoreError::AccessDenied(format!(
             "{}: an agent may only read public http(s) locations",
-            corecut_core::redact::scrub(uri)
+            corecut_core::redact::scrub(u.as_str())
         )));
     }
     Ok(())
@@ -782,7 +868,15 @@ fn store_opts(args: &Value) -> Result<StoreOptions> {
     };
     let flag = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
     let o = StoreOptions {
-        endpoint: text("endpoint"),
+        endpoint: text("endpoint")
+            .map(|e| -> Result<String> {
+                // An endpoint is where requests go: the same rule as for a
+                // uri, and the reader gets the URL that was checked.
+                let u = corecut_core::location::parse_endpoint(&e)?;
+                refuse_internal_host(&u)?;
+                Ok(u.to_string())
+            })
+            .transpose()?,
         region: text("region"),
         path_style: flag("path_style"),
         anonymous: flag("anonymous"),
@@ -793,15 +887,6 @@ fn store_opts(args: &Value) -> Result<StoreOptions> {
         return Err(CoreError::InvalidArgument(
             "`anonymous` and `profile` are mutually exclusive".into(),
         ));
-    }
-    if let Some(e) = &o.endpoint {
-        // An endpoint is where requests go: the same rule as for a uri.
-        let e = if e.contains("://") {
-            e.clone()
-        } else {
-            format!("https://{e}")
-        };
-        refuse_internal_host(&e)?;
     }
     if o.endpoint.is_some() && !o.anonymous {
         return Err(CoreError::AccessDenied(
@@ -825,15 +910,77 @@ fn need<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
     str_arg(args, k).ok_or_else(|| CoreError::InvalidArgument(format!("missing argument `{k}`")))
 }
 
+/// The queries an emitted script measures: the Lance one does, the others are
+/// compared by their scans.
+pub fn script_queries(dialect: Option<&str>, queries: &[Query]) -> Vec<String> {
+    match dialect.and_then(|d| d.parse().ok()) {
+        Some(sim::scripts::Dialect::LanceMaintenance) => {
+            queries.iter().map(|q| q.text(true)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The `queries` argument.
+fn queries_arg(args: &Value) -> Result<Vec<Query>> {
+    str_list(args, "queries")
+        .iter()
+        .map(|q| Query::parse(q))
+        .collect()
+}
+
+/// A plan from the tool's arguments; the funnel follows `query`, else the
+/// first of `queries`.
+fn plan_arg(args: &Value, queries: &[Query]) -> Result<SimPlan> {
+    Ok(SimPlan {
+        order_by: str_list(args, "order_by"),
+        curve: str_arg(args, "curve").unwrap_or("none").parse()?,
+        codec: str_arg(args, "codec").map(str::parse).transpose()?,
+        bloom: str_list(args, "bloom"),
+        target_file_mb: args
+            .get("target_file_mb")
+            .and_then(Value::as_u64)
+            .unwrap_or(512),
+        rewrite: str_arg(args, "rewrite").unwrap_or("full").parse()?,
+        query: match str_arg(args, "query") {
+            Some(q) => q.parse()?,
+            None => queries.iter().find_map(Query::shape).unwrap_or_default(),
+        },
+    })
+}
+
+/// What each query reads, its values left out: they never leave here.
+fn views(
+    s: &Snapshot,
+    queries: &[Query],
+    plan: Option<&SimPlan>,
+    measured: Option<&sim::Measured>,
+) -> Result<Value> {
+    if queries.is_empty() {
+        return Ok(json!([]));
+    }
+    let v = corecut_core::workload::view(s, queries, plan.map(|p| (p, measured)), false)?;
+    Ok(serde_json::to_value(v).unwrap_or_default())
+}
+
 impl Server {
     fn allowed(&self, p: &Path) -> Result<PathBuf> {
-        let abs = std::path::absolute(p).map_err(|e| CoreError::io(&p.display().to_string(), e))?;
+        let outside = || {
+            CoreError::AccessDenied(format!(
+                "{} is outside the allowed roots",
+                corecut_core::redact::scrub(&p.display().to_string())
+            ))
+        };
+        let abs = std::path::absolute(p).map_err(|_| outside())?;
         // Canonicalize the deepest existing ancestor so `..` and symlinks cannot escape.
         let mut probe = abs.clone();
         let mut tail = Vec::new();
         let canon = loop {
             match probe.canonicalize() {
                 Ok(c) => break c,
+                // A link that leads nowhere is judged as one that leads out:
+                // whether its target exists is not the agent's to learn.
+                Err(_) if probe.is_symlink() => return Err(outside()),
                 Err(_) => {
                     let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
                         return Err(CoreError::access_denied(&abs.display().to_string()));
@@ -858,29 +1005,36 @@ impl Server {
         {
             Ok(full)
         } else {
-            Err(CoreError::AccessDenied(format!(
-                "{} is outside the allowed roots",
-                corecut_core::redact::scrub(&p.display().to_string())
-            )))
+            Err(outside())
         }
     }
 
-    fn remember_archive(&self, handle: String, archive: Arc<Archive>) {
+    fn remember_archive(&self, handle: String, archive: Arc<Archive>, file: bytes::Bytes) {
         let bytes = archive_bytes(&archive);
-        lock(&self.archives).insert(handle, archive, bytes);
+        lock(&self.archives).insert(handle, (archive, file), bytes);
     }
 
-    fn archive(&self, handle: &str) -> Result<Arc<Archive>> {
+    /// An archive of this session, or the allowed path `handle` names.
+    fn find(
+        &self,
+        handle: &str,
+    ) -> Result<std::result::Result<(Arc<Archive>, bytes::Bytes), PathBuf>> {
         if let Some(a) = lock(&self.archives).get(handle) {
-            return Ok(a);
+            return Ok(Ok(a));
         }
         if handle.starts_with("mem:") {
             return Err(CoreError::InvalidArgument(format!(
                 "archive `{handle}` is not in this session (evicted or never created); scan again or pass a .corecut path"
             )));
         }
-        let p = self.allowed(Path::new(handle))?;
-        Ok(Arc::new(archive::open(&p, DEFAULT_MEM_BUDGET)?))
+        Ok(Err(self.allowed(Path::new(handle))?))
+    }
+
+    fn archive(&self, handle: &str) -> Result<Arc<Archive>> {
+        match self.find(handle)? {
+            Ok((a, _)) => Ok(a),
+            Err(p) => Ok(Arc::new(archive::open(&p, DEFAULT_MEM_BUDGET)?)),
+        }
     }
 
     async fn call(&self, name: &str, args: &Value, cx: &CallCx) -> Result<Value> {
@@ -888,10 +1042,13 @@ impl Server {
             "scan_dataset" => {
                 let uri = need(args, "uri")?;
                 let loc = Location::parse(uri)?;
-                if let Location::Local(p) = &loc {
-                    self.allowed(p)?;
+                match &loc {
+                    Location::Local(p) => {
+                        self.allowed(p)?;
+                    }
+                    Location::Https(u) => refuse_internal_host(u)?,
+                    Location::S3 { .. } => {}
                 }
-                refuse_internal_host(uri)?;
                 let metadata = str_arg(args, "metadata").map(str::to_string);
                 if let Some(meta) = &metadata {
                     if meta.contains("://") {
@@ -914,7 +1071,7 @@ impl Server {
                     .get("max_transfer_mb")
                     .and_then(Value::as_u64)
                     .map(|m| {
-                        m.checked_shl(20).ok_or_else(|| {
+                        m.checked_mul(1 << 20).ok_or_else(|| {
                             CoreError::InvalidArgument("`max_transfer_mb` is too large".into())
                         })
                     })
@@ -957,20 +1114,21 @@ impl Server {
                 // Assessing and encoding is CPU work: off the async workers.
                 let dataset = out.dataset;
                 let out_path = output.clone();
-                let a = tokio::task::spawn_blocking(move || -> Result<Archive> {
+                let (a, file) = tokio::task::spawn_blocking(move || -> Result<_> {
                     let snap = report::snapshot(dataset, &cfg, redactor.as_ref());
                     let bytes =
                         archive::write(&snap, redactor.as_ref().map(Redactor::fingerprint))?;
                     if let Some(p) = &out_path {
                         archive::write_file(p, &bytes)?;
                     }
-                    archive::read(bytes::Bytes::from(bytes))
+                    let file = bytes::Bytes::from(bytes);
+                    Ok((archive::read(file.clone())?, file))
                 })
                 .await
                 .map_err(|e| CoreError::Io(e.to_string()))??;
                 let a = Arc::new(a);
                 let handle = format!("mem:{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
-                self.remember_archive(handle.clone(), Arc::clone(&a));
+                self.remember_archive(handle.clone(), Arc::clone(&a), file);
                 Ok(json!({
                     "archive": handle,
                     "written_to": output.map(|p| p.display().to_string()),
@@ -986,6 +1144,10 @@ impl Server {
                 if sc != Scope::All {
                     v["scope"] =
                         serde_json::to_value(scope::summary(&a.snapshot, &sc)?).unwrap_or_default();
+                }
+                let queries = queries_arg(args)?;
+                if !queries.is_empty() {
+                    v["queries"] = views(&s, &queries, None, None)?;
                 }
                 Ok(v)
             }
@@ -1014,7 +1176,10 @@ impl Server {
             "rank_datasets" => {
                 let dir = self.allowed(Path::new(need(args, "dir")?))?;
                 let sort: archive::RankSort = str_arg(args, "sort").unwrap_or("waste").parse()?;
-                let mut rows = archive::rank_dir(&dir, sort)?;
+                let mut rows = archive::rank_dir_where(&dir, sort, &|p| {
+                    // A link in the folder may lead out of the roots.
+                    self.allowed(p).is_ok()
+                })?;
                 if let Some(n) = args.get("top").and_then(Value::as_u64) {
                     rows.truncate(n as usize);
                 }
@@ -1028,27 +1193,16 @@ impl Server {
             "simulate_relayout" => {
                 let a = self.archive(need(args, "archive")?)?;
                 let (snap, sc) = scoped(&a.snapshot, args)?;
-                let strings = |k: &str| -> Vec<String> {
-                    args.get(k)
-                        .and_then(Value::as_array)
-                        .map(|v| {
-                            v.iter()
-                                .filter_map(|x| x.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                let plan = SimPlan {
-                    order_by: strings("order_by"),
-                    curve: str_arg(args, "curve").unwrap_or("none").parse()?,
-                    codec: str_arg(args, "codec").map(str::parse).transpose()?,
-                    bloom: strings("bloom"),
-                    target_file_mb: args
-                        .get("target_file_mb")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(512),
-                    rewrite: str_arg(args, "rewrite").unwrap_or("full").parse()?,
-                    query: str_arg(args, "query").unwrap_or("point").parse()?,
+                let queries = queries_arg(args)?;
+                let plan = plan_arg(args, &queries)?;
+                let script_opts = sim::scripts::ScriptOptions {
+                    table: str_arg(args, "table").map(str::to_string),
+                    partitions: match &sc {
+                        Scope::Partition(p) => vec![p.clone()],
+                        _ => Vec::new(),
+                    },
+                    queries: script_queries(str_arg(args, "emit_sql"), &queries),
+                    ..Default::default()
                 };
                 if args.get("auto").and_then(Value::as_bool) == Some(true) {
                     if let Some(k) = [
@@ -1067,23 +1221,9 @@ impl Server {
                         )));
                     }
                     let dialect = str_arg(args, "emit_sql").map(str::parse).transpose()?;
-                    let a = sim::auto_plan(
-                        &snap,
-                        &plan,
-                        dialect,
-                        &sim::scripts::ScriptOptions {
-                            table: str_arg(args, "table").map(str::to_string),
-                            partitions: match &sc {
-                                Scope::Partition(p) => vec![p.clone()],
-                                _ => Vec::new(),
-                            },
-                            ..Default::default()
-                        },
-                    )?;
+                    let a = sim::auto_plan(&snap, &plan, dialect, &script_opts)?;
                     let mut data = crate::commands::auto_data(&a);
-                    if let Some(m) = data.as_object_mut() {
-                        m.remove("check");
-                    }
+                    data["queries"] = views(&snap, &queries, a.plan.as_ref(), None)?;
                     return Ok(data);
                 }
                 let (projection, sample) = match args.get("sample_mb").and_then(Value::as_u64) {
@@ -1101,7 +1241,9 @@ impl Server {
                                 Arc::new(ConfinedLocalReader::new(&self.roots))
                             }
                             _ => {
-                                refuse_internal_host(&a.snapshot.dataset.meta.location)?;
+                                if let Location::Https(u) = &loc {
+                                    refuse_internal_host(u)?;
+                                }
                                 reader_for(&loc, &store_opts(args)?)?
                             }
                         };
@@ -1126,60 +1268,64 @@ impl Server {
                 };
                 let script = str_arg(args, "emit_sql")
                     .map(|d| -> Result<String> {
-                        sim::scripts::emit(
-                            d.parse()?,
-                            &snap,
-                            &plan,
-                            &projection,
-                            &sim::scripts::ScriptOptions {
-                                table: str_arg(args, "table").map(str::to_string),
-                                partitions: match &sc {
-                                    Scope::Partition(p) => vec![p.clone()],
-                                    _ => Vec::new(),
-                                },
-                                ..Default::default()
-                            },
-                        )
+                        sim::scripts::emit(d.parse()?, &snap, &plan, &projection, &script_opts)
                     })
                     .transpose()?;
-                Ok(json!({ "projection": projection, "sample": sample, "script": script }))
+                let queries = views(
+                    &snap,
+                    &queries,
+                    Some(&plan),
+                    sample.as_ref().map(|r| &r.measured),
+                )?;
+                Ok(
+                    json!({ "projection": projection, "sample": sample, "script": script, "queries": queries }),
+                )
+            }
+            "prove_rewrite" => {
+                let b = self.archive(need(args, "before")?)?;
+                let a = self.archive(need(args, "after")?)?;
+                let queries = queries_arg(args)?;
+                let planned = [
+                    "order_by",
+                    "curve",
+                    "codec",
+                    "bloom",
+                    "target_file_mb",
+                    "rewrite",
+                ]
+                .iter()
+                .any(|k| args.get(*k).is_some_and(|v| !v.is_null()));
+                let plan = planned.then(|| plan_arg(args, &queries)).transpose()?;
+                let p = corecut_core::prove::prove(
+                    &b.snapshot,
+                    &a.snapshot,
+                    &queries,
+                    plan.as_ref(),
+                    None,
+                    false,
+                )?;
+                Ok(serde_json::to_value(p).unwrap_or_default())
             }
             "run_evidence_sql" => {
-                let a = self.archive(need(args, "archive")?)?;
+                let found = self.find(need(args, "archive")?)?;
                 let sc: Scope = str_arg(args, "scope").unwrap_or("all").parse()?;
-                // Evidence of the scope's own assessment.
-                let snap = (sc != Scope::All)
-                    .then(|| scope::slice(&a.snapshot, &sc))
-                    .transpose()?;
-                let evidence = &snap.as_ref().unwrap_or(&a.snapshot).assessment.evidence;
-                let sql = match (str_arg(args, "evidence_id"), str_arg(args, "sql")) {
-                    (Some(id), _) => evidence
-                        .iter()
-                        .find(|e| e.id == id)
-                        .map(|e| e.sql.clone())
-                        .ok_or_else(|| {
-                            CoreError::InvalidArgument(format!("unknown evidence id `{id}`"))
-                        })?,
-                    (None, Some(q)) => q.to_string(),
-                    (None, None) => {
-                        return Err(CoreError::InvalidArgument(
-                            "pass `evidence_id` or `sql`".into(),
-                        ));
+                let text = |k: &str| str_arg(args, k).map(str::to_string);
+                let mut req = crate::sql_worker::Request {
+                    path: None,
+                    scope: str_arg(args, "scope").unwrap_or("all").to_string(),
+                    evidence_id: text("evidence_id"),
+                    sql: text("sql"),
+                };
+                let (file, size) = match found {
+                    Ok((a, file)) => (Some(file), a.size),
+                    Err(p) => {
+                        let size = std::fs::metadata(&p).map_or(0, |m| m.len());
+                        req.path = Some(p);
+                        (None, size)
                     }
                 };
-                let r = tokio::task::spawn_blocking(move || {
-                    let opts = SandboxOptions {
-                        exposure: Exposure::Agent,
-                        ..SandboxOptions::default()
-                    };
-                    let s = match &snap {
-                        Some(sn) => SandboxSession::from_snapshot(sn, opts)?,
-                        None => SandboxSession::open(&a, opts)?,
-                    };
-                    s.query(&sql)
-                })
-                .await
-                .map_err(|e| CoreError::Sql(e.to_string()))??;
+                let _turn = self.sql.acquire().await.map_err(|_| CoreError::Cancelled)?;
+                let r = crate::sql_worker::query(&req, file, size).await?;
                 Ok(json!({ "sql": r, "scope": sc.to_string() }))
             }
             other => Err(CoreError::InvalidArgument(format!(
@@ -1497,6 +1643,7 @@ pub async fn serve(
     let server = Arc::new(Server {
         roots,
         archives: Mutex::new(ByteLru::new(ARCHIVE_CACHE_BYTES)),
+        sql: tokio::sync::Semaphore::new(SQL_AT_ONCE),
         next: AtomicU64::new(0),
         cancel: cancel.clone(),
     });

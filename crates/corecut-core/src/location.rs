@@ -7,6 +7,8 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub use url::Url;
+
 use crate::error::{CoreError, Result};
 use crate::redact::scrub;
 
@@ -18,7 +20,7 @@ pub enum Location {
     /// An S3 or S3-compatible bucket and key prefix (no leading `/`).
     S3 { bucket: String, key: String },
     /// A single HTTP(S) object. No listing is possible.
-    Https(url::Url),
+    Https(Url),
 }
 
 impl fmt::Debug for Location {
@@ -47,6 +49,47 @@ pub fn is_windows_unc_path(s: &str) -> bool {
     s.starts_with("\\\\") || (s.starts_with("//") && !s.starts_with("///"))
 }
 
+/// Whether `s` can be a bucket: letters, digits, `.`, `-` and `_`, as S3 and
+/// the stores that copy it allow (capitals and `_` in old buckets only). The
+/// name becomes part of a host name: `%2E`, `:` or `@` in it would send
+/// signed requests to another host.
+pub fn is_bucket_name(s: &str) -> bool {
+    let alnum = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+    s.len() <= 255
+        && alnum(s.as_bytes().first())
+        && s.as_bytes()
+            .last()
+            .is_some_and(|b| *b == b'_' || b.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && !s.contains("..")
+        && s.parse::<std::net::Ipv4Addr>().is_err()
+}
+
+/// An S3 endpoint as written by a user, an agent or a catalog: an http(s)
+/// URL of a host, and nothing that could hide where requests go. The one
+/// parse that is both checked and used.
+pub fn parse_endpoint(s: &str) -> Result<Url> {
+    let bad = |why: &str| CoreError::InvalidUri(format!("endpoint `{}`: {why}", scrub(s)));
+    let s = s.trim();
+    let lower = s.to_ascii_lowercase();
+    // `http:127.0.0.1` parses as a URL of that host: only the plain form.
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(bad("must start with https:// or http://"));
+    }
+    let u = url::Url::parse(s).map_err(|e| bad(&e.to_string()))?;
+    if u.host_str().is_none_or(str::is_empty) {
+        return Err(bad("has no host"));
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(bad("must not hold a user name or password"));
+    }
+    if u.query().is_some() || u.fragment().is_some() {
+        return Err(bad("must not hold a query"));
+    }
+    Ok(u)
+}
+
 impl Location {
     /// Parse a user-supplied location string.
     pub fn parse(input: &str) -> Result<Self> {
@@ -67,6 +110,12 @@ impl Location {
                     return Err(CoreError::InvalidUri(format!(
                         "missing bucket in {}",
                         scrub(s)
+                    )));
+                }
+                if !is_bucket_name(bucket) {
+                    return Err(CoreError::InvalidUri(format!(
+                        "`{}` is not an S3 bucket name",
+                        scrub(bucket)
                     )));
                 }
                 return Ok(Self::S3 {
@@ -119,12 +168,14 @@ impl Location {
 
     /// Map an absolute URI found inside table metadata (Iceberg paths, Lance
     /// base paths) into this location's key space. Returns `None` when the URI
-    /// points at a different store.
+    /// points at a different store. The path is taken as written: Iceberg
+    /// records names literally (`k=a%20b` is a directory of that name);
+    /// Delta, whose paths are URI-encoded, decodes the result itself.
     pub fn resolve_uri(&self, uri: &str) -> Option<String> {
         match self {
             Self::Local(_) => {
                 if uri.to_ascii_lowercase().starts_with("file:") {
-                    file_uri_to_path(uri).ok().map(|p| path_to_key(&p))
+                    file_path(uri, false).ok().map(|p| path_to_key(&p))
                 } else if uri.contains("://") && !is_windows_drive_path(uri) {
                     None
                 } else {
@@ -141,7 +192,12 @@ impl Location {
 }
 
 /// Convert `file:` URIs (`file:/x`, `file:///x`, `file:///C:/x`, `file://host/share`) to paths.
+/// The path is percent-decoded and ends at a `?` or `#`, as in any URI.
 pub fn file_uri_to_path(uri: &str) -> Result<PathBuf> {
+    file_path(uri, true)
+}
+
+fn file_path(uri: &str, encoded: bool) -> Result<PathBuf> {
     let Some(rest) = uri
         .get(..5)
         .filter(|p| p.eq_ignore_ascii_case("file:"))
@@ -149,8 +205,15 @@ pub fn file_uri_to_path(uri: &str) -> Result<PathBuf> {
     else {
         return Err(CoreError::InvalidUri(scrub(uri)));
     };
-    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let rest = if encoded {
+        rest.split(['?', '#']).next().unwrap_or(rest)
+    } else {
+        rest
+    };
     let decode = |s: &str| -> Result<String> {
+        if !encoded {
+            return Ok(s.to_string());
+        }
         percent_encoding::percent_decode_str(s)
             .decode_utf8()
             .map(|c| c.into_owned())
@@ -397,6 +460,11 @@ mod tests {
         assert_eq!(local.resolve_uri("file:/w/t/x").as_deref(), Some("/w/t/x"));
         assert_eq!(local.resolve_uri("/w/t/x").as_deref(), Some("/w/t/x"));
         assert_eq!(local.resolve_uri("s3://b/x"), None);
+        // Metadata paths are literal, not URI-encoded.
+        assert_eq!(
+            local.resolve_uri("file:///w/k=a%20b?c#d/x").as_deref(),
+            Some("/w/k=a%20b?c#d/x")
+        );
     }
 
     #[test]
@@ -419,19 +487,45 @@ pub fn is_internal_ip(ip: std::net::IpAddr) -> bool {
                 || ip.is_private()
                 || ip.is_link_local()
                 || ip.is_unspecified()
-                || ip.is_broadcast()
                 || o[0] == 0
                 || (o[0] == 100 && (64..128).contains(&o[1]))
+                // Protocol assignments, documentation, benchmarking.
+                || (o[0] == 192 && o[1] == 0 && matches!(o[2], 0 | 2))
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                // Multicast, reserved, broadcast.
+                || o[0] >= 224
         }
         std::net::IpAddr::V6(ip) => {
-            let s0 = ip.segments()[0];
+            let s = ip.segments();
+            // Forms that carry an IPv4 address a gateway or the kernel may
+            // deliver to: judged by that address.
+            let v4 = |hi: u16, lo: u16| {
+                let ([a, b], [c, d]) = (hi.to_be_bytes(), lo.to_be_bytes());
+                is_internal_ip(std::net::Ipv4Addr::new(a, b, c, d).into())
+            };
             ip.is_loopback()
                 || ip.is_unspecified()
-                || (s0 & 0xfe00) == 0xfc00
-                || (s0 & 0xffc0) == 0xfe80
-                || ip
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| is_internal_ip(std::net::IpAddr::V4(v4)))
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] & 0xff00) == 0xff00
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || match s {
+                    // IPv4-mapped, IPv4-translated, IPv4-compatible.
+                    [0, 0, 0, 0, 0, 0xffff, a, b]
+                    | [0, 0, 0, 0, 0xffff, 0, a, b]
+                    | [0, 0, 0, 0, 0, 0, a, b] => v4(a, b),
+                    // NAT64: the well-known prefix, and the local-use one,
+                    // whose layout only its operator knows.
+                    [0x64, 0xff9b, 0, 0, 0, 0, a, b] => v4(a, b),
+                    [0x64, 0xff9b, 1, ..] => true,
+                    // 6to4; Teredo carries the client's address inverted.
+                    [0x2002, a, b, ..] => v4(a, b),
+                    [0x2001, 0, .., a, b] => v4(!a, !b),
+                    _ => false,
+                }
         }
     }
 }
@@ -440,13 +534,10 @@ pub fn is_internal_ip(ip: std::net::IpAddr) -> bool {
 /// network, or a cloud metadata service: what an untrusted caller (an
 /// agent over MCP) must not make Corecut read. Names are judged as
 /// written; [`public_only`] also refuses names that resolve inside.
-pub fn is_internal_http(uri: &str) -> bool {
-    let Ok(u) = url::Url::parse(uri.trim()) else {
-        return false;
-    };
-    if !matches!(u.scheme(), "http" | "https") {
-        return false;
-    }
+///
+/// For a location already parsed: a string that does not parse is not
+/// "public", so there is no form of this that takes one.
+pub fn is_internal_http(u: &Url) -> bool {
     match u.host() {
         Some(url::Host::Domain(d)) => {
             let d = d.trim_end_matches('.').to_ascii_lowercase();
@@ -508,7 +599,9 @@ pub fn guard_client(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
 
 #[cfg(test)]
 mod internal_hosts {
-    use super::is_internal_http;
+    fn is_internal_http(u: &str) -> bool {
+        super::is_internal_http(&u.parse().unwrap())
+    }
 
     #[test]
     fn metadata_services_and_private_networks_are_internal() {
@@ -524,6 +617,22 @@ mod internal_hosts {
             "http://metadata.google.internal./",
             "http://[::ffff:169.254.169.254]/",
             "http://0.0.0.0/",
+            "http://198.18.0.1/",
+            "http://198.19.255.1/",
+            "http://240.0.0.1/",
+            "http://255.255.255.255/",
+            "http://224.0.0.1/",
+            "http://192.0.0.192/",
+            // NAT64, 6to4, IPv4-compatible and -translated, Teredo.
+            "http://[64:ff9b::7f00:1]/",
+            "http://[64:ff9b:1::a00:1]/",
+            "http://[2002:7f00:1::]/",
+            "http://[2002:a9fe:a9fe::1]/",
+            "http://[::127.0.0.1]/",
+            "http://[::ffff:0:127.0.0.1]/",
+            "http://[2001:0:1:2:3:4:80ff:fffe]/",
+            "http://[ff02::1]/",
+            "http://[fec0::1]/",
         ] {
             assert!(is_internal_http(u), "{u}");
         }
@@ -531,8 +640,11 @@ mod internal_hosts {
             "https://data.example.com/t",
             "https://data.example.com./t",
             "http://[::ffff:8.8.8.8]/",
-            "s3://b/t",
-            "/local/t",
+            "http://[64:ff9b::808:808]/",
+            "http://[2002:808:808::1]/",
+            "http://[2606:4700::1111]/",
+            "http://198.20.0.1/",
+            "http://192.1.0.1/",
         ] {
             assert!(!is_internal_http(u), "{u}");
         }

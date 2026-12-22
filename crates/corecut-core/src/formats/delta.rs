@@ -1013,7 +1013,7 @@ async fn read_checkpoint(
         .into_iter()
         .map(|p| {
             if p.contains("://") || p.starts_with('/') {
-                ctx.resolve(&p).ok_or_else(|| {
+                ctx.resolve(&p).map(|k| decode(&k)).ok_or_else(|| {
                     CoreError::Unsupported(format!("sidecar {} is in another store", scrub(&p)))
                 })
             } else {
@@ -1299,12 +1299,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     };
     let resolve = |p: &str| -> Option<String> {
         if p.contains("://") || p.to_ascii_lowercase().starts_with("file:") {
-            let k = ctx.resolve(p)?;
-            Some(if p.to_ascii_lowercase().starts_with("file:") {
-                k
-            } else {
-                decode(&k)
-            })
+            ctx.resolve(p).map(|k| decode(&k))
         } else {
             Some(ctx.key(&decode(p)))
         }

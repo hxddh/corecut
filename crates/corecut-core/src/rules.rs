@@ -157,7 +157,7 @@ impl RuleId {
     pub fn title(self) -> &'static str {
         match self {
             Self::R1 => "Dictionary encoding degraded to PLAIN",
-            Self::R2 => "Uncompressed or incompressible large columns",
+            Self::R2 => "Large columns stored uncompressed or with a weak codec",
             Self::R3 => "Out-of-order data: overlapping zone maps",
             Self::R4 => "Small files / small row groups",
             Self::R5 => "Index coverage gap",
@@ -212,6 +212,18 @@ impl Severity {
         }
     }
 
+    /// The most a finding of this severity takes off the health score: the
+    /// top of its impact band. A finding capped by size counts no more than
+    /// its severity says.
+    pub fn max_penalty(self) -> f64 {
+        match self {
+            Self::Low => 0.03,
+            Self::Medium => 0.1,
+            Self::High => 0.2,
+            Self::Critical => 1.0,
+        }
+    }
+
     pub fn from_impact(v: f64) -> Self {
         if v >= 0.2 {
             Self::Critical
@@ -253,6 +265,13 @@ pub struct Finding {
     /// Rule-specific numbers (never business values).
     pub detail: serde_json::Value,
     pub evidence_sql_id: String,
+}
+
+impl Finding {
+    /// What the finding takes off the health score, of 1.
+    pub fn penalty(&self) -> f64 {
+        (self.rule.weight() * self.ratio).min(self.severity.max_penalty())
+    }
 }
 
 /// A named query over the archive tables.
@@ -319,7 +338,17 @@ pub struct Assessment {
     /// computed.
     #[serde(skip)]
     pub partitions: Option<Vec<(String, Finding)>>,
+    /// 0 when not [`Self::assessed`].
     pub health_score: u32,
+    /// False when nothing of the table could be read: there is no health
+    /// score then, and no finding means nothing.
+    #[serde(default = "yes")]
+    pub assessed: bool,
+    /// The scan did not read all of the table ([`DatasetMeta::partial`]).
+    ///
+    /// [`DatasetMeta::partial`]: crate::model::DatasetMeta::partial
+    #[serde(default)]
+    pub partial: bool,
     pub findings: Vec<Finding>,
     pub columns: Vec<ColumnStats>,
     pub evidence: Vec<EvidenceQuery>,
@@ -334,18 +363,46 @@ pub struct Assessment {
     pub rules_version: u32,
 }
 
+pub(crate) fn yes() -> bool {
+    true
+}
+
+/// Whether there is anything to give a score to: some unit of a live file
+/// was read or modelled, or the table is known to be empty.
+fn is_assessable(ds: &Dataset, t: &Totals) -> bool {
+    if t.active_data_files == 0 {
+        // No live file and an incomplete read: the list of files itself is
+        // what could not be read.
+        return !ds.meta.partial;
+    }
+    t.units > 0
+        || ds
+            .files
+            .iter()
+            .filter(|f| f.is_live_data())
+            .all(|f| f.probe == ProbeStatus::Ok && f.row_count == Some(0))
+}
+
 /// Version of the rules: 3 judges order on query keys only and caps
 /// severity by size (Corecut 3.0); 4 judges a composite sort order by its
 /// first column, reads overlapping files as opened (not read), counts
-/// only mergeable small files and leaves ref-pinned files out (3.2).
-pub const RULES_VERSION: u32 = 6;
+/// only mergeable small files and leaves ref-pinned files out (3.2); 7
+/// bounds a finding's penalty by its severity, counts live rows and gives
+/// unreadable tables no score.
+pub const RULES_VERSION: u32 = 7;
 
 /// Dataset-level byte and row totals.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Totals {
     pub active_data_files: u64,
     pub active_data_bytes: u64,
+    /// Rows queries see: deleted rows are not counted (equality deletes,
+    /// whose matches are not known, are).
     pub rows: u64,
+    /// Rows still stored but deleted (by delete files, vectors, Lance
+    /// deletions).
+    #[serde(default)]
+    pub deleted_rows: u64,
     pub chunk_bytes: u64,
     /// Distinct storage units (row groups / Lance columns) with chunks.
     #[serde(default)]
@@ -401,6 +458,27 @@ fn is_delete(k: FileKind) -> bool {
     )
 }
 
+/// Rows the live data files hold, deleted ones included.
+pub fn stored_rows(ds: &Dataset) -> u64 {
+    ds.fragments.iter().map(|f| f.row_count).sum()
+}
+
+/// Rows of live position delete files that name no single data file.
+fn unattributed_deletes(ds: &Dataset) -> u64 {
+    ds.files
+        .iter()
+        .filter(|f| {
+            is_delete(f.kind)
+                && f.kind != FileKind::EqualityDelete
+                && f.reachability == Reachability::Active
+                && f.fragment_id.is_none()
+                && !uncharged(f)
+                && !f.is_pinned()
+        })
+        .filter_map(|f| f.row_count)
+        .sum()
+}
+
 pub fn totals(ds: &Dataset) -> Totals {
     let mut t = Totals::default();
     for f in &ds.files {
@@ -415,6 +493,7 @@ pub fn totals(ds: &Dataset) -> Totals {
                 t.delete_files += 1;
                 t.delete_bytes += f.size_bytes;
             }
+            _ if f.is_blob_sidecar() => t.active_data_bytes += f.size_bytes,
             _ => {}
         }
         match f.reachability {
@@ -424,7 +503,10 @@ pub fn totals(ds: &Dataset) -> Totals {
             _ => {}
         }
     }
-    t.rows = ds.fragments.iter().map(|f| f.row_count).sum();
+    let stored = stored_rows(ds);
+    let attributed: u64 = ds.fragments.iter().map(|f| f.deleted_rows).sum();
+    t.deleted_rows = (attributed + unattributed_deletes(ds)).min(stored);
+    t.rows = stored - t.deleted_rows;
     t.chunk_bytes = ds.chunks.iter().map(|c| c.compressed_bytes).sum();
     t.units = ds
         .chunks
@@ -459,7 +541,7 @@ pub fn file_partitions(ds: &Dataset) -> BTreeMap<u64, String> {
 }
 
 /// Per-column statistics, ordered by compressed bytes (largest first).
-pub fn column_stats<'a>(ds: &'a Dataset) -> Vec<ColumnStats> {
+pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
     let extra: BTreeMap<i32, u64> = ds
         .fields
         .iter()
@@ -483,7 +565,6 @@ pub fn column_stats<'a>(ds: &'a Dataset) -> Vec<ColumnStats> {
     // whole file: row-group overlap is measured on the files whose footers
     // were read (when there are any), whole-file overlap on all of them.
     let modelled = modelled_files(ds);
-    let units_of = |cs: &[&'a ChunkRow]| units_of(cs, &modelled);
     let file_bytes: BTreeMap<u64, u64> = ds
         .files
         .iter()
@@ -517,6 +598,7 @@ pub fn column_stats<'a>(ds: &'a Dataset) -> Vec<ColumnStats> {
             }
             let codecs: BTreeSet<crate::model::Sym> = cs.iter().filter_map(|c| c.codec).collect();
             let sortable = !matches!(kind, KeyKind::Unsupported);
+            let view = UnitView::new(&cs, &modelled);
             ColumnStats {
                 field_id: fid,
                 path: f
@@ -536,7 +618,7 @@ pub fn column_stats<'a>(ds: &'a Dataset) -> Vec<ColumnStats> {
                 is_dead: f.is_some_and(|f| f.is_tombstoned),
                 is_system_lineage: f.is_some_and(|f| f.is_system_lineage),
                 overlap: if sortable {
-                    metrics::column_overlap(&units_of(&cs))
+                    view.overlap(&cs)
                 } else {
                     metrics::column_overlap(&[])
                 },
@@ -546,11 +628,14 @@ pub fn column_stats<'a>(ds: &'a Dataset) -> Vec<ColumnStats> {
                 intra: (sortable && partitioned)
                     .then(|| {
                         let mut groups: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
-                        for c in units_of(&cs) {
+                        for &c in &cs {
                             let p = partition_of.get(&c.file_id).map_or("", String::as_str);
                             groups.entry(p).or_default().push(c);
                         }
-                        metrics::partition_overlap(&groups.into_values().collect::<Vec<_>>())
+                        metrics::partition_overlap_by(
+                            &groups.into_values().collect::<Vec<_>>(),
+                            &|g| view.overlap(g),
+                        )
                     })
                     .flatten(),
             }
@@ -578,8 +663,8 @@ pub fn modelled_files(ds: &Dataset) -> BTreeSet<u64> {
 }
 
 /// The chunks row-group overlap is measured on: those of files whose
-/// footers were read, unless none were. Every view of "what a lookup
-/// reads" goes through this, so they all agree with R3.
+/// footers were read, unless none were. What a lookup reads goes through
+/// [`UnitView`], so every view agrees with R3.
 pub fn units_of<'a>(cs: &[&'a ChunkRow], modelled: &BTreeSet<u64>) -> Vec<&'a ChunkRow> {
     let detailed: Vec<&'a ChunkRow> = cs
         .iter()
@@ -593,14 +678,9 @@ pub fn units_of<'a>(cs: &[&'a ChunkRow], modelled: &BTreeSet<u64>) -> Vec<&'a Ch
     }
 }
 
-/// [`FileOverlap`] of one column's chunks: each file becomes one interval
-/// (its chunks' union) weighted by the file's bytes.
-fn file_overlap(
-    cs: &[&ChunkRow],
-    file_bytes: &BTreeMap<u64, u64>,
-    partition_of: &BTreeMap<u64, String>,
-    partitioned: bool,
-) -> Option<FileOverlap> {
+/// Each file's chunks as one interval (their union, their bytes), and the
+/// files with a chunk of unknown bounds.
+fn file_intervals(cs: &[&ChunkRow]) -> (BTreeMap<u64, ChunkRow>, BTreeSet<u64>) {
     let mut per_file: BTreeMap<u64, ChunkRow> = BTreeMap::new();
     let mut unknown: BTreeSet<u64> = BTreeSet::new();
     for c in cs {
@@ -614,19 +694,169 @@ fn file_overlap(
         let e = per_file.entry(c.file_id).or_insert_with(|| ChunkRow {
             unit_ordinal: 0,
             row_count: 0,
-            compressed_bytes: file_bytes.get(&c.file_id).copied().unwrap_or(0),
+            compressed_bytes: 0,
             min_sort_key: Some(lo.clone()),
             max_sort_key: Some(hi.clone()),
             distinct_count: OptU64::NONE,
             ..(*c).clone()
         });
         e.row_count += c.row_count;
+        e.compressed_bytes += c.compressed_bytes;
         if e.min_sort_key.as_ref().is_some_and(|m| lo < m) {
             e.min_sort_key = Some(lo.clone());
         }
         if e.max_sort_key.as_ref().is_some_and(|m| hi > m) {
             e.max_sort_key = Some(hi.clone());
         }
+    }
+    (per_file, unknown)
+}
+
+/// How a lookup prunes one column's storage units. Where footers were read
+/// for a sample only, the sample's row groups alone would put a floor of
+/// `1 / sampled files` under every figure: files are then weighed by their
+/// own bounds (every file's, when the metadata has them), and the sample
+/// only says how much of a file its row groups leave to read.
+#[derive(Debug)]
+pub struct UnitView<'a> {
+    /// The chunks of the files whose footers were read ([`units_of`]).
+    pub units: Vec<&'a ChunkRow>,
+    sample: Option<Sample>,
+}
+
+#[derive(Debug)]
+struct Sample {
+    /// Share of a file a point lookup reads once the file is opened.
+    inside: f64,
+    /// Row groups per file.
+    per_file: f64,
+    /// Files of the table per file with bounds.
+    files: f64,
+}
+
+type Inner<'f> = Option<&'f dyn Fn(&ChunkRow, f64) -> f64>;
+
+impl<'a> UnitView<'a> {
+    pub fn new(cs: &[&'a ChunkRow], modelled: &BTreeSet<u64>) -> Self {
+        let units = units_of(cs, modelled);
+        let sampled: BTreeSet<u64> = units.iter().map(|c| c.file_id).collect();
+        if modelled.is_empty() || units.iter().all(|c| modelled.contains(&c.file_id)) {
+            return Self {
+                units,
+                sample: None,
+            };
+        }
+        let mut by_file: BTreeMap<u64, Vec<&ChunkRow>> = BTreeMap::new();
+        for c in &units {
+            by_file.entry(c.file_id).or_default().push(c);
+        }
+        let (mut inside, mut n, mut w, mut files) = (0.0, 0usize, 0.0, 0usize);
+        for g in by_file.values() {
+            let o = metrics::column_overlap(g);
+            if let Some(e) = o.ebsf {
+                inside += e * o.total_bytes as f64;
+                w += o.total_bytes as f64;
+                n += o.intervals;
+                files += 1;
+            }
+        }
+        let bounded = cs
+            .iter()
+            .any(|c| modelled.contains(&c.file_id) && c.min_sort_key.is_some());
+        let sample = Sample {
+            inside: if w > 0.0 { inside / w } else { 1.0 },
+            per_file: n as f64 / files.max(1) as f64,
+            files: if bounded {
+                1.0
+            } else {
+                (sampled.len() + modelled.len()) as f64 / sampled.len() as f64
+            },
+        };
+        Self {
+            units,
+            sample: Some(sample),
+        }
+    }
+
+    /// [`metrics::range_fraction_with`] of `group` (all the column's chunks,
+    /// or one partition's).
+    pub fn read(&self, group: &[&ChunkRow], width: f64, inner: Inner<'_>) -> Option<f64> {
+        let Some(s) = &self.sample else {
+            return match inner {
+                None => metrics::range_fraction(group, width),
+                Some(f) => metrics::range_fraction_with(group, width, f),
+            };
+        };
+        let page = inner.map_or(1.0, |f| {
+            let (mut sum, mut w) = (0.0, 0.0);
+            for c in &self.units {
+                sum += f(c, 0.0) * c.compressed_bytes as f64;
+                w += c.compressed_bytes as f64;
+            }
+            if w > 0.0 { sum / w } else { 1.0 }
+        });
+        let inside = s.inside * page;
+        let files = file_intervals(group).0;
+        let rows: Vec<&ChunkRow> = files.values().collect();
+        let at = |w| metrics::range_fraction_with(&rows, w, &|_, rel| (inside + rel).min(1.0));
+        let read = at(width)?;
+        if s.files <= 1.0 {
+            return Some(read);
+        }
+        // Only sampled files have bounds. A value always hits its own file:
+        // that part shrinks as the files are more; how often it hits another
+        // file does not.
+        let sum = |f: fn(&ChunkRow) -> u64| rows.iter().map(|c| f(c) as f64).sum::<f64>();
+        let (m, b) = (sum(|c| c.row_count), sum(|c| c.compressed_bytes));
+        let own: f64 = rows
+            .iter()
+            .map(|c| c.row_count as f64 * c.compressed_bytes as f64)
+            .sum::<f64>()
+            / (m * b).max(f64::MIN_POSITIVE);
+        let point = at(0.0)?;
+        if own >= 1.0 {
+            return Some(read);
+        }
+        let other = ((point - inside * own) / (1.0 - own)).max(0.0);
+        let own_all = own / s.files;
+        let table = inside * own_all + (1.0 - own_all) * other;
+        Some((read - (point - table).max(0.0)).clamp(0.0, 1.0))
+    }
+
+    /// [`metrics::column_overlap`] of `group`.
+    pub fn overlap(&self, group: &[&ChunkRow]) -> ColumnOverlap {
+        let Some(s) = &self.sample else {
+            return metrics::column_overlap(group);
+        };
+        let files = file_intervals(group).0;
+        let o = metrics::column_overlap(&files.values().collect::<Vec<_>>());
+        ColumnOverlap {
+            intervals: (o.intervals as f64 * s.per_file * s.files).round() as usize,
+            ebsf: self.read(group, 0.0, None),
+            mean_overlap_depth: o
+                .mean_overlap_depth
+                .map(|d| d * (s.per_file * s.inside).max(1.0)),
+            unknown_bytes: group
+                .iter()
+                .filter(|c| c.min_sort_key.is_none() || c.max_sort_key.is_none())
+                .map(|c| c.compressed_bytes)
+                .sum(),
+            ..o
+        }
+    }
+}
+
+/// [`FileOverlap`] of one column's chunks: each file becomes one interval
+/// (its chunks' union) weighted by the file's bytes.
+fn file_overlap(
+    cs: &[&ChunkRow],
+    file_bytes: &BTreeMap<u64, u64>,
+    partition_of: &BTreeMap<u64, String>,
+    partitioned: bool,
+) -> Option<FileOverlap> {
+    let (mut per_file, unknown) = file_intervals(cs);
+    for (id, c) in &mut per_file {
+        c.compressed_bytes = file_bytes.get(id).copied().unwrap_or(0);
     }
     for id in &unknown {
         per_file.remove(id);
@@ -816,6 +1046,15 @@ fn r1(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     (Some(with_files(f, hits.iter().map(|x| x.file_id))), ev)
 }
 
+/// Codecs ZSTD usually beats: a column they barely shrink may still
+/// compress. Under a strong codec (ZSTD, GZIP, BROTLI) a column that does
+/// not shrink is incompressible, and rewriting it gains nothing.
+const WEAK_CODECS: [&str; 5] = ["UNCOMPRESSED", "SNAPPY", "LZ4", "LZ4_RAW", "LZO"];
+
+/// Stored bytes over the values' own, above which an encoding costs space
+/// (page headers alone stay far below).
+const R2_INFLATED: f64 = 1.02;
+
 fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let cfg = c.cfg;
     let mut by_field: BTreeMap<i32, Vec<&ChunkRow>> = BTreeMap::new();
@@ -853,6 +1092,9 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             .iter()
             .all(|x| x.codec.as_deref() == Some("UNCOMPRESSED"));
         let dict_only = cs.iter().all(|x| x.data_page_plain_ratio == Some(0.0));
+        let can_gain = cs
+            .iter()
+            .all(|x| x.codec.as_deref().is_some_and(|k| WEAK_CODECS.contains(&k)));
         // Size statistics give the values' real PLAIN size: compression
         // and encoding (a dictionary) are judged together on it. Without
         // them the encoded size is all there is, and a dictionary-only
@@ -862,7 +1104,10 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             Some(r) => (r as f64) < cfg.r2_min_compression_ratio * comp as f64,
             None => (unc as f64) < cfg.r2_min_compression_ratio * comp as f64 && !dict_only,
         };
-        if (all_unc && !dict_only) || weak {
+        // More bytes than the bare values: whatever the codec, the encoding
+        // (a dictionary of values that never repeat) costs instead of saves.
+        let inflated = real.is_some_and(|r| comp as f64 > R2_INFLATED * r as f64);
+        if (all_unc && !dict_only) || (weak && (can_gain || inflated)) {
             hit_fields.push(*fid);
             bytes += col_bytes;
             files.extend(cs.iter().map(|x| x.file_id));
@@ -871,8 +1116,7 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let min_measured = ((cfg.r2_min_column_bytes as f64) / scale.max(1.0)).floor() as u64;
     let ev = EvidenceQuery {
         id: RuleId::R2.evidence_id(),
-        title: "Large columns stored uncompressed or with a compression ratio below the threshold"
-            .into(),
+        title: "Large columns stored uncompressed, or barely smaller under a weak codec".into(),
         sql: format!(
             "SELECT f.path AS column_path, sum(c.compressed_bytes) AS compressed_bytes,\n       \
              sum(c.uncompressed_bytes) AS uncompressed_bytes, bool_and(c.codec = 'UNCOMPRESSED') AS all_uncompressed\n\
@@ -882,10 +1126,14 @@ fn r2(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
              GROUP BY f.path, c.field_id\n\
              HAVING sum(c.compressed_bytes) >= {min_measured}\n   \
              AND ((bool_and(c.codec = 'UNCOMPRESSED') AND NOT bool_and(coalesce(c.data_page_plain_ratio = 0, false)))\n     \
-             OR CASE WHEN count(c.unencoded_bytes) = count(*) THEN sum(c.unencoded_bytes)::DOUBLE < {r} * sum(c.compressed_bytes)\n        \
+             OR (bool_and(c.codec IN ('{weak}'))\n         \
+             OR CASE WHEN count(c.unencoded_bytes) = count(*) THEN sum(c.compressed_bytes)::DOUBLE > {inflated} * sum(c.unencoded_bytes) ELSE false END)\n       \
+             AND CASE WHEN count(c.unencoded_bytes) = count(*) THEN sum(c.unencoded_bytes)::DOUBLE < {r} * sum(c.compressed_bytes)\n        \
              ELSE sum(c.uncompressed_bytes)::DOUBLE < {r} * sum(c.compressed_bytes) AND NOT bool_and(coalesce(c.data_page_plain_ratio = 0, false)) END)\n\
              ORDER BY compressed_bytes DESC",
-            r = cfg.r2_min_compression_ratio
+            r = cfg.r2_min_compression_ratio,
+            weak = WEAK_CODECS.join("', '"),
+            inflated = R2_INFLATED,
         ),
     };
     if hit_fields.is_empty() {
@@ -1257,10 +1505,12 @@ fn data_bytes_of_fragments(ds: &Dataset, frags: &BTreeSet<u64>) -> (u64, Vec<u64
     let mut bytes = 0;
     let mut ids = Vec::new();
     for f in &ds.files {
-        if f.kind == FileKind::Data
-            && f.reachability == Reachability::Active
-            && f.fragment_id.is_some_and(|x| frags.contains(&x))
-        {
+        if f.fragment_id.is_none_or(|x| !frags.contains(&x)) {
+            continue;
+        }
+        if f.is_blob_sidecar() {
+            bytes += f.size_bytes;
+        } else if f.kind == FileKind::Data && f.reachability == Reachability::Active {
             bytes += f.size_bytes;
             ids.push(f.file_id);
         }
@@ -1268,7 +1518,105 @@ fn data_bytes_of_fragments(ds: &Dataset, frags: &BTreeSet<u64>) -> (u64, Vec<u64
     (bytes, ids)
 }
 
+/// Bytes a query scans beside its index before the gap is reported however
+/// few its rows are.
+const R5_MIN_SCAN: u64 = 16 * MIB;
+
+/// R5 where the scan counted each index's rows (7.0+): what a query through
+/// the worst index scans beside it, every time.
+fn r5_by_rows(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let ev = EvidenceQuery {
+        id: RuleId::R5.evidence_id(),
+        title: "Rows each index misses, and the bytes a query through it scans for them".into(),
+        sql: "SELECT name AS index_name, kind, covered_rows, uncovered_rows, uncovered_bytes AS data_bytes\n\
+              FROM table_indices\n\
+              WHERE uncovered_rows > 0\n\
+              ORDER BY data_bytes DESC, index_name"
+            .into(),
+    };
+    let share = |i: &crate::model::TableIndexRow| {
+        let u = i.uncovered_rows.unwrap_or(0);
+        ratio(u, u + i.covered_rows.unwrap_or(0))
+    };
+    let mut gaps: Vec<&crate::model::TableIndexRow> =
+        c.ds.indices
+            .iter()
+            .filter(|i| i.uncovered_rows.is_some_and(|r| r > 0))
+            .collect();
+    gaps.sort_by(|a, b| {
+        b.uncovered_bytes
+            .cmp(&a.uncovered_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let fires = |i: &&crate::model::TableIndexRow| {
+        share(i) >= c.cfg.r5_uncovered_row_ratio || i.uncovered_bytes.unwrap_or(0) >= R5_MIN_SCAN
+    };
+    let Some(worst) = gaps.first().filter(|_| gaps.iter().any(fires)) else {
+        return (None, ev);
+    };
+    let missed: BTreeSet<u64> =
+        c.ds.fragments
+            .iter()
+            .filter(|f| f.has_index_coverage == Some(false))
+            .map(|f| f.fragment_id)
+            .collect();
+    let (_, ids) = data_bytes_of_fragments(c.ds, &missed);
+    let scan = worst.uncovered_bytes.unwrap_or(0);
+    let mut f = finding(
+        RuleId::R5,
+        scan,
+        c.t.active_data_bytes,
+        ratio(scan, c.t.active_data_bytes),
+    );
+    // Not a one-time cost: every query through the index pays it.
+    f.severity = if scan < 16 * MIB {
+        Severity::Low
+    } else if scan < 256 * MIB {
+        Severity::Medium
+    } else if scan < 4 * GIB {
+        Severity::High
+    } else {
+        Severity::Critical
+    };
+    let mut fields: Vec<i32> = gaps.iter().flat_map(|i| i.fields.iter().copied()).collect();
+    fields.sort_unstable();
+    fields.dedup();
+    f.field_ids = fields;
+    f.detail = serde_json::json!({
+        "uncovered_fragments": missed.len(),
+        "uncovered_rows": gaps.iter().filter_map(|i| i.uncovered_rows).max(),
+        "rows": c.t.rows,
+        "scan_bytes_per_query": scan,
+        "indexes": gaps.iter().map(|i| serde_json::json!({
+            "name": i.name,
+            "kind": i.kind,
+            "vector": crate::sim::funnel::is_vector_index(&i.kind),
+            "covered_rows": i.covered_rows,
+            "uncovered_rows": i.uncovered_rows,
+            "scan_bytes_per_query": i.uncovered_bytes,
+        })).collect::<Vec<_>>(),
+    });
+    (Some(with_files(f, ids)), ev)
+}
+
+/// A Lance table is read through its indexes, so a gap in one leads, unless
+/// something is more severe.
+fn lead_with_index_gap(findings: &mut Vec<Finding>) {
+    let Some(gap) = findings.iter().position(|f| f.rule == RuleId::R5) else {
+        return;
+    };
+    let f = findings.remove(gap);
+    let first = findings
+        .iter()
+        .position(|o| o.severity <= f.severity)
+        .unwrap_or(findings.len());
+    findings.insert(first, f);
+}
+
 fn r5(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    if !c.ds.indices.is_empty() && c.ds.indices.iter().all(|i| i.uncovered_rows.is_some()) {
+        return r5_by_rows(c);
+    }
     let ev = EvidenceQuery {
         id: RuleId::R5.evidence_id(),
         title: "Fragments not covered by any index".into(),
@@ -1295,9 +1643,10 @@ fn r5(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             .filter(|f| uncovered.contains(&f.fragment_id))
             .map(|f| f.row_count)
             .sum();
-    if c.t.rows == 0
+    let stored = stored_rows(c.ds);
+    if stored == 0
         || uncovered.is_empty()
-        || (rows_unc as f64) < c.cfg.r5_uncovered_row_ratio * c.t.rows as f64
+        || (rows_unc as f64) < c.cfg.r5_uncovered_row_ratio * stored as f64
     {
         return (None, ev);
     }
@@ -1308,25 +1657,14 @@ fn r5(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         c.t.active_data_bytes,
         ratio(bytes, c.t.active_data_bytes),
     );
-    f.detail = serde_json::json!({ "uncovered_fragments": uncovered.len(), "uncovered_rows": rows_unc, "rows": c.t.rows });
+    f.detail = serde_json::json!({ "uncovered_fragments": uncovered.len(), "uncovered_rows": rows_unc, "rows": stored });
     (Some(with_files(f, ids)), ev)
 }
 
 fn r6(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     let attributed: u64 = c.ds.fragments.iter().map(|f| f.deleted_rows).sum();
-    let unattributed: u64 =
-        c.ds.files
-            .iter()
-            .filter(|f| {
-                is_delete(f.kind)
-                    && f.kind != FileKind::EqualityDelete
-                    && f.reachability == Reachability::Active
-                    && f.fragment_id.is_none()
-                    && !uncharged(f)
-                    && !f.is_pinned()
-            })
-            .filter_map(|f| f.row_count)
-            .sum();
+    let unattributed = unattributed_deletes(c.ds);
+    let stored = stored_rows(c.ds);
     // Equality deletes count delete keys, not rows: reported, not charged.
     let equality: u64 = c
         .ds
@@ -1357,7 +1695,7 @@ fn r6(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
              (SELECT count(*) FROM files WHERE reachability = 'active' AND kind IN {DELETE_KINDS_SQL}\n                 AND probe <> 'skipped:pinned by ref') AS delete_files"
         ),
     };
-    if c.t.rows == 0 || (deleted as f64) < c.cfg.r6_delete_ratio * c.t.rows as f64 {
+    if stored == 0 || (deleted as f64) < c.cfg.r6_delete_ratio * stored as f64 {
         return (None, ev);
     }
     let frags: BTreeSet<u64> =
@@ -1367,7 +1705,7 @@ fn r6(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
             .map(|f| f.fragment_id)
             .collect();
     let (bytes, ids) = data_bytes_of_fragments(c.ds, &frags);
-    let share = unattributed as f64 / c.t.rows as f64 * c.t.active_data_bytes as f64;
+    let share = unattributed as f64 / stored as f64 * c.t.active_data_bytes as f64;
     let affected = (bytes as f64 + share).min(c.t.active_data_bytes as f64) as u64;
     let mut f = finding(
         RuleId::R6,
@@ -1382,8 +1720,8 @@ fn r6(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         "unattributed_delete_rows": unattributed,
         "equality_delete_keys": equality,
         "dangling_delete_files": dangling,
-        "rows": c.t.rows,
-        "delete_ratio": metrics::ratio_str(deleted as f64 / c.t.rows as f64),
+        "rows": stored,
+        "delete_ratio": metrics::ratio_str(deleted as f64 / stored as f64),
     });
     (Some(with_files(f, ids)), ev)
 }
@@ -1689,15 +2027,32 @@ pub fn assess_with(
     }
     let score = findings
         .iter()
-        .fold(1.0f64, |acc, f| acc * (1.0 - f.rule.weight() * f.ratio));
+        .fold(1.0f64, |acc, f| acc * (1.0 - f.penalty()));
+    let assessed = is_assessable(ds, &t);
     findings.sort_by(|a, b| {
         (b.rule.weight() * b.ratio)
             .total_cmp(&(a.rule.weight() * a.ratio))
             .then(a.rule.cmp(&b.rule))
     });
+    if ds.meta.format == Format::Lance {
+        for f in &mut findings {
+            match f.rule {
+                RuleId::R4 => f.title = "Small fragments".into(),
+                RuleId::R6 => f.title = "Deleted rows still stored in fragments".into(),
+                _ => {}
+            }
+        }
+        lead_with_index_gap(&mut findings);
+    }
     Assessment {
         partitions: None,
-        health_score: (100.0 * score).round().clamp(0.0, 100.0) as u32,
+        health_score: if assessed {
+            (100.0 * score).round().clamp(0.0, 100.0) as u32
+        } else {
+            0
+        },
+        assessed,
+        partial: ds.meta.partial,
         findings,
         columns: cols,
         evidence,

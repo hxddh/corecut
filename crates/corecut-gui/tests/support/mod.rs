@@ -144,3 +144,21 @@ pub fn close_settings(app: &mut Headless) {
     app.wait_for_gone("id:settings", std::time::Duration::from_secs(5))
         .unwrap();
 }
+
+/// Types the table's queries on the summary, and waits until it is judged
+/// by them.
+pub fn ask(app: &mut Headless, queries: &str) {
+    app.press("id:nav-overview").unwrap();
+    app.wait_for("id:queries-input").unwrap();
+    app.clear("id:queries-input").unwrap();
+    app.type_text("id:queries-input", queries).unwrap();
+    app.wait_until(
+        "judged by the queries",
+        std::time::Duration::from_secs(20),
+        |_| {
+            let s = corecut_gui::bridge().state();
+            s.queries == queries && s.busy.is_empty()
+        },
+    )
+    .unwrap();
+}

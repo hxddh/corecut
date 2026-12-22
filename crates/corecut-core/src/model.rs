@@ -47,7 +47,8 @@ pub struct DatasetMeta {
     /// Probe counters of the scan that produced this dataset.
     #[serde(default)]
     pub telemetry: crate::probe::ProbeTelemetry,
-    /// True when the probe budget stopped the scan early.
+    /// True when the probe budget stopped the scan early, or a live file or
+    /// a manifest could not be read.
     #[serde(default)]
     pub partial: bool,
     /// `"safe"` or `"redacted"`.
@@ -57,6 +58,39 @@ pub struct DatasetMeta {
     /// fields, scalar indices).
     #[serde(default)]
     pub table_keys: Vec<crate::keys::TableKey>,
+    /// What maintenance scripts need of the table's own settings (7.0+).
+    #[serde(default, skip_serializing_if = "Maintenance::is_default")]
+    pub maintenance: Maintenance,
+}
+
+/// Table settings a maintenance script must respect (Iceberg).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Maintenance {
+    /// `history.expire.max-snapshot-age-ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_max_age_ms: Option<u64>,
+    /// `history.expire.min-snapshots-to-keep`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_snapshots: Option<u64>,
+    /// The default partition spec's fields.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub partition_fields: Vec<PartitionField>,
+}
+
+impl Maintenance {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One field of an Iceberg partition spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionField {
+    pub name: String,
+    pub source_id: i32,
+    /// `identity`, `day`, `bucket[16]`, …
+    pub transform: String,
 }
 
 fn default_redaction() -> String {
@@ -103,7 +137,8 @@ pub struct FragmentRow {
     pub partition: Option<String>,
     pub row_count: u64,
     pub deleted_rows: u64,
-    /// `None` when the format has no index concept or no index exists.
+    /// Whether every index covers it (before 7.0: any index). `None` when
+    /// the format has no index concept or no index exists.
     pub has_index_coverage: Option<bool>,
 }
 
@@ -230,6 +265,14 @@ impl FileRow {
             && !matches!(&self.probe, ProbeStatus::Skipped(r) if r == PINNED_BY_REF)
     }
 
+    /// A live Lance blob sidecar (`data/<stem>/*.blob`): column bytes of
+    /// its fragment's data file kept beside it.
+    pub fn is_blob_sidecar(&self) -> bool {
+        self.kind == FileKind::Other
+            && self.reachability == Reachability::Active
+            && self.fragment_id.is_some()
+    }
+
     /// A file of any kind held only by a branch or tag other than the
     /// current snapshot.
     pub fn is_pinned(&self) -> bool {
@@ -316,6 +359,16 @@ pub struct TableIndexRow {
     pub covered_fragments: u64,
     pub uncovered_fragments: u64,
     pub size_bytes: Option<u64>,
+    /// Live rows inside and outside the index (7.0+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_rows: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncovered_rows: Option<u64>,
+    /// Bytes every query through the index scans beside it: the fragments
+    /// it does not cover, whole for a scalar index (measured: Lance reads
+    /// every selected column there), the vector column for a vector one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncovered_bytes: Option<u64>,
 }
 
 /// One dataset in the unified model.

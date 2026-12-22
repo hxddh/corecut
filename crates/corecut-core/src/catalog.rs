@@ -300,6 +300,21 @@ pub fn token_from_env() -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
+/// Whether `u` is AWS's own S3: where the user's keys go anyway.
+fn is_aws_host(u: &url::Url) -> bool {
+    u.host_str().is_some_and(|h| {
+        h == "amazonaws.com" || h.ends_with(".amazonaws.com") || h.ends_with(".amazonaws.com.cn")
+    })
+}
+
+/// Whether the user named an endpoint in the environment, as the reader
+/// takes it.
+fn endpoint_in_env() -> bool {
+    ["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()))
+}
+
 /// The location to scan for `uri`: a catalog URL becomes its table's
 /// location, and `opts.metadata` its current metadata file (unless one was
 /// given); any other `uri` is parsed as it is.
@@ -321,30 +336,44 @@ pub async fn locate(
         location: r.location.clone(),
         has_credentials_endpoint: tokio::sync::OnceCell::new(),
     };
+    let mut vended_here = false;
     if opts.metadata.is_none() {
         opts.metadata = Some(r.metadata);
     }
     // What the user set wins; an anonymous or profile scan keeps its keys.
     let st = &mut opts.store;
-    if !st.anonymous && st.profile.is_none() && st.vended.is_none() {
-        st.vended = r
-            .store
-            .credentials
-            .map(|c| crate::probe::creds::Vended::refreshing(c, refresh));
+    if !st.anonymous
+        && st.profile.is_none()
+        && st.vended.is_none()
+        && let Some(c) = r.store.credentials
+    {
+        st.vended = Some(crate::probe::creds::Vended::refreshing(c, refresh));
+        vended_here = true;
     }
-    if st.endpoint.is_none() {
-        // An untrusted caller (MCP) must not reach inside through the
-        // catalog's answer either: an address literal skips DNS checks.
-        if let Some(e) = &r.store.endpoint
-            && crate::location::public_only()
-            && crate::location::is_internal_http(e)
-        {
+    if st.endpoint.is_none()
+        && let Some(e) = r.store.endpoint
+    {
+        // One parse, checked and used. An untrusted caller (MCP) must not
+        // reach inside through the catalog's answer either: an address
+        // literal skips DNS checks.
+        let u = crate::location::parse_endpoint(&e)?;
+        if crate::location::public_only() && crate::location::is_internal_http(&u) {
             return Err(CoreError::AccessDenied(format!(
                 "{}: the catalog points at an internal store",
-                scrub(e)
+                scrub(&e)
             )));
         }
-        st.endpoint = r.store.endpoint;
+        // The catalog's store gets the catalog's keys or none: the user's
+        // own keys go only where the user (or AWS) says.
+        if st.anonymous || vended_here {
+            st.endpoint = Some(u.to_string());
+        } else if !is_aws_host(&u) && !endpoint_in_env() {
+            return Err(CoreError::Credentials(format!(
+                "the catalog names the store {} but vends no keys for it, and your own AWS keys are not sent where a catalog says; pass --endpoint {} to use them there, or --no-sign for unsigned requests",
+                scrub(&e),
+                scrub(&e)
+            )));
+        }
     }
     if st.region.is_none() {
         st.region = r.store.region;

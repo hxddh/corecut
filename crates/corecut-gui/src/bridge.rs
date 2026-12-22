@@ -23,6 +23,7 @@ pub use corecut_core::forensics::{
     HEAT_BUCKETS, HEAT_PARTITIONS, HeatCell, HeatPartition, PartitionHeat, partition_heat,
 };
 use corecut_core::probe::{Budget, ProbeCx, ProbeTelemetry, StoreOptions, reader_for};
+use corecut_core::prove::{self, LanceMeasured, Proof};
 use corecut_core::redact::Redactor;
 use corecut_core::report::{self, ColumnPhysics};
 use corecut_core::rules::RuleConfig;
@@ -32,7 +33,8 @@ use corecut_core::sim::sample::{SampleOptions, SampleReport};
 use corecut_core::sim::scripts::{Dialect, ScriptOptions};
 use corecut_core::sim::{self, AutoPlan, Projection, SimPlan};
 use corecut_core::sql::{QueryResult, SandboxOptions, SandboxSession};
-use corecut_core::{Location, keycodec::KeyKind};
+use corecut_core::workload::{self, Query, QueryView};
+use corecut_core::{Location, keycodec::KeyKind, keys::KeySource};
 use futures::channel::oneshot;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -253,9 +255,13 @@ pub struct StateView {
     pub projection: Option<Projection>,
     pub sample: Option<SampleReport>,
     pub diff: Option<report::DiffReport>,
-    /// The plan in view held against the rescan (what it predicted, what
-    /// the table shows now); only after Rescan and Compare.
-    pub prediction: Option<sim::PredictionCheck>,
+    /// The queries of the table, one per line, as typed. They live here and
+    /// in the app's own storage, never in an archive.
+    pub queries: String,
+    /// Someone chose the plan in view (it is not the untouched default).
+    pub planned: bool,
+    /// The file of measured reads the proof uses.
+    pub measured: Option<String>,
     pub diff_paths: (Option<String>, Option<String>),
     pub busy: Vec<Busy>,
     pub last_error: Option<ErrorInfo>,
@@ -278,6 +284,11 @@ pub struct StateView {
     /// When the open snapshot was taken: a new scan changes it even when
     /// its overview reads the same.
     pub snapshot_at_ms: Option<i64>,
+    /// How many times a table was opened: the same file opened again is
+    /// judged again by the queries kept for it.
+    pub opened: u64,
+    /// Vector columns by path, as `float[64]`.
+    pub vector_types: BTreeMap<String, String>,
 }
 
 /// The evidence drawer's content.
@@ -302,6 +313,7 @@ struct Running {
 
 #[derive(Debug)]
 struct State {
+    opened: u64,
     revision: u64,
     view: View,
     current: Option<Arc<Archive>>,
@@ -313,7 +325,16 @@ struct State {
     before: Option<Slot>,
     after: Option<Slot>,
     diff: Option<report::DiffReport>,
-    prediction: Option<sim::PredictionCheck>,
+    /// The plan `before` was looked at with when the comparison was made:
+    /// what the proof holds the result to.
+    proof_plan: Option<SimPlan>,
+    measured: Option<(String, Arc<LanceMeasured>)>,
+    queries: String,
+    /// The query keys without the queries' columns: what was declared.
+    declared: Vec<String>,
+    planned: bool,
+    /// The user picked `column` (it stays when the queries change).
+    column_picked: bool,
     running: BTreeMap<JobKind, Running>,
     last_error: Option<ErrorInfo>,
     drawer: Option<Drawer>,
@@ -400,16 +421,12 @@ fn show_rescan(
     req: &ScanRequest,
     source: &str,
 ) {
-    // The plan in view, if one was made, against what the table shows now.
-    let plan = s.0.plan.clone();
-    let prediction = (plan != SimPlan::default())
-        .then(|| sim::project(&before.snapshot, &plan, None).ok())
-        .flatten()
-        .map(|p| sim::check(&p, &after.snapshot));
+    let plan = s.0.planned.then(|| s.0.plan.clone());
     s.show_scan(Arc::clone(&after), partial, uri, req);
     let st = &mut *s.0;
     st.diff = Some(report::diff(before, &after));
-    st.prediction = prediction;
+    st.proof_plan = plan;
+    st.measured = None;
     st.before = Some(Slot {
         path: PathBuf::from(format!("{source} (before)")),
         archive: Arc::clone(before),
@@ -446,6 +463,8 @@ struct ScopeComputed {
     scope: Scope,
     scoped: Option<Arc<Snapshot>>,
     columns: Vec<String>,
+    /// The column the views follow when the slice lacks the one in view.
+    column: Option<String>,
     plan: SimPlan,
     projection: Option<Projection>,
     derived: Arc<Derived>,
@@ -468,7 +487,28 @@ impl std::ops::Deref for SnapRef {
     }
 }
 
+/// What is wrong with a query, without the syntax reminder every message
+/// ends with (the box shows it once).
+fn query_error(e: &CoreError) -> String {
+    let m = e.to_string();
+    let m = m
+        .rsplit_once(" (conditions joined with AND")
+        .map_or(m.as_str(), |(a, _)| a);
+    m.split_once("query: ").map_or(m, |(_, b)| b).to_string()
+}
+
 impl State {
+    /// A comparison from `before` was made: the plan in view is what it is
+    /// held to when it was made for that snapshot.
+    fn compared(&mut self, before: &Arc<Archive>) {
+        let ours = self
+            .current
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, before));
+        self.proof_plan = (ours && self.planned).then(|| self.plan.clone());
+        self.measured = None;
+    }
+
     fn snapshot(&self) -> Option<SnapRef> {
         match (&self.scoped, &self.current) {
             (Some(s), Some(_)) => Some(SnapRef::Slice(Arc::clone(s))),
@@ -489,7 +529,7 @@ impl State {
         self.scope = c.scope;
         self.scoped = c.scoped;
         if !self.column.as_ref().is_some_and(|x| c.columns.contains(x)) {
-            self.column = c.columns.first().cloned();
+            self.column = c.column;
         }
         self.projection = if self.plan == c.plan {
             c.projection
@@ -514,13 +554,12 @@ impl State {
         };
         self.scope = sc;
         let snap = self.snapshot().expect("a dataset is open");
-        let cols = sortable_of(&snap);
         if !self
             .column
             .as_ref()
             .is_some_and(|c| snap.assessment.columns.iter().any(|x| &x.path == c))
         {
-            self.column = cols.into_iter().next();
+            self.column = default_column(&snap, &self.queries);
         }
         self.projection = sim::project(&snap, &self.plan, None).ok();
         self.sample = None;
@@ -533,6 +572,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             revision: 0,
+            opened: 0,
             view: View::Overview,
             current: None,
             source: None,
@@ -543,7 +583,12 @@ impl Default for State {
             before: None,
             after: None,
             diff: None,
-            prediction: None,
+            proof_plan: None,
+            measured: None,
+            queries: String::new(),
+            declared: Vec::new(),
+            planned: false,
+            column_picked: false,
             running: BTreeMap::new(),
             last_error: None,
             drawer: None,
@@ -693,6 +738,108 @@ fn bump(s: &mut State) {
 
 fn lock(s: &Mutex<State>) -> MutexGuard<'_, State> {
     s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The column the zone maps open on: a declared query key, else one the
+/// queries filter on. `None` when neither is known: an arbitrary column's
+/// disorder says nothing about any query.
+fn default_column(s: &Snapshot, queries: &str) -> Option<String> {
+    let has = sortable_of(s);
+    let keys = s.assessment.keys.keys.iter();
+    keys.filter(|k| k.source != KeySource::Inferred)
+        .map(|k| k.path.clone())
+        .chain(query_columns(&parsed(queries)))
+        .find(|c| has.contains(c))
+}
+
+/// The queries of `text` that parse, in order.
+fn parsed(text: &str) -> Vec<Query> {
+    query_lines(text)
+        .filter_map(|(_, l)| Query::parse(l).ok())
+        .collect()
+}
+
+/// The lines of `text` that hold a query, with their numbers (from 1).
+fn query_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.trim()))
+        .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
+}
+
+/// The columns `queries` filter on by value, each once.
+fn query_columns(queries: &[Query]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in queries.iter().filter_map(Query::shape) {
+        for p in p.predicates {
+            if !out.contains(&p.column) {
+                out.push(p.column);
+            }
+        }
+    }
+    out
+}
+
+/// One line of the queries as typed: what it reads now, or what is wrong
+/// with it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QueryLine {
+    /// The line's number, from 1.
+    pub line: usize,
+    pub text: String,
+    pub error: Option<String>,
+    pub view: Option<QueryView>,
+}
+
+/// What a plan does for the queries, and when its rewrite pays back.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PlanEffect {
+    pub queries: Vec<QueryView>,
+    pub rewrite_bytes: u64,
+    /// Bytes the queries with both numbers save, run once each.
+    pub saved_bytes: u64,
+    /// Rounds of the queries until the rewrite's bytes are saved; `None`
+    /// when they save nothing worth it or no number is honest.
+    pub payback_queries: Option<u64>,
+    /// Queries with both numbers.
+    pub known: usize,
+}
+
+fn plan_effect(rewrite_bytes: u64, queries: Vec<QueryView>) -> PlanEffect {
+    let both: Vec<(u64, u64)> = queries
+        .iter()
+        .filter_map(|q| Some((q.reads.as_ref()?.bytes, q.predicted.as_ref()?.bytes)))
+        .collect();
+    let before: u64 = both.iter().map(|(b, _)| b).sum();
+    let after: u64 = both.iter().map(|(_, a)| a).sum();
+    let saved = before.saturating_sub(after);
+    PlanEffect {
+        queries,
+        rewrite_bytes,
+        saved_bytes: saved,
+        payback_queries: sim::payback(rewrite_bytes, before, after),
+        known: both.len(),
+    }
+}
+
+/// Queries to prove a rewrite with when nobody typed any: a lookup on each
+/// declared key, else on the column the plan sorts by.
+fn stand_in_queries(before: &Snapshot, plan: Option<&SimPlan>) -> Vec<Query> {
+    let keys = before.assessment.keys.keys.iter();
+    let mut cols: Vec<String> = keys
+        .filter(|k| k.source != KeySource::Inferred)
+        .map(|k| k.path.clone())
+        .collect();
+    if cols.is_empty() {
+        cols = plan
+            .and_then(|p| sim::project(before, p, None).ok())
+            .and_then(|p| p.plan.order_by.first().cloned())
+            .into_iter()
+            .collect();
+    }
+    cols.iter()
+        .filter_map(|c| Query::lookup_in(before, c))
+        .collect()
 }
 
 fn sortable(a: &Archive) -> Vec<String> {
@@ -1072,6 +1219,7 @@ impl AppBridge {
             )));
         }
         s.column = Some(column.to_string());
+        s.column_picked = true;
         bump(&mut s);
         Ok(())
     }
@@ -1102,6 +1250,7 @@ impl AppBridge {
             r.cancel.cancel();
         }
         s.plan = plan;
+        s.planned = true;
         s.projection = Some(p);
         s.sample = None;
         bump(&mut s);
@@ -1175,7 +1324,7 @@ impl AppBridge {
         dialect: &str,
         table: Option<String>,
     ) -> Result<String> {
-        let (a, plan, proj, sc) = {
+        let (a, plan, proj, sc, text) = {
             let s = lock(&self.state);
             let proj = if plan.is_none() {
                 s.projection.clone()
@@ -1187,6 +1336,7 @@ impl AppBridge {
                 plan.unwrap_or_else(|| s.plan.clone()),
                 proj,
                 s.scope.clone(),
+                s.queries.clone(),
             )
         };
         let a = a.ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
@@ -1195,6 +1345,14 @@ impl AppBridge {
             None => sim::project(&a, &plan, None)?,
         };
         let d: Dialect = dialect.parse()?;
+        // The Lance script measures them; the others only rewrite.
+        let queries = if d == Dialect::LanceMaintenance {
+            let all = parsed(&text).into_iter().map(|q| q.text(true));
+            all.filter(|q| sim::scripts::measurable(&a.dataset, q))
+                .collect()
+        } else {
+            Vec::new()
+        };
         sim::scripts::emit(
             d,
             &a,
@@ -1202,6 +1360,7 @@ impl AppBridge {
             &proj,
             &ScriptOptions {
                 table,
+                queries,
                 partitions: match sc {
                     Scope::Partition(p) => vec![p],
                     _ => Vec::new(),
@@ -1291,7 +1450,7 @@ impl AppBridge {
             },
             move |s, (b, a)| {
                 s.0.diff = Some(report::diff(&b, &a));
-                s.0.prediction = None;
+                s.0.compared(&b);
                 s.0.before = Some(Slot {
                     path: before,
                     archive: b,
@@ -1354,7 +1513,9 @@ impl AppBridge {
                     (Some(b), Some(a)) => Some(report::diff(&b.archive, &a.archive)),
                     _ => None,
                 };
-                s.0.prediction = None;
+                if let Some(b) = s.0.before.as_ref().map(|b| Arc::clone(&b.archive)) {
+                    s.0.compared(&b);
+                }
                 s.0.view = View::Diff;
             },
         )
@@ -1462,8 +1623,232 @@ impl AppBridge {
         if let (Some(b), Some(a)) = (&s.before, &s.after) {
             s.diff = Some(report::diff(&b.archive, &a.archive));
         }
-        s.prediction = None;
+        s.proof_plan = None;
+        s.measured = None;
         bump(&mut s);
+    }
+
+    // -- queries and proof -----------------------------------------------------
+
+    /// The table's queries, one per line, and the query keys declared
+    /// beside them. The columns they filter on are the keys order is judged
+    /// on, so a changed set judges the dataset again.
+    pub fn set_queries(&self, text: String, declared: Vec<String>) -> oneshot::Receiver<Outcome> {
+        let (current, keys, same) = {
+            let mut s = lock(&self.state);
+            s.queries = text;
+            let queries = parsed(&s.queries);
+            // The simulator's own model follows the first query it can.
+            if let Some(shape) = queries.iter().find_map(Query::shape) {
+                let plan = SimPlan {
+                    query: shape,
+                    ..s.plan.clone()
+                };
+                if plan != s.plan
+                    && let Some(p) = s
+                        .snapshot()
+                        .and_then(|snap| sim::project(&snap, &plan, None).ok())
+                {
+                    s.plan = plan;
+                    s.projection = Some(p);
+                    s.sample = None;
+                }
+            }
+            let mut keys = if declared.is_empty() {
+                s.declared.clone()
+            } else {
+                declared
+            };
+            let known = s.current.as_ref().map(|a| &a.snapshot);
+            for c in query_columns(&queries) {
+                // A name that matches nothing is the query's error, not a key.
+                if !keys.contains(&c)
+                    && known.is_some_and(|k| k.dataset.fields.iter().any(|f| f.path == c))
+                {
+                    keys.push(c);
+                }
+            }
+            if !s.column_picked
+                && let Some(snap) = s.snapshot()
+            {
+                s.column = default_column(&snap, &s.queries);
+            }
+            let same = s
+                .current
+                .as_ref()
+                .is_none_or(|a| a.snapshot.assessment.config.keys == keys);
+            bump(&mut s);
+            (s.current.clone(), keys, same)
+        };
+        match current {
+            Some(a) if !same => self.judge(a, keys),
+            _ => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Outcome::Applied);
+                rx
+            }
+        }
+    }
+
+    /// What each query reads now on the snapshot in view (with none open, on
+    /// the first of the two compared), or what is wrong with it.
+    pub fn query_lines(&self) -> Vec<QueryLine> {
+        let (snap, before, text) = {
+            let s = lock(&self.state);
+            let before = s.before.as_ref().map(|b| Arc::clone(&b.archive));
+            (s.snapshot(), before, s.queries.clone())
+        };
+        let Some(snap) = snap
+            .as_deref()
+            .or_else(|| before.as_deref().map(|a| &a.snapshot))
+        else {
+            return Vec::new();
+        };
+        let lines: Vec<(usize, &str, Result<Query>)> = query_lines(&text)
+            .map(|(n, l)| (n, l, Query::parse(l)))
+            .collect();
+        let good: Vec<Query> = lines
+            .iter()
+            .filter_map(|l| l.2.as_ref().ok())
+            .cloned()
+            .collect();
+        // One replay for all; a query naming a column that is not there
+        // fails them together, then each says for itself.
+        let mut all = workload::view(snap, &good, None, true)
+            .ok()
+            .map(Vec::into_iter);
+        lines
+            .into_iter()
+            .map(|(line, text, q)| {
+                let view = q.and_then(|q| match &mut all {
+                    Some(v) => Ok(v.next()),
+                    None => workload::view(snap, &[q], None, true).map(|v| v.into_iter().next()),
+                });
+                let (view, error) = match view {
+                    Ok(v) => (v, None),
+                    Err(e) => (None, Some(query_error(&e))),
+                };
+                QueryLine {
+                    line,
+                    text: text.to_string(),
+                    error,
+                    view,
+                }
+            })
+            .collect()
+    }
+
+    /// What `plan` (`None`: the one in view, with its sample) does for the
+    /// queries of the snapshot in view.
+    pub fn plan_effect(&self, plan: Option<SimPlan>) -> Result<PlanEffect> {
+        let (snap, plan, sample, text) = {
+            let s = lock(&self.state);
+            let sample = if plan.is_none() {
+                s.sample.clone()
+            } else {
+                None
+            };
+            (
+                s.snapshot(),
+                plan.unwrap_or_else(|| s.plan.clone()),
+                sample,
+                s.queries.clone(),
+            )
+        };
+        let snap = snap.ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
+        let measured = sample.as_ref().map(|r| &r.measured);
+        let rewrite = sim::project(&snap, &plan, measured)?.rewrite_bytes;
+        let of = |q: &[Query]| workload::view(&snap, q, Some((&plan, measured)), true);
+        let queries = parsed(&text);
+        let views = of(&queries).unwrap_or_else(|_| {
+            queries
+                .iter()
+                .filter_map(|q| of(std::slice::from_ref(q)).ok())
+                .flatten()
+                .collect()
+        });
+        Ok(plan_effect(rewrite, views))
+    }
+
+    /// The two snapshots compared, as a proof for the queries: what each
+    /// read before and reads after, and whether it is still the same table.
+    /// `show_values`: the queries as typed (the screen), or with `?` for
+    /// their values (a document that leaves the machine).
+    pub fn proof(&self, show_values: bool) -> Result<Option<Proof>> {
+        let (before, after, plan, measured, text) = {
+            let s = lock(&self.state);
+            let (Some(b), Some(a)) = (&s.before, &s.after) else {
+                return Ok(None);
+            };
+            (
+                Arc::clone(&b.archive),
+                Arc::clone(&a.archive),
+                s.proof_plan.clone(),
+                s.measured.as_ref().map(|(_, m)| Arc::clone(m)),
+                s.queries.clone(),
+            )
+        };
+        let (b, a) = (&before.snapshot, &after.snapshot);
+        let mut queries = parsed(&text);
+        if queries.is_empty() {
+            let of_file = measured.iter().flat_map(|m| &m.queries);
+            queries = of_file.filter_map(|q| Query::parse(&q.text).ok()).collect();
+        }
+        if queries.is_empty() {
+            queries = stand_in_queries(b, plan.as_ref());
+        }
+        let run =
+            |q: &[Query]| prove::compare(b, a, q, plan.as_ref(), measured.as_deref(), show_values);
+        run(&queries)
+            .or_else(|e| {
+                // A query on a column `before` never had says so in the
+                // queries box; the others are still proven.
+                let n = queries.len();
+                queries.retain(|q| workload::view(b, std::slice::from_ref(q), None, false).is_ok());
+                if queries.len() < n {
+                    run(&queries)
+                } else {
+                    Err(e)
+                }
+            })
+            .map(Some)
+    }
+
+    /// The proof as a document, its queries' values left out.
+    pub fn proof_doc(
+        &self,
+        format: corecut_core::document::DocFormat,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        let p = self
+            .proof(false)?
+            .ok_or_else(|| CoreError::InvalidArgument("nothing is compared".into()))?;
+        Ok(corecut_core::document::render_proof(&p, labels, format))
+    }
+
+    /// Uses the reads the Lance script measured (`corecut.lance-measured/v1`)
+    /// in the proof; `None` goes back to the model.
+    pub fn set_measured(&self, path: Option<PathBuf>) -> Result<()> {
+        let measured = match path {
+            None => None,
+            Some(p) => {
+                let name = p.display().to_string();
+                let text = std::fs::read_to_string(&p).map_err(|e| CoreError::io(&name, e))?;
+                let m = Arc::new(LanceMeasured::parse(&text)?);
+                Some((name, m))
+            }
+        };
+        let old = {
+            let mut s = lock(&self.state);
+            std::mem::replace(&mut s.measured, measured)
+        };
+        // Measurements of another table are refused, not shown.
+        if let Err(e) = self.proof(true) {
+            lock(&self.state).measured = old;
+            return Err(e);
+        }
+        bump(&mut lock(&self.state));
+        Ok(())
     }
 
     // -- evidence --------------------------------------------------------------
@@ -1565,7 +1950,9 @@ impl AppBridge {
             projection: s.projection.clone(),
             sample: s.sample.clone(),
             diff: s.diff.clone(),
-            prediction: s.prediction.clone(),
+            queries: s.queries.clone(),
+            planned: s.planned,
+            measured: s.measured.as_ref().map(|(p, _)| p.clone()),
             diff_paths: (
                 s.before.as_ref().map(|x| x.path.display().to_string()),
                 s.after.as_ref().map(|x| x.path.display().to_string()),
@@ -1584,6 +1971,12 @@ impl AppBridge {
                 .running
                 .get(&JobKind::Load)
                 .is_some_and(|r| r.phase.as_deref() == Some("reconcile")),
+            opened: s.opened,
+            vector_types: s
+                .current
+                .as_ref()
+                .map(|a| vector_types(a))
+                .unwrap_or_default(),
             snapshot_at_ms: s.current.as_ref().map(|a| a.manifest.created_at_ms),
         }
     }
@@ -1592,9 +1985,9 @@ impl AppBridge {
     /// Show `sc`, slicing and deriving off the state lock and the UI thread;
     /// a newer scope supersedes it.
     pub fn set_scope_async(&self, sc: Scope) -> oneshot::Receiver<Outcome> {
-        let (current, plan) = {
+        let (current, plan, queries) = {
             let s = lock(&self.state);
-            (s.current.clone(), s.plan.clone())
+            (s.current.clone(), s.plan.clone(), s.queries.clone())
         };
         self.submit(
             JobKind::Scope,
@@ -1612,6 +2005,7 @@ impl AppBridge {
                     let derived = derived_for(&a, &sc, snap);
                     Ok(ScopeComputed {
                         columns: sortable_of(snap),
+                        column: default_column(snap, &queries),
                         projection: sim::project(snap, &plan, None).ok(),
                         plan,
                         scoped,
@@ -1637,14 +2031,24 @@ impl AppBridge {
     }
 
     /// Judges the open dataset again with `keys` as its query keys (empty:
-    /// the table's own, else its layout); the view, scope and plan stay.
+    /// the table's own); the view, scope and plan stay.
     pub fn set_keys(&self, keys: Vec<String>) -> Result<oneshot::Receiver<Outcome>> {
-        let current = lock(&self.state)
-            .current
-            .clone()
-            .ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
+        let (current, queries) = {
+            let mut s = lock(&self.state);
+            s.declared = keys.clone();
+            (s.current.clone(), s.queries.clone())
+        };
+        let current =
+            current.ok_or_else(|| CoreError::InvalidArgument("no dataset is open".into()))?;
+        if query_lines(&queries).next().is_some() {
+            return Ok(self.set_queries(queries, keys));
+        }
+        Ok(self.judge(current, keys))
+    }
+
+    fn judge(&self, current: Arc<Archive>, keys: Vec<String>) -> oneshot::Receiver<Outcome> {
         let before = Arc::clone(&current);
-        Ok(self.submit(
+        self.submit(
             JobKind::Scope,
             "Judging",
             None,
@@ -1665,7 +2069,7 @@ impl AppBridge {
                     s.replace_current(a);
                 }
             },
-        ))
+        )
     }
 
     pub fn set_scope(&self, sc: Scope) -> Result<()> {
@@ -1883,9 +2287,13 @@ impl AppBridge {
     }
 
     /// Scan the current dataset's location again with `req`'s options.
-    pub fn rescan(&self, req: ScanRequest) -> Result<oneshot::Receiver<Outcome>> {
+    /// Judged with the keys it was judged with, unless `req` names others.
+    pub fn rescan(&self, mut req: ScanRequest) -> Result<oneshot::Receiver<Outcome>> {
         let uri = {
             let s = lock(&self.state);
+            if let Some(a) = s.current.as_ref().filter(|_| req.keys.is_empty()) {
+                req.keys = a.snapshot.assessment.config.keys.clone();
+            }
             s.current.as_ref().and(s.scan_uri.clone())
         };
         match uri {
@@ -1907,11 +2315,13 @@ impl AppBridge {
             std::mem::take(&mut s.scan_options),
             std::mem::take(&mut s.store),
             s.revision,
+            s.opened,
         );
         *s = State {
             scan_options: keep.0,
             store: keep.1,
             revision: keep.2 + 1,
+            opened: keep.3,
             ..State::default()
         };
         CHANGED.notify_waiters();
@@ -1924,14 +2334,35 @@ impl Default for AppBridge {
     }
 }
 
-/// `s` as one POSIX shell word: unchanged when it is plain, else in single
-/// quotes.
+/// Lance's vector columns (`fixed_size_list:float:64`) as `float[64]`.
+fn vector_types(a: &Archive) -> BTreeMap<String, String> {
+    let fields = a.snapshot.dataset.fields.iter();
+    fields
+        .filter_map(|f| {
+            let list = f
+                .logical_type
+                .as_deref()?
+                .strip_prefix("fixed_size_list:")?;
+            let (item, n) = list.rsplit_once(':')?;
+            let item = item.rsplit('.').next()?;
+            Some((f.path.clone(), format!("{item}[{n}]")))
+        })
+        .collect()
+}
+
+/// `s` as one shell word: unchanged when it is plain, else quoted.
 pub fn sh_quote(s: &str) -> String {
     let plain = !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_-./:=,@%+".contains(c));
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || "_-./:=,@%+".contains(c)
+                || cfg!(windows) && "\\~".contains(c)
+        });
     if plain {
         s.to_string()
+    } else if cfg!(windows) {
+        // cmd knows no single quotes; a file name holds no double ones.
+        format!("\"{s}\"")
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
@@ -1955,13 +2386,16 @@ impl StateHandle<'_> {
                 r.cancel.cancel();
             }
         }
-        s.column = sortable(&a).into_iter().next().or_else(|| {
-            a.snapshot
-                .assessment
-                .columns
-                .first()
-                .map(|c| c.path.clone())
-        });
+        // Another table's queries are not this one's.
+        let id = |a: &Archive| a.snapshot.dataset.meta.dataset_id.clone();
+        if s.current.as_ref().is_none_or(|c| id(c) != id(&a)) {
+            s.queries = String::new();
+        }
+        s.opened += 1;
+        s.declared = a.snapshot.assessment.config.keys.clone();
+        s.column = default_column(&a.snapshot, &s.queries);
+        s.column_picked = false;
+        s.planned = false;
         s.plan = SimPlan::default();
         s.projection = sim::project(&a.snapshot, &s.plan, None).ok();
         s.sample = None;
@@ -1983,17 +2417,37 @@ impl StateHandle<'_> {
         // The same table scanned again keeps the page, the column and the
         // plan in view (when the new snapshot still has them).
         let again = self.0.scan_uri.as_deref() == Some(uri) && self.0.current.is_some();
-        let kept = again.then(|| (self.0.view, self.0.column.clone(), self.0.plan.clone()));
+        let kept = again.then(|| {
+            let s = &self.0;
+            let column = s.column.clone().filter(|_| s.column_picked);
+            (s.view, column, s.plan.clone(), s.planned)
+        });
+        // Judged with the same keys again: those only the queries name stay
+        // the queries', not declared.
+        let keys_of = |a: &Archive| a.snapshot.assessment.config.keys.clone();
+        let same = again
+            && self
+                .0
+                .current
+                .as_ref()
+                .is_some_and(|c| keys_of(c) == keys_of(&a));
+        let declared = if same {
+            self.0.declared.clone()
+        } else {
+            req.keys.clone()
+        };
         self.set_current(a, Some(corecut_core::redact::scrub(uri)));
-        if let Some((view, column, plan)) = kept {
+        if let Some((view, column, plan, planned)) = kept {
             let s = &mut *self.0;
             if let Some(a) = s.current.clone() {
                 if column.as_ref().is_some_and(|c| sortable(&a).contains(c)) {
                     s.column = column;
+                    s.column_picked = true;
                 }
                 if sim::validate(&a.snapshot, &plan).is_ok() {
                     s.projection = sim::project(&a.snapshot, &plan, None).ok();
                     s.plan = plan;
+                    s.planned = planned;
                 }
             }
             s.view = view;
@@ -2002,7 +2456,11 @@ impl StateHandle<'_> {
         s.partial = partial;
         s.store = req.store().unwrap_or_default();
         s.scan_uri = Some(uri.to_string());
-        s.scan_options = req.clone();
+        s.scan_options = ScanRequest {
+            keys: declared.clone(),
+            ..req.clone()
+        };
+        s.declared = declared;
     }
 
     /// The same dataset, completed (a scan's second phase): keep the view,

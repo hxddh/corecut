@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::archive::Snapshot;
-use crate::keycodec::KeyKind;
 use crate::metrics::{self, fixed6};
 use crate::model::{ChunkRow, Dataset, Format};
 use crate::scope::{self, UNKNOWN_WRITER};
@@ -138,27 +137,13 @@ fn active_data(ds: &Dataset) -> impl Iterator<Item = &crate::model::FileRow> {
     ds.files.iter().filter(|f| f.is_live_data())
 }
 
-/// The largest sortable column (not Boolean, not a lineage column).
+/// The column writers are compared on: the first query key, else the one the
+/// data is visibly written by. Never just any column: how it is laid out
+/// would say nothing.
 fn key_column(s: &Snapshot) -> Option<(i32, String)> {
-    // The first query key; else the largest sortable column.
-    if let Some(k) = s.assessment.keys.keys.first() {
-        return Some((k.field_id, k.path.clone()));
-    }
-    s.assessment
-        .columns
-        .iter()
-        .filter(|c| {
-            !matches!(c.key_kind, KeyKind::Bool | KeyKind::Unsupported)
-                && !c.is_dead
-                && !c.is_system_lineage
-                && c.overlap.intervals > 0
-        })
-        .max_by(|a, b| {
-            a.compressed_bytes
-                .cmp(&b.compressed_bytes)
-                .then(b.field_id.cmp(&a.field_id))
-        })
-        .map(|c| (c.field_id, c.path.clone()))
+    let keys = &s.assessment.keys;
+    let k = keys.keys.first().or(keys.layout.as_ref())?;
+    Some((k.field_id, k.path.clone()))
 }
 
 fn median_u64(mut v: Vec<u64>) -> Option<u64> {
@@ -472,9 +457,22 @@ pub struct IndexCoverage {
     pub columns: Vec<String>,
     pub covered_fragments: u64,
     pub uncovered_fragments: u64,
+    /// Share covered: of the live rows, or of the fragments in archives
+    /// that do not count rows.
     #[serde(with = "fixed6")]
     pub coverage: f64,
     pub size_bytes: Option<u64>,
+    /// Live rows inside and outside the index.
+    #[serde(default)]
+    pub covered_rows: Option<u64>,
+    #[serde(default)]
+    pub uncovered_rows: Option<u64>,
+    /// Bytes a query through the index scans beside it.
+    #[serde(default)]
+    pub uncovered_bytes: Option<u64>,
+    /// A vector (or other non-scalar) index.
+    #[serde(default)]
+    pub vector: bool,
 }
 
 /// View 2's matrix mode.
@@ -565,19 +563,25 @@ pub fn fragment_matrix(s: &Snapshot) -> FragmentMatrix {
         .indices
         .iter()
         .map(|i| {
-            let n = i.covered_fragments + i.uncovered_fragments;
+            let (inside, n) = match (i.covered_rows, i.uncovered_rows) {
+                (Some(c), Some(u)) if c + u > 0 => (c, c + u),
+                _ => (
+                    i.covered_fragments,
+                    i.covered_fragments + i.uncovered_fragments,
+                ),
+            };
             IndexCoverage {
                 name: i.name.clone(),
                 kind: i.kind.clone(),
                 columns: i.fields.iter().map(name_of).collect(),
                 covered_fragments: i.covered_fragments,
                 uncovered_fragments: i.uncovered_fragments,
-                coverage: if n > 0 {
-                    i.covered_fragments as f64 / n as f64
-                } else {
-                    0.0
-                },
+                coverage: if n > 0 { inside as f64 / n as f64 } else { 0.0 },
                 size_bytes: i.size_bytes,
+                covered_rows: i.covered_rows,
+                uncovered_rows: i.uncovered_rows,
+                uncovered_bytes: i.uncovered_bytes,
+                vector: crate::sim::funnel::is_vector_index(&i.kind),
             }
         })
         .collect();

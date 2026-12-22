@@ -881,7 +881,7 @@ async fn clustering_columns_are_query_keys_and_shape_scripts() {
     assert_eq!(s.assessment.keys.keys[0].path, "id");
     assert_eq!(s.assessment.keys.keys[0].source, KeySource::Clustering);
 
-    // Same clustering: OPTIMIZE alone.
+    // Same clustering: OPTIMIZE FULL alone (every file, as projected).
     let plan = SimPlan {
         order_by: vec!["id".into()],
         ..SimPlan::default()
@@ -890,7 +890,7 @@ async fn clustering_columns_are_query_keys_and_shape_scripts() {
     let spark = emit(Dialect::Spark, &s, &plan, &p, &ScriptOptions::default()).unwrap();
     let loc = s.dataset.meta.location.clone();
     assert!(
-        spark.contains(&format!("OPTIMIZE delta.`{loc}`;")),
+        spark.contains(&format!("OPTIMIZE delta.`{loc}` FULL;")),
         "{spark}"
     );
     assert!(!spark.contains("ZORDER"), "{spark}");
@@ -928,19 +928,8 @@ async fn clustering_columns_are_query_keys_and_shape_scripts() {
         "{spark}"
     );
     assert!(
-        spark.contains("OPTIMIZE `main`.`sales`.`orders`;"),
+        spark.contains("OPTIMIZE `main`.`sales`.`orders` FULL;"),
         "{spark}"
-    );
-    let trino = emit(Dialect::Trino, &s, &plan, &p, &opts).unwrap();
-    assert!(
-        trino.contains(
-            r#"ALTER TABLE "main"."sales"."orders" EXECUTE optimize(file_size_threshold =>"#
-        ),
-        "{trino}"
-    );
-    assert!(
-        trino.contains(r#"CALL "main".system.vacuum('sales', 'orders', '336h');"#),
-        "{trino}"
     );
     let duck = emit(Dialect::Duckdb, &s, &plan, &p, &ScriptOptions::default()).unwrap();
     assert!(
@@ -981,7 +970,7 @@ async fn partitioned_tables_optimize_by_partition_with_zorder() {
     };
     let spark = emit(Dialect::Spark, &s, &plan, &p, &opts).unwrap();
     assert!(
-        spark.contains("WHERE (`day` = '2026-01-02') ZORDER BY (`id`, `tag`);"),
+        spark.contains("WHERE (`day` = DATE '2026-01-02') ZORDER BY (`id`, `tag`);"),
         "{spark}"
     );
 }

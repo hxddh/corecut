@@ -183,7 +183,36 @@ async fn load_json(ctx: &ScanCtx<'_>, key: &str) -> Result<Json> {
     serde_json::from_slice(&b).map_err(|e| CoreError::corrupt("iceberg", key, e))
 }
 
+/// Pick the current metadata file, and turn orphan analysis off unless it
+/// descends from every other one in its log window: files that only a newer
+/// or forked commit (another branch, a stale hint, an older `--metadata`)
+/// references would look like orphans.
 async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String, Json)> {
+    let (key, j) = pick_metadata(ctx, b).await?;
+    let number = |k: &str| {
+        ctx.rel(k)
+            .and_then(|r| r.strip_prefix("metadata/"))
+            .and_then(metadata_file_number)
+    };
+    let mut others = ctx
+        .listing
+        .iter()
+        .filter(|e| e.key != key && ctx.rel(&e.key).is_some_and(is_metadata_json))
+        .peekable();
+    if others.peek().is_some() && !descends_from_all(ctx, &key, &j) {
+        let newer = number(&key).is_some_and(|n| others.any(|e| number(&e.key) > Some(n)));
+        b.disable_orphans(if newer {
+            "a newer metadata file than the one read exists: files its snapshots added would look like orphans"
+        } else if ctx.opts.metadata.is_some() {
+            "metadata files outside the chosen file's history were found (another branch, catalog or failed commit?)"
+        } else {
+            "metadata files outside the chosen file's history were found (another branch, catalog or failed commit?); pass --metadata or open the table through its catalog for orphan analysis"
+        });
+    }
+    Ok((key, j))
+}
+
+async fn pick_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String, Json)> {
     if let Some(m) = &ctx.opts.metadata {
         let key = ctx.resolve(m).ok_or_else(|| {
             CoreError::Unsupported(format!("metadata file {} is in another store", scrub(m)))
@@ -196,21 +225,37 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
     if ctx.listed(&hint_key).is_some() {
         let raw = read_whole(ctx, &hint_key).await?;
         let text = String::from_utf8_lossy(&raw).trim().to_string();
-        let mut names = Vec::new();
-        if text.chars().all(|c| c.is_ascii_digit()) && !text.is_empty() {
-            names.push(format!("metadata/v{text}.metadata.json"));
-            names.push(format!("metadata/v{text}.gz.metadata.json"));
-            names.push(format!("metadata/v{text}.metadata.json.gz"));
+        let versioned = |v: u64| {
+            ["metadata.json", "gz.metadata.json", "metadata.json.gz"]
+                .iter()
+                .map(|ext| ctx.key(&format!("metadata/v{v}.{ext}")))
+                .find(|k| ctx.listed(k).is_some())
+        };
+        let mut found = None;
+        if let Ok(hinted) = text.parse::<u64>() {
+            // The hint is written after the commit and may lag: roll forward
+            // while a next version exists, as Iceberg does.
+            let mut v = hinted;
+            found = versioned(v);
+            while let Some(next) = found.as_ref().and_then(|_| versioned(v + 1)) {
+                found = Some(next);
+                v += 1;
+            }
+            b.metadata_resolution = Some(if v == hinted {
+                "metadata/version-hint.text".into()
+            } else {
+                format!("metadata/version-hint.text (stale: names v{hinted}, v{v} is newer)")
+            });
         } else {
-            names.push(format!("metadata/{text}"));
-        }
-        for n in names {
-            let k = ctx.key(&n);
+            let k = ctx.key(&format!("metadata/{text}"));
             if ctx.listed(&k).is_some() {
                 b.metadata_resolution = Some("metadata/version-hint.text".into());
-                let j = load_json(ctx, &k).await?;
-                return Ok((k, j));
+                found = Some(k);
             }
+        }
+        if let Some(k) = found {
+            let j = load_json(ctx, &k).await?;
+            return Ok((k, j));
         }
     }
     // Heuristic: highest numbered metadata files, then last-sequence-number.
@@ -231,7 +276,6 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
             .and_then(|r| r.strip_prefix("metadata/"))
             .and_then(metadata_file_number)
     };
-    let ambiguous = candidates.len() > 1;
     let max_num = candidates.iter().filter_map(|e| num(e)).max();
     let pick: Vec<&crate::probe::ListEntry> = match max_num {
         Some(m) => candidates
@@ -263,15 +307,6 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
         warn::METADATA_HEURISTIC,
         "current metadata chosen heuristically; pass --metadata for catalog-managed tables",
     );
-    // Another branch or catalog may own a commit in the same place: files
-    // only it references would look like orphans. Orphan analysis stays on
-    // only when the chosen file descends from every other metadata file in
-    // its log window (none newer, none forked off).
-    if ambiguous && !descends_from_all(ctx, &key, &j) {
-        b.disable_orphans(
-            "metadata files outside the chosen file's history were found (another branch, catalog or failed commit?); pass --metadata or open the table through its catalog for orphan analysis",
-        );
-    }
     Ok((key, j))
 }
 
@@ -361,6 +396,41 @@ fn walk_type(b: &mut Builder, ty: &Json, id: Option<i32>, name: &str, path: &str
             }
         }
         _ => {}
+    }
+}
+
+/// The settings a maintenance script respects: snapshot retention and the
+/// default partition spec.
+fn maintenance(md: &Json) -> crate::model::Maintenance {
+    let prop = |name: &str| -> Option<u64> {
+        let v = md.get("properties")?.get(name)?;
+        v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())
+    };
+    let default = md.get("default-spec-id").and_then(Json::as_i64);
+    let fields = md
+        .get("partition-specs")
+        .and_then(Json::as_array)
+        .and_then(|v| {
+            v.iter()
+                .find(|s| s.get("spec-id").and_then(Json::as_i64) == default)
+        })
+        .and_then(|s| s.get("fields"))
+        .or_else(|| md.get("partition-spec"))
+        .and_then(Json::as_array);
+    crate::model::Maintenance {
+        snapshot_max_age_ms: prop("history.expire.max-snapshot-age-ms"),
+        min_snapshots: prop("history.expire.min-snapshots-to-keep"),
+        partition_fields: fields
+            .into_iter()
+            .flatten()
+            .filter_map(|f| {
+                Some(crate::model::PartitionField {
+                    name: f.get("name")?.as_str()?.to_string(),
+                    source_id: f.get("source-id")?.as_i64()? as i32,
+                    transform: f.get("transform")?.as_str()?.to_ascii_lowercase(),
+                })
+            })
+            .collect(),
     }
 }
 
@@ -538,6 +608,33 @@ fn avro_to_json(v: &Avro) -> Json {
     }
 }
 
+/// The most one Avro block may inflate to, and one record may allocate.
+/// Writers cut blocks at 16 to 64 KB.
+const MAX_AVRO_BLOCK: usize = 128 << 20;
+/// The most records one manifest or manifest list may hold (their files are
+/// cut at about 8 MB: some 100,000 entries).
+const MAX_AVRO_RECORDS: usize = 2_000_000;
+
+/// The records of an Avro file, one at a time and bounded: a small file
+/// cannot inflate past [`MAX_AVRO_BLOCK`] at once or yield more than
+/// [`MAX_AVRO_RECORDS`].
+fn avro_records<'a>(bytes: &'a [u8], key: &'a str) -> Result<impl Iterator<Item = Result<Avro>>> {
+    // One setting for the process, fixed by its first use.
+    apache_avro::util::max_allocation_bytes(MAX_AVRO_BLOCK);
+    let reader =
+        apache_avro::Reader::new(bytes).map_err(|e| CoreError::corrupt("iceberg", key, e))?;
+    Ok(reader.enumerate().map(move |(i, r)| {
+        if i >= MAX_AVRO_RECORDS {
+            return Err(CoreError::corrupt(
+                "iceberg",
+                key,
+                format!("more than {MAX_AVRO_RECORDS} records"),
+            ));
+        }
+        r.map_err(|e| CoreError::corrupt("iceberg", key, e))
+    }))
+}
+
 /// A manifest's entries, decoded one record at a time: a large manifest's
 /// statistics maps never sit in memory as a whole tree.
 fn read_manifest(
@@ -546,22 +643,20 @@ fn read_manifest(
     plan: Option<&StatsPlan>,
     extra: &mut HashMap<i32, u64>,
 ) -> Result<Vec<ManifestEntry>> {
-    let reader =
-        apache_avro::Reader::new(bytes).map_err(|e| CoreError::corrupt("iceberg", key, e))?;
     let mut out = Vec::new();
-    for r in reader {
-        let r = r.map_err(|e| CoreError::corrupt("iceberg", key, e))?;
-        out.extend(parse_manifest_with(std::slice::from_ref(&r), plan, extra));
+    for r in avro_records(bytes, key)? {
+        out.extend(parse_manifest_with(std::slice::from_ref(&r?), plan, extra));
     }
     Ok(out)
 }
 
-fn read_avro(bytes: &[u8], key: &str) -> Result<Vec<Avro>> {
-    let reader =
-        apache_avro::Reader::new(bytes).map_err(|e| CoreError::corrupt("iceberg", key, e))?;
-    reader
-        .map(|r| r.map_err(|e| CoreError::corrupt("iceberg", key, e)))
-        .collect()
+/// A manifest list's entries, one record at a time.
+fn read_manifest_list(bytes: &[u8], key: &str) -> Result<Vec<ManifestRef>> {
+    let mut out = Vec::new();
+    for r in avro_records(bytes, key)? {
+        out.extend(parse_manifest_list(std::slice::from_ref(&r?)));
+    }
+    Ok(out)
 }
 
 /// One entry of a manifest list.
@@ -782,6 +877,138 @@ fn parse_snapshots(md: &Json) -> Vec<Snap> {
         .collect()
 }
 
+/// The time transforms of each partition spec: partition field name to
+/// `year`, `month`, `day` or `hour`. Specs without one are absent.
+#[derive(Debug, Default)]
+struct TimeTransforms {
+    by_spec: HashMap<i32, HashMap<String, String>>,
+    /// The spec of a table that never had another: what manifests that do
+    /// not record a spec id use.
+    only: Option<HashMap<String, String>>,
+}
+
+fn time_transforms(md: &Json) -> TimeTransforms {
+    let list = |v: &Json| -> HashMap<String, String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| {
+                let t = f.get("transform")?.as_str()?.to_ascii_lowercase();
+                matches!(t.as_str(), "year" | "month" | "day" | "hour")
+                    .then(|| Some((f.get("name")?.as_str()?.to_string(), t)))?
+            })
+            .collect()
+    };
+    let mut specs: Vec<(i32, HashMap<String, String>)> = md
+        .get("partition-specs")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| Some((s.get("spec-id")?.as_i64()? as i32, list(s.get("fields")?))))
+        .collect();
+    if specs.is_empty()
+        && let Some(s) = md.get("partition-spec")
+    {
+        specs.push((0, list(s)));
+    }
+    let only = match specs.as_slice() {
+        [(_, t)] if !t.is_empty() => Some(t.clone()),
+        _ => None,
+    };
+    TimeTransforms {
+        only,
+        by_spec: specs.into_iter().filter(|(_, t)| !t.is_empty()).collect(),
+    }
+}
+
+/// Partition JSON with the ordinals of time transforms (days since 1970)
+/// written as Iceberg shows them: `2026`, `2026-01`, `2026-01-02`,
+/// `2026-01-02-15`.
+fn show_time_partition(json: &str, transforms: &HashMap<String, String>) -> String {
+    let Ok(Json::Object(mut m)) = serde_json::from_str::<Json>(json) else {
+        return json.to_string();
+    };
+    for (k, v) in &mut m {
+        if let (Some(t), Some(n)) = (transforms.get(k), v.as_i64())
+            && let Some(shown) = show_ordinal(t, n)
+        {
+            *v = Json::String(shown);
+        }
+    }
+    Json::Object(m).to_string()
+}
+
+fn show_ordinal(transform: &str, n: i64) -> Option<String> {
+    let secs = |s: i64, fmt: &str| {
+        n.checked_mul(s)
+            .and_then(|x| chrono::DateTime::from_timestamp(x, 0))
+            .map(|d| d.format(fmt).to_string())
+    };
+    match transform {
+        "year" => Some(format!("{:04}", n.checked_add(1970)?)),
+        "month" => Some(format!(
+            "{:04}-{:02}",
+            n.div_euclid(12).checked_add(1970)?,
+            n.rem_euclid(12) + 1
+        )),
+        "day" => secs(86_400, "%Y-%m-%d"),
+        "hour" => secs(3_600, "%Y-%m-%d-%H"),
+        _ => None,
+    }
+}
+
+/// One level of `schema.name-mapping.default`: a name to its field id and
+/// the names below it.
+#[derive(Debug, Default)]
+struct NameMapping(HashMap<String, (Option<i32>, NameMapping)>);
+
+impl NameMapping {
+    fn parse(v: &Json) -> Self {
+        let mut m = HashMap::new();
+        for f in v.as_array().into_iter().flatten() {
+            let id = f
+                .get("field-id")
+                .and_then(Json::as_i64)
+                .and_then(|i| i32::try_from(i).ok());
+            for n in f
+                .get("names")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(n) = n.as_str() {
+                    let below = f.get("fields").map(Self::parse).unwrap_or_default();
+                    m.insert(n.to_string(), (id, below));
+                }
+            }
+        }
+        Self(m)
+    }
+
+    /// The field id of a leaf, from its Parquet path. Between a list or map
+    /// and its `element`, `key` or `value` Parquet has a repeated group.
+    fn id(&self, path: &[String]) -> Option<i32> {
+        let (first, rest) = path.split_first()?;
+        let at = |(id, below): &(Option<i32>, NameMapping), rest: &[String]| {
+            if rest.is_empty() { *id } else { below.id(rest) }
+        };
+        if let Some(f) = self.0.get(first) {
+            return at(f, rest);
+        }
+        if self.0.len() == 1
+            && let Some(element) = self.0.get("element")
+        {
+            // Writers name the element as they like (`item`, `array`).
+            let grouped = matches!(first.as_str(), "list" | "bag") && !rest.is_empty();
+            return at(element, if grouped { &rest[1..] } else { rest });
+        }
+        if self.0.contains_key("key") && self.0.contains_key("value") {
+            return self.0.get(rest.first()?).and_then(|f| at(f, &rest[1..]));
+        }
+        None
+    }
+}
+
 /// Paths of referenced metadata-type files.
 fn metadata_refs(md: &Json) -> Vec<String> {
     let mut out = Vec::new();
@@ -844,6 +1071,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     register_schema(b, &md);
     let schema_ids = b.fields.ids();
     b.table_keys = table_keys(&md);
+    b.maintenance = maintenance(&md);
 
     let snaps = parse_snapshots(&md);
     let mut refs: BTreeMap<i64, Vec<String>> = BTreeMap::new();
@@ -885,7 +1113,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                 CoreError::Unsupported(format!("{} is in another store", scrub(&p)))
             })?;
             let bytes = read_whole(ctx, &key).await?;
-            crate::scan::decode(move || Ok(parse_manifest_list(&read_avro(&bytes, &key)?))).await
+            crate::scan::decode(move || read_manifest_list(&bytes, &key)).await
         })
         .await?;
     let mut list_map: HashMap<String, Vec<ManifestRef>> = HashMap::new();
@@ -898,6 +1126,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
             Err(e) => {
                 incomplete = true;
+                b.partial = true;
                 b.warn(
                     warn::FILE_PROBE_FAILED,
                     format!("manifest list {} unreadable: {}", scrub(&p), e.code()),
@@ -1015,6 +1244,7 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
             Err(e) => {
                 incomplete = true;
+                b.partial = true;
                 b.warn(
                     warn::FILE_PROBE_FAILED,
                     format!("manifest {} unreadable: {}", scrub(&p), e.code()),
@@ -1065,6 +1295,8 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             f.1 |= is_cur;
         }
     }
+    let transforms = time_transforms(&md);
+    let mut shown: HashMap<(Option<i32>, String), String> = HashMap::new();
     // Entries are moved out of the manifests, not copied (a large table has
     // millions). A file listed by several manifests keeps the copy from a
     // current manifest (which has statistics and current partition spec).
@@ -1086,6 +1318,16 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
                 e.snapshot_id = added_by;
             }
             e.spec_id = spec;
+            if let Some(t) = spec.map_or(transforms.only.as_ref(), |s| transforms.by_spec.get(&s))
+                && let Some(p) = e.partition.take()
+            {
+                e.partition = Some(
+                    shown
+                        .entry((spec, p))
+                        .or_insert_with_key(|(_, p)| show_time_partition(p, t))
+                        .clone(),
+                );
+            }
             // Only the current table's files become chunks: statistics of
             // historical entries would only take memory.
             if !is_cur {
@@ -1351,6 +1593,12 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     let page_keys = &page_keys;
+    // How files written without field ids (`add_files`) name the fields.
+    let names: Option<NameMapping> = props
+        .and_then(|o| o.get("schema.name-mapping.default"))
+        .and_then(Json::as_str)
+        .and_then(|s| serde_json::from_str::<Json>(s).ok())
+        .map(|j| NameMapping::parse(&j));
     ctx.probe_each(
         probes,
         |(_, key, size)| {
@@ -1360,7 +1608,9 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         |(id, _, _), r| match r {
             Ok(None) => b.files[id as usize].probe = ProbeStatus::ZeroByte,
             Ok(Some((size, footer, pages))) => {
-                super::parquet::add_footer(b, id, size, footer, pages);
+                super::parquet::add_footer_with(b, id, size, footer, pages, &|md, reg| {
+                    super::parquet::register_fields(md, reg, &|p| names.as_ref()?.id(p))
+                });
             }
             Err(e) => b.record_failure(id, &e),
         },
@@ -1991,5 +2241,56 @@ mod tests {
         assert_eq!(iceberg_key_kind("decimal(10,2)"), KeyKind::Decimal);
         assert_eq!(iceberg_key_kind("timestamptz"), KeyKind::Temporal);
         assert_eq!(iceberg_key_kind("variant"), KeyKind::Unsupported);
+    }
+
+    /// An Avro file of one deflate block holding `count` records of `data`.
+    fn avro(schema: &str, count: i64, data: &[u8]) -> Vec<u8> {
+        fn long(out: &mut Vec<u8>, v: i64) {
+            let mut z = ((v << 1) ^ (v >> 63)) as u64;
+            while z >= 0x80 {
+                out.push(z as u8 | 0x80);
+                z >>= 7;
+            }
+            out.push(z as u8);
+        }
+        let mut out = b"Obj\x01".to_vec();
+        long(&mut out, 2);
+        for (k, v) in [("avro.schema", schema), ("avro.codec", "deflate")] {
+            long(&mut out, k.len() as i64);
+            out.extend(k.as_bytes());
+            long(&mut out, v.len() as i64);
+            out.extend(v.as_bytes());
+        }
+        long(&mut out, 0);
+        out.extend([7u8; 16]);
+        let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut z, data).unwrap();
+        let z = z.finish().unwrap();
+        long(&mut out, count);
+        long(&mut out, z.len() as i64);
+        out.extend(z);
+        out.extend([7u8; 16]);
+        out
+    }
+
+    #[test]
+    fn a_small_manifest_list_cannot_inflate_without_bound() {
+        const LIST: &str = r#"{"type":"record","name":"manifest_file","fields":[
+            {"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},
+            {"name":"partition_spec_id","type":"int"},{"name":"content","type":"int"}]}"#;
+        let one = [2, b'x', 2, 0, 0];
+        let read = |b: Vec<u8>| read_manifest_list(&b, "k").map(|v| v.len());
+        assert_eq!(read(avro(LIST, 3, &one.repeat(3))).unwrap(), 3);
+        // One block of 200 MB of nothing, 1 MB in the file.
+        let mut data = vec![0; 200 << 20];
+        data[..5].copy_from_slice(&one);
+        let list = avro(LIST, 1, &data);
+        assert!(list.len() < 2 << 20);
+        let e = read(list).unwrap_err().to_string();
+        assert!(e.contains(&MAX_AVRO_BLOCK.to_string()), "{e}");
+        // More records than any manifest list holds.
+        let n = MAX_AVRO_RECORDS + 1;
+        let e = read(avro(LIST, n as i64, &one.repeat(n))).unwrap_err();
+        assert!(e.to_string().contains("more than"), "{e}");
     }
 }

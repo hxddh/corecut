@@ -4,12 +4,14 @@ use std::fmt::Write;
 
 use corecut_core::forensics::{Forensics, FragmentMatrix, PartitionHeat};
 use corecut_core::metrics::ratio_str;
+use corecut_core::prove::{Proof, Verdict};
 use corecut_core::report::{ColumnPhysics, DiffReport, FileDetail, Overview};
 use corecut_core::scan::DryRunEstimate;
 use corecut_core::scope::{ScopeChoices, ScopeSummary};
 use corecut_core::sim::sample::SampleReport;
 use corecut_core::sim::{AutoPlan, Projection};
 use corecut_core::sql::QueryResult;
+use corecut_core::workload::{QueryReads, QueryView, ReadsBasis};
 
 pub fn bytes(n: u64) -> String {
     const U: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -24,6 +26,37 @@ pub fn bytes(n: u64) -> String {
     } else {
         format!("{v:.1} {}", U[i])
     }
+}
+
+/// A name, path or value from the dataset on one line: line breaks and other
+/// control characters, and those that reorder text, are shown as `\u{…}`.
+/// Everything the dataset's writer chose goes through this, so it can
+/// neither forge a line of this output nor a CI workflow command.
+pub fn one_line(s: &str) -> String {
+    let odd = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !s.contains(odd) {
+        return s.to_string();
+    }
+    s.chars()
+        .map(|c| {
+            if odd(c) {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// [`one_line`] of each, joined.
+fn names<S: AsRef<str>>(v: &[S], sep: &str) -> String {
+    v.iter()
+        .map(|s| one_line(s.as_ref()))
+        .collect::<Vec<_>>()
+        .join(sep)
 }
 
 fn signed_bytes(n: i64) -> String {
@@ -43,6 +76,15 @@ fn opt(v: Option<f64>) -> String {
     v.map(|x| format!("{x:.3}")).unwrap_or_else(|| "–".into())
 }
 
+/// A health score, or that there is none.
+pub fn health(assessed: bool, score: u32) -> String {
+    if assessed {
+        format!("{score}/100")
+    } else {
+        "not assessed".into()
+    }
+}
+
 /// The overview; `archive` is the snapshot's file, named in the next
 /// step (a scan without `-o` suggests writing one).
 pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
@@ -52,12 +94,14 @@ pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
     let _ = writeln!(
         s,
         "Corecut · {:?} {} · {}",
-        d.format, d.format_version, d.location
+        d.format,
+        one_line(&d.format_version),
+        one_line(&d.location)
     );
     let _ = writeln!(
         s,
-        "Health {}/100   Data {} in {} files   Rows {}   Probe read {} ({})",
-        o.health_score,
+        "Health {}   Data {} in {} files   Rows {}   Probe read {} ({})",
+        health(o.assessed, o.health_score),
         bytes(t.active_data_bytes),
         t.active_data_files,
         t.rows,
@@ -82,10 +126,15 @@ pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
     }
     let _ = writeln!(s, "{}", keys_line(&o.keys));
     if d.partial {
-        let _ = writeln!(s, "PARTIAL: the probe budget stopped the scan early");
+        let _ = writeln!(
+            s,
+            "PARTIAL: part of the table was not read (see warnings); the figures cover what was"
+        );
     }
     let _ = writeln!(s, "\nFindings");
-    if o.findings.is_empty() {
+    if !o.assessed {
+        let _ = writeln!(s, "  not assessed: nothing of the table could be read");
+    } else if o.findings.is_empty() {
         let _ = writeln!(s, "  none");
     }
     for f in &o.findings {
@@ -94,14 +143,14 @@ pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
             "  {:<8} {:?} {} — {} of {} ({}){}  [{}]",
             format!("{:?}", f.severity).to_uppercase(),
             f.rule,
-            f.title,
+            one_line(&f.title),
             bytes(f.affected_bytes),
             bytes(f.base_bytes),
             pct(f.ratio),
             f.reclaimable_bytes
                 .map(|b| format!(", reclaim {}", bytes(b)))
                 .unwrap_or_default(),
-            f.evidence_sql_id
+            one_line(&f.evidence_sql_id)
         );
         if !f.columns.is_empty() {
             let _ = writeln!(s, "           on {}", column_list(&f.columns));
@@ -174,46 +223,57 @@ pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
         let _ = writeln!(s, "\nNext: {next}");
     }
     for w in &o.warnings {
-        let _ = writeln!(s, "warning {}: {}", w.code, w.message);
+        let _ = writeln!(s, "warning {}: {}", one_line(&w.code), one_line(&w.message));
     }
     s
 }
 
-/// The command worth running next, from the findings.
-/// A shell word: as it is when it is safe, else in single quotes.
+/// A shell word: as it is when it is safe, else quoted.
 fn sh_quote(s: &str) -> String {
+    let s = one_line(s);
     if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c))
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || "-_./=:@%+,".contains(c)
+                || cfg!(windows) && "\\~".contains(c)
+        })
     {
         s.to_string()
+    } else if cfg!(windows) {
+        // cmd knows no single quotes; a file name holds no double ones.
+        format!("\"{s}\"")
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 
+/// The command worth running next, from the findings.
 fn next_step(o: &Overview, archive: Option<&std::path::Path>) -> Option<String> {
+    use corecut_core::model::Format;
     use corecut_core::rules::RuleId;
     let arc = archive
         .map(|p| sh_quote(&p.display().to_string()))
         .unwrap_or_else(|| "<archive written with -o>".into());
+    let found = |rules: &[RuleId]| o.findings.iter().any(|f| rules.contains(&f.rule));
+    // Lance is maintained, not sorted: no key is needed to plan it.
+    if o.dataset.format == Format::Lance {
+        return found(&[RuleId::R4, RuleId::R5, RuleId::R6, RuleId::R7])
+            .then(|| format!("corecut sim {arc} --emit-sql lance-maintenance"));
+    }
     if o.keys.keys.is_empty() && !o.keys.candidates.is_empty() {
         return Some(format!(
             "corecut inspect {arc} --key {}   (say which column queries filter on)",
-            o.keys.candidates[0]
+            sh_quote(&o.keys.candidates[0])
         ));
     }
-    let rewrite = [
+    if !found(&[
         RuleId::R1,
         RuleId::R2,
         RuleId::R3,
         RuleId::R4,
         RuleId::R6,
         RuleId::R7,
-    ]
-    .iter()
-    .any(|r| o.findings.iter().any(|f| f.rule == *r));
-    if !rewrite {
+    ]) {
         return None;
     }
     // The plan sorts by the query key (sim does by default): a compaction
@@ -222,7 +282,11 @@ fn next_step(o: &Overview, archive: Option<&std::path::Path>) -> Option<String> 
     if let Some(k) = o.keys.keys.first() {
         cmd.push_str(&format!(" --order-by {}", sh_quote(&k.path)));
     }
-    cmd.push_str(" --emit-sql spark");
+    cmd.push_str(match o.dataset.format {
+        Format::Parquet => " --emit-sql duckdb",
+        Format::Iceberg => " --emit-sql iceberg --table CATALOG.NAMESPACE.TABLE",
+        _ => " --emit-sql spark",
+    });
     Some(cmd)
 }
 
@@ -233,7 +297,13 @@ pub fn keys_line(k: &corecut_core::keys::QueryKeys) -> String {
         let mut line =
             "Query keys: none known — order is not judged; declare them with --key".to_string();
         if !k.candidates.is_empty() {
-            line.push_str(&format!(" (candidates: {})", k.candidates.join(", ")));
+            line.push_str(&format!(" (candidates: {})", names(&k.candidates, ", ")));
+        }
+        if let Some(l) = &k.layout {
+            line.push_str(&format!(
+                "; the data is written in {} order, which does not say queries filter on it",
+                l.path
+            ));
         }
         line
     } else {
@@ -249,18 +319,19 @@ pub fn keys_line(k: &corecut_core::keys::QueryKeys) -> String {
                     KeySource::Clustering => "clustering column",
                     KeySource::Inferred => "inferred from the layout",
                 };
-                format!("{} ({src})", q.path)
+                format!("{} ({src})", one_line(&q.path))
             })
             .collect();
         format!("Query keys: {}", names.join(", "))
     };
     if !k.unknown.is_empty() {
-        s.push_str(&format!("; no such column: {}", k.unknown.join(", ")));
+        s.push_str(&format!("; no such column: {}", names(&k.unknown, ", ")));
     }
     s
 }
 
 fn truncate(s: &str, n: usize) -> String {
+    let s = one_line(s);
     if s.chars().count() <= n {
         s.to_string()
     } else {
@@ -270,6 +341,7 @@ fn truncate(s: &str, n: usize) -> String {
 
 /// Keeps the trailing end of a long path or URI so the table name stays visible.
 fn truncate_tail(s: &str, n: usize) -> String {
+    let s = one_line(s);
     let len = s.chars().count();
     if len <= n {
         s.to_string()
@@ -284,7 +356,7 @@ pub fn column(p: &ColumnPhysics) -> String {
     let _ = writeln!(
         s,
         "{} ({:?})  {} in {} row groups  a lookup reads {}  ({} row groups overlap on average)",
-        c.path,
+        one_line(&c.path),
         c.key_kind,
         bytes(c.compressed_bytes),
         c.chunks,
@@ -326,7 +398,7 @@ pub fn column(p: &ColumnPhysics) -> String {
                 .map(|(a, b)| ratio_str(b - a))
                 .unwrap_or_else(|| "–".into()),
             bytes(v.compressed_bytes),
-            v.path
+            one_line(&v.path)
         );
     }
     s
@@ -339,17 +411,17 @@ pub fn file(f: &FileDetail) -> String {
         s,
         "file {} {}  {:?} {:?}  {}  rows {}  probe {}",
         x.file_id,
-        x.path,
+        one_line(&x.path),
         x.kind,
         x.reachability,
         bytes(x.size_bytes),
         x.row_count
             .map(|r| r.to_string())
             .unwrap_or_else(|| "–".into()),
-        String::from(x.probe.clone())
+        one_line(&String::from(x.probe.clone()))
     );
     if let Some(w) = &x.writer {
-        let _ = writeln!(s, "writer {w}");
+        let _ = writeln!(s, "writer {}", one_line(w));
     }
     for c in &f.chunks {
         let _ = writeln!(
@@ -358,8 +430,8 @@ pub fn file(f: &FileDetail) -> String {
             c.unit_ordinal,
             c.field_id,
             bytes(c.compressed_bytes),
-            c.codec.as_deref().unwrap_or_default(),
-            c.encodings.join(",")
+            one_line(c.codec.as_deref().unwrap_or_default()),
+            one_line(&c.encodings.join(","))
         );
     }
     s
@@ -370,12 +442,15 @@ pub fn diff(d: &DiffReport) -> String {
     let _ = writeln!(
         s,
         "before {}  →  after {}",
-        d.before.dataset.location, d.after.dataset.location
+        one_line(&d.before.dataset.location),
+        one_line(&d.after.dataset.location)
     );
     let _ = writeln!(
         s,
         "health {} → {} ({:+})",
-        d.before.health_score, d.after.health_score, d.delta.health_score
+        health(d.before.assessed, d.before.health_score),
+        health(d.after.assessed, d.after.health_score),
+        d.delta.health_score
     );
     let _ = writeln!(
         s,
@@ -424,12 +499,12 @@ pub fn diff(d: &DiffReport) -> String {
             bytes(at.added_delete_bytes)
         );
         for c in &at.causes {
-            let _ = writeln!(s, "  {}", c.sentence());
+            let _ = writeln!(s, "  {}", one_line(&c.sentence()));
             for w in c.writers.iter().skip(1) {
                 let _ = writeln!(
                     s,
                     "    writer {}  {}  {} files  {}",
-                    w.name,
+                    one_line(&w.name),
                     pct(w.share),
                     w.files,
                     bytes(w.bytes)
@@ -439,7 +514,7 @@ pub fn diff(d: &DiffReport) -> String {
                 let _ = writeln!(
                     s,
                     "    partition {}  {}  {} files  {}",
-                    p.name,
+                    one_line(&p.name),
                     pct(p.share),
                     p.files,
                     bytes(p.bytes)
@@ -447,11 +522,11 @@ pub fn diff(d: &DiffReport) -> String {
             }
         }
         if let Some(n) = &at.note {
-            let _ = writeln!(s, "  note: {n}");
+            let _ = writeln!(s, "  note: {}", one_line(n));
         }
     }
     for w in &d.warnings {
-        let _ = writeln!(s, "warning {}: {}", w.code, w.message);
+        let _ = writeln!(s, "warning {}: {}", one_line(&w.code), one_line(&w.message));
     }
     s
 }
@@ -464,15 +539,15 @@ pub fn query(q: &QueryResult) -> String {
         .map(|r| {
             r.iter()
                 .map(|v| match v {
-                    serde_json::Value::String(x) => x.clone(),
+                    serde_json::Value::String(x) => one_line(x),
                     serde_json::Value::Null => "NULL".into(),
                     other => other.to_string(),
                 })
                 .collect()
         })
         .collect();
-    let widths: Vec<usize> = q
-        .columns
+    let columns: Vec<String> = q.columns.iter().map(|c| one_line(c)).collect();
+    let widths: Vec<usize> = columns
         .iter()
         .enumerate()
         .map(|(i, c)| {
@@ -492,7 +567,7 @@ pub fn query(q: &QueryResult) -> String {
             .collect::<Vec<_>>()
             .join(" │ ")
     };
-    let _ = writeln!(s, "{}", line(&q.columns));
+    let _ = writeln!(s, "{}", line(&columns));
     let _ = writeln!(
         s,
         "{}",
@@ -569,36 +644,40 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
     }
     // What a query on the sort key reads: the number that matters.
     for c in p.columns.iter().filter(|c| c.sort_position.is_some()) {
-        let (b, a, inside) = match (c.intra_ebsf_before, c.intra_ebsf_after) {
-            (Some(b), Some(a)) => (Some(b), Some(a), " inside a partition"),
-            _ => (c.ebsf_before, c.ebsf_after, ""),
-        };
-        if let (Some(b), Some(a)) = (b, a) {
-            let _ = writeln!(
+        if let (Some(b), Some(a)) = (c.ebsf_before, c.ebsf_after) {
+            let _ = write!(
                 s,
-                "  a lookup on {}{} reads {} → {} of it",
-                c.path,
-                inside,
+                "  a lookup on {} reads {} → {} of it",
+                one_line(&c.path),
                 pct(b),
                 pct(a)
             );
+            if let (Some(b), Some(a)) = (c.intra_ebsf_before, c.intra_ebsf_after) {
+                let _ = write!(
+                    s,
+                    "; {} → {} of its partition when named too",
+                    pct(b),
+                    pct(a)
+                );
+            }
+            s.push('\n');
         }
     }
     match (p.payback_queries, &p.payback_note) {
         (Some(q), _) => {
             let _ = writeln!(
                 s,
-                "  the rewrite ({} read and written) pays back after ~{q} such lookups",
+                "  the rewrite ({} read and written) pays back after ~{q} such queries",
                 bytes(p.rewrite_bytes)
             );
         }
         (None, Some(n)) => {
-            let _ = writeln!(s, "  {n}");
+            let _ = writeln!(s, "  {}", one_line(n));
         }
         _ => {}
     }
     for c in p.columns.iter().filter(|c| c.bloom) {
-        let _ = writeln!(s, "  Bloom filter on {}", c.path);
+        let _ = writeln!(s, "  Bloom filter on {}", one_line(&c.path));
     }
     if let Some(sg) = &p.surgical {
         let _ = writeln!(
@@ -624,9 +703,12 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
         }
     }
     if let Some(f) = &p.funnel {
-        let one = |col: &str, op: corecut_core::sim::QueryOp, pct: u32| match op {
-            corecut_core::sim::QueryOp::Point => format!("{col} = ?"),
-            corecut_core::sim::QueryOp::Range => format!("{col} in a {pct}% range"),
+        let one = |col: &str, op: corecut_core::sim::QueryOp, pct: u32| {
+            let col = one_line(col);
+            match op {
+                corecut_core::sim::QueryOp::Point => format!("{col} = ?"),
+                corecut_core::sim::QueryOp::Range => format!("{col} in a {pct}% range"),
+            }
         };
         let q = if f.query.predicates.is_empty() {
             one(&f.column, f.query.op, f.query.range_pct)
@@ -687,7 +769,7 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
             }
         }
         for n in &f.notes {
-            let _ = writeln!(s, "    ({n})");
+            let _ = writeln!(s, "    ({})", one_line(n));
         }
     }
     if !p.assumptions.is_empty() {
@@ -696,48 +778,159 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
             let _ = writeln!(
                 s,
                 "    {}{}",
-                a.value,
+                one_line(&a.value),
                 if a.measured { "  (measured)" } else { "" }
             );
         }
     }
     for n in &p.notes {
-        let _ = writeln!(s, "  note: {n}");
+        let _ = writeln!(s, "  note: {}", one_line(n));
     }
     s
 }
 
-/// Predicted against actual, after a rewrite.
-pub fn prediction_check(c: &corecut_core::sim::PredictionCheck) -> String {
+/// What each query reads, now and after a plan.
+pub fn queries(v: &[QueryView]) -> String {
     let mut s = String::new();
-    let _ = writeln!(
-        s,
-        "Prediction vs the snapshot after: {}",
-        if c.within {
-            "within 25%"
-        } else {
-            "off by more than 25%"
+    let _ = writeln!(s, "What your queries read (bytes, every column selected)");
+    let reads = |r: &QueryReads| {
+        format!(
+            "{} of {} ({}), {} row groups in {} files",
+            bytes(r.bytes),
+            bytes(r.total_bytes),
+            pct(r.share()),
+            r.units,
+            r.files
+        )
+    };
+    for q in v {
+        let _ = writeln!(s, "  {}", one_line(&q.text));
+        if let Some(r) = &q.reads {
+            let _ = writeln!(s, "    now       {}", reads(r));
+            if r.delete_bytes > 0 {
+                let _ = writeln!(
+                    s,
+                    "              {} of it delete files",
+                    bytes(r.delete_bytes)
+                );
+            }
+            if !r.unpruned.is_empty() {
+                let _ = writeln!(
+                    s,
+                    "    skips nothing by {}",
+                    one_line(&r.unpruned.join(", "))
+                );
+            }
         }
-    );
-    let row =
-        |s: &mut String, name: &str, c: &corecut_core::sim::Checked, f: &dyn Fn(f64) -> String| {
+        if let Some(p) = &q.predicted {
             let _ = writeln!(
                 s,
-                "  {:<22} predicted {:>12}   actual {:>12}   {}",
-                name,
-                f(c.predicted),
-                f(c.actual),
-                match (c.error, c.in_points) {
-                    (Some(e), true) => format!("{:+.1} pts", e * 100.0),
-                    (Some(e), false) => format!("{:+.0}%", e * 100.0),
-                    (None, _) => "–".into(),
-                }
+                "    predicted {}{}",
+                match p.basis {
+                    ReadsBasis::UpperBound => "at most ",
+                    _ => "",
+                },
+                reads(p)
             );
-        };
-    row(&mut s, "data files", &c.files, &|v| format!("{v:.0}"));
-    row(&mut s, "data", &c.data_bytes, &|v| bytes(v.max(0.0) as u64));
-    if let (Some(k), Some(key)) = (&c.key_read, &c.key) {
-        row(&mut s, &format!("read on {key}"), k, &|v| pct(v));
+        }
+        if let Some(r) = &q.reason {
+            let _ = writeln!(s, "    no number: {}", one_line(r));
+        }
+    }
+    if v.iter()
+        .flat_map(|q| &q.reads)
+        .any(|r| r.basis == ReadsBasis::LanceModel)
+    {
+        let _ = writeln!(
+            s,
+            "  (Lance keeps no min/max: modelled from index coverage with one matching row per value; a value many rows share reads more)"
+        );
+    }
+    s
+}
+
+/// A rewrite's proof.
+pub fn proof(p: &Proof) -> String {
+    let mut s = String::new();
+    let none = Default::default();
+    let _ = writeln!(
+        s,
+        "{:<14} {:>10} {:>10} {:>10}  {:<18} query",
+        "verdict", "before", "predicted", "after", "change"
+    );
+    let size = |b: Option<u64>| b.map_or("–".to_string(), bytes);
+    for q in &p.queries {
+        let _ = writeln!(
+            s,
+            "{:<14} {:>10} {:>10} {:>10}  {:<18} {}{}",
+            match q.verdict {
+                Verdict::Delivered => "delivered",
+                Verdict::Partly => "partly",
+                Verdict::NotDelivered => "NOT DELIVERED",
+                Verdict::Unchanged => "unchanged",
+                Verdict::Worse => "WORSE",
+                Verdict::Less => "less",
+                Verdict::More => "MORE",
+                Verdict::Unknown => "no number",
+            },
+            size(q.before_bytes),
+            size(q.predicted_bytes),
+            size(q.after_bytes),
+            corecut_core::document::change(q.times_less, q.after_bytes, &none),
+            one_line(&q.text),
+            if q.measured { "  (measured)" } else { "" }
+        );
+        if let Some(r) = &q.reason {
+            let _ = writeln!(
+                s,
+                "  no {}: {}",
+                if q.after_bytes.is_some() {
+                    "prediction"
+                } else {
+                    "number"
+                },
+                one_line(r)
+            );
+        }
+        if let Some(r) = q.after.as_ref().filter(|r| !r.unpruned.is_empty()) {
+            let _ = writeln!(
+                s,
+                "  still skips nothing by {}",
+                one_line(&r.unpruned.join(", "))
+            );
+        }
+    }
+    let i = &p.integrity;
+    let n = |v: Option<u64>| v.map_or("unknown".to_string(), |v| v.to_string());
+    let _ = writeln!(
+        s,
+        "\nlive rows      {} → {}  {}",
+        n(i.rows_before),
+        n(i.rows_after),
+        match i.rows_match {
+            Some(true) => "equal",
+            Some(false) => "DIFFERENT",
+            None => "not compared",
+        }
+    );
+    if i.columns_missing.is_empty() && i.columns_retyped.is_empty() {
+        let _ = writeln!(s, "columns        all present");
+    }
+    for (k, v) in [
+        ("columns MISSING", &i.columns_missing),
+        ("columns RETYPED", &i.columns_retyped),
+        ("columns added", &i.columns_added),
+    ] {
+        if !v.is_empty() {
+            let _ = writeln!(s, "{k}: {}", one_line(&v.join(", ")));
+        }
+    }
+    if let Some(x) = &i.note {
+        let _ = writeln!(s, "  {}", one_line(x));
+    }
+    s.push('\n');
+    for b in &p.basis_notes {
+        let _ = writeln!(s, "({})", b.text);
     }
     s
 }
@@ -745,7 +938,7 @@ pub fn prediction_check(c: &corecut_core::sim::PredictionCheck) -> String {
 pub fn scope_line(m: &ScopeSummary) -> String {
     format!(
         "Scope {}: {} files, {} ({} of the data), {} in dirty files\n\n",
-        m.scope,
+        one_line(&m.scope.to_string()),
         m.files,
         bytes(m.bytes),
         pct(m.share),
@@ -860,7 +1053,7 @@ pub fn forensics(f: &Forensics) -> String {
         "Writer cohorts{}",
         f.key_column
             .as_ref()
-            .map(|c| format!(" (read: what a lookup on {c} reads)"))
+            .map(|c| format!(" (read: what a lookup on {} reads)", one_line(c)))
             .unwrap_or_default()
     );
     let _ = writeln!(
@@ -886,7 +1079,7 @@ pub fn forensics(f: &Forensics) -> String {
             s,
             "  {:<32} codecs {}  {} … {}",
             "",
-            c.codecs.join(","),
+            names(&c.codecs, ","),
             when(c.first_mtime_ms),
             when(c.last_mtime_ms)
         );
@@ -903,7 +1096,7 @@ pub fn forensics(f: &Forensics) -> String {
             let ops = c
                 .operations
                 .iter()
-                .map(|(k, v)| format!("{k} {v}"))
+                .map(|(k, v)| format!("{} {v}", one_line(k)))
                 .collect::<Vec<_>>()
                 .join(", ");
             if !ops.is_empty() {
@@ -983,7 +1176,7 @@ pub fn rank(rows: &[corecut_core::archive::RankedDataset], dir: &std::path::Path
     let _ = writeln!(
         s,
         "Corecut rank · {} ({} dataset{})",
-        dir.display(),
+        one_line(&dir.display().to_string()),
         rows.len(),
         if rows.len() == 1 { "" } else { "s" }
     );
@@ -1007,7 +1200,11 @@ pub fn rank(rows: &[corecut_core::archive::RankedDataset], dir: &std::path::Path
             s,
             "  {:<34} {:>6} {:>10} {:>10} {:>7} {:>8}  {}",
             truncate_tail(&r.label, 34),
-            format!("{}/100", r.peek.health_score),
+            if r.peek.assessed {
+                health(true, r.peek.health_score)
+            } else {
+                "–".into()
+            },
             bytes(r.peek.reclaimable_bytes),
             bytes(r.peek.affected_bytes),
             r.peek.surplus_files,
@@ -1057,16 +1254,29 @@ pub fn matrix(m: &FragmentMatrix) -> String {
     if !m.indices.is_empty() {
         let _ = writeln!(s, "Indexes");
         for i in &m.indices {
-            let _ = writeln!(
+            let _ = write!(
                 s,
-                "  {:<24} {:<10} on {:<20} covers {}/{} fragments ({})",
+                "  {:<24} {} {:<14} on {:<20} covers {}",
                 truncate(&i.name, 24),
-                i.kind,
+                if i.vector { "vector" } else { "scalar" },
+                truncate(&one_line(&i.kind), 14),
                 truncate(&i.columns.join(","), 20),
-                i.covered_fragments,
-                i.covered_fragments + i.uncovered_fragments,
                 pct(i.coverage)
             );
+            let _ = match (i.covered_rows, i.uncovered_rows) {
+                (Some(c), Some(0)) => writeln!(s, " of the rows ({c})"),
+                (Some(c), Some(u)) => writeln!(
+                    s,
+                    " of the rows: {c} in, {u} out; every query through it scans {} more",
+                    bytes(i.uncovered_bytes.unwrap_or(0))
+                ),
+                _ => writeln!(
+                    s,
+                    " ({}/{} fragments)",
+                    i.covered_fragments,
+                    i.covered_fragments + i.uncovered_fragments
+                ),
+            };
         }
     }
     s
@@ -1074,7 +1284,7 @@ pub fn matrix(m: &FragmentMatrix) -> String {
 
 /// Up to three column names, then how many more.
 pub fn column_list(cols: &[String]) -> String {
-    let mut out = cols.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let mut out = names(&cols[..cols.len().min(3)], ", ");
     if cols.len() > 3 {
         out.push_str(&format!(" +{}", cols.len() - 3));
     }
@@ -1087,12 +1297,12 @@ pub fn auto_plan(a: &AutoPlan) -> String {
     let _ = writeln!(
         s,
         "automatic plan for `{}` ({} plan{} tried)",
-        a.query,
+        one_line(&a.query.to_string()),
         a.evaluated,
         if a.evaluated == 1 { "" } else { "s" }
     );
     if let Some(r) = &a.reason {
-        let _ = writeln!(s, "  no plan: {r}");
+        let _ = writeln!(s, "  no plan: {}", one_line(r));
     }
     if !a.top.is_empty() {
         let _ = writeln!(
@@ -1114,12 +1324,14 @@ pub fn auto_plan(a: &AutoPlan) -> String {
             );
         }
     }
-    let _ = writeln!(s, "  assumes:");
+    if !a.assumptions.is_empty() {
+        let _ = writeln!(s, "  assumes:");
+    }
     for x in &a.assumptions {
-        let _ = writeln!(s, "    {x}");
+        let _ = writeln!(s, "    {}", one_line(x));
     }
     if let Some(n) = &a.script_note {
-        let _ = writeln!(s, "  no script: {n}");
+        let _ = writeln!(s, "  no script: {}", one_line(n));
     }
     s
 }

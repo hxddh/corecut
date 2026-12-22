@@ -1,9 +1,20 @@
 # Corecut
 
-A read-only physical inspector for columnar data and lakehouse tables:
-Parquet, Apache Iceberg v1–v3, Delta Lake and Lance. Corecut reads footers and table
-metadata with suffix `Range` requests, never writes to storage, and reduces
-every format to one model of files, row groups (fragments) and column chunks.
+Give Corecut the queries a table serves. It shows what they read for
+nothing, writes the script that fixes it, and proves afterwards whether the
+fix delivered. For Lance, Apache Iceberg v1–v3, Delta Lake and Parquet.
+
+```sh
+corecut scan ./events -o before.corecut
+corecut inspect before.corecut --query "user_id = 42"      # what it reads now
+corecut sim before.corecut --order-by user_id --query "user_id = 42" --emit-sql duckdb   # the fix, and what it will read
+# … run the script with your own engine, scan again …
+corecut prove before.corecut after.corecut --order-by user_id --query "user_id = 42" -o proof.html
+```
+
+Corecut is read-only: it reads footers and table metadata with `Range`
+requests, never writes to a table and never runs a fix itself. It works
+offline, on one model of files, row groups (fragments) and column chunks.
 
 ## What it measures
 
@@ -12,8 +23,9 @@ every format to one model of files, row groups (fragments) and column chunks.
   looks out of order. Corecut judges order on query keys only — declared
   (`--key`, the app's Columns page), else the table's own (an Iceberg sort
   order or identifier fields, Delta liquid clustering columns, Parquet
-  `sorting_columns`, Lance scalar indices), else the column the data is visibly written by. With none
-  known, it names candidates instead of guessing.
+  `sorting_columns`, Lance scalar indices). With none known, order is not judged and
+  no rewrite is recommended; the order the data is visibly written in is only
+  named as a candidate.
 - **Zone-map overlap.** Every column chunk's `[min, max]` is an interval on
   the column's value axis. The **EBSF** (expected byte scan fraction) is the
   share of the column's bytes a random equality predicate has to read after
@@ -32,10 +44,11 @@ every format to one model of files, row groups (fragments) and column chunks.
   null). Each finding links to the SQL that proves it.
 - **Relayout simulation.** Projects a rewrite (ORDER BY, Z-order or Hilbert,
   codec, Bloom filters, target file size): stage 1 from statistics alone,
-  stage 2 calibrated on sampled row groups. Emits DuckDB, Spark, Iceberg,
-  Trino or Lance maintenance scripts (for Delta: Spark `OPTIMIZE`/`ZORDER BY`
-  or `CLUSTER BY`, `REORG … APPLY (PURGE)`, `VACUUM`; Trino `optimize` and
-  `vacuum`; DuckDB `delta_scan` checks).
+  stage 2 calibrated on sampled row groups. Emits the
+  maintenance script: DuckDB for Parquet, Spark procedures for Iceberg,
+  `OPTIMIZE`/`ZORDER BY` or `CLUSTER BY`, `REORG … APPLY (PURGE)` and
+  `VACUUM` for Delta, and for Lance a Python script that measures your
+  queries, runs `compact_files` and `optimize_indices`, and measures again.
 
 - **Scopes.** Any slice of a dataset — the files a finding points at, one
   partition, one writer, recent files — re-assessed in memory. A partition
@@ -102,7 +115,10 @@ corecut sim events.corecut --order-by event_time --rewrite dirty --query range:5
   --emit-sql iceberg --table prod.db.events
 corecut scan s3://bucket/warehouse/events --key event_time  # the column queries filter on
 corecut sim events.corecut --auto --query point:user_id,range:event_time:5   # the plan that pays back soonest
-corecut sim before.corecut --order-by event_time --check after.corecut   # did the rewrite do what it said?
+corecut inspect events.corecut --query "user_id = 42 AND event_time >= '2026-01-01'"   # what your query reads now
+corecut sim events.corecut --auto --queries queries.txt --emit-sql iceberg --table prod.db.events   # the fix, and what they will read
+corecut prove before.corecut after.corecut --queries queries.txt --order-by event_time -o proof.html   # did it deliver?
+corecut sim vectors.corecut --emit-sql lance-maintenance --query "id = 42" --query "vector(vec, 10)"   # Lance: measure, compact and index, measure again
 corecut diff before.corecut after.corecut --annotations github   # what got worse, and which writer/partition did it
 corecut report events.corecut -o events.html            # or .md: the diagnosis to share
 corecut scan s3://bucket/warehouse/events --fail-on high --annotations github   # a CI gate
@@ -131,7 +147,9 @@ resources; light and dark; printable).
 `--fail-on <low|medium|high|critical>` (on `scan`, `inspect`, `report` and
 `rank`) exits with status 6 when a finding is at least that severe, so a
 pipeline or a scheduled job can stop on it; `--annotations github` also
-reports each finding as a GitHub Actions annotation, on stderr.
+reports each finding as a GitHub Actions annotation, on stderr. When no
+finding is that severe but part of the table could not be read, the gate
+exits with status 3: what was not read cannot pass.
 
 An Iceberg REST catalog's table URL (`…/v1/{prefix}/namespaces/{ns}/tables/{table}`)
 opens the table it names, in the CLI and in the app: Corecut asks the
@@ -141,18 +159,42 @@ table as usual. The only authentication is a bearer token in
 Corecut asks the catalog for vended credentials: when it returns short-lived
 S3 keys (and the store's endpoint and region) for the table, those read it,
 unless the scan names a profile, anonymous access or its own endpoint.
+A store the catalog names gets the catalog's keys or unsigned requests
+(`--no-sign`), never your own AWS keys: when a catalog names a store outside
+AWS without vending keys for it, the scan stops and asks for `--endpoint`.
 Otherwise storage access uses the credentials below. OAuth2 flows and
 SigV4-signed catalogs (Glue, S3 Tables) are not supported.
 
 `--key <column>` (repeatable, on `scan`, `inspect`, `report` and `sim`)
 names the columns queries filter on; order is judged on them only. Without
-it, the table's own sort order or its layout decides, and the overview says
-which.
+it, the table's own sort order decides; with neither, order is not judged.
 
-`sim … --check after.corecut` holds a fix plan against the snapshot taken
-after the rewrite ran, whoever ran it (Spark, S3 Tables, Glue, a managed
-optimizer): predicted and actual files, data and what a lookup on the sort
-key reads. In the app, Rescan and Compare shows the same next to the plan.
+**Your queries.** `--query "…"` (repeatable) and `--queries <file>` (one a
+line, `#` for comments) take the conditions your queries filter on, joined
+with AND: `=`, `<`, `<=`, `>`, `>=`, `BETWEEN a AND b`, `IN (…)`; text and
+dates in `'…'`, unusual column names in `"…"`; on Lance also
+`vector(col, k)`. `inspect` shows what each one reads now (bytes, row
+groups, and the columns that skip nothing), `sim` what it will read after
+the plan, `prove` what it read before, was predicted to read and reads
+after the rewrite, whoever ran it (Spark, S3 Tables, Glue, a managed
+optimizer). `prove` repeats the plan's flags (`--order-by …`) to hold the
+result to its prediction, checks that live rows and columns are all still
+there, writes the proof as one HTML page or Markdown (`-o`), and with
+`--fail-on-undelivered` exits with status 6 when a predicted gain did not
+come, a query reads more than before, or rows or columns do not match.
+A query that gained only part of what was predicted is reported as partly
+delivered and does not fail.
+
+Reads are replayed on recorded min/max values: bytes with every column
+selected, not time, and before a page index or Bloom filter skips more.
+Predictions sort by the first `--order-by` column; there is none (and the
+reason is given) for Z-order and for vector searches, and, unless sampled
+(`sim --sample-mb`), for values that own much of the data and for an
+unordered key that is over a quarter of the table's bytes. Lance keeps no
+min/max: lookups are modelled from index coverage, and `prove --measured`
+takes the numbers its maintenance script measured. Values in queries show
+as `?` in every output unless `--show-values` is given, are never written
+to a snapshot, and are never returned over MCP.
 
 `--keep-history <dir>` keeps every scan's snapshot in a folder, named after
 the dataset, the scan time (to the millisecond) and the dataset id, never
@@ -165,7 +207,7 @@ finding) or by health score, without decoding Parquet tables.
 compaction keeps the order queries filter on, and says so.
 
 Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
-0 ok, 1 error, 2 usage, 3 partial (budget reached), 4 cancelled, 5 SQL
+0 ok, 1 error, 2 usage, 3 partial (budget reached, or part of the table unreadable), 4 cancelled, 5 SQL
 rejected, 6 a finding at or above `--fail-on`.
 
 S3 credentials follow the AWS chain: environment, web identity (IRSA:
@@ -179,12 +221,14 @@ override it.
 
 ## Desktop app
 
-A native window in the order of an investigation. The sidebar runs from
-**Summary** and **Findings** (what is wrong, why it costs, where it is,
-how to fix it) through **Columns**, **Partitions**, **Zone Maps** (or
-Lance's fragments and indexes) and **Writers & History**, to the **Fix
-Plan** (a rewrite projected before it runs, with its maintenance script),
-**Compare** and **History**. The title bar holds the dataset (press it, or ⌘K, to
+A native window in the order of an investigation. **Summary** takes your
+queries, shows what each one reads for nothing, and names the first thing to
+fix. The sidebar goes on with **Findings** (what is wrong, why it costs,
+where it is, how to fix it), **Columns**, **Partitions**, **Zone Maps** (or
+Lance's fragments and indexes) and **Writers & History**, to the **Fix Plan**
+(a rewrite projected before it runs, with its maintenance script),
+**Compare** (each query before and after, and the proof to export) and
+**History**. The title bar holds the dataset (press it, or ⌘K, to
 open another), its scope (one partition, one writer, recent files, or only
 the files that need a rewrite) and the toolbar; the evidence pane shows
 the read-only SQL behind every number. Remote Iceberg and Lance tables
@@ -195,12 +239,10 @@ a maintenance run can be checked in one step. Drop a folder to scan it,
 one `.corecut` to open it, two to compare them in drop order, or a link
 from a browser (an `https://` object or a catalog's table URL) to scan it.
 
-Every chart is a native one: health as a gauge, where the bytes are (every
-column as a tile), file sizes against the target, each row group's span on
-the key as a Gantt with how many cover each value, commits over time by
-operation, writers as bubbles, partitions as a treemap shaded by what needs
-a rewrite, the fix plan's funnel and the return of each partition it
-rewrites, and per-column changes in Compare. Each one steps with the arrow
+The charts answer one question each: how much of the table a query reads,
+before and after; how much of a Lance table each index covers, in rows and
+bytes; which part of the query key's range every row group spans; where the
+bytes are, by column and by partition; commits over time. Each one steps with the arrow
 keys, reads to a screen reader, and scopes or selects what it shows when
 pressed. The app does no work while nothing changes; long lists draw only
 what is on screen.
@@ -244,14 +286,25 @@ Simplified Chinese, following the system by default.
 ## MCP
 
 `corecut mcp` serves the tools `scan_dataset`, `get_overview_and_findings`,
-`inspect_forensics`, `inspect_column_physics`, `simulate_relayout`, `diff_snapshots`,
+`inspect_forensics`, `inspect_column_physics`, `simulate_relayout`, `prove_rewrite`, `diff_snapshots`,
 `rank_datasets` and `run_evidence_sql` over stdio. Local paths are limited
 to `--allow-root` directories and archives are the only files it writes;
 http(s) locations and endpoints must be public hosts, checked again after
 DNS resolution (`--allow-internal-hosts` lets the person who starts the
 server allow a local store such as MinIO); a scan is bounded (200,000
-requests, 4 GiB) unless the call names a budget; statistic values never
-leave the server.
+requests, 4 GiB) unless the call names a budget. Statistic values are never
+returned, but what `queries` reads tells whether a file may hold a value, so
+a client that tries many values can narrow a column's range down. Partition values do: they are part of file paths
+(`dt=2026-01-01/…`) and partition labels; scan with `redact: true` to hash
+both.
+
+`run_evidence_sql` runs each query in a process of its own, without the
+server's environment, two at a time. The process ends with the call, after
+10 seconds of query time, or when it needs more memory than its cap (2 GiB
+plus 40 times the archive's size, 8 GiB at most). The cap is enforced on
+Linux (`ulimit -v`, through `/bin/sh`), watched on macOS (resident memory,
+sampled, so a burst can pass it briefly) and absent on Windows, where only
+DuckDB's own 512 MiB limit and the time limit apply.
 
 ```json
 {
@@ -297,10 +350,15 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ./scripts/deps-audit.sh
+pip install -r tests/closed_loop/requirements.txt && python tests/closed_loop/run.py   # needs Java 17+
 ```
 
+The last one builds tables with DuckDB, Spark, Iceberg, Delta and Lance,
+runs the scripts Corecut emits on them, and compares every row and every
+prediction.
+
 The CLI and core build with Rust 1.90; the desktop app (`crates/corecut-gui`,
-Native Shell 0.9) needs Rust 1.97 and is packaged with `nsh package`. The
+Native Shell 0.10) needs Rust 1.97 and is packaged with `nsh package`. The
 specification is [docs/spec/corecut-v1.1.md](docs/spec/corecut-v1.1.md).
 
 ## License

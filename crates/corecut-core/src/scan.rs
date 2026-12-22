@@ -96,7 +96,8 @@ pub struct DryRunEstimate {
 pub struct ScanOutput {
     pub dataset: Dataset,
     pub telemetry: ProbeTelemetry,
-    /// True when the budget stopped probing before every file was read.
+    /// True when the budget stopped probing early, or a live file or a
+    /// manifest could not be read.
     pub partial: bool,
     pub dry_run: Option<DryRunEstimate>,
     /// What [`reconcile`] needs to complete orphan analysis later, when the
@@ -112,6 +113,9 @@ pub enum Listed {
     /// Already a row (a referenced file).
     Skip,
     Fixed(FileKind, Reachability),
+    /// A live Lance blob sidecar, with the fragment of its data file
+    /// (`None`: only a tag or branch holds it).
+    Sidecar(Option<u64>),
     /// Referenced by nothing: an orphan, recent or not, when orphan
     /// analysis is on; `Unknown` otherwise.
     Unreferenced(FileKind),
@@ -160,8 +164,13 @@ fn listed_row(
     now_ms: i64,
     grace_ms: i64,
 ) -> Option<FileRow> {
+    let mut fragment_id = None;
     let (kind, reachability) = match (classify.0)(e, rel) {
         Listed::Skip => return None,
+        Listed::Sidecar(f) => {
+            fragment_id = f;
+            (FileKind::Other, Reachability::Active)
+        }
         Listed::Fixed(k, r) => (k, r),
         Listed::Unreferenced(k) if orphans => {
             // Without a modification time the file's age is unknown: keep it
@@ -180,7 +189,7 @@ fn listed_row(
     };
     Some(FileRow {
         file_id: 0,
-        fragment_id: None,
+        fragment_id,
         path: crate::redact::scrub(rel),
         kind,
         reachability,
@@ -391,7 +400,16 @@ async fn metadata_listing(
     }
     versions.extend(list("_indices").await?);
     versions.extend(list("_deletions").await?);
-    versions.extend(list("_refs").await?);
+    let refs = list("_refs").await?;
+    // Branches live under tree/, each with its own metadata.
+    if refs
+        .iter()
+        .filter_map(rel)
+        .any(|r| r.starts_with("_refs/branches/"))
+    {
+        versions.extend(list("tree").await?);
+    }
+    versions.extend(refs);
     versions.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(Some(versions))
 }
@@ -718,6 +736,8 @@ pub struct Builder {
     pub pending_pages: Vec<(u64, crate::formats::parquet::PendingPages)>,
     /// Query keys the table declares about itself.
     pub table_keys: Vec<crate::keys::TableKey>,
+    /// Table settings maintenance scripts respect.
+    pub maintenance: crate::model::Maintenance,
     /// Data files whose footer declares each field as its first sorting
     /// column.
     pub sort_votes: BTreeMap<i32, u64>,
@@ -731,6 +751,8 @@ pub struct Builder {
     /// longer one than the scan's (a Delta table's file retention).
     pub orphan_grace_hours: Option<u64>,
     failures: BTreeMap<String, u64>,
+    /// The probe budget ran out (`partial` also covers unreadable files).
+    out_of_budget: bool,
     /// The format's classification of listed objects ([`Builder::add_listed`]).
     listed: Option<(Classifier, usize)>,
     /// First reason to disable orphan analysis after `--no-orphans` did.
@@ -760,6 +782,7 @@ impl Builder {
             pages: Vec::new(),
             pending_pages: Vec::new(),
             table_keys: Vec::new(),
+            maintenance: Default::default(),
             sort_votes: BTreeMap::new(),
             partial: false,
             retention_fused: false,
@@ -767,6 +790,7 @@ impl Builder {
             decimal_scales: BTreeMap::new(),
             orphan_grace_hours: None,
             failures: BTreeMap::new(),
+            out_of_budget: false,
             listed: None,
             suppressed: None,
             frag_index: HashMap::new(),
@@ -897,11 +921,10 @@ impl Builder {
         id
     }
 
-    /// Record a per-file probe failure. Budget exhaustion marks the result partial.
+    /// Record a live file that could not be read: the result is partial.
     pub fn record_failure(&mut self, file_id: u64, err: &CoreError) {
-        if matches!(err, CoreError::BudgetExceeded(_)) {
-            self.partial = true;
-        }
+        self.partial = true;
+        self.out_of_budget |= matches!(err, CoreError::BudgetExceeded(_));
         if let Some(f) = self.files.get_mut(file_id as usize) {
             f.probe = ProbeStatus::Failed(err.code().to_string());
         }
@@ -970,7 +993,11 @@ impl Builder {
         if self.partial {
             self.warn(
                 warn::PARTIAL_RESULT,
-                "probe budget exhausted; results are partial",
+                if self.out_of_budget {
+                    "probe budget exhausted; results are partial"
+                } else {
+                    "some of the table could not be read; results are partial"
+                },
             );
         }
         if ctx
@@ -1023,6 +1050,7 @@ impl Builder {
             partial: self.partial,
             redaction: "safe".into(),
             table_keys: self.table_keys,
+            maintenance: self.maintenance,
         };
         ScanOutput {
             dataset: Dataset {

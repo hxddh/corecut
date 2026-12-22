@@ -64,6 +64,12 @@ impl Axis {
             .flat_map(|c| [c.min_sort_key.as_deref(), c.max_sort_key.as_deref()])
             .flatten()
             .collect();
+        Self::of_keys(keys)
+    }
+
+    /// Axis of any keys of one column: bounds, sampled keys, a query's
+    /// values.
+    pub(crate) fn of_keys(keys: Vec<&[u8]>) -> Self {
         let Some(first) = keys.first() else {
             return Self::default();
         };
@@ -402,6 +408,57 @@ pub fn range_fraction_with(
     fraction(chunks, width, Some(inner))
 }
 
+/// How much row mass lies below a position.
+pub(crate) struct Mass<'a> {
+    // Segments do not overlap one another; atoms may sit inside one.
+    segs: Vec<&'a Piece>,
+    atoms: Vec<&'a Piece>,
+    seg_sum: Vec<f64>,
+    atom_sum: Vec<f64>,
+}
+
+impl<'a> Mass<'a> {
+    pub(crate) fn of(ps: &'a [Piece]) -> Self {
+        let segs: Vec<&Piece> = ps.iter().filter(|p| p.hi > p.lo).collect();
+        let atoms: Vec<&Piece> = ps.iter().filter(|p| p.hi == p.lo).collect();
+        let prefix = |v: &[&Piece]| {
+            let mut out = Vec::with_capacity(v.len() + 1);
+            out.push(0.0);
+            for p in v {
+                out.push(out.last().copied().unwrap_or(0.0) + p.mass);
+            }
+            out
+        };
+        Self {
+            seg_sum: prefix(&segs),
+            atom_sum: prefix(&atoms),
+            segs,
+            atoms,
+        }
+    }
+
+    /// Mass strictly below `x` (`incl` adds the atoms at `x`).
+    pub(crate) fn below(&self, x: f64, incl: bool) -> f64 {
+        let k = self.segs.partition_point(|p| p.lo < x);
+        let mut v = self.seg_sum[k];
+        if let Some(p) = k.checked_sub(1).map(|j| self.segs[j])
+            && p.hi > x
+        {
+            v -= p.mass * (p.hi - x) / (p.hi - p.lo);
+        }
+        let n = if incl {
+            self.atoms.partition_point(|p| p.lo <= x)
+        } else {
+            self.atoms.partition_point(|p| p.lo < x)
+        };
+        v + self.atom_sum[n]
+    }
+
+    pub(crate) fn total(&self) -> f64 {
+        self.below(f64::INFINITY, true)
+    }
+}
+
 type Inner<'a> = Option<&'a dyn Fn(&ChunkRow, f64) -> f64>;
 
 fn fraction(chunks: &[&ChunkRow], width: f64, inner: Inner<'_>) -> Option<f64> {
@@ -435,39 +492,12 @@ fn fraction(chunks: &[&ChunkRow], width: f64, inner: Inner<'_>) -> Option<f64> {
     let lo = iv.iter().map(|i| i.lo).fold(f64::INFINITY, f64::min);
     let hi = iv.iter().map(|i| i.hi).fold(f64::NEG_INFINITY, f64::max);
     let w = width.max(0.0) * (hi - lo);
-    // Mass strictly below `x` (`incl` adds the atoms at `x`). Segments do
-    // not overlap one another; atoms may sit inside a segment.
-    let segs: Vec<&Piece> = ps.iter().filter(|p| p.hi > p.lo).collect();
-    let atoms: Vec<&Piece> = ps.iter().filter(|p| p.hi == p.lo).collect();
-    let prefix = |v: &[&Piece]| {
-        let mut out = Vec::with_capacity(v.len() + 1);
-        out.push(0.0);
-        for p in v {
-            out.push(out.last().copied().unwrap_or(0.0) + p.mass);
-        }
-        out
-    };
-    let (seg_sum, atom_sum) = (prefix(&segs), prefix(&atoms));
-    let below = |x: f64, incl: bool| -> f64 {
-        let k = segs.partition_point(|p| p.lo < x);
-        let mut v = seg_sum[k];
-        if let Some(p) = k.checked_sub(1).map(|j| segs[j])
-            && p.hi > x
-        {
-            v -= p.mass * (p.hi - x) / (p.hi - p.lo);
-        }
-        let n = if incl {
-            atoms.partition_point(|p| p.lo <= x)
-        } else {
-            atoms.partition_point(|p| p.lo < x)
-        };
-        v + atom_sum[n]
-    };
+    let mass = Mass::of(&ps);
     let f: f64 = iv
         .iter()
         .zip(&of)
         .map(|(i, c)| {
-            let hit = (below(i.hi, true) - below(i.lo - w, false)).max(0.0) / m;
+            let hit = (mass.below(i.hi, true) - mass.below(i.lo - w, false)).max(0.0) / m;
             let inside = match inner {
                 None => 1.0,
                 Some(g) => {
@@ -510,13 +540,21 @@ pub struct PartitionOverlap {
 
 /// Overlap inside each group of chunks; `None` for fewer than two groups.
 pub fn partition_overlap(groups: &[Vec<&ChunkRow>]) -> Option<PartitionOverlap> {
+    partition_overlap_by(groups, &column_overlap)
+}
+
+/// [`partition_overlap`] with each group's overlap measured by `overlap`.
+pub fn partition_overlap_by(
+    groups: &[Vec<&ChunkRow>],
+    overlap: &dyn Fn(&[&ChunkRow]) -> ColumnOverlap,
+) -> Option<PartitionOverlap> {
     if groups.len() < 2 {
         return None;
     }
     let (mut w, mut e, mut d, mut ideal) = (0f64, 0f64, 0f64, 0f64);
     let (mut max_ends, mut repeat, mut informative) = (0, true, false);
     for g in groups {
-        let o = column_overlap(g);
+        let o = overlap(g);
         max_ends = max_ends.max(o.distinct_endpoints);
         // A group of one chunk says nothing about repeating endpoints (a
         // fresh partition, a small bucket): only larger groups decide.

@@ -43,8 +43,8 @@ fn partitions_findings_picks_options_and_lance() {
     app.wait_for("id:finding-R3").unwrap();
     // Columns: overlap across the table and inside partitions.
     app.press("id:nav-columns").unwrap();
-    app.wait_for("text:A lookup reads (table)").unwrap();
-    app.wait_for("text:A lookup reads (partition)").unwrap();
+    app.wait_for("text:Lookup (table)").unwrap();
+    app.wait_for("text:Lookup (partition)").unwrap();
     // The finding names its column.
     app.press("id:nav-findings").unwrap();
     app.wait_for("id:finding-columns-R3").unwrap();
@@ -93,6 +93,10 @@ fn partitions_findings_picks_options_and_lance() {
     app.wait_for("id:matrix").unwrap();
     app.wait_for("id:mx-fragments").unwrap();
     assert_eq!(app.screen().count("id:mx-no-index"), Ok(0));
+    // One fragment is in no index, which the page says; no zone maps.
+    app.wait_for("text:BTREE").unwrap();
+    app.wait_for("id:mx-not-indexed").unwrap();
+    assert_eq!(app.screen().count("id:mode-zones"), Ok(0));
     app.press("id:nav-simulator").unwrap();
     app.wait_for("id:lance-note").unwrap();
     assert_eq!(app.screen().count("id:codec"), Ok(0));

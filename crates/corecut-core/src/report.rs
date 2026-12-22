@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::sim::coded::{self, Coded};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -88,7 +89,11 @@ pub fn summary(ds: &Dataset) -> DatasetSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Overview {
     pub dataset: DatasetSummary,
+    /// 0 when not `assessed`.
     pub health_score: u32,
+    /// False when nothing of the table could be read: no health score.
+    #[serde(default = "crate::rules::yes")]
+    pub assessed: bool,
     pub totals: Totals,
     pub findings: Vec<Finding>,
     pub columns: Vec<ColumnStats>,
@@ -96,6 +101,10 @@ pub struct Overview {
     pub reclaimable: Reclaimable,
     pub cost: Option<CostEstimate>,
     pub warnings: Vec<Warning>,
+    /// Each warning's text by its code, for a client in another language;
+    /// `None` where an older version worded it (7.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warning_codes: Vec<Option<Coded>>,
     /// Partitions where rules fire on their own (the table-wide findings
     /// may not show them), most bytes first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -227,6 +236,7 @@ pub fn overview(s: &Snapshot, prices: Option<&PriceProfile>) -> Overview {
     Overview {
         dataset: summary(&s.dataset),
         health_score: a.health_score,
+        assessed: a.assessed,
         totals: t.clone(),
         findings: a
             .findings
@@ -237,6 +247,7 @@ pub fn overview(s: &Snapshot, prices: Option<&PriceProfile>) -> Overview {
         cost: prices.map(|p| p.estimate(t, &s.dataset.meta.telemetry)),
         reclaimable: r,
         warnings: s.dataset.meta.warnings.clone(),
+        warning_codes: coded::of_warnings(&s.dataset.meta.warnings),
         hotspots: hotspots(s),
         keys: a.keys.clone(),
         file_sizes: file_sizes(&s.dataset),
@@ -333,24 +344,24 @@ pub fn column_physics(
 ) -> Result<ColumnPhysics> {
     let col = find_column(s, column)?.clone();
     let ds = &s.dataset;
-    let chunks: Vec<&ChunkRow> = crate::rules::units_of(
-        &ds.chunks
-            .iter()
-            .filter(|c| c.field_id == col.field_id)
-            .collect::<Vec<_>>(),
-        &crate::rules::modelled_files(ds),
-    );
-    let mut sky = metrics::skyline(&chunks, buckets);
+    let all: Vec<&ChunkRow> = ds
+        .chunks
+        .iter()
+        .filter(|c| c.field_id == col.field_id)
+        .collect();
+    let view = crate::rules::UnitView::new(&all, &crate::rules::modelled_files(ds));
+    let chunks = &view.units;
+    let mut sky = metrics::skyline(chunks, buckets);
     // The axis's span is a difference of statistic values (max − min):
     // without values, positions are kept in [0, 1] only.
     if !with_values {
         sky.x_min = 0.0;
         sky.x_max = 1.0;
     }
-    let overlap = metrics::column_overlap(&chunks);
+    let overlap = view.overlap(&all);
     let files: BTreeMap<u64, &FileRow> = ds.files.iter().map(|f| (f.file_id, f)).collect();
     let span = (sky.x_max - sky.x_min).max(f64::MIN_POSITIVE);
-    let axis = metrics::Axis::of(&chunks);
+    let axis = metrics::Axis::of(chunks);
     let pos = |k: &Option<crate::model::KeyBytes>| {
         k.as_ref().map(|k| {
             if sky.degenerate {
@@ -476,6 +487,8 @@ pub fn file_detail(s: &Snapshot, file_id: u64, with_values: bool) -> Result<File
 pub struct DiffSide {
     pub dataset: DatasetSummary,
     pub health_score: u32,
+    #[serde(default = "crate::rules::yes")]
+    pub assessed: bool,
     pub totals: Totals,
 }
 
@@ -529,6 +542,10 @@ pub struct DiffReport {
     pub introduced: Vec<RuleId>,
     pub persisting: Vec<RuleId>,
     pub warnings: Vec<Warning>,
+    /// Each warning's text by its code, for a client in another language;
+    /// `None` where an older version worded it (7.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warning_codes: Vec<Option<Coded>>,
     /// Who made it worse: the writers and partitions of the files the
     /// after snapshot added, per metric that got worse (6.0). `None` when
     /// nothing got worse or file paths are not comparable.
@@ -605,6 +622,26 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
     } else {
         &a.assessment
     };
+    // Without a key nobody said the order matters, but its loss is news.
+    if comparable_names
+        && b.assessment.keys.is_empty()
+        && let Some(k) = &b.assessment.keys.layout
+        && let Some(now) = aa.columns.iter().find(|c| c.path == k.path)
+        && let Some(was) = b.assessment.columns.iter().find(|c| c.path == k.path)
+        && let (Some(x), Some(y)) = (was.overlap.ebsf, now.overlap.ebsf)
+        && y > 2.0 * x
+        && now.overlap.intervals > 1
+    {
+        warnings.push(Warning::new(
+            warn::DIFF_ORDER_CHANGED,
+            format!(
+                "the data was written in `{}` order and no longer is: a lookup on it goes from {:.0}% to {:.0}% of the data. Declare it with --key if queries filter on it",
+                k.path,
+                x * 100.0,
+                y * 100.0
+            ),
+        ));
+    }
     let (bt, at) = (&b.assessment.totals, &aa.totals);
     if b.dataset.meta.format != a.dataset.meta.format {
         warnings.push(Warning::new(
@@ -689,15 +726,22 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
         before: DiffSide {
             dataset: summary(&b.dataset),
             health_score: b.assessment.health_score,
+            assessed: b.assessment.assessed,
             totals: bt.clone(),
         },
         after: DiffSide {
             dataset: summary(&a.dataset),
             health_score: aa.health_score,
+            assessed: aa.assessed,
             totals: at.clone(),
         },
         delta: DiffDelta {
-            health_score: i64::from(aa.health_score) - i64::from(b.assessment.health_score),
+            // No score on either side: no change to report.
+            health_score: if aa.assessed && b.assessment.assessed {
+                i64::from(aa.health_score) - i64::from(b.assessment.health_score)
+            } else {
+                0
+            },
             active_data_bytes: d(bt.active_data_bytes, at.active_data_bytes),
             active_data_files: d(bt.active_data_files, at.active_data_files),
             rows: d(bt.rows, at.rows),
@@ -710,6 +754,7 @@ pub fn diff(before: &Archive, after: &Archive) -> DiffReport {
         resolved: br.difference(&ar).copied().collect(),
         introduced: ar.difference(&br).copied().collect(),
         persisting: br.intersection(&ar).copied().collect(),
+        warning_codes: coded::of_warnings(&warnings),
         warnings,
         attribution,
     }

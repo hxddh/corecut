@@ -25,6 +25,9 @@ export interface Prefs {
   plans: Record<string, SavedPlan[]>;
   /** Query keys declared for each dataset (by its id). */
   keys: Record<string, string[]>;
+  /** Queries of each dataset (by its id), one per line. They hold values of
+   *  the data, so they stay here: no archive or document gets them. */
+  queries: Record<string, string>;
   /** The window's layout as the user left it. */
   layout?: Layout;
   /** The app's text size: the system's, or a scale of its own (Settings). */
@@ -55,7 +58,7 @@ const MAX_RECENT = 10;
 /** Scan options kept across launches; budgets and one-off flags are not. */
 const KEPT: (keyof ScanRequest)[] = ["endpoint", "region", "path_style", "anonymous", "profile", "orphan_grace_hours", "skip_orphans", "history_dir"];
 
-export const prefs = signal<Prefs>({ appearance: "system", language: "system", scan: {}, recent: [], plans: {}, keys: {} });
+export const prefs = signal<Prefs>({ appearance: "system", language: "system", scan: {}, recent: [], plans: {}, keys: {}, queries: {} });
 /** Set once the stored preferences are read. */
 export const prefsLoaded = signal(false);
 
@@ -79,6 +82,7 @@ async function readPrefs(): Promise<Prefs> {
         recent: Array.isArray(p.recent) ? p.recent.slice(0, MAX_RECENT) : [],
         plans: p.plans && typeof p.plans === "object" ? p.plans : {},
         keys: p.keys && typeof p.keys === "object" ? p.keys : {},
+        queries: p.queries && typeof p.queries === "object" ? p.queries : {},
         layout: p.layout && typeof p.layout === "object" ? p.layout : undefined,
         textScale: p.textScale === "system" || (typeof p.textScale === "number" && p.textScale > 0 && p.textScale < 3) ? p.textScale : undefined,
       });
@@ -155,6 +159,22 @@ export function saveKeys(datasetId: string, keys: string[]) {
     if (keys.length > 0) next[datasetId] = keys;
     else delete next[datasetId];
     return { ...p, keys: next };
+  });
+}
+
+/** The queries typed for `datasetId`. */
+export function savedQueries(datasetId: string): string {
+  return prefs().queries[datasetId] ?? "";
+}
+
+/** Keeps the queries typed for `datasetId` (an empty text forgets them). */
+export function saveQueries(datasetId: string, text: string) {
+  if (text === savedQueries(datasetId)) return;
+  updatePrefs((p) => {
+    const next = { ...p.queries };
+    if (text.trim() !== "") next[datasetId] = text;
+    else delete next[datasetId];
+    return { ...p, queries: next };
   });
 }
 

@@ -14,15 +14,16 @@ use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{ScanOptions, scan};
 use corecut_core::scope::{self as scope_mod, Scope};
 use corecut_core::sim::{
-    self, SimPlan,
+    self, QueryShape, SimPlan,
     scripts::{Dialect, ScriptOptions},
 };
 use corecut_core::sql::{SandboxOptions, SandboxSession};
+use corecut_core::workload::{self, Query, QueryView};
 use corecut_core::{Location, formats};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Cli, Command, StoreArgs, exit, human};
+use crate::{Cli, Command, PlanArgs, QueryArgs, StoreArgs, exit, human};
 
 impl StoreArgs {
     pub fn options(&self) -> StoreOptions {
@@ -35,6 +36,93 @@ impl StoreArgs {
             vended: None,
         }
     }
+}
+
+/// Whether a `--query` is a shape (`point:user_id`) rather than conditions.
+fn is_shape(q: &str) -> bool {
+    let t = q.trim();
+    ["point", "range"].iter().any(|k| {
+        t.strip_prefix(k)
+            .is_some_and(|r| r.is_empty() || r.starts_with([':', '+', ',']))
+    })
+}
+
+impl QueryArgs {
+    /// The queries of `--query` and `--queries`.
+    fn load(&self) -> Result<Vec<Query>> {
+        let mut out = self
+            .query
+            .iter()
+            .map(|q| Query::parse(q))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(p) = &self.queries {
+            let text = std::fs::read_to_string(p)
+                .map_err(|e| CoreError::io(&p.display().to_string(), e))?;
+            out.extend(workload::parse_file(&text)?);
+        }
+        Ok(out)
+    }
+
+    /// The same with `--query` also taking one shape, as `sim` does.
+    fn with_shape(mut self) -> Result<(Vec<Query>, Option<QueryShape>)> {
+        let (shapes, query): (Vec<_>, Vec<_>) = self.query.into_iter().partition(|q| is_shape(q));
+        self.query = query;
+        if shapes.len() > 1 {
+            return Err(CoreError::InvalidArgument(
+                "give one query shape; real queries (user_id = 42) may be many".into(),
+            ));
+        }
+        let queries = self.load()?;
+        let shape = match shapes.first() {
+            Some(s) => Some(s.parse()?),
+            None => queries.iter().find_map(Query::shape),
+        };
+        Ok((queries, shape))
+    }
+}
+
+impl PlanArgs {
+    fn given(&self) -> bool {
+        self.auto
+            || !self.order_by.is_empty()
+            || self.curve.is_some()
+            || self.codec.is_some()
+            || !self.bloom.is_empty()
+            || self.target_file_mb.is_some()
+            || self.rewrite.is_some()
+    }
+
+    fn plan(self, query: Option<QueryShape>) -> Result<SimPlan> {
+        Ok(SimPlan {
+            order_by: self.order_by,
+            curve: self.curve.as_deref().unwrap_or("none").parse()?,
+            codec: self.codec.map(|c| c.parse()).transpose()?,
+            bloom: self.bloom,
+            target_file_mb: self.target_file_mb.unwrap_or(512),
+            rewrite: self.rewrite.as_deref().unwrap_or("full").parse()?,
+            query: query.unwrap_or_default(),
+        })
+    }
+}
+
+/// This command line for a script's header: a script is kept and shared,
+/// so its queries' values stay out.
+fn repro() -> String {
+    let safe = |q: &str| match Query::parse(q) {
+        Ok(p) => format!("\"{}\"", p.text(false)),
+        Err(_) => q.to_string(),
+    };
+    let mut out = Vec::new();
+    let mut value = false;
+    for a in std::env::args() {
+        out.push(match a.strip_prefix("--query=") {
+            _ if value => safe(&a),
+            Some(q) => format!("--query={}", safe(q)),
+            None => a.clone(),
+        });
+        value = a == "--query";
+    }
+    out.join(" ")
 }
 
 /// Parse `72h`, `3d`, `90m`, `500ms`, `10s` or a bare number of `unit_default`.
@@ -65,7 +153,7 @@ pub fn parse_duration(s: &str, default_unit_secs: u64) -> Result<Duration> {
 }
 
 fn parse_mb_bytes(mb: u64, flag: &str) -> Result<u64> {
-    mb.checked_shl(20)
+    mb.checked_mul(1 << 20)
         .ok_or_else(|| CoreError::InvalidArgument(format!("{flag}: value `{mb}` is too large")))
 }
 
@@ -132,6 +220,9 @@ fn validate_gate(
     Ok((threshold, gh))
 }
 
+/// `##[`, which starts an old-style workflow command anywhere on a line.
+const BROKEN_V1: &str = "#\\u{23}[";
+
 fn gh_escape_prop(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -141,6 +232,7 @@ fn gh_escape_prop(s: &str) -> String {
             '\n' => out.push_str("%0A"),
             ':' => out.push_str("%3A"),
             ',' => out.push_str("%2C"),
+            c if c.is_control() => out.extend(c.escape_unicode()),
             _ => out.push(ch),
         }
     }
@@ -154,16 +246,20 @@ fn gh_escape_data(s: &str) -> String {
             '%' => out.push_str("%25"),
             '\r' => out.push_str("%0D"),
             '\n' => out.push_str("%0A"),
+            c if c.is_control() => out.extend(c.escape_unicode()),
             _ => out.push(ch),
         }
     }
-    out
+    out.replace("##[", BROKEN_V1)
 }
 
-/// The gate's verdict on `findings`: `Some(exit::FINDINGS)` when one is at
-/// least `--fail-on`'s severity; annotations printed first when asked.
-fn gate(args: &crate::GateArgs, findings: &[corecut_core::rules::Finding]) -> Result<Option<u8>> {
+/// The gate's verdict on `ov`: `Some(exit::FINDINGS)` when a finding is at
+/// least `--fail-on`'s severity, else `Some(exit::PARTIAL)` when the table
+/// was not all read (what was not read cannot pass a gate); annotations
+/// printed first when asked.
+fn gate(args: &crate::GateArgs, ov: &report::Overview) -> Result<Option<u8>> {
     use corecut_core::rules::Severity;
+    let findings = &ov.findings;
     let (threshold, gh) = validate_gate(args.fail_on.as_deref(), args.annotations.as_deref())?;
     if gh {
         for f in findings {
@@ -190,9 +286,13 @@ fn gate(args: &crate::GateArgs, findings: &[corecut_core::rules::Finding]) -> Re
             eprintln!("::{level} title={title}::{msg}");
         }
     }
-    Ok(threshold
-        .filter(|t| findings.iter().any(|f| f.severity >= *t))
-        .map(|_| exit::FINDINGS))
+    Ok(threshold.and_then(|t| {
+        if findings.iter().any(|f| f.severity >= t) {
+            Some(exit::FINDINGS)
+        } else {
+            (ov.dataset.partial || !ov.assessed).then_some(exit::PARTIAL)
+        }
+    }))
 }
 
 fn emit(json: bool, env: &Envelope, text: impl FnOnce() -> String) {
@@ -209,22 +309,26 @@ fn emit(json: bool, env: &Envelope, text: impl FnOnce() -> String) {
     }
 }
 
-/// Text for a terminal: control characters (escape sequences in object
-/// names, a `::` workflow command after a carriage return) are shown as
-/// `\u{…}` instead of being interpreted. Newlines and tabs stay.
+/// Text for a terminal or a CI log: control characters (escape sequences in
+/// object names) are shown as `\u{…}`; newlines and tabs stay. Names are
+/// kept on their line where they are printed ([`human::one_line`]); in the
+/// text that has lines of its own (scripts, reports, database errors) a line
+/// that would be a workflow command (`::error::…`, `##[error]…`) is broken.
 pub fn terminal_safe(s: &str) -> String {
-    if !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
-        return s.to_string();
-    }
-    s.chars()
-        .map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' {
-                c.escape_unicode().to_string()
+    let mut out = String::with_capacity(s.len());
+    for line in s.split_inclusive('\n') {
+        let command = line.trim_start().starts_with("::");
+        let mut colon = command;
+        for c in line.chars() {
+            if (c.is_control() && c != '\n' && c != '\t') || (colon && c == ':') {
+                colon = colon && c != ':';
+                out.extend(c.escape_unicode());
             } else {
-                c.to_string()
+                out.push(c);
             }
-        })
-        .collect()
+        }
+    }
+    out.replace("##[", BROKEN_V1)
 }
 
 fn fail(command: &str, json: bool, e: &CoreError) -> u8 {
@@ -244,8 +348,38 @@ pub fn auto_data(a: &corecut_core::sim::AutoPlan) -> serde_json::Value {
         "projection": a.projection,
         "sample": null,
         "script": a.script,
-        "check": null,
         "auto": choice,
+    })
+}
+
+/// What each query reads now and after `plan`.
+fn views(
+    s: &archive::Snapshot,
+    queries: &[Query],
+    plan: Option<&SimPlan>,
+    measured: Option<&sim::Measured>,
+    show_values: bool,
+) -> Result<Vec<QueryView>> {
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+    workload::view(s, queries, plan.map(|p| (p, measured)), show_values)
+}
+
+/// The plan a proof is held to: the flags', or the one `--auto` chooses
+/// again from the snapshot before.
+fn proven_plan(before: &archive::Snapshot, args: PlanArgs, queries: &[Query]) -> Result<SimPlan> {
+    let auto = args.auto;
+    let plan = args.plan(queries.iter().find_map(Query::shape))?;
+    if !auto {
+        return Ok(plan);
+    }
+    let a = sim::auto_plan(before, &plan, None, &ScriptOptions::default())?;
+    a.plan.ok_or_else(|| {
+        CoreError::InvalidArgument(format!(
+            "--auto finds no plan on the snapshot before{}: leave it out to compare without a prediction",
+            a.reason.map_or(String::new(), |r| format!(" ({r})"))
+        ))
     })
 }
 
@@ -365,14 +499,20 @@ pub async fn run(cli: Cli) -> u8 {
                 emit(json, &env, || {
                     let mut s = human::overview(&ov, output.as_deref());
                     if let Some(p) = &output {
-                        s.push_str(&format!("\nwrote {}\n", p.display()));
+                        s.push_str(&format!(
+                            "\nwrote {}\n",
+                            human::one_line(&p.display().to_string())
+                        ));
                     }
                     if let Some(p) = &kept {
-                        s.push_str(&format!("kept {}\n", p.display()));
+                        s.push_str(&format!(
+                            "kept {}\n",
+                            human::one_line(&p.display().to_string())
+                        ));
                     }
                     s
                 });
-                if let Some(code) = gate(&gate_args, &ov.findings)? {
+                if let Some(code) = gate(&gate_args, &ov)? {
                     return Ok(code);
                 }
                 Ok(if out.partial { exit::PARTIAL } else { exit::OK })
@@ -390,6 +530,7 @@ pub async fn run(cli: Cli) -> u8 {
             forensics,
             matrix,
             scopes,
+            workload: queries,
             price_profile,
             store,
             gate: gate_args,
@@ -402,11 +543,16 @@ pub async fn run(cli: Cli) -> u8 {
                 )?;
                 let mut a = archive::open(&path, DEFAULT_MEM_BUDGET)?;
                 a.snapshot.with_keys(&gate_args.keys);
-                let mut verdict = None;
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 let sliced = scope_mod::slice(&a.snapshot, &sc)?;
                 let s = &sliced;
-                if scopes {
+                let show_values = queries.show_values;
+                let queries = queries.load()?;
+                if !queries.is_empty() {
+                    let v = workload::view(s, &queries, None, show_values)?;
+                    let data = serde_json::json!({ "queries": v });
+                    emit(json, &ok("inspect", &data), || human::queries(&v));
+                } else if scopes {
                     let c = scope_mod::choices(s);
                     emit(json, &ok("inspect", &c), || human::scopes(&c));
                 } else if forensics {
@@ -440,7 +586,11 @@ pub async fn run(cli: Cli) -> u8 {
                             for p in &detail {
                                 t.push_str(&format!(
                                     "  rg {:>3} col {:>4} {:<28} pages {:>4}  column index {}\n",
-                                    p.row_group, p.column, p.path, p.pages, p.has_column_index
+                                    p.row_group,
+                                    p.column,
+                                    human::one_line(&p.path),
+                                    p.pages,
+                                    p.has_column_index
                                 ));
                             }
                             t
@@ -462,9 +612,9 @@ pub async fn run(cli: Cli) -> u8 {
                         t.push_str(&human::overview(&ov, Some(&path)));
                         t
                     });
-                    verdict = gate(&gate_args, &ov.findings)?;
                 }
-                Ok(verdict.unwrap_or(exit::OK))
+                // Whatever view was asked for, the gate judges the scope.
+                Ok(gate(&gate_args, &report::overview(s, None))?.unwrap_or(exit::OK))
             }
             .await;
             r.unwrap_or_else(|e| fail("inspect", json, &e))
@@ -509,11 +659,11 @@ pub async fn run(cli: Cli) -> u8 {
                     Some(p) => {
                         std::fs::write(p, doc.as_bytes())
                             .map_err(|e| CoreError::io(&p.display().to_string(), e))?;
-                        eprintln!("wrote {}", p.display());
+                        eprintln!("wrote {}", human::one_line(&p.display().to_string()));
                     }
                     None => print!("{}", terminal_safe(&doc)),
                 }
-                Ok(gate(&gate_args, &ov.findings)?.unwrap_or(exit::OK))
+                Ok(gate(&gate_args, &ov)?.unwrap_or(exit::OK))
             }
             .await;
             r.unwrap_or_else(|e| fail("report", false, &e))
@@ -521,21 +671,14 @@ pub async fn run(cli: Cli) -> u8 {
         Command::Sim {
             archive: path,
             keys,
-            order_by,
-            curve,
-            codec,
-            bloom,
-            target_file_mb,
+            plan,
             scope,
-            rewrite,
-            query,
-            auto,
+            workload: queries,
             sample_mb,
             source,
             emit_sql,
             table,
             retention_hours,
-            check,
             store,
             json,
         } => {
@@ -544,30 +687,33 @@ pub async fn run(cli: Cli) -> u8 {
                 a.snapshot.with_keys(&keys);
                 let sc: Scope = scope.as_deref().unwrap_or("all").parse()?;
                 a.snapshot = scope_mod::slice(&a.snapshot, &sc)?;
-                let plan = SimPlan {
-                    order_by,
-                    curve: curve.parse()?,
-                    codec: codec.map(|c| c.parse()).transpose()?,
-                    bloom,
-                    target_file_mb,
-                    rewrite: rewrite.parse()?,
-                    query: query.parse()?,
-                };
+                let auto = plan.auto;
+                let show_values = queries.show_values;
+                let (queries, shape) = queries.with_shape()?;
+                let plan = plan.plan(shape)?;
                 let dialect: Option<Dialect> = emit_sql.as_deref().map(str::parse).transpose()?;
                 let script_opts = ScriptOptions {
                     table: table.clone(),
                     retention_hours: Some(retention_hours),
-                    repro: Some(std::env::args().collect::<Vec<_>>().join(" ")),
+                    repro: Some(repro()),
                     partitions: match &sc {
                         Scope::Partition(p) => vec![p.clone()],
                         _ => Vec::new(),
                     },
+                    queries: crate::mcp::script_queries(emit_sql.as_deref(), &queries),
                 };
                 if auto {
-                    let a = sim::auto_plan(&a.snapshot, &plan, dialect, &script_opts)?;
-                    let data = auto_data(&a);
+                    let snap = &a.snapshot;
+                    let a = sim::auto_plan(snap, &plan, dialect, &script_opts)?;
+                    let views = views(snap, &queries, a.plan.as_ref(), None, show_values)?;
+                    let mut data = auto_data(&a);
+                    data["queries"] = serde_json::to_value(&views).unwrap_or_default();
                     emit(json, &ok("sim", &data), || {
                         let mut t = human::auto_plan(&a);
+                        if !views.is_empty() {
+                            t.push('\n');
+                            t.push_str(&human::queries(&views));
+                        }
                         if let Some(p) = &a.projection {
                             t.push('\n');
                             t.push_str(&human::projection(p, None));
@@ -612,18 +758,19 @@ pub async fn run(cli: Cli) -> u8 {
                         )
                     })
                     .transpose()?;
-                let checked = check
-                    .map(|p| -> Result<_> {
-                        let after = archive::open(&p, DEFAULT_MEM_BUDGET)?;
-                        Ok(corecut_core::sim::check(&projection, &after.snapshot))
-                    })
-                    .transpose()?;
-                let data = serde_json::json!({ "projection": projection, "sample": sample, "script": script, "check": checked });
+                let views = views(
+                    &a.snapshot,
+                    &queries,
+                    Some(&plan),
+                    sample.as_ref().map(|r| &r.measured),
+                    show_values,
+                )?;
+                let data = serde_json::json!({ "projection": projection, "sample": sample, "script": script, "queries": views });
                 emit(json, &ok("sim", &data), || {
                     let mut t = human::projection(&projection, sample.as_ref());
-                    if let Some(c) = &checked {
+                    if !views.is_empty() {
                         t.push('\n');
-                        t.push_str(&human::prediction_check(c));
+                        t.push_str(&human::queries(&views));
                     }
                     if let Some(sc) = &script {
                         t.push('\n');
@@ -635,6 +782,95 @@ pub async fn run(cli: Cli) -> u8 {
             }
             .await;
             r.unwrap_or_else(|e| fail("sim", json, &e))
+        }
+        Command::Prove {
+            before,
+            after,
+            workload: queries,
+            keys,
+            plan,
+            measured,
+            output,
+            fail_on_undelivered,
+            json,
+        } => {
+            let r: Result<u8> = (|| {
+                use corecut_core::document::{self, DocFormat};
+                use corecut_core::prove::{LanceMeasured, prove};
+                // Before any work: a name the proof cannot be written as.
+                let doc = output
+                    .map(|p| {
+                        let f: Option<DocFormat> = p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .and_then(|e| e.parse().ok());
+                        f.map(|f| (p, f)).ok_or_else(|| {
+                            CoreError::InvalidArgument(
+                                "a proof is written as .html or .md: name the output so".into(),
+                            )
+                        })
+                    })
+                    .transpose()?;
+                let mut b = archive::open(&before, DEFAULT_MEM_BUDGET)?.snapshot;
+                b.with_keys(&keys);
+                let a = archive::open(&after, DEFAULT_MEM_BUDGET)?.snapshot;
+                let measured = measured
+                    .map(|p| -> Result<_> {
+                        let text = std::fs::read_to_string(&p)
+                            .map_err(|e| CoreError::io(&p.display().to_string(), e))?;
+                        LanceMeasured::parse(&text)
+                    })
+                    .transpose()?;
+                let show_values = queries.show_values;
+                let mut queries = queries.load()?;
+                if queries.is_empty() {
+                    queries = measured
+                        .iter()
+                        .flat_map(|m| &m.queries)
+                        .map(|q| Query::parse(&q.text))
+                        .collect::<Result<_>>()?;
+                }
+                // Without a query, one lookup on each column named.
+                if queries.is_empty() {
+                    queries = keys
+                        .iter()
+                        .chain(plan.order_by.first())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .filter_map(|c| Query::lookup_in(&b, c))
+                        .collect();
+                }
+                let plan = plan
+                    .given()
+                    .then(|| proven_plan(&b, plan, &queries))
+                    .transpose()?;
+                let p = prove(
+                    &b,
+                    &a,
+                    &queries,
+                    plan.as_ref(),
+                    measured.as_ref(),
+                    show_values,
+                )?;
+                if let Some((path, f)) = &doc {
+                    let text = document::render_proof(&p, &Default::default(), *f);
+                    std::fs::write(path, text)
+                        .map_err(|e| CoreError::io(&path.display().to_string(), e))?;
+                }
+                emit(json, &ok("prove", &p), || {
+                    let mut t = human::proof(&p);
+                    if let Some((path, _)) = &doc {
+                        t.push_str(&format!("\nwrote {}\n", path.display()));
+                    }
+                    t
+                });
+                Ok(if fail_on_undelivered && !p.passed {
+                    exit::FINDINGS
+                } else {
+                    exit::OK
+                })
+            })();
+            r.unwrap_or_else(|e| fail("prove", json, &e))
         }
         Command::Diff {
             before,
@@ -700,6 +936,20 @@ pub async fn run(cli: Cli) -> u8 {
                 let (threshold, gh) = validate_gate(fail_on.as_deref(), annotations.as_deref())?;
                 let sort: archive::RankSort = sort.parse()?;
                 let mut rows = archive::rank_dir(&dir, sort)?;
+                // The gate looks at every dataset, listed or not.
+                let verdict = match threshold {
+                    Some(t)
+                        if rows
+                            .iter()
+                            .any(|r| r.peek.max_severity.is_some_and(|s| s >= t)) =>
+                    {
+                        exit::FINDINGS
+                    }
+                    Some(_) if rows.iter().any(|r| r.peek.partial || !r.peek.assessed) => {
+                        exit::PARTIAL
+                    }
+                    _ => exit::OK,
+                };
                 if let Some(n) = top {
                     rows.truncate(n);
                 }
@@ -727,23 +977,16 @@ pub async fn run(cli: Cli) -> u8 {
                             .map(|t| format!(" · {t}"))
                             .unwrap_or_default();
                         let msg = gh_escape_data(&format!(
-                            "{}: health {}/100, reclaimable {}, affected {}{top_msg}",
+                            "{}: health {}, reclaimable {}, affected {}{top_msg}",
                             r.label,
-                            r.peek.health_score,
+                            human::health(r.peek.assessed, r.peek.health_score),
                             corecut_core::document::bytes(r.peek.reclaimable_bytes),
                             corecut_core::document::bytes(r.peek.affected_bytes),
                         ));
                         eprintln!("::{level} title={title}::{msg}");
                     }
                 }
-                if let Some(t) = threshold
-                    && rows
-                        .iter()
-                        .any(|r| r.peek.max_severity.is_some_and(|s| s >= t))
-                {
-                    return Ok(exit::FINDINGS);
-                }
-                Ok(exit::OK)
+                Ok(verdict)
             })();
             r.unwrap_or_else(|e| fail("rank", json, &e))
         }
@@ -753,7 +996,7 @@ pub async fn run(cli: Cli) -> u8 {
         } => match crate::mcp::serve(allow_root, allow_internal_hosts, cancel).await {
             Ok(()) => exit::OK,
             Err(e) => {
-                eprintln!("error [{}]: {}", e.code(), e);
+                eprintln!("error [{}]: {}", e.code(), terminal_safe(&e.to_string()));
                 exit_code_for(&e)
             }
         },

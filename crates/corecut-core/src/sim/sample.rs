@@ -11,6 +11,7 @@
 //!
 //! The sample only lives in memory; nothing is written to disk or returned.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,10 @@ pub struct SampleReport {
     /// memory the sample may hold.
     #[serde(default)]
     pub truncated: bool,
+    /// The coefficients behind the projection, sampled keys included:
+    /// never written anywhere.
+    #[serde(skip)]
+    pub measured: Measured,
 }
 
 /// A file holding only some byte ranges.
@@ -330,6 +335,62 @@ fn write(batch: &RecordBatch, props: WriterProperties) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Runs the sampled rows are cut into.
+const KEY_RUNS: usize = 2048;
+
+/// The sampled keys of `name`, in order: the column written alone, sorted,
+/// as many small row groups, whose min/max are the keys as a scan encodes
+/// them.
+fn key_sample(
+    sample: &RecordBatch,
+    name: &str,
+    ds: &crate::model::Dataset,
+) -> Result<Option<super::KeySample>> {
+    let Ok(i) = sample.schema().index_of(name) else {
+        return Ok(None);
+    };
+    let one = sample.project(&[i]).map_err(perr)?;
+    let sorted = reorder(
+        &one,
+        &SimPlan {
+            order_by: vec![name.to_string()],
+            ..SimPlan::default()
+        },
+    )?;
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(sorted.num_rows().div_ceil(KEY_RUNS).max(1)))
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_dictionary_enabled(false)
+        .build();
+    let (md, chunks, _) = written_chunks(&write(&sorted, props)?)?;
+    let Some(f) = ds.fields.iter().find(|f| f.path == name) else {
+        return Ok(None);
+    };
+    // Decimals: at the scale the snapshot's keys have.
+    let from = md.file_metadata().schema_descr().column(0).type_scale();
+    let to = crate::workload::decimal_scale(ds, f);
+    let key = |k: &[u8]| {
+        if f.key_kind == crate::keycodec::KeyKind::Decimal {
+            crate::keycodec::rescale_decimal_key(k, from, to)
+        } else {
+            Some(k.to_vec())
+        }
+    };
+    let runs: Vec<(Vec<u8>, Vec<u8>)> = chunks
+        .iter()
+        .filter_map(|c| {
+            Some((
+                key(c.min_sort_key.as_deref()?)?,
+                key(c.max_sort_key.as_deref()?)?,
+            ))
+        })
+        .collect();
+    Ok((!runs.is_empty()).then(|| super::KeySample {
+        path: f.path.clone(),
+        runs,
+    }))
+}
+
 /// Run stage 2 and return the measured projection.
 pub async fn run(
     s: &Snapshot,
@@ -363,7 +424,7 @@ pub async fn run(
             let sg = super::surgical::surgical(s, plan);
             if sg.file_ids.is_empty() {
                 return Err(CoreError::InvalidArgument(
-                    "no partition or file has a finding to fix: nothing to rewrite surgically"
+                    "no partition or file has a finding to fix: nothing to rewrite surgically (order counts only on query keys: --key names one)"
                         .into(),
                 ));
             }
@@ -434,6 +495,8 @@ pub async fn run(
     let mut batches: Vec<RecordBatch> = Vec::new();
     let mut schema = None;
     let mut base_codecs: BTreeMap<String, Compression> = BTreeMap::new();
+    // Columns the table's own writer gave no dictionary.
+    let mut plain: BTreeSet<String> = BTreeSet::new();
     let (mut sampled_files, mut sampled_rgs, mut skipped) = (0u64, 0u64, 0u64);
     // At most four decoded bytes per sampled byte, within 64–768 MiB.
     let max_decoded = (opts.sample_mb.max(1) << 22).clamp(64 << 20, 768 << 20);
@@ -491,9 +554,13 @@ pub async fn run(
         }
         if let Some(rg0) = md.row_groups().first() {
             for c in rg0.columns() {
-                base_codecs
-                    .entry(c.column_path().string())
-                    .or_insert(c.compression());
+                let path = c.column_path().string();
+                if let Entry::Vacant(e) = base_codecs.entry(path) {
+                    if c.dictionary_page_offset().is_none() {
+                        plain.insert(e.key().clone());
+                    }
+                    e.insert(c.compression());
+                }
             }
         }
         let sparse = Sparse {
@@ -545,6 +612,18 @@ pub async fn run(
         .into_iter()
         .map(|(path, c)| (rename_path(&path, &renames), c))
         .collect();
+    // Both copies are encoded as the table is: a dictionary of nearly unique
+    // values hides what sorting them saves.
+    let as_encoded = |mut props: WriterPropertiesBuilder| {
+        for path in &plain {
+            let path = rename_path(path, &renames);
+            props = props.set_column_dictionary_enabled(
+                ColumnPath::from(path.split('.').map(str::to_string).collect::<Vec<_>>()),
+                false,
+            );
+        }
+        props
+    };
     let groups = sampled_rgs.max(2) as usize;
     let rows_per_group = (sample.num_rows() / groups).max(1);
 
@@ -559,7 +638,7 @@ pub async fn run(
             *codec,
         );
     }
-    let base_bytes = write(&sample, base_props.build())?;
+    let base_bytes = write(&sample, as_encoded(base_props).build())?;
 
     // Target layout.
     cx.check_cancel()?;
@@ -591,7 +670,7 @@ pub async fn run(
             true,
         );
     }
-    let opt_bytes = write(&sorted, opt_props.build())?;
+    let opt_bytes = write(&sorted, as_encoded(opt_props).build())?;
 
     // Measure.
     let (_, base_chunks, base_reg) = written_chunks(&base_bytes)?;
@@ -647,6 +726,9 @@ pub async fn run(
             ebsf_opt: eo,
         });
     }
+    if let Some(name) = plan.order_by.first() {
+        measured.key_sample = key_sample(&sample, name, ds)?;
+    }
     let projection = project(s, plan_in, Some(&measured))?;
     let report = SampleReport {
         sampled_files,
@@ -660,6 +742,7 @@ pub async fn run(
         columns,
         sort,
         truncated,
+        measured,
     };
     Ok((projection, report))
 }

@@ -12,7 +12,7 @@ import * as I from "../icons";
 import { contextMenu, notify, openSettings, run, scanOptions, setScope, state } from "../store";
 import type { HistoryEntry, HistoryTrend, RankedDataset, Trend } from "../types";
 import { Btn, Card, EmptyState, FOCUS_RING, Icon, Keyed, PageHeader, Segmented, spin, stableRows, TABLE_CLASSES, tip, TYPE } from "../ui";
-import { healthTone } from "./Overview";
+import { healthText } from "./Overview";
 import { HistoryChart } from "../charts";
 
 
@@ -162,7 +162,7 @@ function HistoryPage() {
   const rows = computed(() =>
     keepRows(listDesc().map((e) => [e.path, {
       when: whenExact(e.created_at_ms),
-      health: String(e.health_score),
+      health: healthText(e) + (e.partial ? ` · ${t("ov.partial")}` : ""),
       size: bytes(e.totals.active_data_bytes),
       files: count(e.totals.active_data_files),
       findings: e.findings.length ? e.findings.map(([r]) => r).join(", ") : "–",
@@ -171,7 +171,7 @@ function HistoryPage() {
   const allRows = computed(() =>
     keepAll(ranked().map((r) => [r.path, {
       dataset: r.label || r.dataset_id,
-      health: String(r.health_score),
+      health: healthText(r) + (r.partial ? ` · ${t("ov.partial")}` : ""),
       reclaim: bytes(r.reclaimable_bytes),
       affected: bytes(r.affected_bytes),
       surplus: count(r.surplus_files),
@@ -239,7 +239,7 @@ function HistoryPage() {
                         accessibilityLabel={t("hist.modeAll")}
                         columns={[
                           { key: "dataset", title: t("hist.h.dataset"), width: 220, grow: 1 },
-                          { key: "health", title: t("hist.h.health"), width: 90, align: "end" },
+                          { key: "health", title: t("hist.h.health"), width: 130, align: "end" },
                           { key: "reclaim", title: t("hist.h.reclaim"), width: 110, align: "end" },
                           { key: "affected", title: t("hist.h.affected"), width: 110, align: "end" },
                           { key: "surplus", title: t("hist.h.surplus"), width: 90, align: "end" },
@@ -283,7 +283,7 @@ function HistoryPage() {
                       accessibilityLabel={t("nav.history")}
                       columns={[
                         { key: "when", title: t("hist.h.when"), width: 170 },
-                        { key: "health", title: t("hist.h.health"), width: 110, align: "end" },
+                        { key: "health", title: t("hist.h.health"), width: 150, align: "end" },
                         { key: "size", title: t("hist.h.size"), width: 110, align: "end" },
                         { key: "files", title: t("hist.h.files"), width: 90, align: "end" },
                         { key: "findings", title: t("hist.h.findings"), width: 200, grow: 1 },

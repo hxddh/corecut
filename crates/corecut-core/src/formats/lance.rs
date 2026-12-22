@@ -581,15 +581,32 @@ struct Refs {
     transactions: BTreeSet<String>,
 }
 
+impl Refs {
+    fn extend(&mut self, other: Refs) {
+        self.data.extend(other.data);
+        self.deletions.extend(other.deletions);
+        self.index_dirs.extend(other.index_dirs);
+        self.transactions.extend(other.transactions);
+    }
+}
+
 struct Resolver<'a> {
     ctx: &'a ScanCtx<'a>,
+    /// Key of the directory the manifest's own files are relative to: the
+    /// dataset root, or `tree/<branch>` below it.
+    root: String,
     bases: HashMap<u32, (String, bool)>,
 }
 
 impl Resolver<'_> {
     fn new<'a>(ctx: &'a ScanCtx<'a>, m: &Manifest) -> Resolver<'a> {
+        Self::at(ctx, ctx.root_key.clone(), m)
+    }
+
+    fn at<'a>(ctx: &'a ScanCtx<'a>, root: String, m: &Manifest) -> Resolver<'a> {
         Resolver {
             ctx,
+            root,
             bases: m
                 .base_paths
                 .iter()
@@ -598,10 +615,14 @@ impl Resolver<'_> {
         }
     }
 
+    fn key(&self, rel: &str) -> String {
+        crate::location::join_key(&self.root, rel)
+    }
+
     /// Full key of a data file, or `None` when it lives in another store.
     fn data_key(&self, df: &DataFile) -> Option<String> {
         match df.base_id.and_then(|id| self.bases.get(&id)) {
-            None => Some(self.ctx.key(&format!("data/{}", df.path))),
+            None => Some(self.key(&format!("data/{}", df.path))),
             Some((base, is_root)) => {
                 let base_key = self.ctx.resolve(base)?;
                 let rel = if *is_root {
@@ -627,7 +648,7 @@ impl Resolver<'_> {
             }
         };
         match d.base_id.and_then(|id| self.bases.get(&id)) {
-            None => Some(self.ctx.key(&rel)),
+            None => Some(self.key(&rel)),
             Some((base, _)) => Some(crate::location::join_key(&self.ctx.resolve(base)?, &rel)),
         }
     }
@@ -650,15 +671,19 @@ impl Resolver<'_> {
         }
         for idx in &v.indices {
             if let Some(u) = &idx.uuid {
-                r.index_dirs
-                    .insert(self.ctx.key(&format!("_indices/{}", uuid_string(&u.uuid))));
+                let dir = format!("_indices/{}", uuid_string(&u.uuid));
+                match idx.base_id.and_then(|id| self.bases.get(&id)) {
+                    None => r.index_dirs.insert(self.key(&dir)),
+                    Some((base, _)) => self
+                        .ctx
+                        .resolve(base)
+                        .is_some_and(|b| r.index_dirs.insert(crate::location::join_key(&b, &dir))),
+                };
             }
         }
         if !v.manifest.transaction_file.is_empty() {
-            r.transactions.insert(
-                self.ctx
-                    .key(&format!("_transactions/{}", v.manifest.transaction_file)),
-            );
+            r.transactions
+                .insert(self.key(&format!("_transactions/{}", v.manifest.transaction_file)));
         }
         r
     }
@@ -713,6 +738,105 @@ async fn load_version(ctx: &ScanCtx<'_>, e: &ListEntry, name: ManifestName) -> R
         manifest,
         indices,
     })
+}
+
+/// What the dataset's branches keep alive.
+#[derive(Debug, Default)]
+struct BranchPins {
+    refs: Refs,
+    /// Main versions branches were cut from, with the branches' names.
+    versions: BTreeMap<u64, Vec<String>>,
+    /// Why some branch could not be followed to every file it reads.
+    unresolved: Option<String>,
+}
+
+/// A branch is a shallow clone under `tree/<branch>/`: its manifests name
+/// the main dataset's files through a base path. Everything any branch
+/// version references is kept.
+async fn branch_pins(ctx: &ScanCtx<'_>) -> Result<BranchPins> {
+    let mut out = BranchPins::default();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut manifests: Vec<(ListEntry, ManifestName, String)> = Vec::new();
+    for e in ctx.listing {
+        let Some(rel) = ctx.rel(&e.key) else { continue };
+        if let Some(file) = rel
+            .strip_prefix("_refs/branches/")
+            .and_then(|r| r.strip_suffix(".json"))
+        {
+            let name = percent_encoding::percent_decode_str(file)
+                .decode_utf8_lossy()
+                .into_owned();
+            let parsed = match super::iceberg::read_whole(ctx, &e.key).await {
+                Ok(raw) => serde_json::from_slice::<serde_json::Value>(&raw).ok(),
+                Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
+                Err(_) => None,
+            };
+            match parsed {
+                Some(j) => {
+                    if j.get("parentBranch").is_none_or(|p| p.is_null())
+                        && let Some(v) = j.get("parentVersion").and_then(|v| v.as_u64())
+                    {
+                        out.versions.entry(v).or_default().push(name.clone());
+                    }
+                }
+                None => out.unresolved = Some(format!("branch {name} could not be read")),
+            }
+            names.insert(name);
+        } else if let Some((branch, file)) = rel
+            .strip_prefix("tree/")
+            .and_then(|r| r.rsplit_once("/_versions/"))
+            && let Some(n) = parse_manifest_name(file)
+        {
+            manifests.push((e.clone(), n, branch.to_string()));
+        }
+    }
+    for n in &names {
+        if !manifests.iter().any(|(_, _, b)| b == n) {
+            out.unresolved = Some(format!("branch {n} has no manifest under tree/"));
+        }
+    }
+    let loaded = ctx
+        .probe_all(manifests, |(e, n, _)| async move {
+            load_version(ctx, &e, n).await
+        })
+        .await?;
+    for ((_, _, branch), v) in loaded {
+        let v = match v {
+            Ok(v) => v,
+            Err(CoreError::BudgetExceeded(m)) => return Err(CoreError::BudgetExceeded(m)),
+            Err(_) => {
+                out.unresolved = Some(format!("a manifest of branch {branch} is unreadable"));
+                continue;
+            }
+        };
+        let m = &v.manifest;
+        let bits = m.reader_feature_flags | m.writer_feature_flags;
+        // A base path outside the location: the dataset was copied, and
+        // which files here the branch means is not known.
+        let outside = m
+            .base_paths
+            .iter()
+            .any(|b| ctx.resolve(&b.path).is_none_or(|k| ctx.rel(&k).is_none()));
+        if outside
+            || m.fragment_tree.is_some()
+            || m.fragments.iter().any(|f| !f.overlays.is_empty())
+            || (0..64).any(|i| bits & (1u64 << i) != 0 && flag_effect(i).0 != FlagEffect::Supported)
+        {
+            out.unresolved = Some(format!(
+                "branch {branch} references files that could not be resolved"
+            ));
+        }
+        out.refs
+            .extend(Resolver::at(ctx, ctx.key(&format!("tree/{branch}")), m).refs(&v));
+    }
+    Ok(out)
+}
+
+/// The data file a blob sidecar (`data/<stem>/<id>.blob`, blob v2) belongs
+/// to, relative to the dataset root.
+fn sidecar_owner(rel: &str) -> Option<String> {
+    let (dir, file) = rel.rsplit_once('/')?;
+    (dir.starts_with("data/") && file.ends_with(".blob")).then(|| format!("{dir}.lance"))
 }
 
 /// Scan a Lance dataset directory.
@@ -825,6 +949,7 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         .cloned()
         .ok_or_else(|| CoreError::corrupt("lance", &ctx.root_key, "latest manifest unreadable"))?;
     if unreadable > 0 {
+        b.partial = true;
         b.disable_orphans(format!("{unreadable} manifest(s) could not be read"));
     }
     let m = &cur.manifest;
@@ -864,6 +989,17 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             Some(v) => tags.entry(v).or_default().push(name.to_string()),
             None => b.disable_orphans(format!("tag {name} could not be read")),
         }
+    }
+
+    // Branches pin the main dataset's files the same way.
+    let branches = branch_pins(ctx).await?;
+    for (v, names) in &branches.versions {
+        tags.entry(*v).or_default().extend(names.iter().cloned());
+    }
+    if let Some(why) = &branches.unresolved {
+        // Neither orphans nor old versions' files can be called free.
+        b.disable_orphans(why.clone());
+        b.retention_fused = true;
     }
 
     // Snapshots
@@ -908,17 +1044,12 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     {
         let r = Resolver::new(ctx, &v.manifest).refs(v);
         if !v.detached && tags.contains_key(&v.version) {
-            cur_refs.data.extend(r.data);
-            cur_refs.deletions.extend(r.deletions);
-            cur_refs.index_dirs.extend(r.index_dirs);
-            cur_refs.transactions.extend(r.transactions);
-            continue;
+            cur_refs.extend(r);
+        } else {
+            hist.extend(r);
         }
-        hist.data.extend(r.data);
-        hist.deletions.extend(r.deletions);
-        hist.index_dirs.extend(r.index_dirs);
-        hist.transactions.extend(r.transactions);
     }
+    cur_refs.extend(branches.refs);
     for bp in &m.base_paths {
         if ctx.resolve(&bp.path).is_none_or(|k| ctx.rel(&k).is_none()) {
             b.disable_orphans(format!(
@@ -951,11 +1082,18 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         index_frags.push((i, bm));
     }
     let any_index = !index_frags.is_empty();
+    // A delta segment covers only what it added: an index covers what its
+    // segments do together.
+    let mut covered: BTreeMap<(&str, &[i32]), RoaringBitmap> = BTreeMap::new();
+    for (i, bm) in &index_frags {
+        let idx = &cur.indices[*i];
+        *covered.entry((&idx.name, &idx.fields)).or_default() |= bm;
+    }
     let mut probes = Vec::new();
     for frag in &m.fragments {
-        let in_index = index_frags
-            .iter()
-            .any(|(_, bm)| u32::try_from(frag.id).is_ok_and(|id| bm.contains(id)));
+        let in_index = covered
+            .values()
+            .all(|bm| u32::try_from(frag.id).is_ok_and(|id| bm.contains(id)));
         b.fragments.push(FragmentRow {
             fragment_id: frag.id,
             partition: None,
@@ -1132,6 +1270,35 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             .iter()
             .filter(|f| u32::try_from(f.id).is_ok_and(|id| bm.contains(id)))
             .count() as u64;
+        let live = |f: &corecut_proto::table::DataFragment| {
+            f.physical_rows
+                .saturating_sub(f.deletion_file.as_ref().map_or(0, |d| d.num_deleted_rows))
+        };
+        let (mut rows_in, mut rows_out) = (0u64, 0u64);
+        let mut outside: BTreeSet<u64> = BTreeSet::new();
+        for f in &m.fragments {
+            if u32::try_from(f.id).is_ok_and(|id| bm.contains(id)) {
+                rows_in += live(f);
+            } else {
+                rows_out += live(f);
+                outside.insert(f.id);
+            }
+        }
+        let out_files: BTreeMap<u64, u64> = b
+            .files
+            .iter()
+            .filter(|f| f.is_live_data() && f.fragment_id.is_some_and(|x| outside.contains(&x)))
+            .map(|f| (f.file_id, f.size_bytes))
+            .collect();
+        let uncovered_bytes = if crate::sim::funnel::scalar_index_type(&kind).is_some() {
+            out_files.values().sum()
+        } else {
+            b.chunks
+                .iter()
+                .filter(|c| out_files.contains_key(&c.file_id) && fields.contains(&c.field_id))
+                .map(|c| c.compressed_bytes)
+                .sum()
+        };
         b.indices.push(TableIndexRow {
             index_id: uuid,
             name,
@@ -1140,6 +1307,9 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             covered_fragments: covered_n,
             uncovered_fragments: m.fragments.len() as u64 - covered_n,
             size_bytes: Some(size),
+            covered_rows: Some(rows_in),
+            uncovered_rows: Some(rows_out),
+            uncovered_bytes: Some(uncovered_bytes),
         });
     }
 
@@ -1152,6 +1322,13 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
     let known: BTreeSet<String> = b.files.iter().map(|f| f.path.clone()).collect();
     let fused = b.retention_fused;
     let cur_key = cur.key.clone();
+    let root = ctx.root_key.clone();
+    let fragment_of: HashMap<String, u64> = m
+        .fragments
+        .iter()
+        .flat_map(|f| f.files.iter().map(move |df| (f.id, df)))
+        .filter_map(|(id, df)| Some((resolver.data_key(df)?, id)))
+        .collect();
     let tagged_keys: BTreeSet<String> = versions
         .iter()
         .filter(|v| !v.detached && tags.contains_key(&v.version))
@@ -1166,6 +1343,18 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             };
             if known.contains(&scrub(rel)) {
                 return Listed::Skip;
+            }
+            // Blob bytes live and die with the data file they belong to.
+            if let Some(owner) = sidecar_owner(rel) {
+                let owner = crate::location::join_key(&root, &owner);
+                return match class(&owner, &cur_refs.data, &hist.data) {
+                    Reachability::Unknown => Listed::Unreferenced(FileKind::Other),
+                    Reachability::HistoricalOnly if fused => {
+                        Listed::Fixed(FileKind::Other, Reachability::Unknown)
+                    }
+                    Reachability::Active => Listed::Sidecar(fragment_of.get(&owner).copied()),
+                    r => Listed::Fixed(FileKind::Other, r),
+                };
             }
             let top = rel.split('/').next().unwrap_or("");
             let (kind, reach) = match top {

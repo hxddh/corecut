@@ -4,6 +4,8 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+pub use arrow_array;
+
 pub mod iceberg_gen;
 pub mod lance_gen;
 pub mod mock_s3;

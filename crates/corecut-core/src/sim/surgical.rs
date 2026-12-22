@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::SimPlan;
 use crate::archive::Snapshot;
-use crate::metrics::{self, fixed6};
+use crate::metrics::fixed6;
 use crate::model::ChunkRow;
 use crate::rules::{self, RuleId};
 use crate::scope;
@@ -226,7 +226,7 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
                     .flat_map(|f| chunks_of.get(&f.file_id).into_iter().flatten().copied())
                     .filter(|c| c.field_id == *k)
                     .collect();
-                let o = metrics::column_overlap(&crate::rules::units_of(&cs, &modelled));
+                let o = crate::rules::UnitView::new(&cs, &modelled).overlap(&cs);
                 if let Some(e) = o.ebsf {
                     let ideal = 1.0 / o.intervals.max(1) as f64;
                     excess = excess.max((e - ideal).max(0.0) * o.total_bytes as f64);

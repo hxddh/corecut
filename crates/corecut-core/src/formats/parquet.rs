@@ -514,13 +514,51 @@ fn dotted(d: &ColumnDescriptor) -> String {
     d.path().parts().join(".")
 }
 
-/// Register a file's leaf columns. `field_ids` maps column path to an
-/// external id (Iceberg schema); Parquet `field_id`s are used next.
+/// Whether any field of the file's schema carries a field id.
+fn has_field_ids(schema: &SchemaDescriptor) -> bool {
+    fn walk(t: &Type) -> bool {
+        t.get_basic_info().has_id() || (t.is_group() && t.get_fields().iter().any(|f| walk(f)))
+    }
+    schema.root_schema().get_fields().iter().any(|f| walk(f))
+}
+
+/// Register a file's leaf columns by their Parquet `field_id`s. In a file
+/// without any, `mapped` names a column's id from its path (Iceberg name
+/// mapping), else the path decides.
 pub fn register_fields(
     md: &ParquetMetaData,
     reg: &mut FieldRegistry,
-    external: &dyn Fn(&str) -> Option<i32>,
+    mapped: &dyn Fn(&[String]) -> Option<i32>,
 ) -> Vec<i32> {
+    let by_name = !has_field_ids(md.file_metadata().schema_descr());
+    register_with(md, reg, &|path, own| {
+        if by_name { mapped(path) } else { own }
+    })
+}
+
+/// [`register_fields`] for plain Parquet files, which share no schema: ids
+/// numbered by different writers collide, so a column is its path. The ids
+/// the files declare are taken at the end where every file agrees on them
+/// ([`FieldRegistry::renumber_synthetic`]).
+fn register_by_path(md: &ParquetMetaData, reg: &mut FieldRegistry) -> Vec<i32> {
+    let claims = std::cell::RefCell::new(Vec::new());
+    let ids = register_with(md, reg, &|path, own| {
+        claims
+            .borrow_mut()
+            .extend(own.map(|id| (path.join("."), id)));
+        None
+    });
+    for (path, id) in claims.into_inner() {
+        reg.claim(path, id);
+    }
+    ids
+}
+
+/// A field's id, from its path and the id its file declares.
+type IdOf<'a> = &'a dyn Fn(&[String], Option<i32>) -> Option<i32>;
+
+/// Registers the leaves and variant groups under the ids `id_of` gives.
+fn register_with(md: &ParquetMetaData, reg: &mut FieldRegistry, id_of: IdOf<'_>) -> Vec<i32> {
     let ids = md
         .file_metadata()
         .schema_descr()
@@ -529,7 +567,7 @@ pub fn register_fields(
         .map(|d| {
             let path = dotted(d);
             let info = d.self_type().get_basic_info();
-            let explicit = external(&path).or_else(|| info.has_id().then(|| info.id()));
+            let explicit = id_of(d.path().parts(), info.has_id().then(|| info.id()));
             let logical = d.logical_type_ref().map(|l| format!("{l:?}")).or_else(|| {
                 (d.converted_type() != ConvertedType::NONE).then(|| d.converted_type().to_string())
             });
@@ -549,8 +587,9 @@ pub fn register_fields(
     // move): R10 finds their `value` and `typed_value` sub-columns by path.
     for (path, id) in variant_groups(md.file_metadata().schema_descr()) {
         let name = path.rsplit('.').next().unwrap_or(&path).to_string();
+        let parts: Vec<String> = path.split('.').map(str::to_string).collect();
         reg.register(
-            external(&path).or(id),
+            id_of(&parts, id),
             field_row(
                 &name,
                 &path,
@@ -651,7 +690,7 @@ pub fn chunk_rows(md: &ParquetMetaData, file_id: u64, field_ids: &[i32]) -> Vec<
             // A NaN bound (IEEE 754 total order, Parquet 2.13) orders
             // nothing a lookup compares with: no interval for this chunk.
             let nan = |b: &Option<(Vec<u8>, String)>| {
-                b.as_ref().is_some_and(|(_, shown)| shown.contains("NaN"))
+                kind == KeyKind::Float && b.as_ref().is_some_and(|(_, shown)| shown.contains("NaN"))
             };
             let (min, max) = if nan(&min) || nan(&max) {
                 (None, None)
@@ -1114,7 +1153,7 @@ fn page_bounds(
     let (lo, shown_lo) = bound_key(&st, d, kind, false)?;
     let (hi, shown_hi) = bound_key(&st, d, kind, true)?;
     // A NaN bound orders nothing (as for chunks).
-    if shown_lo.contains("NaN") || shown_hi.contains("NaN") {
+    if kind == KeyKind::Float && (shown_lo.contains("NaN") || shown_hi.contains("NaN")) {
         return None;
     }
     Some((lo, hi))
@@ -1259,9 +1298,14 @@ pub fn hive_partition(rel: &str) -> Option<String> {
     (!m.is_empty()).then(|| serde_json::Value::Object(m).to_string())
 }
 
+/// Whether engines skip this path: a segment starting with `.` or `_`,
+/// except partition directories (`_date=2026-01-02/`).
 fn hidden(rel: &str) -> bool {
-    rel.split('/')
-        .any(|seg| seg.starts_with('_') || seg.starts_with('.'))
+    let (dirs, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    name.starts_with(['_', '.'])
+        || dirs
+            .split('/')
+            .any(|d| d.starts_with('.') || (d.starts_with('_') && !d.contains('=')))
 }
 
 /// Pick the data files of a plain Parquet directory and flag foreign table formats.
@@ -1388,7 +1432,7 @@ pub fn add_footer(
     pages: FooterPages,
 ) -> String {
     add_footer_with(b, file_id, size, footer, pages, &|md, reg| {
-        register_fields(md, reg, &|_| None)
+        register_by_path(md, reg)
     })
 }
 

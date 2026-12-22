@@ -41,14 +41,18 @@ fn the_picker_reaches_every_partition() {
     let bridge = corecut_gui::bridge;
     let mut app = app();
     app.wait_for("id:scope").unwrap();
-    // The shuffled partition is a hotspot: its rule fires inside it only.
-    app.wait_for("id:hotspots").unwrap();
-    app.press("id:hotspot-p=hot").unwrap();
+    // The shuffled partition, from the Partitions page: its rule fires inside
+    // it only.
+    app.press("id:nav-partitions").unwrap();
+    app.press("id:partitions-table >> text:p=hot").unwrap();
+    app.press("id:part-scope").unwrap();
     app.wait_until("hot partition", Duration::from_secs(5), |_| {
         bridge().state().scope == Scope::Partition(r#"{"p":"hot"}"#.into())
     })
     .unwrap();
+    app.press("id:nav-overview").unwrap();
     app.wait_for("id:finding-R3").unwrap();
+    app.wait_for("id:scope-reset").unwrap();
     app.press("id:scope-reset").unwrap();
     app.wait_for_gone("id:scope-reset", Duration::from_secs(5))
         .unwrap();

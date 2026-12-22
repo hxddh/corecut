@@ -31,12 +31,17 @@ fn declared_keys_judge_order_and_rescans_check_the_plan() {
         wait(b.scan(data.display().to_string(), ScanRequest::default())),
         Outcome::Applied
     );
-    // Each file is written in `id` order, so `id` is inferred as the key;
-    // the files overlap one another, which R3 reports.
+    // Each file is written in `id` order: a candidate, and no key (7.0), so
+    // order is not judged until one is declared.
     let keys = b.current().unwrap().snapshot.assessment.keys.clone();
-    assert_eq!(keys.keys[0].path, "id");
-    assert_eq!(keys.keys[0].source, KeySource::Inferred);
-    assert!(rules(&b).contains(&RuleId::R3), "{:?}", rules(&b));
+    assert!(keys.is_empty());
+    assert_eq!(keys.candidates[0], "id");
+    let layout = keys.layout.unwrap();
+    assert_eq!(
+        (layout.path.as_str(), layout.source),
+        ("id", KeySource::Inferred)
+    );
+    assert!(!rules(&b).contains(&RuleId::R3), "{:?}", rules(&b));
 
     // Queries filter on `tag` (a handful of values): order is not a problem.
     assert_eq!(
@@ -67,12 +72,14 @@ fn declared_keys_judge_order_and_rescans_check_the_plan() {
         Outcome::Applied
     );
     let s = b.state();
-    let c = s.prediction.expect("a prediction check");
-    assert_eq!(c.key.as_deref(), Some("id"));
-    // Nothing was rewritten: the files are as they were, not as predicted.
+    let c = b.proof(false).unwrap().expect("a proof");
+    assert_eq!(c.queries[0].text, "id = ?");
+    // Nothing was rewritten: the lookup reads what it read, rows unchanged.
+    assert_eq!(c.queries[0].before_bytes, c.queries[0].after_bytes);
+    assert_eq!(c.integrity.rows_match, Some(true));
     assert_eq!(
-        c.files.actual,
-        s.diff.unwrap().after.totals.active_data_files as f64
+        c.after.files,
+        s.diff.unwrap().after.totals.active_data_files
     );
     // The rescan was judged with the same keys.
     assert_eq!(

@@ -151,12 +151,11 @@ async fn parquet_rules_and_evidence_agree() {
         r4.affected_bytes
     );
 
-    // Health score is the product formula.
-    let expect = s
-        .assessment
-        .findings
-        .iter()
-        .fold(1.0, |acc, f| acc * (1.0 - f.rule.weight() * f.ratio));
+    // Health score is the product formula, each finding counting no more
+    // than its severity's band.
+    let expect = s.assessment.findings.iter().fold(1.0, |acc, f| {
+        acc * (1.0 - (f.rule.weight() * f.ratio).min(f.severity.max_penalty()))
+    });
     assert_eq!(s.assessment.health_score, (100.0 * expect).round() as u32);
     assert!(s.assessment.health_score < 100);
 }
@@ -231,7 +230,7 @@ async fn fused_lance_dataset_reports_no_retention_or_orphans() {
     let (files, _) = lance_gen::reference_dataset(lance_gen::DatasetOpts {
         reader_flags: 1 << 12,
         writer_flags: 1 << 12,
-        v1_naming: false,
+        ..lance_gen::DatasetOpts::default()
     });
     write_dir(d.path(), &files);
     let s = snapshot_of(d.path(), &RuleConfig::default()).await;

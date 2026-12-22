@@ -89,7 +89,7 @@ export function Partitions() {
       </View>
       <If when={all().length >= 2}>
         <View class="px-6 pb-3">
-          <PartitionTreemap parts={all()} picked={picked()} onPick={(p) => picked.set(p.label)} />
+          <PartitionTreemap parts={rows()} picked={picked()} onPick={(p) => picked.set(p.label)} />
         </View>
       </If>
       <View class="flex-1 px-6 pb-4">

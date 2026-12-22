@@ -8,7 +8,8 @@ use regex::Regex;
 /// Replacement marker.
 pub const REDACTED: &str = "«redacted»";
 
-/// Query parameters that carry signatures or tokens (compared case-insensitively).
+/// Query parameters that carry signatures or tokens (compared
+/// case-insensitively, percent-decoded); see also [`is_secret_param`].
 const SECRET_PARAMS: &[&str] = &[
     "x-amz-signature",
     "x-amz-credential",
@@ -29,7 +30,63 @@ const SECRET_PARAMS: &[&str] = &[
     "key",
     "x-goog-signature",
     "x-goog-credential",
+    "auth",
+    "authorization",
+    "sas",
+    "policy",
+    "jwt",
+    "bearer",
+    "session",
+    "assertion",
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "ossaccesskeyid",
+    "googleaccessid",
+    "key-pair-id",
+    "hmac",
+    "q-ak",
+    // The rest of an Azure SAS.
+    "st",
+    "sr",
+    "ss",
+    "srt",
+    "spr",
+    "sip",
+    "si",
+    "skoid",
+    "sktid",
+    "skt",
+    "ske",
+    "sks",
+    "skv",
 ];
+
+/// Whether a query parameter may carry a secret: a listed name, or one that
+/// says so by its last word (`security-token`, `idToken`, `api_key`).
+fn is_secret_param(name: &str) -> bool {
+    let name = percent_encoding::percent_decode_str(name)
+        .decode_utf8_lossy()
+        .trim()
+        .to_ascii_lowercase();
+    let bare: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+    SECRET_PARAMS.contains(&name.as_str())
+        || [
+            "token",
+            "signature",
+            "secret",
+            "credential",
+            "credentials",
+            "password",
+            "apikey",
+            "accesskey",
+            "secretkey",
+            "accesskeyid",
+        ]
+        .iter()
+        .any(|w| bare.ends_with(w))
+}
 
 struct Patterns {
     url_query: Regex,
@@ -72,7 +129,7 @@ pub fn scrub(text: &str) -> String {
             .filter(|kv| !kv.is_empty())
             .map(|kv| {
                 let name = kv.split('=').next().unwrap_or("");
-                if SECRET_PARAMS.contains(&name.to_ascii_lowercase().as_str()) {
+                if is_secret_param(name) {
                     format!("{name}={REDACTED}")
                 } else {
                     kv.to_string()
@@ -159,6 +216,58 @@ const STRUCTURAL: &[&str] = &[
     ".hoodie",
 ];
 
+/// File extensions that say what a file is; any other (`x.acme`) may be a
+/// name.
+const EXTENSIONS: &[&str] = &[
+    "parquet", "parq", "orc", "avro", "lance", "arrow", "feather", "json", "crc", "puffin", "bin",
+    "txn", "manifest", "idx", "gz", "zst", "snappy", "lz4", "csv",
+];
+
+/// Commit operations the table formats define. A writer may put any text
+/// there.
+const OPERATIONS: &[&str] = &[
+    "append",
+    "replace",
+    "overwrite",
+    "delete",
+    "unknown",
+    "detached",
+    "write",
+    "update",
+    "merge",
+    "truncate",
+    "optimize",
+    "restore",
+    "clone",
+    "convert",
+    "reorg",
+    "fsck",
+    "copy into",
+    "streaming update",
+    "vacuum start",
+    "vacuum end",
+    "compute stats",
+    "cluster by",
+    "create table",
+    "create table as select",
+    "create or replace table",
+    "create or replace table as select",
+    "replace table",
+    "replace table as select",
+    "set tblproperties",
+    "unset tblproperties",
+    "add columns",
+    "change column",
+    "drop columns",
+    "rename column",
+    "replace columns",
+    "add constraint",
+    "drop constraint",
+    "add feature",
+    "drop feature",
+    "upgrade protocol",
+];
+
 /// Salted BLAKE3 anonymiser.
 #[derive(Clone)]
 pub struct Redactor {
@@ -196,8 +305,8 @@ impl Redactor {
         blake3::keyed_hash(&self.key, s.as_bytes()).to_hex()[..16].to_string()
     }
 
-    /// Hash every path segment except structural directory names; keep the
-    /// file extension.
+    /// Hash every path segment except structural directory names; keep a
+    /// known file extension.
     pub fn path(&self, p: &str) -> String {
         let segs: Vec<&str> = p.split('/').collect();
         let n = segs.len();
@@ -210,8 +319,7 @@ impl Redactor {
                     match seg.rsplit_once('.') {
                         Some((stem, ext))
                             if !stem.is_empty()
-                                && ext.len() <= 8
-                                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+                                && EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) =>
                         {
                             format!("{}.{ext}", self.h(stem))
                         }
@@ -265,6 +373,11 @@ impl Redactor {
         m.redaction = "redacted".into();
         for s in &mut ds.snapshots {
             s.refs = s.refs.iter().map(|r| self.h(r)).collect();
+            if let Some(op) = &mut s.operation
+                && !OPERATIONS.contains(&op.trim().to_ascii_lowercase().as_str())
+            {
+                *op = "other".into();
+            }
         }
         let mut names = std::collections::BTreeMap::new();
         // Declared keys are matched as resolution matched them (case aside)
@@ -316,6 +429,8 @@ impl Redactor {
                 }
             }
         }
+        // Named after columns; scripts of a redacted archive go without.
+        ds.meta.maintenance.partition_fields.clear();
         for i in &mut ds.indices {
             i.index_id = self.h(&i.index_id);
             i.name = self.h(&i.name);

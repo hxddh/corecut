@@ -7,8 +7,8 @@ import { announce, Clipboard, computed, signal } from "nsh";
 import { Corecut } from "corecut-native";
 import { Menu } from "nsh/desktop";
 import { t } from "nsh/i18n";
-import { saveKeys, savedKeys } from "./prefs";
-import type { AutoPlan, ColumnPhysics, ColumnStats, DragItem, Finding, Forensics, FragmentMatrix, PartitionHeat, ScanRequest, Scope, SimPlan, State, ViewName } from "./types";
+import { saveKeys, savedKeys, savedQueries, saveQueries } from "./prefs";
+import type { AutoPlan, ColumnPhysics, ColumnStats, DragItem, Finding, Forensics, FragmentMatrix, PartitionHeat, PlanEffect, Proof, QueryLine, ScanRequest, Scope, SimPlan, State, ViewName } from "./types";
 
 /** The heavy parts last read, by name: kept (the same objects) while their
  *  fingerprint stays, so the views that read only them do no work. */
@@ -189,8 +189,9 @@ const physicsLoad = computed(
 );
 export const physics = computed<ColumnPhysics | null>(() => (dataset() && columnKey() ? physicsLoad() : null));
 
-/** The dataset and scope in view, as a key (`"none"` without a dataset). */
-const viewKey = computed(() => (dataset() ? `${dataset()!.dataset.dataset_id}|${scopeKey()}` : "none"));
+/** The dataset and scope in view and the keys they are judged by, as a key
+ *  (`"none"` without a dataset). */
+const viewKey = computed(() => (dataset() ? `${dataset()!.dataset.dataset_id}|${state().opened}|${JSON.stringify(dataset()!.keys.keys)}|${scopeKey()}` : "none"));
 
 /** A report of the scope in view, loaded off the UI thread whenever the
  *  dataset or the scope changes (`null` without a dataset). */
@@ -216,10 +217,69 @@ export const matrix = scopeReport<FragmentMatrix>(() => Corecut.matrix());
 /** Small files per partition and time bucket in the scope in view. */
 export const heat = scopeReport<PartitionHeat>(() => Corecut.heat());
 
+/** The table's queries as typed. */
+const queriesKey = computed(() => state().queries);
+
+/** What each query reads now, or what is wrong with it (none without
+ *  queries), loaded off the UI thread. The lines in view stay while the next
+ *  ones load. */
+const linesLoad = computed(
+  async () => {
+    const none = viewKey() === "none" && !diffReport();
+    if (none || queriesKey().trim() === "") return [];
+    try {
+      return JSON.parse(await Corecut.queryLines()) as QueryLine[];
+    } catch {
+      return [];
+    }
+  },
+  { initialValue: [] as QueryLine[] },
+);
+export const queryLines = computed<QueryLine[]>(() => (dataset() || diffReport() ? linesLoad() : []));
+/** Some query can be judged. Without one the app checks the layout's health
+ *  and recommends no rewrite: nothing says what it would speed up. */
+export const hasQueries = computed(() => queryLines().some((l) => l.view !== null));
+
+/** What `plan` does for the queries (`null` when it cannot be worked out). */
+export async function effectOf(plan: SimPlan | null): Promise<PlanEffect | null> {
+  try {
+    return JSON.parse(await Corecut.planEffect(plan ? JSON.stringify(plan) : "")) as PlanEffect;
+  } catch {
+    return null;
+  }
+}
+
+/** What the plan in view does for the queries: the app's one payback number
+ *  comes from here, for this plan, the recommended and the saved ones. */
+const effectKey = computed(() => `${viewKey()}|${queriesKey()}|${JSON.stringify(state().plan)}|${JSON.stringify(state().sample)}`);
+const effectLoad = computed(
+  async () => {
+    effectKey();
+    return viewKey() === "none" ? null : effectOf(null);
+  },
+  { initialValue: null as PlanEffect | null },
+);
+export const planEffect = computed<PlanEffect | null>(() => (dataset() ? effectLoad() : null));
+
+/** The comparison as a proof for the queries: what the Compare page shows. */
+const proofKey = computed(() => `${queriesKey()}|${JSON.stringify(state().diff_paths)}|${state().measured ?? ""}|${state().snapshot_at_ms ?? ""}|${JSON.stringify(state().plan)}`);
+const proofLoad = computed(
+  async () => {
+    proofKey();
+    if (!diffReport()) return null;
+    try {
+      return JSON.parse(await Corecut.proof()) as Proof | null;
+    } catch {
+      return null;
+    }
+  },
+  { initialValue: null as Proof | null },
+);
+export const proof = computed<Proof | null>(() => (diffReport() ? proofLoad() : null));
+
 /** What the recommendation is judged by besides the scope in view: the
- *  plan's query and file size, and the query keys (a key change judges
- *  the dataset again). */
-const autoKey = computed(() => `${viewKey()}|${state().query_text}|${state().plan.target_file_mb}|${JSON.stringify(dataset()?.keys.keys ?? [])}`);
+ *  plan's query and file size. */
+const autoKey = computed(() => `${viewKey()}|${queriesKey()}|${state().query_text}|${state().plan.target_file_mb}`);
 const autoLoad = computed(
   async () => {
     if (autoKey().startsWith("none|")) return null;
@@ -231,8 +291,18 @@ const autoLoad = computed(
   },
   { initialValue: null as AutoPlan | null },
 );
-/** The recommended plan for the scope in view (computed off the UI thread). */
-export const recommended = computed<AutoPlan | null>(() => (dataset() ? autoLoad() : null));
+/** The recommended plan for the scope in view (computed off the UI thread);
+ *  none without a query to recommend it for. Lance is never sorted. */
+export const recommended = computed<AutoPlan | null>(() => {
+  const a = dataset() && hasQueries() ? autoLoad() : null;
+  if (!a || !isLance()) return a;
+  const top = a.top.filter((c) => c.plan.order_by.length === 0);
+  return { ...a, top, plan: a.plan && a.plan.order_by.length === 0 ? a.plan : null };
+});
+
+/** The dataset in view is a Lance one: it has no sort order, codec or Bloom
+ *  filters to plan. */
+export const isLance = computed(() => dataset()?.dataset.format === "lance");
 
 /** Whether `a` is the plan in view. */
 export function isPlan(a: SimPlan): boolean {
@@ -245,9 +315,19 @@ export function useRecommended(plan: SimPlan) {
   show("simulator");
 }
 
-/** The query keys order is judged on. */
-export function queryKeys(): string[] {
-  return (dataset()?.keys.keys ?? []).map((k) => k.path);
+/** The query keys the user or the table declared: neither a guess from the
+ *  layout nor a column only the queries name. */
+export function declaredKeys(): string[] {
+  const d = dataset();
+  if (!d) return [];
+  const saved = savedKeys(d.dataset.dataset_id);
+  return saved.length > 0 ? saved : d.keys.keys.filter((k) => k.source !== "inferred" && !fromQueries(k)).map((k) => k.path);
+}
+
+/** A key only because a query filters on it. */
+export function fromQueries(k: { path: string; source: string }): boolean {
+  const d = dataset();
+  return !!d && k.source === "declared" && queriesKey().trim() !== "" && !savedKeys(d.dataset.dataset_id).includes(k.path);
 }
 
 /** Judges the dataset with `keys` as its query keys and keeps them for it
@@ -261,25 +341,50 @@ export function setKeys(keys: string[]) {
 
 /** Makes `path` a query key, or stops it being one. */
 export function toggleKey(path: string) {
-  const current = queryKeys();
+  const current = declaredKeys();
   setKeys(current.includes(path) ? current.filter((k) => k !== path) : [...current, path]);
 }
 
-let keysTried = "";
-/** A dataset that opens is judged with the keys declared for it before
- *  (once per dataset and list: a name that matches nothing is not retried). */
-export function applySavedKeys() {
-  const d = dataset();
-  if (!d) {
-    keysTried = "";
+/** The dataset the queries belong to: the one in view, else the one compared. */
+function queriesOf(): string | null {
+  return dataset()?.dataset.dataset_id ?? diffReport()?.after.dataset.dataset_id ?? null;
+}
+
+/** What a table is judged with: the time it was opened, and the queries and keys kept
+ *  for it. */
+const attemptOf = (id: string) => `${id}|${state().opened}|${savedQueries(id)}|${JSON.stringify(savedKeys(id))}`;
+let tried = "";
+
+/** Keeps the queries typed for the table and judges it by them. */
+export function setQueries(text: string) {
+  const id = queriesOf();
+  if (id === null) return;
+  saveQueries(id, text);
+  tried = attemptOf(id);
+  void run(Corecut.setQueries(text, JSON.stringify(savedKeys(id))));
+}
+
+/** A table that opens is judged with the queries and keys kept for it
+ *  (once each time: a name that matches nothing is not retried). */
+export function applySaved() {
+  const id = queriesOf();
+  if (id === null) {
+    tried = "";
     return;
   }
-  const saved = savedKeys(d.dataset.dataset_id);
-  const judged = [...d.keys.keys.filter((k) => k.source === "declared").map((k) => k.path), ...(d.keys.unknown ?? [])];
-  const attempt = `${d.dataset.dataset_id}|${JSON.stringify(saved)}`;
-  if (saved.length === 0 || [...saved].sort().join("\n") === [...judged].sort().join("\n") || attempt === keysTried) return;
-  keysTried = attempt;
-  void run(Corecut.setKeys(JSON.stringify(saved)));
+  const d = dataset();
+  const keys = savedKeys(id);
+  const queries = savedQueries(id);
+  const attempt = attemptOf(id);
+  if (attempt === tried) return;
+  tried = attempt;
+  if (queries !== "") {
+    void run(Corecut.setQueries(queries, JSON.stringify(keys)));
+    return;
+  }
+  const judged = d ? [...d.keys.keys.filter((k) => k.source === "declared").map((k) => k.path), ...(d.keys.unknown ?? [])] : [];
+  if (!d || keys.length === 0 || [...keys].sort().join("\n") === [...judged].sort().join("\n")) return;
+  void run(Corecut.setKeys(JSON.stringify(keys)));
 }
 
 /** Shows part of the dataset. */
@@ -338,9 +443,9 @@ export function sampleMb(): number {
 /** A plan that fixes `f`, opened in the simulator. */
 export function simulateFix(f: Finding) {
   const s = state();
-  const lance = s.dataset?.dataset.format === "lance";
+  const lance = isLance();
   const plan: SimPlan = { ...s.plan, order_by: [], curve: "none", codec: null, bloom: [], rewrite: localized() ? "dirty" : "full" };
-  if (f.rule === "R3") {
+  if (f.rule === "R3" && !lance) {
     plan.order_by = (f.columns ?? []).filter((c) => s.sortable_columns.includes(c)).slice(0, 2);
     plan.curve = plan.order_by.length >= 2 ? "z_order" : "none";
   }
@@ -359,6 +464,7 @@ export function openColumn(path: string) {
 
 /** A column sorted in the simulator. */
 export function sortBy(path: string) {
+  if (isLance()) return;
   setPlan({ ...state().plan, order_by: [path], curve: "none" });
   show("simulator");
 }

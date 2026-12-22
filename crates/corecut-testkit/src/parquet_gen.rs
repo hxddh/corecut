@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
@@ -66,6 +66,40 @@ pub fn two_int_file(id: &[i64], uid: &[i64], rows_per_group: usize) -> Vec<u8> {
         vec![
             Arc::new(Int64Array::from(id.to_vec())),
             Arc::new(Int64Array::from(uid.to_vec())),
+        ],
+    )
+    .expect("batch");
+    write(
+        &batch,
+        base_props()
+            .set_max_row_group_row_count(Some(rows_per_group))
+            .build(),
+    )
+}
+
+/// [`two_int_file`] beside 24 random bytes a row: a key that
+/// is a small part of its table, as most are.
+pub fn keyed_file(id: &[i64], uid: &[i64], rows_per_group: usize) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("uid", DataType::Int64, false),
+        Field::new("payload", DataType::Binary, false),
+    ]));
+    let mix = |v: i64, salt: u64| {
+        let x = (v as u64 ^ salt).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (x ^ (x >> 29))
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            .to_le_bytes()
+    };
+    let payload = id
+        .iter()
+        .map(|v| [mix(*v, 1), mix(*v, 2 << 32), mix(*v, 3 << 48)].concat());
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(id.to_vec())),
+            Arc::new(Int64Array::from(uid.to_vec())),
+            Arc::new(BinaryArray::from_iter_values(payload)),
         ],
     )
     .expect("batch");

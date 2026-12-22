@@ -6,18 +6,19 @@ import { DataTable } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, count, fixed, num, share, when } from "../format";
 import * as I from "../icons";
-import { forensics, heat, sameScope, setScope, simulateScope, state, contextMenu, copyText } from "../store";
+import { forensics, heat, isLance, sameScope, setScope, simulateScope, state, contextMenu, copyText } from "../store";
 import type { WriterCohort } from "../types";
 import { Btn, Card, EmptyState, PageHeader, Stat, TABLE_CLASSES, Keyed, stableRows, tip, TYPE } from "../ui";
 import { datasetLine } from "./Overview";
-import { OpsTimeline, PartitionHeatmap, WriterBubbles } from "../charts";
+import { OpsTimeline, PartitionHeatmap } from "../charts";
 import { Scroll } from "nsh";
 
 
 function span(ms: number | null): string {
   if (ms === null) return "–";
+  if (ms < 60_000) return t("time.seconds", { n: ms < 1000 ? "<1" : Math.round(ms / 1000) });
   const h = ms / 3_600_000;
-  return h >= 48 ? t("time.days", { n: Math.round(h / 24) }) : h >= 1 ? t("time.hours", { n: Math.round(h) }) : t("time.minutes", { n: Math.max(0, Math.round(ms / 60_000)) });
+  return h >= 48 ? t("time.days", { n: Math.round(h / 24) }) : h >= 1 ? t("time.hours", { n: Math.round(h) }) : t("time.minutes", { n: Math.round(ms / 60_000) });
 }
 
 function writerMenu(c: WriterCohort) {
@@ -66,6 +67,8 @@ export function Forensics() {
       <If when={f()} else={<EmptyState icon={I.History} title={t("fx.none")} />}>
         <Scroll class="flex-1">
         <View class="flex-1 gap-4 px-6 pb-4">
+          {/* Lance names no writer, and has none of what the table compares. */}
+          <If when={!isLance()}>
           <View class="gap-2">
             <View class="flex-row items-center gap-2">
               <Text class="flex-1 text-[13px] font-semibold text-foreground" tooltip={tip(t("fx.cohortsHint"))}>
@@ -77,10 +80,6 @@ export function Forensics() {
               <Btn label={t("fx.scope")} icon={I.ListFilter} size="sm" testID="writer-scope" disabled={!current()} onPress={() => current() && setScope({ kind: "writer", value: current()!.writer })} />
               <Btn label={t("parts.plan")} icon={I.Wrench} size="sm" testID="writer-plan" disabled={!current()} onPress={() => current() && simulateScope({ kind: "writer", value: current()!.writer })} />
             </View>
-            <If when={cohorts().length >= 2}>
-              <WriterBubbles cohorts={cohorts()} onPick={(w) => picked.set(w)} />
-              <Text class="text-[11px] text-muted-foreground">{t("chart.writersHint")}</Text>
-            </If>
             <View style={{ height: tableHeight() }}>
               <Keyed id={t("fx.writer")}>
                 {() => (
@@ -88,15 +87,15 @@ export function Forensics() {
                     testID="writers-table"
                     accessibilityLabel={t("fx.cohorts")}
                     columns={[
-                  { key: "writer", title: t("fx.writer"), width: 170, grow: 1 },
-                  { key: "files", title: t("fx.files"), width: 64, align: "end" },
+                  { key: "writer", title: t("fx.writer"), width: 150, grow: 1 },
+                  { key: "files", title: t("fx.files"), width: 60, align: "end" },
                   { key: "bytes", title: t("fx.bytes"), width: 84, align: "end" },
-                  { key: "unit", title: t("fx.unit"), width: 128, align: "end" },
-                  { key: "codecs", title: t("fx.codecs"), width: 84 },
-                  { key: "plain", title: t("fx.plain"), width: 104, align: "end" },
-                  { key: "pageIndex", title: t("fx.pageIndex"), width: 96, align: "end" },
-                  { key: "ebsf", title: t("fx.overlap"), width: 80, align: "end" },
-                  { key: "dirty", title: t("fx.dirty"), width: 120, align: "end" },
+                  { key: "unit", title: t("fx.unit"), width: 122, align: "end" },
+                  { key: "codecs", title: t("fx.codecs"), width: 76 },
+                  { key: "plain", title: t("fx.plain"), width: 94, align: "end" },
+                  { key: "pageIndex", title: t("fx.pageIndex"), width: 90, align: "end" },
+                  { key: "ebsf", title: t("fx.overlap"), width: 74, align: "end" },
+                  { key: "dirty", title: t("fx.dirty"), width: 108, align: "end" },
                   { key: "span", title: t("fx.span"), width: 136 },
                 ]}
                     data={data()}
@@ -121,11 +120,12 @@ export function Forensics() {
               </Keyed>
             </View>
           </View>
+          </If>
           <View class="flex-row gap-4">
             <Card title={f()!.timeline_basis === "snapshots" ? t("fx.commits") : t("fx.fileTimes")} class="flex-[3]" testID="fx-history">
               <If when={f()!.commits}>
                 {(c) => (
-                  <View class="flex-row flex-wrap items-end gap-8">
+                  <View class="flex-row flex-wrap items-start gap-8">
                     <Stat label={t("fx.snapshots")} value={count(c().snapshots)} testID="fx-snapshots" />
                     <Stat label={t("fx.interval")} value={span(c().median_interval_ms)} />
                     <Stat label={t("fx.peak")} value={count(c().peak_commits_per_hour)} tone={c().micro_commit_storm ? "text-high" : undefined} />
@@ -141,6 +141,7 @@ export function Forensics() {
               <View class="flex-1" />
               <OpsTimeline buckets={f()!.timeline} when={when} />
             </Card>
+            <If when={f()!.timeline_basis === "snapshots" || f()!.pinned.length > 0}>
             <Card title={t("fx.pinned")} class="flex-[2]" testID="fx-pins">
               <If when={f()!.pinned.length > 0} else={<EmptyState compact icon={I.CircleCheck} title={t("fx.noPins")} testID="fx-no-pins" />}>
                 <Text class="text-[12px] text-medium">{t("fx.pinnedHint", { bytes: bytes(f()!.historical_bytes) })}</Text>
@@ -160,8 +161,9 @@ export function Forensics() {
                 </View>
               </If>
             </Card>
+            </If>
           </View>
-          <If when={heat()}>
+          <If when={(heat()?.buckets.length ?? 0) > 1 ? heat() : null}>
             {(h) => (
               <Card title={t("fx.heat")} testID="fx-heat">
                 <Text class={`${TYPE.caption} text-muted-foreground`}>

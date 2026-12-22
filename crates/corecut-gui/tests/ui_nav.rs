@@ -43,7 +43,14 @@ fn sidebar_evidence_and_suggested_fixes() {
     app.wait_for_gone("id:drawer", Duration::from_secs(5))
         .unwrap();
 
-    // An untouched plan suggests the findings' fixes.
+    // Without a query nothing is suggested: nothing says what for.
+    app.press("id:nav-simulator").unwrap();
+    app.wait_for("id:cmp-files").unwrap();
+    app.wait_for("text:Add your queries on the Summary page to see what this plan saves.")
+        .unwrap();
+    assert_eq!(app.screen().count("id:suggestions"), Ok(0));
+    // With one, an untouched plan suggests the findings' fixes.
+    ask(&mut app, "id = 42");
     app.press("id:nav-simulator").unwrap();
     app.wait_for("id:suggestions").unwrap();
     app.press("id:suggest-R3").unwrap();
