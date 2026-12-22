@@ -254,6 +254,7 @@ pub(super) fn project(s: &Snapshot, plan: &SimPlan) -> Projection {
         surgical: None,
         funnel: None,
         assumptions: Vec::new(),
+        note_codes: Vec::new(),
     };
     p.funnel = lance_funnel(s, &p, plan);
     p

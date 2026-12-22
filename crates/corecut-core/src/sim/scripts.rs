@@ -1152,6 +1152,11 @@ fn duckdb_parquet(
     Ok(out)
 }
 
+/// Whether the Lance script can measure `query`.
+pub fn measurable(ds: &crate::model::Dataset, query: &str) -> bool {
+    lance_query(ds, query).is_ok()
+}
+
 /// A query of the user's as the Lance script runs it: `vector(col, k)` or a
 /// filter.
 fn lance_query(ds: &crate::model::Dataset, text: &str) -> Result<String> {

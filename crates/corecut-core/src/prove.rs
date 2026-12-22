@@ -228,6 +228,19 @@ pub fn prove(
             "a proof needs at least one query".into(),
         ));
     }
+    compare(before, after, queries, plan, measured, show_values)
+}
+
+/// [`prove`], also without a query: then only whether `after` is still the
+/// same table.
+pub fn compare(
+    before: &Snapshot,
+    after: &Snapshot,
+    queries: &[Query],
+    plan: Option<&SimPlan>,
+    measured: Option<&LanceMeasured>,
+    show_values: bool,
+) -> Result<Proof> {
     let (rb, ra) = (Replay::new(before)?, Replay::new(after)?);
     if let Some(id) = measured.and_then(|m| m.dataset_id.as_deref())
         && !id.is_empty()

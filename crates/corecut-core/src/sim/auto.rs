@@ -17,6 +17,7 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use super::coded::{self, Coded};
 use super::scripts::{self, Dialect, ScriptOptions};
 use super::{CodecSpec, Curve, Projection, QueryOp, QueryShape, Rewrite, SimPlan};
 use crate::archive::Snapshot;
@@ -100,6 +101,12 @@ pub struct AutoPlan {
     pub reason: Option<String>,
     /// What the choice rests on, in words.
     pub assumptions: Vec<String>,
+    /// `reason` by its code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<Coded>,
+    /// `assumptions` by their codes, one for one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumption_codes: Vec<Coded>,
 }
 
 fn dialect_name(d: Dialect) -> &'static str {
@@ -232,6 +239,18 @@ pub fn auto_plan(
     dialect: Option<Dialect>,
     opts: &ScriptOptions,
 ) -> Result<AutoPlan> {
+    let mut a = choose(s, base, dialect, opts)?;
+    a.reason_code = a.reason.as_deref().map(coded::of);
+    a.assumption_codes = coded::all(&a.assumptions);
+    Ok(a)
+}
+
+fn choose(
+    s: &Snapshot,
+    base: &SimPlan,
+    dialect: Option<Dialect>,
+    opts: &ScriptOptions,
+) -> Result<AutoPlan> {
     let format = s.dataset.meta.format;
     let dialect = dialect.unwrap_or_else(|| scripts::default_dialect(format));
     let caps = scripts::capabilities(dialect, s);
@@ -274,6 +293,8 @@ pub fn auto_plan(
         script_note: None,
         reason: None,
         assumptions: Vec::new(),
+        reason_code: None,
+        assumption_codes: Vec::new(),
     };
     if let Some(p) = query
         .predicates

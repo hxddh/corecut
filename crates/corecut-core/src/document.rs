@@ -1151,14 +1151,16 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
         .queries
         .iter()
         .any(|q| matches!(q.verdict, Verdict::Partly | Verdict::Unknown));
-    out.push(Block::Para(l.get(match (p.passed, open, planned) {
-        (false, ..) => "proof.failed",
-        (_, true, _) => "proof.open",
-        (_, _, true) => "proof.passed",
-        _ => "proof.passedNoPlan",
-    })));
-
-    out.push(Block::Heading(2, l.get("proof.queries")));
+    // Without a query the row and column check speaks for itself.
+    if !p.queries.is_empty() {
+        out.push(Block::Para(l.get(match (p.passed, open, planned) {
+            (false, ..) => "proof.failed",
+            (_, true, _) => "proof.open",
+            (_, _, true) => "proof.passed",
+            _ => "proof.passedNoPlan",
+        })));
+        out.push(Block::Heading(2, l.get("proof.queries")));
+    }
     let size = |b: Option<u64>| b.map_or_else(|| "–".to_string(), bytes);
     let word = |v: Verdict| {
         let v = serde_json::to_value(v).unwrap_or_default();
@@ -1167,25 +1169,27 @@ fn proof_blocks(p: &Proof, l: &L, now_ms: i64) -> Vec<Block> {
             v.as_str().unwrap_or("unknown")
         ))
     };
-    out.push(Block::MarkdownOnly(Box::new(Block::Table(
-        ["query", "before", "predicted", "after", "change", "verdict"]
-            .iter()
-            .map(|k| l.get(&format!("proof.{k}")))
-            .collect(),
-        p.queries
-            .iter()
-            .map(|q| {
-                vec![
-                    q.text.clone(),
-                    size(q.before_bytes),
-                    size(q.predicted_bytes),
-                    size(q.after_bytes),
-                    change(q.times_less, q.after_bytes, l.0),
-                    word(q.verdict),
-                ]
-            })
-            .collect(),
-    ))));
+    if !p.queries.is_empty() {
+        out.push(Block::MarkdownOnly(Box::new(Block::Table(
+            ["query", "before", "predicted", "after", "change", "verdict"]
+                .iter()
+                .map(|k| l.get(&format!("proof.{k}")))
+                .collect(),
+            p.queries
+                .iter()
+                .map(|q| {
+                    vec![
+                        q.text.clone(),
+                        size(q.before_bytes),
+                        size(q.predicted_bytes),
+                        size(q.after_bytes),
+                        change(q.times_less, q.after_bytes, l.0),
+                        word(q.verdict),
+                    ]
+                })
+                .collect(),
+        ))));
+    }
     for q in &p.queries {
         let longest = [q.before_bytes, q.predicted_bytes, q.after_bytes]
             .into_iter()
