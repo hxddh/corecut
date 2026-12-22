@@ -65,7 +65,7 @@ pub fn parse_duration(s: &str, default_unit_secs: u64) -> Result<Duration> {
 }
 
 fn parse_mb_bytes(mb: u64, flag: &str) -> Result<u64> {
-    mb.checked_shl(20)
+    mb.checked_mul(1 << 20)
         .ok_or_else(|| CoreError::InvalidArgument(format!("{flag}: value `{mb}` is too large")))
 }
 
@@ -132,6 +132,9 @@ fn validate_gate(
     Ok((threshold, gh))
 }
 
+/// `##[`, which starts an old-style workflow command anywhere on a line.
+const BROKEN_V1: &str = "#\\u{23}[";
+
 fn gh_escape_prop(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -141,6 +144,7 @@ fn gh_escape_prop(s: &str) -> String {
             '\n' => out.push_str("%0A"),
             ':' => out.push_str("%3A"),
             ',' => out.push_str("%2C"),
+            c if c.is_control() => out.extend(c.escape_unicode()),
             _ => out.push(ch),
         }
     }
@@ -154,10 +158,11 @@ fn gh_escape_data(s: &str) -> String {
             '%' => out.push_str("%25"),
             '\r' => out.push_str("%0D"),
             '\n' => out.push_str("%0A"),
+            c if c.is_control() => out.extend(c.escape_unicode()),
             _ => out.push(ch),
         }
     }
-    out
+    out.replace("##[", BROKEN_V1)
 }
 
 /// The gate's verdict on `findings`: `Some(exit::FINDINGS)` when one is at
@@ -209,22 +214,26 @@ fn emit(json: bool, env: &Envelope, text: impl FnOnce() -> String) {
     }
 }
 
-/// Text for a terminal: control characters (escape sequences in object
-/// names, a `::` workflow command after a carriage return) are shown as
-/// `\u{…}` instead of being interpreted. Newlines and tabs stay.
+/// Text for a terminal or a CI log: control characters (escape sequences in
+/// object names) are shown as `\u{…}`; newlines and tabs stay. Names are
+/// kept on their line where they are printed ([`human::one_line`]); in the
+/// text that has lines of its own (scripts, reports, database errors) a line
+/// that would be a workflow command (`::error::…`, `##[error]…`) is broken.
 pub fn terminal_safe(s: &str) -> String {
-    if !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
-        return s.to_string();
-    }
-    s.chars()
-        .map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' {
-                c.escape_unicode().to_string()
+    let mut out = String::with_capacity(s.len());
+    for line in s.split_inclusive('\n') {
+        let command = line.trim_start().starts_with("::");
+        let mut colon = command;
+        for c in line.chars() {
+            if (c.is_control() && c != '\n' && c != '\t') || (colon && c == ':') {
+                colon = colon && c != ':';
+                out.extend(c.escape_unicode());
             } else {
-                c.to_string()
+                out.push(c);
             }
-        })
-        .collect()
+        }
+    }
+    out.replace("##[", BROKEN_V1)
 }
 
 fn fail(command: &str, json: bool, e: &CoreError) -> u8 {
@@ -365,10 +374,16 @@ pub async fn run(cli: Cli) -> u8 {
                 emit(json, &env, || {
                     let mut s = human::overview(&ov, output.as_deref());
                     if let Some(p) = &output {
-                        s.push_str(&format!("\nwrote {}\n", p.display()));
+                        s.push_str(&format!(
+                            "\nwrote {}\n",
+                            human::one_line(&p.display().to_string())
+                        ));
                     }
                     if let Some(p) = &kept {
-                        s.push_str(&format!("kept {}\n", p.display()));
+                        s.push_str(&format!(
+                            "kept {}\n",
+                            human::one_line(&p.display().to_string())
+                        ));
                     }
                     s
                 });
@@ -440,7 +455,11 @@ pub async fn run(cli: Cli) -> u8 {
                             for p in &detail {
                                 t.push_str(&format!(
                                     "  rg {:>3} col {:>4} {:<28} pages {:>4}  column index {}\n",
-                                    p.row_group, p.column, p.path, p.pages, p.has_column_index
+                                    p.row_group,
+                                    p.column,
+                                    human::one_line(&p.path),
+                                    p.pages,
+                                    p.has_column_index
                                 ));
                             }
                             t
@@ -509,7 +528,7 @@ pub async fn run(cli: Cli) -> u8 {
                     Some(p) => {
                         std::fs::write(p, doc.as_bytes())
                             .map_err(|e| CoreError::io(&p.display().to_string(), e))?;
-                        eprintln!("wrote {}", p.display());
+                        eprintln!("wrote {}", human::one_line(&p.display().to_string()));
                     }
                     None => print!("{}", terminal_safe(&doc)),
                 }
@@ -753,7 +772,7 @@ pub async fn run(cli: Cli) -> u8 {
         } => match crate::mcp::serve(allow_root, allow_internal_hosts, cancel).await {
             Ok(()) => exit::OK,
             Err(e) => {
-                eprintln!("error [{}]: {}", e.code(), e);
+                eprintln!("error [{}]: {}", e.code(), terminal_safe(&e.to_string()));
                 exit_code_for(&e)
             }
         },
