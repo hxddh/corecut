@@ -343,6 +343,21 @@
 | 规则版本 | `RULES_VERSION = 7` |
 | 兼容 | 归档只增列：`dataset_meta.maintenance`，`table_indices.covered_rows/uncovered_rows/uncovered_bytes` |
 
+### 0.23 v8.0：真实的 Lance 表（2026-12-23）
+
+| 主题 | 修订 |
+|---|---|
+| 查询 | `SELECT a, b WHERE …` 只计所读的列；`take(n)` 是随机位置的 n 行（训练取一批），给出字节与请求数，单独成句 |
+| Lance 读取模型 | 条件列整列读；其余列中，定长、非嵌套且窄（本地 < 10 B，云端 < 1000 B）的也整列读，更宽的只按命中行取。假设命中一行，`row_bytes` 是每多命中一行再读的字节。逐行取数按间距合并请求（本地 4 KiB，云端 64 KiB）。无索引的向量检索读整列；有索引时给上限 |
+| Blob 列 | 页外的字节计入该列（仅当表只有一个 blob 列时能归属） |
+| R5 | 增加“向量列没有索引”：≥ 16 MiB、≥ 32 维；未声明为查询键时最高 Medium。与索引缺口并存时，每次查询代价更高者为主，另一个留在 `detail` |
+| 维护脚本 | `CREATE_INDEXES` 为缺索引的向量列建 IVF_PQ，`METRIC` 由用户确认 |
+| 未评估 | `unscored`：`unread` / `partial` / `no_queries`。没有已知查询（无查询键也无索引）或只读到一部分的表没有分数，适用于所有格式；发现照常列出。`no_queries` 不影响 `--fail-on` |
+| 典型查询 | `overview.typical`：候选键查找、向量前 10、`take(256)` |
+| 位置 | `hf://datasets/<owner>/<name>[@revision]/<path>`；`HF_TOKEN` 只发给 huggingface.co，重定向不得降级到 http 或指向内网 |
+| 发布门槛 | `tests/real_tables`：固定版本的公开表，预测对照 Lance 自己的计数。扫描 25% 以内，逐行取数 2 倍以内，另容许每次打开表 512 KiB |
+| 规则版本 | `RULES_VERSION = 8` |
+
 ---
 
 ## 1. 产品定义

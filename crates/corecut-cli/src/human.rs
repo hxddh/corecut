@@ -132,9 +132,10 @@ pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
         );
     }
     let _ = writeln!(s, "\nFindings");
-    if !o.assessed {
-        let _ = writeln!(s, "  not assessed: nothing of the table could be read");
-    } else if o.findings.is_empty() {
+    if let Some(u) = o.unscored {
+        let _ = writeln!(s, "  no health score: {}", u.text());
+    }
+    if o.findings.is_empty() && o.unscored != Some(corecut_core::rules::Unscored::Unread) {
         let _ = writeln!(s, "  none");
     }
     for f in &o.findings {
@@ -218,6 +219,10 @@ pub fn overview(o: &Overview, archive: Option<&std::path::Path>) -> String {
                 "–".into()
             },
         );
+    }
+    if !o.typical.is_empty() {
+        let _ = writeln!(s, "\nWhat typical queries read (inspect --query for yours)");
+        s.push_str(&query_lines(&o.typical));
     }
     if let Some(next) = next_step(o, archive) {
         let _ = writeln!(s, "\nNext: {next}");
@@ -792,21 +797,49 @@ pub fn projection(p: &Projection, sample: Option<&SampleReport>) -> String {
 /// What each query reads, now and after a plan.
 pub fn queries(v: &[QueryView]) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "What your queries read (bytes, every column selected)");
+    let _ = writeln!(
+        s,
+        "What your queries read (bytes; every column unless SELECT names some)"
+    );
+    s.push_str(&query_lines(v));
+    s
+}
+
+/// The queries, without a title.
+fn query_lines(v: &[QueryView]) -> String {
+    let mut s = String::new();
     let reads = |r: &QueryReads| {
-        format!(
-            "{} of {} ({}), {} row groups in {} files",
+        let read = format!(
+            "{} of {} ({})",
             bytes(r.bytes),
             bytes(r.total_bytes),
-            pct(r.share()),
-            r.units,
-            r.files
-        )
+            pct(r.share())
+        );
+        // All through an index: no data file is scanned.
+        if r.units == 0 && r.bytes > 0 {
+            read
+        } else {
+            format!("{read}, {} row groups in {} files", r.units, r.files)
+        }
+    };
+    let most = |r: &QueryReads| match r.basis {
+        ReadsBasis::UpperBound => "at most ",
+        _ => "",
     };
     for q in v {
         let _ = writeln!(s, "  {}", one_line(&q.text));
         if let Some(r) = &q.reads {
-            let _ = writeln!(s, "    now       {}", reads(r));
+            let _ = writeln!(s, "    now       {}{}", most(r), reads(r));
+            if let Some(n) = r.requests {
+                let _ = writeln!(s, "              in about {n} requests");
+            }
+            if let Some(b) = r.row_bytes {
+                let _ = writeln!(
+                    s,
+                    "              and {} more for each further matching row",
+                    bytes(b)
+                );
+            }
             if r.delete_bytes > 0 {
                 let _ = writeln!(
                     s,
@@ -823,15 +856,7 @@ pub fn queries(v: &[QueryView]) -> String {
             }
         }
         if let Some(p) = &q.predicted {
-            let _ = writeln!(
-                s,
-                "    predicted {}{}",
-                match p.basis {
-                    ReadsBasis::UpperBound => "at most ",
-                    _ => "",
-                },
-                reads(p)
-            );
+            let _ = writeln!(s, "    predicted {}{}", most(p), reads(p));
         }
         if let Some(r) = &q.reason {
             let _ = writeln!(s, "    no number: {}", one_line(r));
@@ -843,7 +868,7 @@ pub fn queries(v: &[QueryView]) -> String {
     {
         let _ = writeln!(
             s,
-            "  (Lance keeps no min/max: modelled from index coverage with one matching row per value; a value many rows share reads more)"
+            "  (Lance keeps no min/max: modelled from the columns read and the indexes, one matching row per value; rows fetched one by one are within about 2x)"
         );
     }
     s

@@ -340,10 +340,12 @@ pub struct Assessment {
     pub partitions: Option<Vec<(String, Finding)>>,
     /// 0 when not [`Self::assessed`].
     pub health_score: u32,
-    /// False when nothing of the table could be read: there is no health
-    /// score then, and no finding means nothing.
+    /// False when there is no health score: see [`Self::unscored`].
     #[serde(default = "yes")]
     pub assessed: bool,
+    /// Why there is no health score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unscored: Option<Unscored>,
     /// The scan did not read all of the table ([`DatasetMeta::partial`]).
     ///
     /// [`DatasetMeta::partial`]: crate::model::DatasetMeta::partial
@@ -361,6 +363,30 @@ pub struct Assessment {
     /// assessments are made again when their archive is opened.
     #[serde(default)]
     pub rules_version: u32,
+}
+
+/// Why a table has no health score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unscored {
+    /// Nothing of the table could be read: no finding means nothing.
+    Unread,
+    /// Part of the table was not read.
+    Partial,
+    /// No query is known: no key was declared, and the table has no sort
+    /// order and no index. Whether its layout is good depends on them.
+    NoQueries,
+}
+
+impl Unscored {
+    /// In English.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Unread => "nothing of the table could be read",
+            Self::Partial => "part of the table was not read",
+            Self::NoQueries => "no query is known: name a column queries filter on with --key",
+        }
+    }
 }
 
 pub(crate) fn yes() -> bool {
@@ -388,8 +414,9 @@ fn is_assessable(ds: &Dataset, t: &Totals) -> bool {
 /// first column, reads overlapping files as opened (not read), counts
 /// only mergeable small files and leaves ref-pinned files out (3.2); 7
 /// bounds a finding's penalty by its severity, counts live rows and gives
-/// unreadable tables no score.
-pub const RULES_VERSION: u32 = 7;
+/// unreadable tables no score; 8 scores only tables read whole whose queries
+/// are known, and reports large vector columns without an index.
+pub const RULES_VERSION: u32 = 8;
 
 /// Dataset-level byte and row totals.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1568,16 +1595,7 @@ fn r5_by_rows(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
         c.t.active_data_bytes,
         ratio(scan, c.t.active_data_bytes),
     );
-    // Not a one-time cost: every query through the index pays it.
-    f.severity = if scan < 16 * MIB {
-        Severity::Low
-    } else if scan < 256 * MIB {
-        Severity::Medium
-    } else if scan < 4 * GIB {
-        Severity::High
-    } else {
-        Severity::Critical
-    };
+    f.severity = scan_severity(scan);
     let mut fields: Vec<i32> = gaps.iter().flat_map(|i| i.fields.iter().copied()).collect();
     fields.sort_unstable();
     fields.dedup();
@@ -1613,7 +1631,134 @@ fn lead_with_index_gap(findings: &mut Vec<Finding>) {
     findings.insert(first, f);
 }
 
+/// Vector columns of a Lance table no index holds, largest first: a search
+/// reads every one of their bytes.
+pub fn unindexed_vectors(ds: &Dataset) -> Vec<(i32, u64)> {
+    if ds.meta.format != Format::Lance {
+        return Vec::new();
+    }
+    let live: BTreeSet<u64> = ds
+        .files
+        .iter()
+        .filter(|f| f.is_live_data())
+        .map(|f| f.file_id)
+        .collect();
+    let mut bytes: BTreeMap<i32, u64> = ds
+        .fields
+        .iter()
+        .filter(|f| {
+            !f.is_tombstoned
+                && crate::workload::is_vector_type(f.logical_type.as_deref().unwrap_or(""))
+                && !ds.indices.iter().any(|i| i.fields.contains(&f.field_id))
+        })
+        .map(|f| (f.field_id, 0))
+        .collect();
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    for c in &ds.chunks {
+        if let Some(b) = bytes.get_mut(&c.field_id)
+            && live.contains(&c.file_id)
+        {
+            *b += c.compressed_bytes;
+        }
+    }
+    let mut out: Vec<(i32, u64)> = bytes
+        .into_iter()
+        .filter(|(_, b)| *b >= R5_MIN_SCAN)
+        .collect();
+    out.sort_by_key(|(id, b)| (std::cmp::Reverse(*b), *id));
+    out
+}
+
+/// R5 on a vector column with no index at all. Whether anyone searches it is
+/// not known: never more than medium unless it was named as a query key.
+fn r5_no_index(c: &Ctx<'_>) -> Option<(Finding, EvidenceQuery)> {
+    let columns = unindexed_vectors(c.ds);
+    let (first, scan) = *columns.first()?;
+    let ids: Vec<String> = columns.iter().map(|(id, _)| id.to_string()).collect();
+    let ev = EvidenceQuery {
+        id: RuleId::R5.evidence_id(),
+        title: "Vector columns without an index, and the bytes every search of them reads".into(),
+        sql: format!(
+            "SELECT f.path AS column_name, f.logical_type, sum(c.compressed_bytes) AS data_bytes\n\
+             FROM chunks c JOIN fields f USING (field_id) JOIN files fi USING (file_id)\n\
+             WHERE f.field_id IN ({}) AND fi.kind = 'data' AND fi.reachability = 'active' AND fi.probe <> 'skipped:pinned by ref'\n\
+             GROUP BY f.path, f.logical_type\n\
+             ORDER BY data_bytes DESC, column_name",
+            ids.join(", ")
+        ),
+    };
+    let holds: BTreeSet<u64> =
+        c.ds.chunks
+            .iter()
+            .filter(|x| x.field_id == first)
+            .map(|x| x.file_id)
+            .collect();
+    let files: Vec<u64> =
+        c.ds.files
+            .iter()
+            .filter(|f| f.is_live_data() && holds.contains(&f.file_id))
+            .map(|f| f.file_id)
+            .collect();
+    let mut f = finding(
+        RuleId::R5,
+        scan,
+        c.t.active_data_bytes,
+        ratio(scan, c.t.active_data_bytes),
+    );
+    f.title = "Vector column without an index".into();
+    let named = columns.iter().any(|(id, _)| c.keys.contains(*id));
+    f.severity = scan_severity(scan);
+    if !named {
+        f.severity = f.severity.min(Severity::Medium);
+    }
+    f.field_ids = columns.iter().map(|(id, _)| *id).collect();
+    f.detail = serde_json::json!({
+        "rows": c.t.rows,
+        "scan_bytes_per_query": scan,
+        "without_index": columns.iter().map(|(id, b)| serde_json::json!({
+            "field_id": id,
+            "scan_bytes_per_query": b,
+        })).collect::<Vec<_>>(),
+    });
+    Some((with_files(f, files), ev))
+}
+
+/// Not a one-time cost: every query pays it.
+fn scan_severity(scan: u64) -> Severity {
+    if scan < 16 * MIB {
+        Severity::Low
+    } else if scan < 256 * MIB {
+        Severity::Medium
+    } else if scan < 4 * GIB {
+        Severity::High
+    } else {
+        Severity::Critical
+    }
+}
+
+/// The gap of an index that exists, else the vectors that have none.
 fn r5(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
+    let (gap, gap_ev) = r5_gap(c);
+    let Some((mut none, none_ev)) = r5_no_index(c) else {
+        return (gap, gap_ev);
+    };
+    let Some(mut gap) = gap else {
+        return (Some(none), none_ev);
+    };
+    // Both: the one that costs a query more leads, and its detail names both.
+    let scan = |f: &Finding| f.detail["scan_bytes_per_query"].as_u64();
+    if (gap.severity, scan(&gap)) >= (none.severity, scan(&none)) {
+        gap.detail["without_index"] = none.detail["without_index"].take();
+        (Some(gap), gap_ev)
+    } else {
+        none.detail["indexes"] = gap.detail["indexes"].take();
+        (Some(none), none_ev)
+    }
+}
+
+fn r5_gap(c: &Ctx<'_>) -> (Option<Finding>, EvidenceQuery) {
     if !c.ds.indices.is_empty() && c.ds.indices.iter().all(|i| i.uncovered_rows.is_some()) {
         return r5_by_rows(c);
     }
@@ -2028,7 +2173,16 @@ pub fn assess_with(
     let score = findings
         .iter()
         .fold(1.0f64, |acc, f| acc * (1.0 - f.penalty()));
-    let assessed = is_assessable(ds, &t);
+    let unscored = if !is_assessable(ds, &t) {
+        Some(Unscored::Unread)
+    } else if ds.meta.partial {
+        Some(Unscored::Partial)
+    } else if t.rows > 0 && keys.is_empty() && ds.indices.is_empty() {
+        Some(Unscored::NoQueries)
+    } else {
+        None
+    };
+    let assessed = unscored.is_none();
     findings.sort_by(|a, b| {
         (b.rule.weight() * b.ratio)
             .total_cmp(&(a.rule.weight() * a.ratio))
@@ -2052,6 +2206,7 @@ pub fn assess_with(
             0
         },
         assessed,
+        unscored,
         partial: ds.meta.partial,
         findings,
         columns: cols,

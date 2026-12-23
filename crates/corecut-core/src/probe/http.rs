@@ -1,5 +1,5 @@
-//! HTTP(S) and S3 reader. Only `GET` requests are built here: object reads
-//! with `Range`, and `ListObjectsV2`.
+//! HTTP(S), S3 and Hugging Face reader. Only `GET` requests are built here:
+//! object reads with `Range`, and listings.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -32,9 +32,23 @@ enum Kind {
     Https {
         url: Url,
     },
+    /// Files of a dataset repository. Its token goes to `endpoint` only:
+    /// the store files are redirected to gets a signed address instead.
+    Hf {
+        endpoint: Url,
+        repo: String,
+        revision: String,
+        token: Option<String>,
+    },
 }
 
-/// Reader for S3-compatible stores and single HTTPS objects.
+/// Where Hugging Face repositories are.
+const HF_ENDPOINT: &str = "https://huggingface.co";
+/// Redirects followed for one Hugging Face file.
+const MAX_REDIRECTS: u32 = 4;
+
+/// Reader for S3-compatible stores, Hugging Face datasets and single HTTPS
+/// objects.
 #[derive(Debug)]
 pub struct HttpReader {
     client: reqwest::Client,
@@ -129,6 +143,37 @@ impl HttpReader {
         })
     }
 
+    /// Reader for the files of a Hugging Face dataset repository. `HF_TOKEN`
+    /// opens private and gated ones.
+    pub fn hugging_face(repo: &str, revision: &str) -> Result<Self> {
+        let token = std::env::var("HF_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        Self::hugging_face_at(HF_ENDPOINT, repo, revision, token)
+    }
+
+    /// [`Self::hugging_face`] on another server (tests).
+    #[doc(hidden)]
+    pub fn hugging_face_at(
+        endpoint: &str,
+        repo: &str,
+        revision: &str,
+        token: Option<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            client: build_client()?,
+            kind: Kind::Hf {
+                endpoint: crate::location::parse_endpoint(endpoint)?,
+                repo: repo.to_string(),
+                revision: revision.to_string(),
+                token,
+            },
+            creds: None,
+            anonymous_fallback: AtomicBool::new(false),
+        })
+    }
+
     /// True when S3 requests went out unsigned because no credentials were found.
     pub fn used_anonymous_fallback(&self) -> bool {
         self.anonymous_fallback.load(Ordering::SeqCst)
@@ -138,6 +183,21 @@ impl HttpReader {
     fn object_url(&self, key: &str, query: &[(String, String)]) -> Result<(Url, String)> {
         match &self.kind {
             Kind::Https { url } => Ok((url.clone(), url.path().to_string())),
+            Kind::Hf {
+                endpoint,
+                repo,
+                revision,
+                ..
+            } => {
+                let mut u = endpoint.clone();
+                let path = format!(
+                    "/datasets/{repo}/resolve/{}/{}",
+                    sigv4::encode_query(revision),
+                    sigv4::encode_path(key)
+                );
+                u.set_path(&path);
+                Ok((u, path))
+            }
             Kind::S3 {
                 bucket,
                 endpoint,
@@ -196,6 +256,7 @@ impl HttpReader {
     fn display_key(&self, key: &str) -> String {
         match &self.kind {
             Kind::Https { url } => scrub(url.as_str()),
+            Kind::Hf { repo, .. } => format!("hf://datasets/{repo}/{key}"),
             Kind::S3 { bucket, .. } => format!("s3://{bucket}/{key}"),
         }
     }
@@ -206,6 +267,18 @@ impl HttpReader {
         path: &str,
         query: &[(String, String)],
     ) -> Result<Vec<(&'static str, String)>> {
+        if let Kind::Hf {
+            token: Some(t),
+            endpoint,
+            ..
+        } = &self.kind
+        {
+            return Ok(if url.origin() == endpoint.origin() {
+                vec![("authorization", format!("Bearer {t}"))]
+            } else {
+                Vec::new()
+            });
+        }
         let (Kind::S3 { region, .. }, Some(chain)) = (&self.kind, &self.creds) else {
             return Ok(Vec::new());
         };
@@ -252,13 +325,31 @@ impl HttpReader {
         reserve: u64,
         cx: &ProbeCx,
     ) -> Result<Inflight> {
+        let (url, path) = self.object_url(key, query)?;
+        self.send_to(url, path, key, query, headers, reserve, cx)
+            .await
+    }
+
+    /// [`Self::send`] to an address.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_to(
+        &self,
+        start: Url,
+        path: String,
+        key: &str,
+        query: &[(String, String)],
+        headers: &[(&'static str, String)],
+        reserve: u64,
+        cx: &ProbeCx,
+    ) -> Result<Inflight> {
         let mut attempt = 0u32;
+        let mut hops = 0u32;
+        let mut url = start.clone();
         loop {
             cx.check_cancel()?;
             let permit = cx.limiter.acquire(&cx.cancel).await?;
             let reservation = cx.budget.reserve(reserve)?;
             let guard = InflightGuard::new(&cx.telemetry);
-            let (url, path) = self.object_url(key, query)?;
             let mut req = self.client.get(url.clone());
             for (k, v) in self.auth_headers(&url, &path, query).await? {
                 req = req.header(k, v);
@@ -283,6 +374,14 @@ impl HttpReader {
                     let throttled = st == StatusCode::TOO_MANY_REQUESTS
                         || st == StatusCode::SERVICE_UNAVAILABLE;
                     let transient = throttled || matches!(st.as_u16(), 500 | 502 | 504);
+                    if matches!(self.kind, Kind::Hf { .. })
+                        && st.is_redirection()
+                        && let Some(to) = header_str(resp.headers(), reqwest::header::LOCATION)
+                    {
+                        hops += 1;
+                        url = self.redirect(&url, &to, hops, key)?;
+                        continue;
+                    }
                     if !transient {
                         if st.is_success() {
                             cx.limiter.on_success();
@@ -308,7 +407,29 @@ impl HttpReader {
             cx.telemetry.add(&cx.telemetry.retries, 1);
             cx.sleep(cx.retry.delay(attempt, retry_after)).await?;
             attempt += 1;
+            // A signed address may have run out: ask for a new one.
+            url = start.clone();
         }
+    }
+
+    /// Where a Hugging Face file is redirected to: never from https to
+    /// http, and never to a service inside the network.
+    fn redirect(&self, from: &Url, to: &str, hops: u32, key: &str) -> Result<Url> {
+        let bad = |why: &str| {
+            CoreError::corrupt("http", &self.display_key(key), format!("redirect: {why}"))
+        };
+        if hops > MAX_REDIRECTS {
+            return Err(bad("too many"));
+        }
+        let u = from.join(to).map_err(|_| bad("not an address"))?;
+        if u.scheme() != from.scheme() && u.scheme() != "https" {
+            return Err(bad("not https"));
+        }
+        // A server inside the network may name another; one outside may not.
+        if crate::location::is_internal_http(&u) && !crate::location::is_internal_http(from) {
+            return Err(bad("to an address inside the network"));
+        }
+        Ok(u)
     }
 
     fn status_error(&self, st: StatusCode, key: &str) -> CoreError {
@@ -409,6 +530,39 @@ pub fn parse_content_range(v: &str) -> Option<(Option<u64>, Option<u64>)> {
     Some((start, total))
 }
 
+/// The address of `rel="next"` in a `Link` header.
+fn next_link(v: &str) -> Option<String> {
+    v.split(',').find_map(|part| {
+        let (url, rel) = part.split_once('>')?;
+        rel.contains("rel=\"next\"")
+            .then(|| url.trim().trim_start_matches('<').to_string())
+    })
+}
+
+/// The files of one page of a Hugging Face repository tree.
+fn parse_hf_tree(body: &[u8], prefix: &str) -> Result<Vec<ListEntry>> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        r#type: String,
+        path: String,
+        #[serde(default)]
+        size: u64,
+        #[serde(default)]
+        oid: Option<String>,
+    }
+    let v: Vec<Entry> = serde_json::from_slice(body)
+        .map_err(|_| CoreError::corrupt("hf", prefix, "not a repository listing"))?;
+    Ok(v.into_iter()
+        .filter(|e| e.r#type == "file")
+        .map(|e| ListEntry {
+            key: e.path,
+            size: e.size,
+            mtime_ms: None,
+            etag: e.oid,
+        })
+        .collect())
+}
+
 fn header_str(h: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
     h.get(name)?.to_str().ok().map(str::to_string)
 }
@@ -493,6 +647,92 @@ impl HttpReader {
             }
         }
         Ok(buf.freeze())
+    }
+
+    /// Every file below `prefix` of a Hugging Face repository. A directory
+    /// that is not there lists as empty; a path that is a file, as itself.
+    async fn list_hf(&self, prefix: &str, cx: &ProbeCx) -> Result<Vec<ListEntry>> {
+        let Kind::Hf {
+            endpoint,
+            repo,
+            revision,
+            ..
+        } = &self.kind
+        else {
+            return Ok(Vec::new());
+        };
+        let dir = prefix.trim_end_matches('/');
+        // A file is found in the directory that holds it.
+        let (at, recursive) = if prefix.is_empty() || prefix.ends_with('/') {
+            (dir, true)
+        } else {
+            (dir.rsplit_once('/').map_or("", |(d, _)| d), false)
+        };
+        let mut url = endpoint.clone();
+        let mut path = format!(
+            "/api/datasets/{repo}/tree/{}",
+            sigv4::encode_query(revision)
+        );
+        if !at.is_empty() {
+            path.push('/');
+            path.push_str(&sigv4::encode_path(at));
+        }
+        url.set_path(&path);
+        url.set_query(Some(&format!("recursive={recursive}&limit=1000")));
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if !seen.insert(url.to_string()) {
+                return Err(CoreError::corrupt("hf", prefix, "repeated listing page"));
+            }
+            let mut attempt = 0u32;
+            let (page, next) = loop {
+                cx.telemetry.add(&cx.telemetry.list, 1);
+                let inflight = self
+                    .send_to(url.clone(), path.clone(), prefix, &[], &[], 0, cx)
+                    .await?;
+                let st = inflight.resp.status();
+                if st == StatusCode::NOT_FOUND && !at.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if !st.is_success() {
+                    drop(inflight);
+                    return Err(self.status_error(st, prefix));
+                }
+                let next = header_str(inflight.resp.headers(), reqwest::header::LINK)
+                    .and_then(|l| next_link(&l));
+                match inflight.read(64 << 20, cx).await? {
+                    Body::Complete(b) => break (parse_hf_tree(&b, prefix)?, next),
+                    Body::Overflow => {
+                        return Err(CoreError::corrupt("hf", prefix, "listing page too large"));
+                    }
+                    Body::Interrupted { err, .. } => {
+                        if attempt >= cx.retry.max_retries {
+                            return Err(err);
+                        }
+                        cx.telemetry.add(&cx.telemetry.retries, 1);
+                        cx.sleep(cx.retry.delay(attempt, None)).await?;
+                        attempt += 1;
+                    }
+                }
+            };
+            out.extend(page.into_iter().filter(|e| e.key.starts_with(prefix)));
+            match next.and_then(|n| url.join(&n).ok()) {
+                // The token goes with it: only to the same server.
+                Some(n) if n.origin() == endpoint.origin() => url = n,
+                Some(_) => {
+                    return Err(CoreError::corrupt(
+                        "hf",
+                        prefix,
+                        "the next listing page is on another server",
+                    ));
+                }
+                None => break,
+            }
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out.dedup_by(|a, b| a.key == b.key);
+        Ok(out)
     }
 
     /// One `ListObjectsV2` page, asked again when its body breaks off.
@@ -762,6 +1002,9 @@ impl RangeReader for HttpReader {
     /// prefixes found in parallel. Without child prefixes this is one
     /// paginated stream.
     async fn list_prefix(&self, prefix: &str, cx: &ProbeCx) -> Result<Vec<ListEntry>> {
+        if let Kind::Hf { .. } = &self.kind {
+            return self.list_hf(prefix, cx).await;
+        }
         if matches!(self.kind, Kind::Https { .. }) {
             return Err(CoreError::Unsupported(
                 "listing is not available over plain HTTPS".into(),
@@ -919,6 +1162,28 @@ pub fn parse_list_page(xml: &str) -> ListPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_public_redirect_stays_public_and_encrypted() {
+        let r = HttpReader::hugging_face_at("https://huggingface.co", "o/n", "main", None).unwrap();
+        let from: Url = "https://huggingface.co/datasets/o/n/resolve/main/a"
+            .parse()
+            .unwrap();
+        assert!(
+            r.redirect(&from, "https://cdn.example.com/a", 1, "a")
+                .is_ok()
+        );
+        assert!(r.redirect(&from, "/elsewhere", 1, "a").is_ok());
+        for bad in [
+            "http://cdn.example.com/a",
+            "https://169.254.169.254/latest",
+            "https://localhost/a",
+            "file:///etc/passwd",
+        ] {
+            assert!(r.redirect(&from, bad, 1, "a").is_err(), "{bad}");
+        }
+        assert!(r.redirect(&from, "/a", MAX_REDIRECTS + 1, "a").is_err());
+    }
 
     #[test]
     fn content_range_forms() {

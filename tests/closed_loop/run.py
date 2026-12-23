@@ -189,9 +189,16 @@ def lance_case(cc, w, name):
     cols = ["id", "cat"] + ([] if name == "blob" else ["vec"])
     content = lambda: digest(lance.dataset(src).to_table(columns=cols))
     before = content()
-    queries = [f"id = {first + times * step - 2}"] + (["vector(vec, 10)"] if name == "vector" else [])
+    queries = [f"id = {first + times * step - 2}"] + (["vector(vec, 10)"] if name in ("vector", "unindexed") else [])
     qargs = [a for q in queries for a in ("--query", q)]
     d = cc.scan(src, f"{w}/b.corecut")
+    if name == "unindexed":
+        check("without an index" in d["findings"][0]["title"], f"{d['findings'][0]}")
+        # Searched by its own vector, the one column is all a search reads.
+        size = next(c["compressed_bytes"] for c in d["columns"] if c["path"] == "vec")
+        now = json.loads(cc.run("inspect", f"{w}/b.corecut", "--query", "SELECT id WHERE vector(vec, 10)", "--json"))
+        got = now["data"]["queries"][0]["reads"]["bytes"]
+        check(size <= got <= size * 1.05, f"an unindexed search reads {got} of a {size} byte column")
     check(d["findings"] and d["findings"][0]["rule"] == "R5", f"the index gap does not lead: {[f['rule'] for f in d['findings']]}")
     script = cc.script(f"{w}/b.corecut", "lance-maintenance", *qargs)
     open(f"{w}/fix.py", "w").write(script)
@@ -281,7 +288,7 @@ def spark_case(cc, w, fmt, name):
 
 CASES = {
     "parquet": [(n, parquet_case) for n in ("plain", "partitioned", "skewed", "evolved", "many")],
-    "lance": [(n, lance_case) for n in ("scalar", "vector", "deleted", "blob")],
+    "lance": [(n, lance_case) for n in ("scalar", "vector", "unindexed", "deleted", "blob")],
     "iceberg": [(n, lambda cc, w, n: spark_case(cc, w, "iceberg", n)) for n in ("plain", "partitioned", "days", "skewed", "deleted", "evolved")],
     "delta": [(n, lambda cc, w, n: spark_case(cc, w, "delta", n)) for n in ("plain", "partitioned", "skewed", "deleted", "evolved")],
 }

@@ -91,9 +91,16 @@ pub struct Overview {
     pub dataset: DatasetSummary,
     /// 0 when not `assessed`.
     pub health_score: u32,
-    /// False when nothing of the table could be read: no health score.
+    /// False when there is no health score: see `unscored`.
     #[serde(default = "crate::rules::yes")]
     pub assessed: bool,
+    /// Why there is no health score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unscored: Option<crate::rules::Unscored>,
+    /// What typical queries read, when nobody named any: a lookup, a vector
+    /// search, a shuffled batch (8.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typical: Vec<crate::workload::QueryView>,
     pub totals: Totals,
     pub findings: Vec<Finding>,
     pub columns: Vec<ColumnStats>,
@@ -237,6 +244,8 @@ pub fn overview(s: &Snapshot, prices: Option<&PriceProfile>) -> Overview {
         dataset: summary(&s.dataset),
         health_score: a.health_score,
         assessed: a.assessed,
+        unscored: a.unscored,
+        typical: crate::workload::typical(s),
         totals: t.clone(),
         findings: a
             .findings

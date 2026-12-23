@@ -86,6 +86,9 @@ pub fn reader_for(loc: &Location, opts: &StoreOptions) -> Result<Arc<dyn RangeRe
         Location::Local(_) => Arc::new(local::LocalReader),
         Location::S3 { bucket, .. } => Arc::new(http::HttpReader::s3(bucket, opts)?),
         Location::Https(url) => Arc::new(http::HttpReader::https(url)?),
+        Location::Hf { repo, revision, .. } => {
+            Arc::new(http::HttpReader::hugging_face(repo, revision)?)
+        }
     })
 }
 

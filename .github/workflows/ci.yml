@@ -91,6 +91,23 @@ jobs:
       # match and the predictions hold.
       - run: python tests/closed_loop/run.py --bin target/debug/corecut --only ${{ matrix.format }}
 
+  real-tables:
+    name: Real tables (predicted against measured)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r tests/closed_loop/requirements.txt
+      - run: cargo build -p corecut-cli --locked
+      # Public Lance tables at fixed revisions, scanned over hf://: what
+      # Corecut says a query reads against what Lance counts.
+      - run: python tests/real_tables/run.py --bin target/debug/corecut
+
   scale:
     name: Scale benchmark (work budgets)
     runs-on: ubuntu-latest

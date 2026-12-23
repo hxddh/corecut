@@ -123,7 +123,7 @@ pub struct PlanArgs {
 pub enum Command {
     /// Probe a dataset and optionally write a .corecut snapshot.
     Scan {
-        /// Local path, file://, s3:// or https:// location, or an Iceberg
+        /// Local path, file://, s3://, hf://datasets/… or https:// location, or an Iceberg
         /// REST catalog's table URL (…/v1/{prefix}/namespaces/{ns}/tables/{t};
         /// a bearer token from CORECUT_CATALOG_TOKEN).
         uri: String,

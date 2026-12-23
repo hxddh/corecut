@@ -122,12 +122,30 @@ jobs:
           name: app-${{ matrix.target }}
           path: dist/*
 
+  real-tables:
+    name: Real tables (predicted against measured)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r tests/closed_loop/requirements.txt
+      - run: cargo build -p corecut-cli --locked
+      # Public Lance tables at fixed revisions, scanned over hf://: what
+      # Corecut says a query reads against what Lance counts.
+      - run: python tests/real_tables/run.py --bin target/debug/corecut
+
   publish:
-    needs: [cli, gui]
+    needs: [cli, gui, real-tables]
     permissions:
       contents: write
     # A pushed v* tag, or a manual run that names the tag to create. Runs only
-    # after every CLI and app build has succeeded.
+    # after every CLI and app build has succeeded and the numbers hold on
+    # real tables.
     if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
     runs-on: ubuntu-latest
     steps:

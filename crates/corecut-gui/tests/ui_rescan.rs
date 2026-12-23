@@ -23,6 +23,8 @@ fn rescan_and_compare_in_memory() {
         ),
         Outcome::Applied
     );
+    // Without a query there is no score to compare.
+    wait(b.set_queries("id = 42".into(), Vec::new()));
     let mut app = linux_app();
     app.wait_for("id:telemetry").unwrap();
     // The table is rewritten sorted, then scanned and compared at once.

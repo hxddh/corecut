@@ -65,6 +65,14 @@ pub const LABELS: &[(&str, &str)] = &[
         "not assessed: nothing of the table could be read",
     ),
     (
+        "report.notAssessed.partial",
+        "not assessed: part of the table was not read",
+    ),
+    (
+        "report.notAssessed.no_queries",
+        "not assessed: no query is known, so whether the layout is good cannot be said",
+    ),
+    (
         "report.partial",
         "Part of the table was not read (see the scan's warnings): findings and totals cover only what was.",
     ),
@@ -281,7 +289,7 @@ pub fn rule_text(rule: RuleId) -> (&'static str, &'static str) {
         ),
         RuleId::R5 => (
             "Rows added after an index was built are not in it: every query through the index also scans the fragments it misses.",
-            "Extend the index to the new rows (Lance: optimize_indices, after compact_files).",
+            "Extend the index to the new rows (Lance: optimize_indices, after compact_files), or create the one a vector column lacks.",
         ),
         RuleId::R6 => (
             "Deleted rows are still stored and filtered out at read time: scans read and discard them.",
@@ -521,7 +529,11 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
             if o.assessed {
                 format!("{} / 100 · {verdict}", o.health_score)
             } else {
-                l.get("report.notAssessed")
+                l.get(match o.unscored {
+                    Some(crate::rules::Unscored::Partial) => "report.notAssessed.partial",
+                    Some(crate::rules::Unscored::NoQueries) => "report.notAssessed.no_queries",
+                    _ => "report.notAssessed",
+                })
             },
         ),
         (l.get("report.size"), bytes(t.active_data_bytes)),
@@ -569,7 +581,7 @@ fn blocks(o: &Overview, input: &DocInput, l: &L, now_ms: i64) -> Vec<Block> {
     if o.dataset.partial {
         out.push(Block::Para(l.get("report.partial")));
     }
-    if o.findings.is_empty() && o.assessed {
+    if o.findings.is_empty() && o.unscored != Some(crate::rules::Unscored::Unread) {
         out.push(Block::Para(l.get("report.noFindings")));
     }
     for f in &o.findings {

@@ -1452,6 +1452,16 @@ fn register_schema(b: &mut Builder, m: &Manifest) {
     };
     // A leaf is a field nobody points at as parent (writers do not all set `type`).
     let parents: BTreeSet<i32> = m.fields.iter().map(|f| f.parent_id).collect();
+    b.blob_fields = m
+        .fields
+        .iter()
+        .filter(|f| {
+            f.metadata
+                .get("lance-encoding:blob")
+                .is_some_and(|v| v.eq_ignore_ascii_case(b"true"))
+        })
+        .map(|f| f.id)
+        .collect();
     for f in &m.fields {
         let leaf = f.r#type == field_type::LEAF || !parents.contains(&f.id);
         let kind = if leaf {
@@ -1595,6 +1605,16 @@ fn add_data_file(
         }
     }
     b.chunks.extend(chunks);
+    // Blobs lie outside the column's pages, which hold where they are. With
+    // one blob column, what no page accounts for is its.
+    let pages: u64 = stats.column_bytes.iter().sum();
+    let outside = size.saturating_sub(pages.saturating_add(stats.meta_bytes));
+    let mut blobs = df.fields.iter().filter(|f| b.blob_fields.contains(f));
+    if let (Some(f), None) = (blobs.next().copied(), blobs.next())
+        && !stats.column_bytes.is_empty()
+    {
+        b.fields.add_extra_bytes(f, outside);
+    }
     let f = &mut b.files[file_id as usize];
     f.size_bytes = size;
     f.meta_bytes = Some(stats.meta_bytes);

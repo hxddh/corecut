@@ -12,6 +12,12 @@ corecut sim before.corecut --order-by user_id --query "user_id = 42" --emit-sql 
 corecut prove before.corecut after.corecut --order-by user_id --query "user_id = 42" -o proof.html
 ```
 
+A public Lance table needs no setup at all:
+
+```sh
+corecut scan hf://datasets/lance-format/squad-v2-lance/data/train.lance   # what typical queries and training batches read
+```
+
 Corecut is read-only: it reads footers and table metadata with `Range`
 requests, never writes to a table and never runs a fix itself. It works
 offline, on one model of files, row groups (fragments) and column chunks.
@@ -23,8 +29,8 @@ offline, on one model of files, row groups (fragments) and column chunks.
   looks out of order. Corecut judges order on query keys only — declared
   (`--key`, the app's Columns page), else the table's own (an Iceberg sort
   order or identifier fields, Delta liquid clustering columns, Parquet
-  `sorting_columns`, Lance scalar indices). With none known, order is not judged and
-  no rewrite is recommended; the order the data is visibly written in is only
+  `sorting_columns`, Lance scalar indices). With none known, there is no health
+  score, order is not judged and no rewrite is recommended; the order the data is visibly written in is only
   named as a candidate.
 - **Zone-map overlap.** Every column chunk's `[min, max]` is an interval on
   the column's value axis. The **EBSF** (expected byte scan fraction) is the
@@ -38,7 +44,7 @@ offline, on one model of files, row groups (fragments) and column chunks.
   deleted rows, orphan and historical files.
 - **Rules R1–R10.** Dictionary degradation, uncompressed columns (judged on
   the values' real size when Parquet size statistics record it), out-of-order
-  data on a query key (row groups and whole files), small files, index gaps, accumulated deletes, dead columns, snapshot
+  data on a query key (row groups and whole files), small files, index gaps and large Lance vector columns without an index, accumulated deletes, dead columns, snapshot
   retention, orphans, and variant columns whose shredding misses the data
   (R10: bytes left in the residual `value`, `typed_value` columns that stay
   null). Each finding links to the SQL that proves it.
@@ -48,7 +54,8 @@ offline, on one model of files, row groups (fragments) and column chunks.
   maintenance script: DuckDB for Parquet, Spark procedures for Iceberg,
   `OPTIMIZE`/`ZORDER BY` or `CLUSTER BY`, `REORG … APPLY (PURGE)` and
   `VACUUM` for Delta, and for Lance a Python script that measures your
-  queries, runs `compact_files` and `optimize_indices`, and measures again.
+  queries, runs `compact_files` and `optimize_indices`, creates the index a large
+    vector column lacks, and measures again.
 
 - **Scopes.** Any slice of a dataset — the files a finding points at, one
   partition, one writer, recent files — re-assessed in memory. A partition
@@ -101,6 +108,8 @@ xattr -cr /Applications/Corecut.app
 
 ```sh
 corecut scan s3://bucket/warehouse/events -o events.corecut
+corecut scan hf://datasets/owner/name@main/data/train.lance   # a table on the Hugging Face Hub; HF_TOKEN opens private ones
+corecut inspect train.corecut --query "SELECT image, label WHERE take(256)"   # bytes and requests of a shuffled batch
 corecut scan s3://bucket/t --profile analytics --max-requests 2000 --dry-run
 corecut scan s3://bucket/warehouse/big_table --no-orphans   # metadata directories only
 corecut inspect events.corecut --column event_time
@@ -173,7 +182,9 @@ it, the table's own sort order decides; with neither, order is not judged.
 line, `#` for comments) take the conditions your queries filter on, joined
 with AND: `=`, `<`, `<=`, `>`, `>=`, `BETWEEN a AND b`, `IN (…)`; text and
 dates in `'…'`, unusual column names in `"…"`; on Lance also
-`vector(col, k)`. `inspect` shows what each one reads now (bytes, row
+`vector(col, k)`, and `take(n)` for `n` rows at random positions, as a
+training loader fetches a batch. `SELECT a, b WHERE …` reads only the columns
+it names; without it every column is read. `inspect` shows what each one reads now (bytes, row
 groups, and the columns that skip nothing), `sim` what it will read after
 the plan, `prove` what it read before, was predicted to read and reads
 after the rewrite, whoever ran it (Spark, S3 Tables, Glue, a managed
@@ -185,14 +196,17 @@ come, a query reads more than before, or rows or columns do not match.
 A query that gained only part of what was predicted is reported as partly
 delivered and does not fail.
 
-Reads are replayed on recorded min/max values: bytes with every column
-selected, not time, and before a page index or Bloom filter skips more.
+Reads are replayed on recorded min/max values: bytes, not time, and before a page index or Bloom filter skips more.
 Predictions sort by the first `--order-by` column; there is none (and the
 reason is given) for Z-order and for vector searches, and, unless sampled
 (`sim --sample-mb`), for values that own much of the data and for an
 unordered key that is over a quarter of the table's bytes. Lance keeps no
-min/max: lookups are modelled from index coverage, and `prove --measured`
-takes the numbers its maintenance script measured. Values in queries show
+min/max: its reads are modelled from the columns a query touches and the
+indexes. One matching row is counted, and what each further one adds is
+said beside it; a vector search through an index is given as "at most".
+`prove --measured` takes the numbers its maintenance script measured.
+Every release is held to what Lance itself counts on public tables
+(`tests/real_tables/run.py`). Values in queries show
 as `?` in every output unless `--show-values` is given, are never written
 to a snapshot, and are never returned over MCP.
 
@@ -350,10 +364,12 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ./scripts/deps-audit.sh
+python tests/real_tables/run.py --bin target/debug/corecut   # needs the network and pylance
 pip install -r tests/closed_loop/requirements.txt && python tests/closed_loop/run.py   # needs Java 17+
 ```
 
-The last one builds tables with DuckDB, Spark, Iceberg, Delta and Lance,
+`real_tables` holds what Corecut says public tables read against what Lance
+counts. The last one builds tables with DuckDB, Spark, Iceberg, Delta and Lance,
 runs the scripts Corecut emits on them, and compares every row and every
 prediction.
 

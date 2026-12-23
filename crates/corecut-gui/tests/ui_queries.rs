@@ -25,6 +25,8 @@ fn queries_to_proof() {
     let storage = MemoryStorage::new([]);
     let mut app = linux_app_with(Some(storage.clone()));
     app.wait_for("id:health-only").unwrap();
+    // Until then: what a lookup on a likely column would read.
+    assert_eq!(app.screen().count("id:reads-typical-0"), Ok(1));
     // No column is known to matter yet: zone maps ask for one.
     app.press("id:nav-skyline").unwrap();
     app.wait_for("id:zones-choose").unwrap();
