@@ -90,6 +90,7 @@ impl PlanArgs {
             || !self.bloom.is_empty()
             || self.target_file_mb.is_some()
             || self.rewrite.is_some()
+            || self.shuffle
     }
 
     fn plan(self, query: Option<QueryShape>) -> Result<SimPlan> {
@@ -101,6 +102,7 @@ impl PlanArgs {
             target_file_mb: self.target_file_mb.unwrap_or(512),
             rewrite: self.rewrite.as_deref().unwrap_or("full").parse()?,
             query: query.unwrap_or_default(),
+            shuffle: self.shuffle,
         })
     }
 }
@@ -691,8 +693,16 @@ pub async fn run(cli: Cli) -> u8 {
                 let auto = plan.auto;
                 let show_values = queries.show_values;
                 let (queries, shape) = queries.with_shape()?;
-                let plan = plan.plan(shape)?;
+                let mut plan = plan.plan(shape)?;
                 let dialect: Option<Dialect> = emit_sql.as_deref().map(str::parse).transpose()?;
+                if dialect == Some(Dialect::Training) {
+                    plan.shuffle = true;
+                    if sample_mb.is_some() || auto {
+                        return Err(CoreError::InvalidArgument(
+                            "a shuffled copy needs no --sample-mb or --auto: leave them out".into(),
+                        ));
+                    }
+                }
                 let script_opts = ScriptOptions {
                     table: table.clone(),
                     retention_hours: Some(retention_hours),

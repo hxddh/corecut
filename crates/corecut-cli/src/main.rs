@@ -117,6 +117,10 @@ pub struct PlanArgs {
     /// pay back for the first --query.
     #[arg(long, conflicts_with_all = ["order_by", "curve", "codec", "bloom", "rewrite"])]
     pub auto: bool,
+    /// Plan a shuffled copy for training: every row once, in random order,
+    /// to be read from front to back (Lance, Parquet).
+    #[arg(long, conflicts_with_all = ["order_by", "curve", "codec", "bloom", "rewrite", "auto"])]
+    pub shuffle: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -257,7 +261,7 @@ pub enum Command {
         #[arg(long)]
         source: Option<String>,
         /// Emit a script: duckdb (Parquet), iceberg, spark (Delta, Iceberg),
-        /// lance-maintenance.
+        /// lance-maintenance, or training (Lance, Parquet: a shuffled copy).
         #[arg(long)]
         emit_sql: Option<String>,
         /// Catalog table identifier for iceberg scripts (optional for

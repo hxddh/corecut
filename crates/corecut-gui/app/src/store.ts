@@ -485,6 +485,16 @@ export async function copyText(text: string) {
   notify(r === "failed" ? t("toast.copyFailed") : t("toast.copied"));
 }
 
+/** Copies the script of a shuffled copy, for the batches among the queries. */
+export async function copyTrainingScript() {
+  const plan = { order_by: [], curve: "none", codec: null, bloom: [], target_file_mb: 512, shuffle: true };
+  try {
+    await copyText(await Corecut.scriptOf(JSON.stringify(plan), "training", ""));
+  } catch (e) {
+    notify(String((e as Error)?.message ?? e));
+  }
+}
+
 /** A native context menu at the pointer. */
 export function contextMenu(items: { label: string; onSelect: () => void }[]) {
   void Menu.popup(items);

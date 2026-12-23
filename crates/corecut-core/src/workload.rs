@@ -75,8 +75,16 @@ pub struct Query {
     /// The columns read; `None` is every column.
     select: Option<Vec<String>>,
     conds: Vec<Condition>,
-    /// Rows fetched by position, in no order (Lance): a shuffled batch.
-    take: Option<u32>,
+    /// Rows fetched by position: a training batch.
+    take: Option<Batch>,
+}
+
+/// `rows` rows by position, in runs of `block` neighbours, each run drawn
+/// from anywhere: 1 is a full shuffle, `rows` reads the table in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Batch {
+    pub rows: u32,
+    pub block: u32,
 }
 
 /// Never the literals: a debug print may end up in a log.
@@ -88,13 +96,13 @@ impl std::fmt::Debug for Query {
 
 fn bad(msg: impl std::fmt::Display) -> CoreError {
     CoreError::InvalidArgument(format!(
-        "query: {msg} (conditions joined with AND: col = v, <, <=, >, >=, BETWEEN a AND b, IN (…); on Lance also vector(col, k) and take(n); SELECT a, b WHERE … reads only those columns)"
+        "query: {msg} (conditions joined with AND: col = v, <, <=, >, >=, BETWEEN a AND b, IN (…); take(n) or take(n, block) for a training batch; on Lance also vector(col, k); SELECT a, b WHERE … reads only those columns)"
     ))
 }
 
 /// Why a query has no number: a stable code for translations, and the words
 /// only that reason has.
-pub const REASONS: [(&str, &str); 8] = [
+pub const REASONS: [(&str, &str); 10] = [
     ("vector_search", "a vector search reads"),
     ("curve", "Z-order or Hilbert layout"),
     ("no_sort_column", "sorts by no column"),
@@ -102,6 +110,8 @@ pub const REASONS: [(&str, &str); 8] = [
     ("few_values", "a few values own much of the data"),
     ("no_min_max", "rows have no min/max of"),
     ("index_matches", "a value of a"),
+    ("new_encoding", "a page layout this version does not know"),
+    ("shuffled_copy", "a shuffled copy is for training batches"),
     // The rewrite lost it: a proof's answer, an error before that.
     ("unknown_column", "unknown column"),
 ];
@@ -362,22 +372,36 @@ impl Parser {
         Ok((!all).then_some(names))
     }
 
-    /// `take(n)`.
-    fn take(&mut self) -> Result<Option<u32>> {
+    /// `take(n)` or `take(n, block)`.
+    fn take(&mut self) -> Result<Option<Batch>> {
         if self.toks.get(self.at + 1) != Some(&Tok::Open) || !self.word("take") {
             return Ok(None);
         }
         self.at += 1;
-        let n = match self.next() {
-            Some(Tok::Num(n)) => n.parse().ok().filter(|n| *n > 0),
-            _ => None,
+        let mut whole = |what: &str| -> Result<u32> {
+            match self.next() {
+                Some(Tok::Num(n)) => n.parse().ok().filter(|n| *n > 0),
+                _ => None,
+            }
+            .ok_or_else(|| bad(format!("take(n, block): {what} is a positive whole number")))
+        };
+        let rows = whole("n")?;
+        let mut block = 1;
+        if self.toks.get(self.at) == Some(&Tok::Comma) {
+            self.at += 1;
+            block = match self.next() {
+                Some(Tok::Num(b)) => b.parse().ok().filter(|b| (1..=rows).contains(b)),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                bad("take(n, block): block is a whole number from 1 to n, the rows read side by side")
+            })?;
         }
-        .ok_or_else(|| bad("take(n): n is a positive whole number"))?;
         self.expect(&Tok::Close, "`)` after take(n")?;
         if self.at < self.toks.len() {
             return Err(bad("take(n) stands alone: it has no conditions"));
         }
-        Ok(Some(n))
+        Ok(Some(Batch { rows, block }))
     }
 
     fn condition(&mut self) -> Result<Condition> {
@@ -456,8 +480,8 @@ fn quote_name(n: &str) -> String {
 
 impl Query {
     /// `user_id = 42 AND ts >= '2026-01-01'`: `=`, `<`, `<=`, `>`, `>=`,
-    /// `BETWEEN a AND b`, `IN (…)`, and `vector(col, k)` or `take(n)` on
-    /// Lance, after `SELECT a, b WHERE` when it reads only some columns. Text
+    /// `BETWEEN a AND b`, `IN (…)`, `take(n)` or `take(n, block)`, and
+    /// `vector(col, k)` on Lance, after `SELECT a, b WHERE` when it reads only some columns. Text
     /// is quoted with `'`, column names with `"` where they need it.
     pub fn parse(s: &str) -> Result<Self> {
         let mut p = Parser {
@@ -513,7 +537,7 @@ impl Query {
     }
 
     /// The rows it fetches by position.
-    pub fn takes(&self) -> Option<u32> {
+    pub fn takes(&self) -> Option<Batch> {
         self.take
     }
 
@@ -528,7 +552,11 @@ impl Query {
     /// What follows `WHERE`.
     pub fn conditions(&self, show_values: bool) -> String {
         if let Some(n) = self.take {
-            return format!("take({n})");
+            return if n.block > 1 {
+                format!("take({}, {})", n.rows, n.block)
+            } else {
+                format!("take({})", n.rows)
+            };
         }
         let lit = |l: &Lit| match l {
             _ if !show_values => "?".to_string(),
@@ -615,16 +643,32 @@ impl Query {
     pub fn batch(n: u32) -> Self {
         Self {
             select: None,
-            take: Some(n),
+            take: Some(Batch { rows: n, block: 1 }),
             conds: Vec::new(),
         }
+    }
+
+    /// The same batch in runs of `block` rows; any other query as it is.
+    #[must_use]
+    pub fn in_blocks(&self, block: u32) -> Self {
+        let mut q = self.clone();
+        if let Some(b) = &mut q.take {
+            b.block = block.clamp(1, b.rows);
+        }
+        q
+    }
+
+    /// The same batch read in order: how a shuffled copy is read.
+    #[must_use]
+    pub fn in_order(&self) -> Self {
+        self.in_blocks(u32::MAX)
     }
 
     /// The same query as the shape the pruning funnel and the automatic
     /// plan follow (each range at its default width); `None` for a vector
     /// query.
     pub fn shape(&self) -> Option<QueryShape> {
-        if self.is_vector() {
+        if self.is_vector() || self.take.is_some() {
             return None;
         }
         let mut predicates: Vec<Predicate> = Vec::new();
@@ -1083,6 +1127,9 @@ pub enum ReadsBasis {
     Quantiles,
     /// The planned layout, on keys sampled from the data.
     Sampled,
+    /// A batch of rows by position: the row groups it falls in, whole (what
+    /// Parquet readers do), on average over where it falls.
+    Batches,
     /// No more than this: the planned layout, whose sort column the query
     /// does not filter on, or a vector index read whole.
     UpperBound,
@@ -1112,6 +1159,10 @@ pub struct QueryReads {
     /// Requests, for rows fetched by position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests: Option<u64>,
+    /// Bytes the rows of a batch hold in the columns it reads: what it could
+    /// read at best.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needed_bytes: Option<u64>,
 }
 
 impl QueryReads {
@@ -1136,6 +1187,53 @@ pub struct QueryView {
     /// [`reason_code`] of `reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
+    /// For a training batch: whether it reads far more than its rows hold,
+    /// and what would change that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<BatchAdvice>,
+}
+
+/// How a training batch reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchVerdict {
+    /// About what its rows hold, in few requests.
+    Good,
+    /// Far more bytes than its rows hold.
+    Bytes,
+    /// Few bytes too many, but a request for every few rows.
+    Requests,
+}
+
+/// What would make a batch read less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchChange {
+    /// Read runs of neighbouring rows, each from anywhere. Changes the
+    /// loader, not the data; the rows of a run are not independent.
+    Blocks,
+    /// Name the columns: here the largest alone.
+    Columns,
+    /// Shuffle once into a copy and read that in order.
+    Copy,
+}
+
+/// One change and what the batch reads with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchOption {
+    pub change: BatchChange,
+    /// The query that says so (for a copy, on the copy).
+    pub text: String,
+    pub bytes: u64,
+    pub requests: Option<u64>,
+}
+
+/// The judgement on a training batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchAdvice {
+    pub verdict: BatchVerdict,
+    /// The cheapest to do first; none when nothing helps, or it is good.
+    pub options: Vec<BatchOption>,
 }
 
 const UNSEEN: u32 = u32::MAX;
@@ -1518,12 +1616,15 @@ impl<'a> Replay<'a> {
     /// What `q` reads now.
     pub fn reads(&self, q: &Query) -> Result<QueryReads> {
         let lance = self.s.dataset.meta.format == Format::Lance;
-        if !lance && (q.is_vector() || q.take.is_some()) {
-            return Err(bad("vector(…) and take(…) need a Lance dataset"));
+        if !lance && q.is_vector() {
+            return Err(bad("vector(…) needs a Lance dataset"));
         }
         let fields = selected(&self.s.dataset, q)?;
         if lance {
             return Lance::now(self, fields).query(q);
+        }
+        if let Some(b) = q.take {
+            return Ok(self.batch(b, fields.as_ref()));
         }
         let bound = self.bind(q)?;
         let hits = self.hits(&bound);
@@ -1532,6 +1633,59 @@ impl<'a> Replay<'a> {
             .collect();
         let part = fields.map(|f| self.narrow(&f));
         Ok(self.sum(&read, unpruned(&bound, &hits), part.as_deref()))
+    }
+
+    /// A training batch: the row groups its runs of rows fall in, whole. A
+    /// run starts at a multiple of its length, so one as long as the row
+    /// groups reads one of them.
+    fn batch(&self, b: Batch, fields: Option<&BTreeSet<i32>>) -> QueryReads {
+        let part = fields.map(|f| self.narrow(f));
+        let of = |i: usize| part.as_ref().map_or(self.units[i].bytes, |p| p[i]);
+        let rows: u64 = self.units.iter().map(|u| u.rows).sum();
+        let (n, len) = (u64::from(b.rows).min(rows), u64::from(b.block));
+        // Runs drawn, of all the runs there are.
+        let runs = (n.div_ceil(len.max(1)) as f64).max(1.0);
+        let all = rows.div_ceil(len.max(1)).max(1) as f64;
+        let columns = &self.s.assessment.columns;
+        let wanted = columns
+            .iter()
+            .filter(|c| fields.is_some_and(|f| f.contains(&c.field_id)))
+            .count() as u64;
+        let (mut at, mut units, mut bytes) = (0u64, 0f64, 0f64);
+        let mut in_file: BTreeMap<usize, f64> = BTreeMap::new();
+        for (i, u) in self.units.iter().enumerate().filter(|(_, u)| u.rows > 0) {
+            let last = (at + u.rows - 1) / len.max(1);
+            let touching = (last - at / len.max(1) + 1) as f64;
+            at += u.rows;
+            // Drawn without replacement: none of them touches it.
+            let miss = if runs + touching > all {
+                0.0
+            } else {
+                (1.0 - touching / all).powf(runs)
+            };
+            units += 1.0 - miss;
+            bytes += (1.0 - miss) * of(i) as f64;
+            *in_file.entry(u.file).or_insert(1.0) *= miss;
+        }
+        let total: u64 = (0..self.units.len()).map(of).sum();
+        let deletes: u64 = self.deletes.iter().map(|f| f.size_bytes).sum();
+        let units = units.round() as u64;
+        // Neighbouring columns come in one request: with columns named, at
+        // most one each.
+        let each = if fields.is_some() { wanted.max(1) } else { 1 };
+        let delete_bytes = (deletes as f64 * bytes / total.max(1) as f64) as u64;
+        QueryReads {
+            files: in_file.values().map(|m| 1.0 - m).sum::<f64>().ceil() as u64,
+            units,
+            bytes: bytes as u64 + delete_bytes,
+            total_bytes: total + deletes,
+            delete_bytes,
+            unpruned: Vec::new(),
+            basis: ReadsBasis::Batches,
+            row_bytes: None,
+            requests: Some(units * each),
+            needed_bytes: Some((total as u128 * n as u128 / rows.max(1) as u128) as u64),
+        }
     }
 
     fn sum(&self, read: &[bool], unpruned: Vec<String>, part: Option<&[u64]>) -> QueryReads {
@@ -1555,6 +1709,7 @@ impl<'a> Replay<'a> {
             basis: self.basis,
             row_bytes: None,
             requests: None,
+            needed_bytes: None,
         }
     }
 
@@ -1567,13 +1722,31 @@ impl<'a> Replay<'a> {
         measured: Option<&Measured>,
     ) -> Result<QueryReads> {
         let lance = self.s.dataset.meta.format == Format::Lance;
-        if !lance && (q.is_vector() || q.take.is_some()) {
-            return Err(bad("vector(…) and take(…) need a Lance dataset"));
+        if !lance && q.is_vector() {
+            return Err(bad("vector(…) needs a Lance dataset"));
         }
         let fields = selected(&self.s.dataset, q)?;
+        if plan.shuffle {
+            let Some(b) = q.take else {
+                return Err(no_estimate(
+                    "a shuffled copy is for training batches: run other queries on the original",
+                ));
+            };
+            return self.shuffled(b, &sim::project(self.s, plan, measured)?, fields);
+        }
         let p = sim::project(self.s, plan, measured)?;
         if lance {
             return Lance::after(self, &p, fields).query(q);
+        }
+        if let Some(b) = q.take {
+            // Which rows share a row group does not matter to a batch, only
+            // how large the row groups are.
+            if p.surgical.is_some() {
+                return Err(no_estimate(
+                    "the plan sorts by no column: which rows share a row group afterwards is unknown",
+                ));
+            }
+            return Ok(self.batch_after(b, &p, fields.as_ref()));
         }
         let bound = self.bind(q)?;
         if let Some(sg) = &p.surgical {
@@ -1604,6 +1777,70 @@ impl<'a> Replay<'a> {
         }
         let part = fields.as_ref().map(|f| self.narrow(f));
         self.predict_full(&p, &bound, measured, fields.as_ref(), part.as_deref())
+    }
+
+    /// A batch on the layout a rewrite leaves: even row groups.
+    fn batch_after(
+        &self,
+        b: Batch,
+        p: &sim::Projection,
+        fields: Option<&BTreeSet<i32>>,
+    ) -> QueryReads {
+        let now = self.batch(b, fields);
+        let total: f64 = p
+            .columns
+            .iter()
+            .filter(|c| fields.is_none_or(|f| f.contains(&c.field_id)))
+            .map(|c| c.bytes_after as f64)
+            .sum();
+        let rows: u64 = self.units.iter().map(|u| u.rows).sum();
+        let n = p.after.units.max(1) as f64;
+        let runs = u64::from(b.rows).min(rows).div_ceil(u64::from(b.block)) as f64;
+        // A run lies across a boundary as often as it is long beside one.
+        let span = (1.0 + f64::from(b.block) * n / rows.max(1) as f64).min(n);
+        let units = n * (1.0 - (1.0 - span / n).powf(runs));
+        QueryReads {
+            files: units.ceil().min(p.after.files as f64) as u64,
+            units: units.round() as u64,
+            bytes: (total * units / n) as u64,
+            total_bytes: total as u64,
+            delete_bytes: 0,
+            requests: now
+                .requests
+                .map(|r| (r as f64 / now.units.max(1) as f64 * units).round() as u64),
+            ..now
+        }
+    }
+
+    /// A batch read in order from a shuffled copy: its own rows and little
+    /// else.
+    fn shuffled(
+        &self,
+        b: Batch,
+        p: &sim::Projection,
+        fields: Option<BTreeSet<i32>>,
+    ) -> Result<QueryReads> {
+        let whole = Batch {
+            rows: b.rows,
+            block: b.rows,
+        };
+        if self.s.dataset.meta.format == Format::Lance {
+            return Lance::after(self, p, fields).take(whole);
+        }
+        // The copy's row groups hold a batch, or a few small ones.
+        let now = self.batch(whole, fields.as_ref());
+        let needed = now.needed_bytes.unwrap_or(0);
+        Ok(QueryReads {
+            files: 1,
+            units: 1,
+            bytes: needed
+                * (sim::shuffle::group_rows(self.s, u64::from(b.rows).max(1))
+                    / u64::from(b.rows).max(1)),
+            total_bytes: now.total_bytes - self.deletes.iter().map(|f| f.size_bytes).sum::<u64>(),
+            delete_bytes: 0,
+            requests: now.requests.map(|r| r / now.units.max(1)),
+            ..now
+        })
     }
 
     fn predict_full(
@@ -1735,6 +1972,7 @@ impl<'a> Replay<'a> {
             },
             row_bytes: None,
             requests: None,
+            needed_bytes: None,
         })
     }
 }
@@ -2081,6 +2319,9 @@ struct LanceColumn {
     chunk: u64,
     /// Offsets and bytes lie apart (2.0 format): a value takes two requests.
     apart: bool,
+    /// The version of a file whose page layout is not known: what a row
+    /// fetched from it costs is not either.
+    unknown: Option<String>,
 }
 
 /// What a scalar index says for one condition.
@@ -2159,6 +2400,7 @@ impl<'r, 'a> Lance<'r, 'a> {
                     nested: lists.iter().any(|l| f.path.starts_with(l)),
                     chunk: 0,
                     apart: false,
+                    unknown: None,
                 },
             );
         }
@@ -2175,6 +2417,11 @@ impl<'r, 'a> Lance<'r, 'a> {
             col.bytes += c.compressed_bytes;
             if let Some(l) = crate::formats::lance::chunk_layout(c) {
                 layouts.entry(c.field_id).or_insert_with(|| l.to_string());
+            } else if c.compressed_bytes > 0
+                && let Some(v) = f.format_version.as_deref()
+                && crate::formats::lance::file_version(v) >= (2, 1)
+            {
+                col.unknown = Some(v.to_string());
             }
             let e = frags.entry(f.fragment_id.unwrap_or(0)).or_default();
             *e.columns.entry(c.field_id).or_default() += c.compressed_bytes;
@@ -2326,9 +2573,10 @@ impl<'r, 'a> Lance<'r, 'a> {
         at.contains("://") && !at.starts_with("file:")
     }
 
-    /// Bytes and requests `n` rows drawn at random cost in the columns `of`
-    /// keeps: each value, and what lies between two that are close.
-    fn fetch(&self, n: u64, of: impl Fn(i32) -> bool) -> (u64, u64) {
+    /// Bytes and requests `n` rows cost in the columns `of` keeps, drawn at
+    /// random in runs of `block`: each run, and what lies between two that
+    /// are close.
+    fn fetch(&self, n: u64, block: u64, of: impl Fn(i32) -> bool) -> (u64, u64) {
         if n == 0 {
             return (0, 0);
         }
@@ -2338,15 +2586,16 @@ impl<'r, 'a> Lance<'r, 'a> {
         } else {
             LANCE_BLOCK_LOCAL
         } as f64;
-        let count = n as f64;
-        // `n` pieces of `piece` bytes, anywhere in `all`: gaps between
+        let count = n as f64 / block.clamp(1, n) as f64;
+        // `count` pieces of `piece` bytes, anywhere in `all`: gaps between
         // neighbours are exponential around their mean.
         let spread = |all: u64, piece: u64| {
+            let others = (count - 1.0).max(0.0);
             let gap = (all as f64 / count - piece as f64).max(1.0);
             let apart = (-near / gap).exp();
-            let between = (count - 1.0) * (gap - (gap + near) * apart);
+            let between = others * (gap - (gap + near) * apart);
             let bytes = (count * piece as f64 + between).min(all as f64);
-            (bytes, 1.0 + (count - 1.0) * apart)
+            (bytes, 1.0 + others * apart)
         };
         let (mut bytes, mut requests) = (0.0, 0.0);
         for (_, c) in self
@@ -2360,7 +2609,12 @@ impl<'r, 'a> Lance<'r, 'a> {
                 0
             };
             let values = c.bytes - offsets;
-            for (all, piece) in [(offsets, 16), (values, (values / rows).max(c.chunk).max(1))] {
+            let own = values / rows;
+            let more = (block.clamp(1, n) - 1) * own;
+            for (all, piece) in [
+                (offsets, 8 + 8 * block.clamp(1, n)),
+                (values, more + own.max(c.chunk).max(1)),
+            ] {
                 if all > 0 {
                     let (b, r) = spread(all, piece);
                     bytes += b;
@@ -2403,7 +2657,7 @@ impl<'r, 'a> Lance<'r, 'a> {
 
     fn query(&self, q: &Query) -> Result<QueryReads> {
         if let Some(n) = q.take {
-            return Ok(self.take(u64::from(n)));
+            return self.take(n);
         }
         if q.is_vector() {
             return self.nearest(q);
@@ -2411,13 +2665,19 @@ impl<'r, 'a> Lance<'r, 'a> {
         self.filter(&self.r.bind(q)?)
     }
 
-    /// `n` rows by position, each somewhere else.
-    fn take(&self, n: u64) -> QueryReads {
-        let n = n.min(self.rows());
-        let touched = n.min(self.frags.len() as u64);
-        let (fetched, requests) = self.fetch(n, |_| true);
+    /// Rows by position, each run of them somewhere else.
+    fn take(&self, b: Batch) -> Result<QueryReads> {
+        if let Some(v) = self.columns.values().find_map(|c| c.unknown.as_ref()) {
+            return Err(no_estimate(format!(
+                "its Lance {v} files use a page layout this version does not know: measure it"
+            )));
+        }
+        let n = u64::from(b.rows).min(self.rows());
+        let runs = n.div_ceil(u64::from(b.block));
+        let touched = runs.min(self.frags.len() as u64);
+        let (fetched, requests) = self.fetch(n, u64::from(b.block), |_| true);
         let deletes = self.deletes();
-        QueryReads {
+        Ok(QueryReads {
             files: touched.saturating_mul(
                 self.frags
                     .iter()
@@ -2426,14 +2686,15 @@ impl<'r, 'a> Lance<'r, 'a> {
                     .div_ceil(self.frags.len().max(1) as u64),
             ),
             units: touched,
-            bytes: (self.open(n) + fetched + deletes).min(self.total()),
+            bytes: (self.open(runs) + fetched + deletes).min(self.total()),
             total_bytes: self.total(),
             delete_bytes: deletes,
             unpruned: Vec::new(),
             basis: ReadsBasis::LanceModel,
             row_bytes: None,
             requests: Some(requests),
-        }
+            needed_bytes: Some(n * self.row_bytes(|_| true)),
+        })
     }
 
     /// Nearest neighbours: every vector no index holds is read, and of the
@@ -2524,7 +2785,7 @@ impl<'r, 'a> Lance<'r, 'a> {
         let deletes = self.deletes();
         // The neighbours' other columns.
         bytes += self
-            .fetch(u64::from(k), |id| id != field.field_id || through)
+            .fetch(u64::from(k), 1, |id| id != field.field_id || through)
             .0
             + deletes;
         let own_bytes: u64 = own.columns.values().map(|c| c.bytes).sum();
@@ -2552,6 +2813,7 @@ impl<'r, 'a> Lance<'r, 'a> {
             },
             row_bytes: None,
             requests: None,
+            needed_bytes: None,
         })
     }
 
@@ -2633,7 +2895,7 @@ impl<'r, 'a> Lance<'r, 'a> {
         let late = |id: i32| up > 0 || !early.contains(&id);
         let fetched = up > 0 || !whole_rows;
         if fetched {
-            bytes += self.fetch(matched, late).0;
+            bytes += self.fetch(matched, 1, late).0;
         }
         let deletes = self.deletes();
         let delete_bytes = if scanned > 0 { deletes } else { 0 };
@@ -2657,6 +2919,7 @@ impl<'r, 'a> Lance<'r, 'a> {
                 .then(|| self.row_bytes(late) + entry.round() as u64)
                 .filter(|b| *b > 0),
             requests: None,
+            needed_bytes: None,
         })
     }
 }
@@ -2694,15 +2957,27 @@ pub(crate) fn or_reason<T>(r: Result<T>) -> Result<std::result::Result<T, String
     }
 }
 
+/// Values longer than this on average are text or images: nobody looks one
+/// up by all of it.
+const LOOKUP_VALUE_BYTES: u64 = 64;
+
 /// Queries most tables get, for a table whose own are not known: a lookup on
-/// its keys (or the likeliest), a search of its vectors and, on Lance, a
-/// shuffled batch.
+/// its keys (or the likeliest short column), a search of its vectors and,
+/// on Lance and on Parquet files with no known key, a shuffled batch.
 pub fn typical(s: &Snapshot) -> Vec<QueryView> {
     let ds = &s.dataset;
     let keys = &s.assessment.keys;
     let lance = ds.meta.format == Format::Lance;
     let names: Vec<&String> = if keys.is_empty() {
-        keys.candidates.iter().take(1).collect()
+        let rows = crate::rules::stored_rows(ds);
+        let short = |n: &&String| {
+            s.assessment
+                .columns
+                .iter()
+                .find(|c| c.path == **n)
+                .is_none_or(|c| c.compressed_bytes <= LOOKUP_VALUE_BYTES * rows.max(1))
+        };
+        keys.candidates.iter().find(short).into_iter().collect()
     } else {
         keys.keys.iter().map(|k| &k.path).take(2).collect()
     };
@@ -2713,7 +2988,10 @@ pub fn typical(s: &Snapshot) -> Vec<QueryView> {
         .into_iter()
         .filter_map(|n| Query::lookup_in(s, n))
         .chain(vectors.take(2).map(|f| Query::neighbours(&f.path, 10)))
-        .chain(lance.then(|| Query::batch(256)))
+        .chain(
+            (lance || ds.meta.format == Format::Parquet && keys.is_empty())
+                .then(|| Query::batch(256)),
+        )
         .collect();
     if ds.chunks.is_empty() || queries.is_empty() {
         return Vec::new();
@@ -2755,6 +3033,98 @@ pub(crate) fn lance_reads(
     ))
 }
 
+/// A wasteful batch reads over this many times what its rows hold …
+const BATCH_TIMES: u64 = 2;
+/// … and at least this much more: a small read is cheap whatever the times.
+const BATCH_SLACK: u64 = 1 << 20;
+/// Fewer places than this in a batch are hardly a shuffle.
+const BATCH_RUNS: u32 = 4;
+
+/// Whether a batch of `n` rows reads far more than they hold. Requests
+/// count on an object store, where each waits for the network.
+fn judge(r: &QueryReads, n: u32, remote: bool) -> BatchVerdict {
+    let needed = r.needed_bytes.unwrap_or(r.bytes);
+    if r.bytes > needed.saturating_mul(BATCH_TIMES) && r.bytes - needed > BATCH_SLACK {
+        BatchVerdict::Bytes
+    } else if remote && r.requests.is_some_and(|q| q > u64::from(n / 4).max(16)) {
+        BatchVerdict::Requests
+    } else {
+        BatchVerdict::Good
+    }
+}
+
+/// Judges a batch that reads `now`, and prices what would change it: runs
+/// of rows, fewer columns, a shuffled copy.
+fn advice(r: &Replay<'_>, q: &Query, b: Batch, now: &QueryReads) -> Result<BatchAdvice> {
+    let ds = &r.s.dataset;
+    let at = &ds.meta.location;
+    let remote = at.contains("://") && !at.starts_with("file:");
+    let verdict = judge(now, b.rows, remote);
+    let mut options = Vec::new();
+    if verdict == BatchVerdict::Good {
+        return Ok(BatchAdvice { verdict, options });
+    }
+    // Worth saying when it saves a third of the bytes or of the requests.
+    let helps = |x: &QueryReads| {
+        x.bytes < now.bytes / 3 * 2
+            || verdict == BatchVerdict::Requests
+                && x.requests.unwrap_or(0) < now.requests.unwrap_or(0) / 3 * 2
+    };
+    let option = |change, q: &Query, x: &QueryReads| BatchOption {
+        change,
+        text: q.text(true),
+        bytes: x.bytes,
+        requests: x.requests,
+    };
+    // The shortest runs that are good, else the longest that still shuffle.
+    let mut runs = None;
+    let mut block = 8;
+    while block <= b.rows / BATCH_RUNS {
+        if block > b.block {
+            let longer = q.in_blocks(block);
+            let x = r.reads(&longer)?;
+            let good = judge(&x, b.rows, remote) == BatchVerdict::Good;
+            runs = Some((longer, x));
+            if good {
+                break;
+            }
+        }
+        block *= 2;
+    }
+    if let Some((longer, x)) = runs.filter(|(_, x)| helps(x)) {
+        options.push(option(BatchChange::Blocks, &longer, &x));
+    }
+    let live = |c: &&crate::rules::ColumnStats| !c.is_dead && !c.is_system_lineage;
+    let columns = r.s.assessment.columns.iter().filter(live);
+    if q.select.is_none()
+        && columns.clone().count() > 1
+        && let Some(widest) = columns.max_by_key(|c| c.compressed_bytes)
+    {
+        let one = Query {
+            select: Some(vec![widest.path.clone()]),
+            ..q.clone()
+        };
+        // A name two columns share, or one inside a list, has no such query.
+        if let Ok(x) = r.reads(&one)
+            && helps(&x)
+        {
+            options.push(option(BatchChange::Columns, &one, &x));
+        }
+    }
+    if sim::shuffle::refusal(r.s).is_none() {
+        let plan = SimPlan {
+            shuffle: true,
+            ..SimPlan::default()
+        };
+        if let Ok(x) = r.predict(&plan, q, None)
+            && helps(&x)
+        {
+            options.push(option(BatchChange::Copy, &q.in_order(), &x));
+        }
+    }
+    Ok(BatchAdvice { verdict, options })
+}
+
 /// Each query of a workload: what it reads now and, with a plan, after.
 pub fn view(
     s: &Snapshot,
@@ -2775,12 +3145,17 @@ pub fn view(
                 .err()
                 .or(then.as_ref().and_then(|t| t.as_ref().err()))
                 .cloned();
+            let batch = match (q.take, &now) {
+                (Some(b), Ok(x)) => Some(advice(&r, q, b, x)?),
+                _ => None,
+            };
             Ok(QueryView {
                 text: q.text(show_values),
                 reads: now.ok(),
                 predicted: then.and_then(std::result::Result::ok),
                 reason_code: reason.as_deref().map(|r| reason_code(r).to_string()),
                 reason,
+                batch,
             })
         })
         .collect()

@@ -109,7 +109,8 @@ xattr -cr /Applications/Corecut.app
 ```sh
 corecut scan s3://bucket/warehouse/events -o events.corecut
 corecut scan hf://datasets/owner/name@main/data/train.lance   # a table on the Hugging Face Hub; HF_TOKEN opens private ones
-corecut inspect train.corecut --query "SELECT image, label WHERE take(256)"   # bytes and requests of a shuffled batch
+corecut inspect train.corecut --query "SELECT image, label WHERE take(256)"   # what a training batch reads, and what would change it
+corecut sim train.corecut --emit-sql training --query "SELECT image, label WHERE take(256)"   # a script for a shuffled copy, measured before and after
 corecut scan s3://bucket/t --profile analytics --max-requests 2000 --dry-run
 corecut scan s3://bucket/warehouse/big_table --no-orphans   # metadata directories only
 corecut inspect events.corecut --column event_time
@@ -182,8 +183,9 @@ it, the table's own sort order decides; with neither, order is not judged.
 line, `#` for comments) take the conditions your queries filter on, joined
 with AND: `=`, `<`, `<=`, `>`, `>=`, `BETWEEN a AND b`, `IN (…)`; text and
 dates in `'…'`, unusual column names in `"…"`; on Lance also
-`vector(col, k)`, and `take(n)` for `n` rows at random positions, as a
-training loader fetches a batch. `SELECT a, b WHERE …` reads only the columns
+`vector(col, k)`. `take(n)` is a training batch of `n` rows from random
+places, on every format; `take(n, block)` takes them in runs of `block`
+neighbours. `SELECT a, b WHERE …` reads only the columns
 it names; without it every column is read. `inspect` shows what each one reads now (bytes, row
 groups, and the columns that skip nothing), `sim` what it will read after
 the plan, `prove` what it read before, was predicted to read and reads
@@ -196,6 +198,16 @@ come, a query reads more than before, or rows or columns do not match.
 A query that gained only part of what was predicted is reported as partly
 delivered and does not fail.
 
+**Training batches.** For `take(n)` Corecut says how the bytes read compare
+with what the rows hold (Lance fetches rows; Parquet readers read whole row
+groups) and, when a batch is wasteful, what would change it, each with its
+number: longer runs (a loader setting, no rewrite; batches are less random),
+fewer columns, or a shuffled copy read from front to back. `sim --emit-sql
+training` writes a Python script for that copy, for Lance and Parquet: it
+leaves the table as it is, checks the copy's rows, and measures the batches
+before and after. The copy takes as much space again. `prove --shuffle`
+holds the result to the prediction.
+
 Reads are replayed on recorded min/max values: bytes, not time, and before a page index or Bloom filter skips more.
 Predictions sort by the first `--order-by` column; there is none (and the
 reason is given) for Z-order and for vector searches, and, unless sampled
@@ -205,7 +217,7 @@ min/max: its reads are modelled from the columns a query touches and the
 indexes. One matching row is counted, and what each further one adds is
 said beside it; a vector search through an index is given as "at most".
 `prove --measured` takes the numbers its maintenance script measured.
-Every release is held to what Lance itself counts on public tables
+Every release is held to what Lance and a Parquet reader count on public tables
 (`tests/real_tables/run.py`). Values in queries show
 as `?` in every output unless `--show-values` is given, are never written
 to a snapshot, and are never returned over MCP.

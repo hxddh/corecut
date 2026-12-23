@@ -19,6 +19,8 @@ pub enum Dialect {
     Spark,
     Iceberg,
     LanceMaintenance,
+    /// A shuffled copy for training (Lance, Parquet): see [`super::shuffle`].
+    Training,
 }
 
 impl std::str::FromStr for Dialect {
@@ -32,8 +34,9 @@ impl std::str::FromStr for Dialect {
                 "the trino dialect was removed in 7.0: use iceberg for Iceberg tables and spark for Delta tables (both run on Spark)".into(),
             )),
             "lance" | "lance-maintenance" => Ok(Self::LanceMaintenance),
+            "training" => Ok(Self::Training),
             _ => Err(CoreError::InvalidArgument(format!(
-                "unknown dialect `{s}` (duckdb|spark|iceberg|lance-maintenance)"
+                "unknown dialect `{s}` (duckdb|spark|iceberg|lance-maintenance|training)"
             ))),
         }
     }
@@ -201,7 +204,7 @@ fn dialect_codec(dialect: Dialect, name: &str) -> String {
             other => other.to_ascii_lowercase(),
         },
         Dialect::Duckdb => name.to_ascii_lowercase(),
-        Dialect::LanceMaintenance => name.to_ascii_lowercase(),
+        Dialect::LanceMaintenance | Dialect::Training => name.to_ascii_lowercase(),
     }
 }
 
@@ -669,6 +672,36 @@ pub fn emit(
         proj.surgical.as_ref(),
     );
     let fmt = s.dataset.meta.format;
+    if plan.shuffle != (dialect == Dialect::Training) {
+        return Err(CoreError::InvalidArgument(
+            "a shuffled copy (--shuffle) is what the training script writes, and nothing else"
+                .into(),
+        ));
+    }
+    if dialect == Dialect::Training {
+        if !opts.partitions.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "a shuffled copy holds the whole table: leave the scope out".into(),
+            ));
+        }
+        let codec = written_codec(s).map(|c| match c.name.as_str() {
+            "UNCOMPRESSED" => "none".to_string(),
+            "LZ4_RAW" => "lz4".to_string(),
+            n => n.to_ascii_lowercase(),
+        });
+        let mut out = header("#", s, proj, opts).replace(
+            "these statements rewrite data and delete files.",
+            "it writes a new copy.",
+        );
+        out.push_str(&super::shuffle::script(
+            s,
+            plan,
+            &location(s)?,
+            &opts.queries,
+            codec.as_deref(),
+        )?);
+        return Ok(out);
+    }
     if !opts.queries.is_empty() && dialect != Dialect::LanceMaintenance {
         return Err(CoreError::InvalidArgument(
             "only the Lance script measures queries: `corecut prove` compares the scans before and after the others".into(),
@@ -1181,7 +1214,8 @@ fn lance_query(ds: &crate::model::Dataset, text: &str) -> Result<String> {
         }
     };
     let (kind, on, n) = if let Some(n) = q.takes() {
-        ("take", "None".to_string(), n.to_string())
+        // The run length takes the place of the filter.
+        ("take", n.block.to_string(), n.rows.to_string())
     } else if let Some((c, k)) = q.nearest() {
         known(c)?;
         ("vector", py_str(c), k.to_string())
@@ -1274,7 +1308,7 @@ fn lance_python(
          URI = {}\n\
          DATASET_ID = {}\n\
          TARGET_ROWS = {target}\n\
-         # (text, kind, filter or vector column, neighbours or rows, columns read)\n\
+         # (text, kind, filter, vector column or rows side by side, neighbours or rows, columns read)\n\
          QUERIES = [\n{queries}]\n\
          # Looked up by a value (or searched by a vector) taken from an existing row.\n\
          SAMPLE_VALUES = [{}]\n\
@@ -1338,7 +1372,10 @@ def measure():
         ds = lance.dataset(URI)
         if kind == "take":
             rows = ds.count_rows()
-            ids = sorted(random.Random(0).sample(range(rows), min(n, rows)))
+            n = min(n, rows)
+            block = min(on, n)
+            starts = random.Random(0).sample(range(rows // block), n // block)
+            ids = sorted(s * block + i for s in starts for i in range(block))
             ds.io_stats_incremental()
             ds.take(ids, columns=columns)
             s = ds.io_stats_incremental()

@@ -223,6 +223,10 @@ pub const LABELS: &[(&str, &str)] = &[
         "Some or all files were read from the table's metadata only: they count whole, not by row group.",
     ),
     (
+        "proof.note.batches",
+        "A training batch reads the row groups its rows fall in, whole, as Parquet readers do; the number is the average over where they fall.",
+    ),
+    (
         "proof.note.lance_model",
         "Lance records no min/max values: reads are modelled from index coverage, one matching row per value. Measure them for exact numbers.",
     ),

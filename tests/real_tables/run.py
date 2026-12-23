@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Corecut's numbers against Lance's own counters, on tables other people made.
+"""Corecut's numbers against the readers' own, on tables other people made.
 
 Each table is a public Hugging Face dataset at a fixed revision. Corecut scans
 it over hf:// and says what a query reads; Lance runs the query on the same
-revision and counts. A release needs every number within its tolerance.
+revision and counts, and pyarrow reads the row groups of a batch from Parquet. A release needs every number within its tolerance.
 
     pip install -r tests/closed_loop/requirements.txt
     python tests/real_tables/run.py --bin target/release/corecut [--only NAME,…]
@@ -12,6 +12,7 @@ revision and counts. A release needs every number within its tolerance.
 import argparse
 import json
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,7 @@ TABLES = {
         ("SELECT action WHERE vector(action, 10)", "scan"),
         ("take(16)", "rows"),
         ("SELECT pixels, action WHERE take(256)", "rows"),
+        ("SELECT pixels, action WHERE take(256, 64)", "rows"),
     ]),
     # A million papers: text, embeddings, no scalar index.
     "arxiv": ("davanstrien/arxiv-cs-papers-lance", "data/train.lance", [
@@ -67,6 +69,17 @@ TABLES = {
         ("SELECT title WHERE vector(question_emb, 10)", "at_most"),
         ("take(64)", "rows"),
         ("SELECT question_emb WHERE take(64)", "rows"),
+        ("take(256, 32)", "rows"),
+    ]),
+    # Parquet: small images, and long texts, in training batches.
+    "cifar": ("uoft-cs/cifar10", "plain_text", [
+        ("take(64)", "rows"),
+        ("take(64, 32)", "rows"),
+        ("SELECT label WHERE take(256)", "rows"),
+    ]),
+    "imdb": ("stanfordnlp/imdb", "plain_text", [
+        ("take(16)", "rows"),
+        ("take(256, 64)", "rows"),
     ]),
 }
 
@@ -82,8 +95,13 @@ def retry(what, f, tries=4):
         except Exception as e:  # the network, or the Hub's rate limit
             if i == tries - 1:
                 raise
-            print(f"   {what}: {str(e)[:160]}: again", flush=True)
-            time.sleep(10 * (i + 1))
+            pause = 10 * (i + 1)
+            said = re.search(r"(?:wait|retry after|retry-after:?) (\d+)", str(e), re.I)
+            if said or "rate limit" in str(e) or "429" in str(e):
+                # The Hub counts requests over five minutes.
+                pause = min(int(said[1]) if said else 150, 300) + 5
+            print(f"   {what}: {str(e)[:160]}: again in {pause} s", flush=True)
+            time.sleep(pause)
 
 
 def measure(uri, text):
@@ -95,6 +113,79 @@ def measure(uri, text):
     if p.returncode:
         raise RuntimeError(p.stderr.strip()[-300:])
     return json.loads(p.stdout.splitlines()[-1])
+
+
+def positions(n, take):
+    """The rows of `n, block`: runs of `block` from random places."""
+    want, _, block = take.partition(",")
+    want, block = int(want), int(block or 1)
+    starts = random.Random(7).sample(range(n // block), want // block)
+    return sorted(s * block + i for s in starts for i in range(block))
+
+
+class Counted:
+    """A file that counts what the Parquet reader asks of it."""
+
+    closed = False
+
+    def __init__(self, f):
+        self.f, self.bytes, self.reads = f, 0, 0
+
+    def read(self, n=-1):
+        b = self.f.read(n)
+        self.bytes, self.reads = self.bytes + len(b), self.reads + 1
+        return b
+
+    def seek(self, *a):
+        return self.f.seek(*a)
+
+    def tell(self):
+        return self.f.tell()
+
+    readable = seekable = lambda self: True
+    writable = lambda self: False
+    flush = lambda self: None
+
+    def close(self):
+        self.closed = True
+
+
+def count_parquet(uri, text):
+    """Rows, bytes and requests of a batch's row groups, footers apart."""
+    import bisect
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from huggingface_hub import HfFileSystem
+
+    columns, rest = None, text
+    if text.startswith("SELECT "):
+        head, rest = text[len("SELECT "):].split(" WHERE ", 1)
+        columns = [c.strip() for c in head.split(",")]
+    fs = HfFileSystem()
+    groups, starts, at = [], [], 0
+    for f in sorted(fs.find(uri.removeprefix("hf://"))):
+        if not f.endswith(".parquet"):
+            continue
+        h = fs.open(f, "rb")
+        meta = pq.read_metadata(h)
+        for g in range(meta.num_row_groups):
+            groups.append((f, meta, g))
+            starts.append(at)
+            at += meta.row_group(g).num_rows
+    ids = positions(at, rest[len("take("):-1])
+
+    def group(i):
+        f, meta, g = groups[i]
+        c = Counted(fs.open(f, "rb", cache_type="none"))
+        file = pq.ParquetFile(pa.PythonFile(c, mode="r"), metadata=meta, pre_buffer=True)
+        file.read_row_group(g, columns=columns)
+        return c.bytes, c.reads
+
+    with ThreadPoolExecutor(8) as pool:
+        got = list(pool.map(group, sorted({bisect.bisect_right(starts, r) - 1 for r in ids})))
+    read, reads = sum(b for b, _ in got), sum(n for _, n in got)
+    return len(ids), read, reads
 
 
 def count(uri, text):
@@ -114,7 +205,7 @@ def count(uri, text):
         kw["nearest"] = {"column": name, "q": q, "k": int(k)}
     ids = None
     if rest.startswith("take("):
-        ids = sorted(random.Random(7).sample(range(n), int(rest[len("take("):-1])))
+        ids = positions(n, rest[len("take("):-1])
     elif "nearest" not in kw:
         kw["filter"] = rest
     ds = lance.dataset(uri)
@@ -161,13 +252,13 @@ def table(binary, name):
             ok = ok or off(said, got) <= (ROWS if kind == "rows" else SCAN)
         asked = ""
         if r.get("requests"):
-            asked = f", {r['requests']} requests (Lance: {iops})"
+            asked = f", {r['requests']} requests (reader: {iops})"
             ok = ok and (
                 abs(r["requests"] - iops) <= FEW_REQUESTS or off(r["requests"], iops) <= ROWS
             )
         lines.append(
             f"   {'ok  ' if ok else 'FAIL'} {text}: {said:,} bytes{asked}, "
-            f"Lance: {got:,} for {rows} rows ({kind})"
+            f"reader: {got:,} for {rows} rows ({kind})"
         )
         if not ok:
             failed.append(f"{name}: {text}")
@@ -176,7 +267,8 @@ def table(binary, name):
 
 def main():
     if sys.argv[1:2] == ["--count"]:
-        print(json.dumps(count(*sys.argv[2:4])))
+        uri = sys.argv[2]
+        print(json.dumps((count if ".lance" in uri else count_parquet)(uri, sys.argv[3])))
         return
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)

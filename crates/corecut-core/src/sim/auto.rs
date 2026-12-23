@@ -115,6 +115,7 @@ fn dialect_name(d: Dialect) -> &'static str {
         Dialect::Spark => "Spark",
         Dialect::Iceberg => "Iceberg",
         Dialect::LanceMaintenance => "Lance",
+        Dialect::Training => "training",
     }
 }
 
@@ -403,6 +404,7 @@ fn choose(
         target_file_mb: base.target_file_mb,
         rewrite,
         query: query.clone(),
+        shuffle: false,
     };
     let mut all: Vec<(Candidate, Projection)> = Vec::new();
     for (order, curve) in &orders {

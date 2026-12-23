@@ -358,6 +358,21 @@
 | 发布门槛 | `tests/real_tables`：固定版本的公开表，预测对照 Lance 自己的计数。扫描 25% 以内，逐行取数 2 倍以内，另容许每次打开表 512 KiB |
 | 规则版本 | `RULES_VERSION = 8` |
 
+### 0.24 v9.0：训练读取（2026-12-23）
+
+| 主题 | 修订 |
+|---|---|
+| 写法 | `take(n)` / `take(n, block)`：n 行，按 block 行一块从随机位置取；适用于所有格式。块从 block 的整数倍开始 |
+| Parquet、Iceberg、Delta 模型 | 整组读取所含行落在的行组，按落点取期望；`basis = batches` |
+| 判断 | `needed_bytes` 是所含行的字节。读取量超过它的 2 倍且多出 1 MiB 以上为 `bytes`；远端表上请求数超过 max(16, n/4) 为 `requests`；其余为 `good` |
+| 修法 | `batch.options`：`blocks`（加载设置，8 起倍增，最多 n/4）、`columns`（只读最大的一列）、`copy`（打乱的副本）。省不到三分之一的不列 |
+| 打乱的副本 | `SimPlan.shuffle`，脚本方言 `training`（仅 Lance 与纯 Parquet；拒绝 blob 列和目录分区）。另存为 `*-shuffled`，不改原表，核对内容，前后各测一次。其他查询在副本上不给数字（`shuffled_copy`） |
+| Lance 2.3 | 识别 `encodings23.PlanarLayout`；2.1 及以上文件里认不出的页面布局不给数字（`new_encoding`） |
+| 典型查询 | 候选键每个值超过 64 字节的不作等值查找；没有已知键的纯 Parquet 表也列出 `take(256)` |
+| 限流 | 429 的错误写明服务端要求等待的秒数；Hub 上未设 `HF_TOKEN` 时提示设置 |
+| 发布门槛 | `tests/real_tables` 增加成块读取与两张公开 Parquet 表（对照 pyarrow 实际读取的字节） |
+| 规则版本 | 不变，`RULES_VERSION = 8` |
+
 ---
 
 ## 1. 产品定义

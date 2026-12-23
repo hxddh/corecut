@@ -11,7 +11,9 @@ use corecut_core::scope::{ScopeChoices, ScopeSummary};
 use corecut_core::sim::sample::SampleReport;
 use corecut_core::sim::{AutoPlan, Projection};
 use corecut_core::sql::QueryResult;
-use corecut_core::workload::{QueryReads, QueryView, ReadsBasis};
+use corecut_core::workload::{
+    BatchAdvice, BatchChange, BatchVerdict, QueryReads, QueryView, ReadsBasis,
+};
 
 pub fn bytes(n: u64) -> String {
     const U: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -855,6 +857,9 @@ fn query_lines(v: &[QueryView]) -> String {
                 );
             }
         }
+        if let Some(a) = &q.batch {
+            s.push_str(&batch_lines(a, q.reads.as_ref()));
+        }
         if let Some(p) = &q.predicted {
             let _ = writeln!(s, "    predicted {}{}", most(p), reads(p));
         }
@@ -869,6 +874,52 @@ fn query_lines(v: &[QueryView]) -> String {
         let _ = writeln!(
             s,
             "  (Lance keeps no min/max: modelled from the columns read and the indexes, one matching row per value; rows fetched one by one are within about 2x)"
+        );
+    }
+    s
+}
+
+/// What is wrong with a training batch, and what would change it.
+fn batch_lines(a: &BatchAdvice, now: Option<&QueryReads>) -> String {
+    let mut s = String::new();
+    let needed = now.and_then(|r| r.needed_bytes).unwrap_or(0);
+    let read = now.map_or(0, |r| r.bytes);
+    let _ = match a.verdict {
+        BatchVerdict::Good => writeln!(s, "    good      its rows hold {}", bytes(needed)),
+        BatchVerdict::Bytes => writeln!(
+            s,
+            "    wasteful  {:.0}× the {} its rows hold",
+            read as f64 / needed.max(1) as f64,
+            bytes(needed)
+        ),
+        BatchVerdict::Requests => writeln!(
+            s,
+            "    wasteful  a request for every few rows; its rows hold {}",
+            bytes(needed)
+        ),
+    };
+    for o in &a.options {
+        let _ = writeln!(
+            s,
+            "    instead   {}{}  {}",
+            bytes(o.bytes),
+            o.requests
+                .map_or(String::new(), |n| format!(" in about {n} requests")),
+            one_line(&o.text)
+        );
+        let _ = writeln!(
+            s,
+            "              {}",
+            match o.change {
+                BatchChange::Blocks if now.is_some_and(|r| r.basis == ReadsBasis::Batches) =>
+                    "a loader setting: rows side by side come together, each run from anywhere, so batches are less random",
+                BatchChange::Blocks =>
+                    "a loader setting: rows side by side come together (LanceDB: shuffle_clump_size), each run from anywhere, so batches are less random",
+                BatchChange::Columns =>
+                    "name only the columns the model uses; here the largest alone",
+                BatchChange::Copy =>
+                    "from a shuffled copy, read front to back: sim --emit-sql training writes the script",
+            }
         );
     }
     s

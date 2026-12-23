@@ -71,6 +71,31 @@ pub fn page_layout_encoding(arm: u32) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// The `Encoding` of a 2.3 page: `values` is the `ValuePlane` arm (1 chunked,
+/// 2 zipped, 3 constant).
+pub fn planar_encoding(values: u32) -> Vec<u8> {
+    use corecut_proto::file2::{Any, PlanarLayout, ValuePlane};
+    let on = |arm: u32| (values == arm).then(|| vec![0x08, 0x01]);
+    let layout = PlanarLayout {
+        values: Some(ValuePlane {
+            chunked: on(1),
+            zipped: on(2),
+            constant: on(3),
+            ..Default::default()
+        }),
+    };
+    let any = Any {
+        type_url: "/lance.encodings23.PlanarLayout".into(),
+        value: layout.encode_to_vec(),
+    };
+    Encoding {
+        direct: Some(DirectEncoding {
+            encoding: any.encode_to_vec(),
+        }),
+    }
+    .encode_to_vec()
+}
+
 /// [`v2_file`] whose column `i` pages are written with the `PageLayout`
 /// arm `layouts[i]` (see [`page_layout_encoding`]); columns past the end of
 /// `layouts` get an opaque 2.0-style encoding.
@@ -307,21 +332,25 @@ fn any(type_url: &str) -> Vec<u8> {
 /// recent unreferenced file.
 pub fn reference_dataset(opts: DatasetOpts) -> (Vec<GenFile>, DatasetTruth) {
     let v = (2u16, 1u16);
-    let base = v2_file(
+    // Pages as 2.1 writers lay out small values.
+    let paged = |columns: &[Vec<u64>], rows, schema: &[(i32, &str)], v| {
+        v2_file_with_layouts(columns, rows, schema, v, &vec![1; columns.len()])
+    };
+    let base = paged(
         &[vec![4000, 4000], vec![3000]],
         1000,
         &[(0, "id"), (1, "dropped")],
         v,
     );
-    let side_a = v2_file(&[vec![2500]], 1000, &[(2, "score")], v);
-    let side_b = v2_file(&[vec![1500], vec![800]], 1000, &[(3, "label")], v);
-    let f1 = v2_file(
+    let side_a = paged(&[vec![2500]], 1000, &[(2, "score")], v);
+    let side_b = paged(&[vec![1500], vec![800]], 1000, &[(3, "label")], v);
+    let f1 = paged(
         &[vec![5000], vec![1000], vec![900]],
         500,
         &[(0, "id"), (2, "score"), (3, "label")],
         v,
     );
-    let old = v2_file(
+    let old = paged(
         &[vec![6000], vec![2000]],
         1000,
         &[(0, "id"), (1, "dropped")],

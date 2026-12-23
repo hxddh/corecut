@@ -308,7 +308,7 @@ async fn lance_script_measures_fixes_and_measures_again() {
     );
     // A batch of rows by position, and the columns a query names.
     assert!(
-        py.contains(r#"("SELECT id WHERE take(8)", "take", None, 8, ["id"])"#),
+        py.contains(r#"("SELECT id WHERE take(8)", "take", 1, 8, ["id"])"#),
         "{py}"
     );
     assert!(

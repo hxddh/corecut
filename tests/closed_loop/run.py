@@ -215,6 +215,48 @@ def lance_case(cc, w, name):
         check(name == "blob" or a < b, f"nothing gained: {q}")
 
 
+def training_case(cc, w, fmt):
+    """A shuffled copy: the same rows, in batches that read little else."""
+    n = 40_000
+    t = pa.table({
+        "image": pa.array([RNG.bytes(int(k)) for k in RNG.integers(1_500, 2_500, n)], pa.binary()),
+        "caption": [f"picture {i}" for i in range(n)],
+        "label": pa.array(RNG.integers(0, 10, n), pa.int32()),
+    }).replace_schema_metadata({"huggingface": '{"info": 1}'})
+    if fmt == "parquet":
+        src, dst = f"{w}/t", f"{w}/t-shuffled"
+        os.makedirs(src)
+        for i in range(2):
+            pq.write_table(t.slice(i * n // 2, n // 2), f"{src}/{i}.parquet", row_group_size=1_000, compression="zstd")
+        read = lambda r: pq.read_table(r)
+    else:
+        import lance
+
+        src, dst = f"{w}/t.lance", f"{w}/t-shuffled.lance"
+        lance.write_dataset(t, src)
+        read = lambda r: lance.dataset(r).to_table()
+    queries = ["take(256)", "SELECT image, label WHERE take(256)"]
+    qargs = [a for q in queries for a in ("--query", q)]
+    cc.scan(src, f"{w}/b.corecut")
+    open(f"{w}/shuffle_table.py", "w").write(cc.script(f"{w}/b.corecut", "training", *qargs))
+    p = subprocess.run([sys.executable, "shuffle_table.py"], cwd=w, capture_output=True, text=True)
+    check(p.returncode == 0, f"the script failed: {p.stderr[-1500:]}")
+    a, b = read(src), read(dst)
+    check(digest(a) == digest(b), "rows changed")
+    check(a.schema.equals(b.schema, check_metadata=True), f"the schema changed: {b.schema}")
+    check(a["caption"].slice(0, 100) != b["caption"].slice(0, 100), "the copy is not shuffled")
+    again = subprocess.run([sys.executable, "shuffle_table.py"], cwd=w, capture_output=True, text=True)
+    check(again.returncode != 0 and digest(read(dst)) == digest(a), "a second run wrote over the copy")
+    cc.scan(dst, f"{w}/a.corecut")
+    plan = ["--shuffle"]
+    prove(cc, f"{w}/b.corecut", f"{w}/a.corecut", queries, plan)
+    measured = glob.glob(f"{w}/corecut-measured-*.json")
+    check(measured, "the script wrote no measurement")
+    d = prove(cc, f"{w}/b.corecut", f"{w}/a.corecut", queries, plan, "--measured", measured[0])
+    for q in d["queries"]:
+        check(q["measured"] and q["after_bytes"] < q["before_bytes"], f"nothing gained: {q}")
+
+
 _spark = None
 
 
@@ -287,8 +329,8 @@ def spark_case(cc, w, fmt, name):
 
 
 CASES = {
-    "parquet": [(n, parquet_case) for n in ("plain", "partitioned", "skewed", "evolved", "many")],
-    "lance": [(n, lance_case) for n in ("scalar", "vector", "unindexed", "deleted", "blob")],
+    "parquet": [(n, parquet_case) for n in ("plain", "partitioned", "skewed", "evolved", "many")] + [("training", lambda cc, w, n: training_case(cc, w, "parquet"))],
+    "lance": [(n, lance_case) for n in ("scalar", "vector", "unindexed", "deleted", "blob")] + [("training", lambda cc, w, n: training_case(cc, w, "lance"))],
     "iceberg": [(n, lambda cc, w, n: spark_case(cc, w, "iceberg", n)) for n in ("plain", "partitioned", "days", "skewed", "deleted", "evolved")],
     "delta": [(n, lambda cc, w, n: spark_case(cc, w, "delta", n)) for n in ("plain", "partitioned", "skewed", "deleted", "evolved")],
 }

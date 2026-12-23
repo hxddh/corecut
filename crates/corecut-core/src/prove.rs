@@ -268,7 +268,12 @@ pub fn compare(
             .transpose()?;
         // A column the rewrite lost is the proof's finding, not a mistake
         // in the query (which already resolved before).
-        let then = match ra.reads(q) {
+        // A shuffled copy is read in order.
+        let on_copy = plan
+            .filter(|p| p.shuffle)
+            .map(|_| q.in_order())
+            .unwrap_or_else(|| q.clone());
+        let then = match ra.reads(&on_copy) {
             Ok(r) => Ok(r),
             Err(CoreError::Unsupported(m) | CoreError::InvalidArgument(m)) => Err(m),
             Err(e) => return Err(e),
@@ -551,6 +556,7 @@ fn notes(
             ReadsBasis::RowGroups => "row_groups",
             ReadsBasis::Files => "files",
             ReadsBasis::LanceModel => "lance_model",
+            ReadsBasis::Batches => "batches",
             ReadsBasis::Quantiles => "quantiles",
             ReadsBasis::Sampled => "sampled",
             ReadsBasis::UpperBound => "upper_bound",

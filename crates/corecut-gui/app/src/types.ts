@@ -512,6 +512,14 @@ export interface QueryReads {
   row_bytes?: number;
   /** Requests, for rows fetched by position. */
   requests?: number;
+  /** A training batch: what its own rows hold. */
+  needed_bytes?: number;
+}
+
+/** What is wrong with a training batch, and what would change it. */
+export interface BatchAdvice {
+  verdict: "good" | "bytes" | "requests";
+  options: { change: "blocks" | "columns" | "copy"; text: string; bytes: number; requests?: number }[];
 }
 
 /** One query: what it reads now and, with a plan, after (`QueryView` in Rust). */
@@ -522,6 +530,7 @@ export interface QueryView {
   /** Why a number is missing: English, and its stable code. */
   reason?: string;
   reason_code?: string;
+  batch?: BatchAdvice;
 }
 
 /** One line of the queries as typed: what it reads, or what is wrong with it. */

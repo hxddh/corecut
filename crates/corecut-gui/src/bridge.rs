@@ -1346,11 +1346,15 @@ impl AppBridge {
             None => sim::project(&a, &plan, None)?,
         };
         let d: Dialect = dialect.parse()?;
-        // The Lance script measures them; the others only rewrite.
+        // The Lance script measures them, the training one its batches; the
+        // others only rewrite.
         let queries = if d == Dialect::LanceMaintenance {
             let all = parsed(&text).into_iter().map(|q| q.text(true));
             all.filter(|q| sim::scripts::measurable(&a.dataset, q))
                 .collect()
+        } else if d == Dialect::Training {
+            let batches = parsed(&text).into_iter().filter(|q| q.takes().is_some());
+            batches.map(|q| q.text(true)).collect()
         } else {
             Vec::new()
         };
@@ -1363,7 +1367,8 @@ impl AppBridge {
                 table,
                 queries,
                 partitions: match sc {
-                    Scope::Partition(p) => vec![p],
+                    // A shuffled copy is of the whole table.
+                    Scope::Partition(p) if d != Dialect::Training => vec![p],
                     _ => Vec::new(),
                 },
                 ..ScriptOptions::default()
