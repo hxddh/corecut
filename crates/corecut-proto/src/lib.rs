@@ -162,6 +162,29 @@ pub mod file2 {
         #[prost(bytes = "vec", optional, tag = "4")]
         pub blob_layout: Option<Vec<u8>>,
     }
+
+    /// `lance.encodings23.PlanarLayout` (file format 2.3): only its values'
+    /// codec.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct PlanarLayout {
+        #[prost(message, optional, tag = "2")]
+        pub values: Option<ValuePlane>,
+    }
+
+    /// `lance.encodings23.ValuePlane`: which codec is set.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ValuePlane {
+        #[prost(bytes = "vec", optional, tag = "1")]
+        pub chunked: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "2")]
+        pub zipped: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "3")]
+        pub constant: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "4")]
+        pub none: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "5")]
+        pub indexed: Option<Vec<u8>>,
+    }
 }
 
 /// `lance.table` (table format).

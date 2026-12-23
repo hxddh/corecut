@@ -257,12 +257,24 @@ fn gb0(tail: &Tail, footer: &V2Footer) -> Option<(u64, u64)> {
 pub const LAYOUT_PREFIX: &str = "layout:";
 
 /// The structural layout of one page (file format 2.1+): which arm of its
-/// `PageLayout` is set. `None` for 2.0 encodings or bytes that do not
-/// decode as one.
+/// `PageLayout` (2.3: of its `PlanarLayout`'s values) is set. `None` for 2.0
+/// encodings or bytes that do not decode as one.
 pub fn page_layout(encoding: &[u8]) -> Option<&'static str> {
-    use corecut_proto::file2::{Any, Encoding, PageLayout};
+    use corecut_proto::file2::{Any, Encoding, PageLayout, PlanarLayout};
     let direct = Encoding::decode(encoding).ok()?.direct?;
     let any = Any::decode(direct.encoding.as_slice()).ok()?;
+    if any.type_url.ends_with(".PlanarLayout") {
+        let v = PlanarLayout::decode(any.value.as_slice()).ok()?.values?;
+        return if v.chunked.is_some() {
+            Some("mini-block")
+        } else if v.zipped.is_some() || v.indexed.is_some() {
+            Some("full-zip")
+        } else if v.constant.is_some() || v.none.is_some() {
+            Some("constant")
+        } else {
+            None
+        };
+    }
     if !any.type_url.ends_with("PageLayout") {
         return None;
     }
@@ -300,6 +312,12 @@ fn column_layout(cm: &ColumnMetadata) -> Option<String> {
         .map(|(l, _)| *l);
     data.or_else(|| bytes.keys().next().copied())
         .map(str::to_string)
+}
+
+/// `2.1` as numbers; 0 for what is none.
+pub(crate) fn file_version(v: &str) -> (u32, u32) {
+    let mut it = v.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+    (it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
 
 /// A chunk's Lance structural encoding, if recorded.
@@ -1401,7 +1419,7 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         })),
     );
     // Files of several format versions: compaction rewrites them to one.
-    // 2.3 and later are not stable yet: engines may not read them.
+    // Engines older than 2.3 do not read it, and it may still change.
     let versions: BTreeSet<String> = b
         .files
         .iter()
@@ -1418,13 +1436,10 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
             ),
         );
     }
-    if let Some(v) = versions.iter().find(|v| {
-        let mut it = v.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
-        (it.next().unwrap_or(0), it.next().unwrap_or(0)) >= (2, 3)
-    }) {
+    if let Some(v) = versions.iter().find(|v| file_version(v) >= (2, 3)) {
         b.warn(
             warn::NEWER_ENCODING,
-            format!("data files use the Lance {v} file format, not stable yet: readers may not decode them"),
+            format!("data files use the Lance {v} file format: older readers cannot open them"),
         );
     }
     Ok(())

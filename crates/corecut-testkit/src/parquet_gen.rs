@@ -402,6 +402,14 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// [`column_file`] with one binary column `blob`: `rows` distinct
+/// incompressible values of `len` bytes.
+pub fn blobs_file(rows: usize, len: usize, rows_per_group: usize) -> Vec<u8> {
+    let values = (0..rows).map(|i| noise(i as u64 + 1, len));
+    let a = arrow_array::BinaryArray::from_iter_values(values);
+    column_file("blob", Arc::new(a), rows_per_group)
+}
+
 /// One binary column `blob` of `rows` distinct incompressible values of
 /// `len` bytes, dictionary-encoded throughout (one row group, ZSTD). With
 /// `size_stats` the writer records statistics, `SizeStatistics` among them;

@@ -3,5 +3,7 @@
   "pusht": "ea321e392348e3c65a18ab0d685f00e57be2c3e0",
   "arxiv": "bfcf4f1ba813d49e7bfa40de116f015df43b56bb",
   "squad": "5985dbde157aff136608d88debaa38f450fe43c7",
-  "marco": "630a5a5200e7a1ce9ac310ce2439ce231c7b29f4"
+  "marco": "630a5a5200e7a1ce9ac310ce2439ce231c7b29f4",
+  "cifar": "0b2714987fa478483af9968de7c934580d0bb9a2",
+  "imdb": "e6281661ce1c48d982bc483cf8a173c1bbeb5d31"
 }

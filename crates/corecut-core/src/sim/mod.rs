@@ -27,6 +27,7 @@ pub mod lance;
 mod layout;
 pub mod sample;
 pub mod scripts;
+pub mod shuffle;
 pub mod surgical;
 
 const MIB: u64 = 1 << 20;
@@ -171,6 +172,10 @@ pub struct SimPlan {
     /// The query the pruning funnel follows.
     #[serde(default)]
     pub query: QueryShape,
+    /// Copy the rows in random order, for training batches read in order
+    /// (see [`shuffle`]). Excludes sorting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shuffle: bool,
 }
 
 impl Default for SimPlan {
@@ -183,6 +188,7 @@ impl Default for SimPlan {
             target_file_mb: 512,
             rewrite: Rewrite::Full,
             query: QueryShape::default(),
+            shuffle: false,
         }
     }
 }
@@ -799,6 +805,9 @@ fn projected(
     prep: Option<&Prepared<'_>>,
 ) -> Result<Projection> {
     validate(s, plan)?;
+    if plan.shuffle {
+        return shuffle::project(s, plan);
+    }
     if s.dataset.meta.format == Format::Lance {
         let mut p = lance::project(s, plan);
         p.assumptions = assumptions(s, &p, None);

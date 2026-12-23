@@ -17,6 +17,9 @@ pub struct Coded {
 /// Every sentence by its shape: `{name}` is a value (`{_}` one no client
 /// needs), a final `…` any rest. The first shape that fits is the code's.
 pub const SHAPES: &[(&str, &str)] = &[
+    // A shuffled copy for training.
+    ("shuffled_copy", "a shuffled copy beside the table: …"),
+    ("shuffled_once", "the copy has one random order: …"),
     // Why no plan is recommended.
     ("no_key", "no query key is known: …"),
     (
@@ -145,6 +148,11 @@ pub const WARNINGS: &[(&str, &str)] = &[
         "plaintext-footer encrypted Parquet files found",
     ),
     ("alp", "columns use the ALP encoding …"),
+    (
+        "lance_format",
+        "data files use the Lance {version} file format: …",
+    ),
+    // As versions before 9.0 worded it.
     (
         "lance_format",
         "data files use the Lance {version} file format, …",

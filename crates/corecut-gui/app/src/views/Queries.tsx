@@ -5,9 +5,9 @@ import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bytes, share } from "../format";
 import * as I from "../icons";
-import { dataset, isLance, planEffect, queryLines, setQueries, state } from "../store";
-import type { PlanEffect, QueryReads, QueryView } from "../types";
-import { Card, Icon, tip, TYPE } from "../ui";
+import { copyTrainingScript, dataset, isLance, planEffect, queryLines, setQueries, state } from "../store";
+import type { BatchAdvice, PlanEffect, QueryReads, QueryView } from "../types";
+import { Btn, Card, Icon, tip, TYPE } from "../ui";
 import { reasonText } from "../words";
 import { ReadBar } from "../charts";
 
@@ -49,7 +49,7 @@ export function QueryBox() {
         testID="queries-input"
         multiline
         accessibilityLabel={t("q.title")}
-        placeholder={isLance() ? "id = 42\nvector(embedding, 10)\nSELECT image, label WHERE take(256)" : "user_id = 42 AND ts >= '2026-01-01'"}
+        placeholder={isLance() ? "id = 42\nvector(embedding, 10)\nSELECT image, label WHERE take(256)" : "user_id = 42 AND ts >= '2026-01-01'\nSELECT image, label WHERE take(256)"}
         value={draft()}
         onChange={(e: { value: string }) => type(e.value)}
         onBlur={send}
@@ -98,9 +98,32 @@ function Reads(props: { id: string; text: string; view: QueryView }) {
             <If when={more(r())}>
               <Text testID={`reads-unpruned-${props.id}`} class={`${TYPE.caption} text-muted-foreground`}>{more(r())}</Text>
             </If>
+            <If when={v().batch}>{(b) => <Batch id={props.id} advice={b()} reads={r()} />}</If>
           </View>
         )}
       </If>
+    </View>
+  );
+}
+
+/** Whether a training batch reads what its rows hold, and what would. */
+function Batch(props: { id: string; advice: BatchAdvice; reads: QueryReads }) {
+  const needed = () => props.reads.needed_bytes ?? 0;
+  const verdict = () =>
+    t(`batch.${props.advice.verdict}`, { needed: bytes(needed()), times: Math.round(props.reads.bytes / Math.max(1, needed())).toLocaleString() });
+  return (
+    <View testID={`batch-${props.id}`} class="gap-1">
+      <Text testID={`batch-verdict-${props.id}`} class="text-[12px] font-medium text-foreground">{verdict()}</Text>
+      <Each of={props.advice.options}>
+        {(o) => (
+          <View class="flex-row items-center gap-2">
+            <Text testID={`batch-${o().change}-${props.id}`} class={`flex-1 ${TYPE.caption} text-muted-foreground select-text`}>{t(`batch.${o().change}`, { query: o().text, bytes: bytes(o().bytes) })}</Text>
+            <If when={o().change === "copy"}>
+              <Btn label={t("batch.script")} icon={I.Copy} variant="ghost" size="sm" testID={`batch-script-${props.id}`} onPress={() => void copyTrainingScript()} />
+            </If>
+          </View>
+        )}
+      </Each>
     </View>
   );
 }

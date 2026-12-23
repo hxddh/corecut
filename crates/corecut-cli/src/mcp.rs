@@ -303,7 +303,8 @@ fn tools() -> Value {
                 "codec": {"type": "string", "description": "e.g. zstd:3"},
                 "bloom": {"type": "array", "items": {"type": "string"}},
                 "target_file_mb": {"type": "integer", "minimum": 1},
-                "rewrite": {"type": "string", "enum": ["full", "dirty"]}
+                "rewrite": {"type": "string", "enum": ["full", "dirty"]},
+                "shuffle": {"type": "boolean", "description": "`after` is a shuffled copy, read in order"}
             }, "required": ["before", "after", "queries"]}
         },
         {
@@ -330,8 +331,9 @@ fn tools() -> Value {
                 "queries": queries,
                 "query": {"type": "string", "description": "Query shape for the pruning funnel: point or range:<percent> on the key column, or predicates on named columns combined with AND (point:user_id,range:ts:5); optionally +partition"},
                 "auto": {"type": "boolean", "description": "Choose the plan for `query` (with target_file_mb, scope, emit_sql, table); not with order_by, curve, codec, bloom, rewrite or sample_mb"},
+                "shuffle": {"type": "boolean", "description": "A shuffled copy for training batches (Lance, Parquet); not with order_by, curve, codec, bloom, rewrite or auto"},
                 "sample_mb": {"type": "integer", "minimum": 1, "maximum": MAX_SAMPLE_MB},
-                "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "lance-maintenance"], "description": "duckdb for Parquet, iceberg for Iceberg, spark for Delta (or Iceberg), lance-maintenance for Lance"},
+                "emit_sql": {"type": "string", "enum": ["duckdb", "spark", "iceberg", "lance-maintenance", "training"], "description": "duckdb for Parquet, iceberg for Iceberg, spark for Delta (or Iceberg), lance-maintenance for Lance; training writes a shuffled copy of a Lance or Parquet table for take(n) queries"},
                 "table": {"type": "string", "description": "catalog.namespace.table for iceberg scripts"}
             })), "required": ["archive"]}
         },
@@ -915,7 +917,7 @@ fn need<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
 /// compared by their scans.
 pub fn script_queries(dialect: Option<&str>, queries: &[Query]) -> Vec<String> {
     match dialect.and_then(|d| d.parse().ok()) {
-        Some(sim::scripts::Dialect::LanceMaintenance) => {
+        Some(sim::scripts::Dialect::LanceMaintenance | sim::scripts::Dialect::Training) => {
             queries.iter().map(|q| q.text(true)).collect()
         }
         _ => Vec::new(),
@@ -947,6 +949,8 @@ fn plan_arg(args: &Value, queries: &[Query]) -> Result<SimPlan> {
             Some(q) => q.parse()?,
             None => queries.iter().find_map(Query::shape).unwrap_or_default(),
         },
+        shuffle: args.get("shuffle").and_then(Value::as_bool) == Some(true)
+            || str_arg(args, "emit_sql") == Some("training"),
     })
 }
 
@@ -1212,6 +1216,7 @@ impl Server {
                         "codec",
                         "bloom",
                         "rewrite",
+                        "shuffle",
                         "sample_mb",
                     ]
                     .into_iter()
@@ -1293,6 +1298,7 @@ impl Server {
                     "bloom",
                     "target_file_mb",
                     "rewrite",
+                    "shuffle",
                 ]
                 .iter()
                 .any(|k| args.get(*k).is_some_and(|v| !v.is_null()));

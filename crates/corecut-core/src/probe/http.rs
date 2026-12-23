@@ -253,6 +253,24 @@ impl HttpReader {
         }
     }
 
+    /// What a server that asks for a pause is waiting for.
+    fn throttled(&self, e: CoreError, after: Option<Duration>) -> CoreError {
+        let CoreError::Http { status, key } = e else {
+            return e;
+        };
+        let wait = after.map_or(String::new(), |d| {
+            format!(": it asks to wait {} s", d.as_secs())
+        });
+        let token = match &self.kind {
+            Kind::Hf { token: None, .. } => ", and a token in HF_TOKEN raises the limit",
+            _ => "",
+        };
+        CoreError::Http {
+            status,
+            key: format!("{key} (too many requests{wait}{token})"),
+        }
+    }
+
     fn display_key(&self, key: &str) -> String {
         match &self.kind {
             Kind::Https { url } => scrub(url.as_str()),
@@ -398,7 +416,12 @@ impl HttpReader {
                         cx.telemetry.add(&cx.telemetry.throttled, 1);
                     }
                     if attempt >= cx.retry.max_retries {
-                        return Err(CoreError::http(st.as_u16(), &self.display_key(key)));
+                        let e = CoreError::http(st.as_u16(), &self.display_key(key));
+                        return Err(if st == StatusCode::TOO_MANY_REQUESTS {
+                            self.throttled(e, parse_retry_after(resp.headers()))
+                        } else {
+                            e
+                        });
                     }
                     parse_retry_after(resp.headers())
                 }

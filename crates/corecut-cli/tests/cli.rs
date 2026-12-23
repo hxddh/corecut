@@ -2180,3 +2180,52 @@ fn the_suggested_next_command_runs() {
         );
     }
 }
+
+/// A training batch: what is wasted is said, the script writes a copy, and
+/// the CLI and MCP agree.
+#[test]
+fn training_batches_are_judged_and_scripted() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("root");
+    let data = root.join("data");
+    write_dir(
+        &data,
+        &[GenFile::new(
+            "p0.parquet",
+            parquet_gen::blobs_file(8000, 1024, 1000),
+        )],
+    );
+    let arc = root.join("a.corecut");
+    assert!(scan_to(&data, &arc, &[]).status.success() || arc.exists());
+    let a = p(&arc);
+    let o = run(&["inspect", &a, "--query", "take(256)"]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(text.contains("wasteful"), "{text}");
+    assert!(text.contains("take(256, 64)"), "{text}");
+    assert!(text.contains("sim --emit-sql training"), "{text}");
+
+    let script = |extra: &[&str]| {
+        let mut args = vec!["sim", &a, "--emit-sql", "training", "--json"];
+        args.extend(extra);
+        run(&args)
+    };
+    let o = script(&["--query", "take(256)"]);
+    let py = json_of(&o)["data"]["script"].as_str().unwrap().to_string();
+    assert!(py.contains("ORDER BY random()"), "{py}");
+    assert!(py.contains("-shuffled\""), "{py}");
+    // It has no order, and is for batches only.
+    for bad in [["--order-by", "blob"], ["--query", "blob = 'x'"]] {
+        assert_eq!(script(&bad).status.code(), Some(2), "{bad:?}");
+    }
+
+    let mut m = Mcp::start(&root);
+    let r = m.tool(
+        "simulate_relayout",
+        json!({"archive": a, "emit_sql": "training", "queries": ["take(256)"]}),
+    );
+    let d = &r["structuredContent"];
+    assert!(d["script"].as_str().unwrap().contains("ORDER BY random()"));
+    let q = &d["queries"][0];
+    assert_eq!(q["batch"]["verdict"], "bytes");
+    assert!(q["predicted"]["bytes"].as_u64() < q["reads"]["bytes"].as_u64());
+}
