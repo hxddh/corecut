@@ -69,10 +69,14 @@ struct Condition {
     test: Test,
 }
 
-/// Conditions on columns, joined with AND.
+/// Conditions on columns, joined with AND, and the columns selected.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Query {
+    /// The columns read; `None` is every column.
+    select: Option<Vec<String>>,
     conds: Vec<Condition>,
+    /// Rows fetched by position, in no order (Lance): a shuffled batch.
+    take: Option<u32>,
 }
 
 /// Never the literals: a debug print may end up in a log.
@@ -84,13 +88,13 @@ impl std::fmt::Debug for Query {
 
 fn bad(msg: impl std::fmt::Display) -> CoreError {
     CoreError::InvalidArgument(format!(
-        "query: {msg} (conditions joined with AND: col = v, <, <=, >, >=, BETWEEN a AND b, IN (…); on Lance also vector(col, k))"
+        "query: {msg} (conditions joined with AND: col = v, <, <=, >, >=, BETWEEN a AND b, IN (…); on Lance also vector(col, k) and take(n); SELECT a, b WHERE … reads only those columns)"
     ))
 }
 
 /// Why a query has no number: a stable code for translations, and the words
 /// only that reason has.
-pub const REASONS: [(&str, &str); 9] = [
+pub const REASONS: [(&str, &str); 8] = [
     ("vector_search", "a vector search reads"),
     ("curve", "Z-order or Hilbert layout"),
     ("no_sort_column", "sorts by no column"),
@@ -98,7 +102,6 @@ pub const REASONS: [(&str, &str); 9] = [
     ("few_values", "a few values own much of the data"),
     ("no_min_max", "rows have no min/max of"),
     ("index_matches", "a value of a"),
-    ("lance_range", "Lance keeps no min/max values"),
     // The rewrite lost it: a proof's answer, an error before that.
     ("unknown_column", "unknown column"),
 ];
@@ -129,6 +132,7 @@ enum Tok {
     Open,
     Close,
     Comma,
+    Star,
 }
 
 fn lex(s: &str) -> Result<Vec<Tok>> {
@@ -163,10 +167,11 @@ fn lex(s: &str) -> Result<Vec<Tok>> {
             // A comment to the end of the line.
             '#' => break,
             ';' if c[i + 1..].iter().all(|x| x.is_whitespace()) => break,
-            '(' | ')' | ',' => {
+            '(' | ')' | ',' | '*' => {
                 out.push(match x {
                     '(' => Tok::Open,
                     ')' => Tok::Close,
+                    '*' => Tok::Star,
                     _ => Tok::Comma,
                 });
                 i += 1;
@@ -320,6 +325,61 @@ impl Parser {
         }
     }
 
+    /// `SELECT a, b WHERE`, if the query starts with one.
+    fn select(&mut self) -> Result<Option<Vec<String>>> {
+        // `select = 1` is a condition on a column of that name.
+        let condition = match self.toks.get(self.at + 1) {
+            Some(Tok::Word(w)) => ["in", "between"].iter().any(|k| w.eq_ignore_ascii_case(k)),
+            Some(Tok::Op(_)) | None => true,
+            _ => false,
+        };
+        if condition || !self.word("select") {
+            return Ok(None);
+        }
+        let mut names = Vec::new();
+        let all = self.toks.get(self.at) == Some(&Tok::Star);
+        if all {
+            self.at += 1;
+        } else {
+            loop {
+                match self.next() {
+                    Some(Tok::Word(w) | Tok::Name(w)) => {
+                        if !names.contains(&w) {
+                            names.push(w);
+                        }
+                    }
+                    _ => return Err(bad("expected SELECT column, … WHERE")),
+                }
+                if self.toks.get(self.at) != Some(&Tok::Comma) {
+                    break;
+                }
+                self.at += 1;
+            }
+        }
+        if !self.word("where") {
+            return Err(bad("expected WHERE after the columns of SELECT"));
+        }
+        Ok((!all).then_some(names))
+    }
+
+    /// `take(n)`.
+    fn take(&mut self) -> Result<Option<u32>> {
+        if self.toks.get(self.at + 1) != Some(&Tok::Open) || !self.word("take") {
+            return Ok(None);
+        }
+        self.at += 1;
+        let n = match self.next() {
+            Some(Tok::Num(n)) => n.parse().ok().filter(|n| *n > 0),
+            _ => None,
+        }
+        .ok_or_else(|| bad("take(n): n is a positive whole number"))?;
+        self.expect(&Tok::Close, "`)` after take(n")?;
+        if self.at < self.toks.len() {
+            return Err(bad("take(n) stands alone: it has no conditions"));
+        }
+        Ok(Some(n))
+    }
+
     fn condition(&mut self) -> Result<Condition> {
         let column = match self.next() {
             Some(Tok::Word(w))
@@ -382,9 +442,11 @@ fn quote_name(n: &str) -> String {
             && p.chars()
                 .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
     };
-    let keyword = ["and", "between", "in", "vector", "true", "false"]
-        .iter()
-        .any(|k| n.eq_ignore_ascii_case(k));
+    let keyword = [
+        "and", "between", "in", "vector", "take", "select", "where", "true", "false",
+    ]
+    .iter()
+    .any(|k| n.eq_ignore_ascii_case(k));
     if !keyword && n.split('.').all(plain) {
         n.to_string()
     } else {
@@ -394,8 +456,9 @@ fn quote_name(n: &str) -> String {
 
 impl Query {
     /// `user_id = 42 AND ts >= '2026-01-01'`: `=`, `<`, `<=`, `>`, `>=`,
-    /// `BETWEEN a AND b`, `IN (…)`, and `vector(col, k)` on Lance. Text is
-    /// quoted with `'`, column names with `"` where they need it.
+    /// `BETWEEN a AND b`, `IN (…)`, and `vector(col, k)` or `take(n)` on
+    /// Lance, after `SELECT a, b WHERE` when it reads only some columns. Text
+    /// is quoted with `'`, column names with `"` where they need it.
     pub fn parse(s: &str) -> Result<Self> {
         let mut p = Parser {
             toks: lex(s)?,
@@ -403,6 +466,14 @@ impl Query {
         };
         if p.toks.is_empty() {
             return Err(bad("it is empty"));
+        }
+        let select = p.select()?;
+        if let Some(n) = p.take()? {
+            return Ok(Self {
+                select,
+                conds: Vec::new(),
+                take: Some(n),
+            });
         }
         let mut conds = vec![p.condition()?];
         while p.at < p.toks.len() {
@@ -414,11 +485,51 @@ impl Query {
             }
             conds.push(p.condition()?);
         }
-        Ok(Self { conds })
+        Ok(Self {
+            select,
+            conds,
+            take: None,
+        })
     }
 
     /// The query in one spelling; its literals only with `show_values`.
     pub fn text(&self, show_values: bool) -> String {
+        let c = self.conditions(show_values);
+        match &self.select {
+            None => c,
+            Some(v) => format!(
+                "SELECT {} WHERE {c}",
+                v.iter()
+                    .map(|n| quote_name(n))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    /// The columns it selects; `None` is every column.
+    pub fn columns(&self) -> Option<&[String]> {
+        self.select.as_deref()
+    }
+
+    /// The rows it fetches by position.
+    pub fn takes(&self) -> Option<u32> {
+        self.take
+    }
+
+    /// The column and number of neighbours of a vector search.
+    pub fn nearest(&self) -> Option<(&str, u32)> {
+        self.conds.iter().find_map(|c| match c.test {
+            Test::Vector(k) => Some((c.column.as_str(), k)),
+            _ => None,
+        })
+    }
+
+    /// What follows `WHERE`.
+    pub fn conditions(&self, show_values: bool) -> String {
+        if let Some(n) = self.take {
+            return format!("take({n})");
+        }
         let lit = |l: &Lit| match l {
             _ if !show_values => "?".to_string(),
             Lit::Num(n) => n.clone(),
@@ -474,6 +585,8 @@ impl Query {
             _ => return None,
         };
         Some(Self {
+            select: None,
+            take: None,
             conds: vec![Condition {
                 column: f.path.clone(),
                 test: Test::Cmp(Cmp::Eq, Lit::Key(key)),
@@ -483,7 +596,28 @@ impl Query {
 
     /// Whether it asks for nearest neighbours.
     pub fn is_vector(&self) -> bool {
-        self.conds.iter().any(|c| matches!(c.test, Test::Vector(_)))
+        self.nearest().is_some()
+    }
+
+    /// The `k` nearest neighbours on `column`.
+    pub fn neighbours(column: &str, k: u32) -> Self {
+        Self {
+            select: None,
+            take: None,
+            conds: vec![Condition {
+                column: column.to_string(),
+                test: Test::Vector(k),
+            }],
+        }
+    }
+
+    /// `n` rows by position.
+    pub fn batch(n: u32) -> Self {
+        Self {
+            select: None,
+            take: Some(n),
+            conds: Vec::new(),
+        }
     }
 
     /// The same query as the shape the pruning funnel and the automatic
@@ -942,14 +1076,15 @@ pub enum ReadsBasis {
     RowGroups,
     /// Whole files' min/max from the table's metadata, for some or all.
     Files,
-    /// A model of Lance's index and scan reads (it keeps no min/max).
+    /// A model of Lance's index and scan reads (it keeps no min/max), with
+    /// the rows a query is known to match: one a value asked for.
     LanceModel,
     /// The planned layout, rows even between today's bounds.
     Quantiles,
     /// The planned layout, on keys sampled from the data.
     Sampled,
-    /// The planned layout, whose sort column the query does not filter on:
-    /// no more than this.
+    /// No more than this: the planned layout, whose sort column the query
+    /// does not filter on, or a vector index read whole.
     UpperBound,
 }
 
@@ -961,7 +1096,7 @@ pub struct QueryReads {
     /// Row groups read (whole files where only their metadata was read;
     /// fragments scanned or looked up on Lance).
     pub units: u64,
-    /// Bytes read: every live column of those units, and `delete_bytes`.
+    /// Bytes read: the columns selected of those units, and `delete_bytes`.
     pub bytes: u64,
     /// Bytes a query without conditions reads.
     pub total_bytes: u64,
@@ -970,6 +1105,13 @@ pub struct QueryReads {
     /// Columns whose condition skipped nothing.
     pub unpruned: Vec<String>,
     pub basis: ReadsBasis,
+    /// Lance: bytes each further matching row adds. How many rows a value
+    /// or a range matches is not in the metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_bytes: Option<u64>,
+    /// Requests, for rows fetched by position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<u64>,
 }
 
 impl QueryReads {
@@ -1020,6 +1162,57 @@ pub(crate) struct Replay<'a> {
     deletes: Vec<&'a FileRow>,
 }
 
+/// The fields a query reads: those it selects, with all inside them, and
+/// those it filters on. `None` is every one.
+fn selected(ds: &Dataset, q: &Query) -> Result<Option<BTreeSet<i32>>> {
+    let Some(names) = &q.select else {
+        return Ok(None);
+    };
+    let mut out = BTreeSet::new();
+    let filtered = q
+        .conds
+        .iter()
+        .filter(|c| !matches!(c.test, Test::Vector(_)));
+    for (n, required) in names
+        .iter()
+        .map(|n| (n, true))
+        .chain(filtered.map(|c| (&c.column, false)))
+    {
+        let within = |root: &str| {
+            let root = format!("{root}.");
+            ds.fields
+                .iter()
+                .filter(move |f| !f.is_tombstoned && f.path.starts_with(&root))
+                .map(|f| f.field_id)
+                .collect::<Vec<_>>()
+        };
+        match find_field(ds, n)? {
+            Some(f) => {
+                out.insert(f.field_id);
+                out.extend(within(&f.path));
+            }
+            // A group has no row of its own in some formats. A partition
+            // key is in the path, not the file.
+            None => {
+                let inner = within(n);
+                let key = || {
+                    ds.fragments.iter().any(|f| {
+                        f.partition
+                            .as_deref()
+                            .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+                            .is_some_and(|v| v.get(n).is_some())
+                    })
+                };
+                if inner.is_empty() && required && !key() {
+                    return Err(bad(format!("unknown column `{n}`")));
+                }
+                out.extend(inner);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
 /// A condition bound to a snapshot.
 struct Bound<'q> {
     path: String,
@@ -1063,7 +1256,8 @@ fn find_field<'a>(ds: &'a Dataset, name: &str) -> Result<Option<&'a FieldRow>> {
 impl<'a> Replay<'a> {
     pub fn new(s: &'a Snapshot) -> Result<Self> {
         let ds = &s.dataset;
-        if ds.meta.redaction == "redacted" {
+        // Lance keeps no min/max to begin with.
+        if ds.meta.redaction == "redacted" && ds.meta.format != Format::Lance {
             return Err(CoreError::InvalidArgument(
                 "a redacted archive keeps ranks instead of min/max values: queries cannot be replayed on it; scan without --redact".into(),
             ));
@@ -1252,11 +1446,6 @@ impl<'a> Replay<'a> {
             .collect()
     }
 
-    fn total(&self) -> u64 {
-        self.units.iter().map(|u| u.bytes).sum::<u64>()
-            + self.deletes.iter().map(|f| f.size_bytes).sum::<u64>()
-    }
-
     /// Delete files read beside the data `read` marks (by unit): one a
     /// data file owns when that file is read, one of a partition when any
     /// file of it is (see [`crate::sim::funnel`]).
@@ -1299,54 +1488,74 @@ impl<'a> Replay<'a> {
             .sum()
     }
 
+    /// Of each unit's bytes, those of `fields`; a file whose columns are
+    /// not known is read whole.
+    fn narrow(&self, fields: &BTreeSet<i32>) -> Vec<u64> {
+        let mut of = vec![(0u64, 0u64); self.units.len()];
+        for (c, u) in self.s.dataset.chunks.iter().zip(&self.unit_of) {
+            if *u != UNSEEN {
+                let e = &mut of[*u as usize];
+                e.1 += c.compressed_bytes;
+                if fields.contains(&c.field_id) {
+                    e.0 += c.compressed_bytes;
+                }
+            }
+        }
+        self.units
+            .iter()
+            .zip(of)
+            .map(|(u, (part, all))| {
+                if all == 0 {
+                    u.bytes
+                } else {
+                    // A modelled file's bytes are its size: scale.
+                    (u.bytes as u128 * part as u128 / all as u128).min(u.bytes as u128) as u64
+                }
+            })
+            .collect()
+    }
+
     /// What `q` reads now.
     pub fn reads(&self, q: &Query) -> Result<QueryReads> {
-        if q.is_vector() {
-            return self.vector(q);
+        let lance = self.s.dataset.meta.format == Format::Lance;
+        if !lance && (q.is_vector() || q.take.is_some()) {
+            return Err(bad("vector(…) and take(…) need a Lance dataset"));
+        }
+        let fields = selected(&self.s.dataset, q)?;
+        if lance {
+            return Lance::now(self, fields).query(q);
         }
         let bound = self.bind(q)?;
-        if self.s.dataset.meta.format == Format::Lance {
-            return Lance::now(self).reads(&bound);
-        }
         let hits = self.hits(&bound);
         let read: Vec<bool> = (0..self.units.len())
             .map(|i| hits.iter().all(|h| h[i]))
             .collect();
-        Ok(self.sum(&read, unpruned(&bound, &hits)))
+        let part = fields.map(|f| self.narrow(&f));
+        Ok(self.sum(&read, unpruned(&bound, &hits), part.as_deref()))
     }
 
-    fn sum(&self, read: &[bool], unpruned: Vec<String>) -> QueryReads {
+    fn sum(&self, read: &[bool], unpruned: Vec<String>, part: Option<&[u64]>) -> QueryReads {
+        let of = |i: usize| part.map_or(self.units[i].bytes, |p| p[i]);
         let mut files = BTreeSet::new();
         let (mut units, mut bytes) = (0, 0);
-        for (u, _) in self.units.iter().zip(read).filter(|(_, r)| **r) {
+        for (i, u) in self.units.iter().enumerate().filter(|(i, _)| read[*i]) {
             files.insert(u.file);
             units += 1;
-            bytes += u.bytes;
+            bytes += of(i);
         }
         let delete_bytes = self.delete_bytes(read);
         QueryReads {
             files: files.len() as u64,
             units,
             bytes: bytes + delete_bytes,
-            total_bytes: self.total(),
+            total_bytes: (0..self.units.len()).map(of).sum::<u64>()
+                + self.deletes.iter().map(|f| f.size_bytes).sum::<u64>(),
             delete_bytes,
             unpruned,
             basis: self.basis,
+            row_bytes: None,
+            requests: None,
         }
-    }
-
-    fn vector<T>(&self, q: &Query) -> Result<T> {
-        if self.s.dataset.meta.format != Format::Lance {
-            return Err(bad("vector(…) needs a Lance dataset"));
-        }
-        for c in &q.conds {
-            if find_field(&self.s.dataset, &c.column)?.is_none() {
-                return Err(bad(format!("unknown column `{}`", c.column)));
-            }
-        }
-        Err(no_estimate(
-            "what a vector search reads depends on the index's contents: it is measured, never estimated",
-        ))
     }
 
     /// What `q` would read once `plan` ran. `Unsupported` with the reason
@@ -1357,14 +1566,16 @@ impl<'a> Replay<'a> {
         q: &Query,
         measured: Option<&Measured>,
     ) -> Result<QueryReads> {
-        if q.is_vector() {
-            return self.vector(q);
+        let lance = self.s.dataset.meta.format == Format::Lance;
+        if !lance && (q.is_vector() || q.take.is_some()) {
+            return Err(bad("vector(…) and take(…) need a Lance dataset"));
+        }
+        let fields = selected(&self.s.dataset, q)?;
+        let p = sim::project(self.s, plan, measured)?;
+        if lance {
+            return Lance::after(self, &p, fields).query(q);
         }
         let bound = self.bind(q)?;
-        let p = sim::project(self.s, plan, measured)?;
-        if self.s.dataset.meta.format == Format::Lance {
-            return Lance::after(self, &p).reads(&bound);
-        }
         if let Some(sg) = &p.surgical {
             // The files left alone as they are, the selection rewritten.
             let rest: BTreeSet<u64> = self
@@ -1391,7 +1602,8 @@ impl<'a> Replay<'a> {
             }
             return Ok(a);
         }
-        self.predict_full(&p, &bound, measured)
+        let part = fields.as_ref().map(|f| self.narrow(f));
+        self.predict_full(&p, &bound, measured, fields.as_ref(), part.as_deref())
     }
 
     fn predict_full(
@@ -1399,7 +1611,10 @@ impl<'a> Replay<'a> {
         p: &sim::Projection,
         bound: &[Bound<'_>],
         measured: Option<&Measured>,
+        fields: Option<&BTreeSet<i32>>,
+        part: Option<&[u64]>,
     ) -> Result<QueryReads> {
+        let of = |i: usize| part.map_or(self.units[i].bytes, |p| p[i]);
         let ds = &self.s.dataset;
         let plan = &p.plan;
         if plan.curve != Curve::None {
@@ -1430,8 +1645,13 @@ impl<'a> Replay<'a> {
         let target = plan.target_file_mb.max(1) << 20;
         let layout = sim::parts_after(self.s, &parts, p.after.data_bytes as f64, target);
         // Column bytes only, as `reads` counts them.
-        let before: u64 = self.units.iter().map(|u| u.bytes).sum();
-        let after: f64 = p.columns.iter().map(|c| c.bytes_after as f64).sum();
+        let before: u64 = (0..self.units.len()).map(of).sum();
+        let after: f64 = p
+            .columns
+            .iter()
+            .filter(|c| fields.is_none_or(|f| f.contains(&c.field_id)))
+            .map(|c| c.bytes_after as f64)
+            .sum();
         let per_byte = after / before.max(1) as f64;
 
         let sample = measured
@@ -1462,7 +1682,7 @@ impl<'a> Replay<'a> {
             if !possible || read == 0 {
                 continue;
             }
-            let b: u64 = idx.iter().map(|i| self.units[*i].bytes).sum();
+            let b: u64 = idx.iter().map(|i| of(*i)).sum();
             units += read;
             files += read.div_ceil(pu.div_ceil(pf)).min(pf);
             bytes += b as f64 * per_byte * read as f64 / pu as f64;
@@ -1470,8 +1690,8 @@ impl<'a> Replay<'a> {
         // Sorting shrinks a column by anything from nothing to nearly all of
         // it: without a sample, a wide one leaves the prediction too open.
         let share = |c: &crate::rules::ColumnStats| {
-            sim::disorder(c) * c.compressed_bytes as f64
-                / self.s.assessment.totals.chunk_bytes.max(1) as f64
+            let all = part.map_or(self.s.assessment.totals.chunk_bytes, |_| before);
+            sim::disorder(c) * c.compressed_bytes as f64 / all.max(1) as f64
         };
         if bytes > 0.0
             && measured.is_none()
@@ -1485,7 +1705,7 @@ impl<'a> Replay<'a> {
             && k > crate::prove::TOLERANCE
         {
             return Err(no_estimate(format!(
-                "`{}` is {:.0}% of the table, and how far sorting shrinks it is unknown: --sample-mb measures it",
+                "`{}` is {:.0}% of what it reads, and how far sorting shrinks it is unknown: --sample-mb measures it",
                 sort.path,
                 k * 100.0
             )));
@@ -1513,6 +1733,8 @@ impl<'a> Replay<'a> {
                 (_, Some(_)) => ReadsBasis::Sampled,
                 _ => ReadsBasis::Quantiles,
             },
+            row_bytes: None,
+            requests: None,
         })
     }
 }
@@ -1802,24 +2024,30 @@ impl<'r, 'a> KeyMass<'r, 'a> {
 
 /// Entries of one B-tree page.
 const LANCE_INDEX_PAGE_ROWS: f64 = 4096.0;
-/// Bytes a fetched value costs beside its own: the mini-block around it.
-const LANCE_CELL_BYTES: u64 = 2048;
 /// Fixed-width columns narrower than this are read whole by a filtered
 /// scan, the others only at the rows that match: Lance's own thresholds,
 /// for local disks and for object stores.
 const EARLY_BYTES_LOCAL: u64 = 10;
 const EARLY_BYTES_CLOUD: u64 = 1000;
+/// Reads closer together than this become one request, and what lies between
+/// is read too: Lance's block size on local disks and on object stores.
+const LANCE_BLOCK_LOCAL: u64 = 4 * 1024;
+const LANCE_BLOCK_CLOUD: u64 = 64 * 1024;
+/// The most one mini-block holds; a value in it costs all of it.
+const LANCE_CHUNK_BYTES: u64 = 16 * 1024;
 
-/// Lance keeps no min/max: what a lookup reads follows from which
-/// fragments the column's index covers. Calibrated on pylance's own read
-/// counters (`scan_stats_callback`), within about 2× for an indexed lookup
-/// and a few percent for the scans that dominate without one.
+/// Lance keeps no min/max: what a query reads follows from the columns it
+/// selects, from which of them a filtered scan reads whole, and from which
+/// fragments an index covers. Checked against pylance's own read counters
+/// on public tables (`tests/real_tables`): scans within a few percent, rows
+/// fetched one by one within about 2×.
 struct Lance<'r, 'a> {
     r: &'r Replay<'a>,
-    /// Bytes of each fragment, its files and rows.
     frags: Vec<LanceFrag>,
-    /// Each index covers everything (after the maintenance).
-    covered: bool,
+    /// The columns the query reads, by field.
+    columns: BTreeMap<i32, LanceColumn>,
+    /// The maintenance ran: each index covers everything.
+    maintained: bool,
     /// Live bytes after over before.
     scale: f64,
 }
@@ -1827,13 +2055,40 @@ struct Lance<'r, 'a> {
 #[derive(Default, Clone)]
 struct LanceFrag {
     rows: u64,
+    /// Its data files that hold a column the query reads, and the bytes
+    /// read to open them.
     files: u64,
-    /// Bytes of its data files, dropped columns left out.
-    bytes: u64,
-    /// Of them, not of any column: read to open the files.
     open: u64,
+    /// Bytes of each column the query reads.
     columns: HashMap<i32, u64>,
     any_index: bool,
+}
+
+impl LanceFrag {
+    fn bytes(&self) -> u64 {
+        self.open + self.columns.values().sum::<u64>()
+    }
+}
+
+/// One column a query reads.
+struct LanceColumn {
+    bytes: u64,
+    /// Stored width of a value; `None` when it varies.
+    width: Option<u64>,
+    /// Inside a list: its values are not the table's rows.
+    nested: bool,
+    /// Bytes of the mini-block a value lies in, where it does (2.1+).
+    chunk: u64,
+    /// Offsets and bytes lie apart (2.0 format): a value takes two requests.
+    apart: bool,
+}
+
+/// What a scalar index says for one condition.
+struct LanceIndex {
+    covered: Vec<bool>,
+    /// Bytes read to look one value up, and for each matching row.
+    lookup: f64,
+    entry: f64,
 }
 
 /// Stored width of a fixed-width Lance type.
@@ -1854,8 +2109,26 @@ fn lance_width(logical: &str) -> Option<u64> {
     })
 }
 
+/// Vectors shorter than this are measurements (a position, a box), not
+/// embeddings: nobody builds an index on them.
+const EMBEDDING_DIMENSIONS: u64 = 32;
+
+/// Whether a column holds embeddings, what nearest-neighbour searches are
+/// for.
+pub(crate) fn is_vector_type(logical: &str) -> bool {
+    logical
+        .strip_prefix("fixed_size_list:")
+        .and_then(|r| r.rsplit_once(':'))
+        .is_some_and(|(item, n)| {
+            matches!(item, "float" | "double" | "halffloat")
+                && n.parse::<u64>().is_ok_and(|n| n >= EMBEDDING_DIMENSIONS)
+        })
+}
+
 impl<'r, 'a> Lance<'r, 'a> {
-    fn now(r: &'r Replay<'a>) -> Self {
+    /// The table as it is, seen through the columns in `fields` (`None`:
+    /// every one).
+    fn now(r: &'r Replay<'a>, fields: Option<BTreeSet<i32>>) -> Self {
         let ds = &r.s.dataset;
         let mut frags: BTreeMap<u64, LanceFrag> = BTreeMap::new();
         for f in &ds.fragments {
@@ -1863,46 +2136,87 @@ impl<'r, 'a> Lance<'r, 'a> {
             e.rows = f.row_count;
             e.any_index = f.has_index_coverage == Some(true);
         }
-        let of: HashMap<u64, u64> = r
-            .files
-            .iter()
-            .filter_map(|f| Some((f.file_id, f.fragment_id?)))
-            .collect();
-        for f in &r.files {
-            let e = frags.entry(f.fragment_id.unwrap_or(0)).or_default();
-            e.files += 1;
-            e.bytes += f.size_bytes.saturating_sub(f.tombstoned_bytes);
-        }
-        for (c, u) in ds.chunks.iter().zip(&r.unit_of) {
-            if *u != UNSEEN
-                && let Some(e) = of.get(&c.file_id).and_then(|id| frags.get_mut(id))
-            {
-                *e.columns.entry(c.field_id).or_default() += c.compressed_bytes;
-            }
-        }
-        let live: BTreeSet<i32> = ds
+        let lists: Vec<String> = ds
             .fields
             .iter()
-            .filter(|f| !f.is_tombstoned)
-            .map(|f| f.field_id)
+            .filter(|f| {
+                let t = f.logical_type.as_deref().unwrap_or("");
+                t.starts_with("list") || t.starts_with("large_list") || t.starts_with("map")
+            })
+            .map(|f| format!("{}.", f.path))
             .collect();
-        let mut frags: Vec<LanceFrag> = frags.into_values().filter(|f| f.files > 0).collect();
-        for f in &mut frags {
-            f.columns.retain(|id, _| live.contains(id));
-            f.open = f.bytes.saturating_sub(f.columns.values().sum());
+        let mut columns: BTreeMap<i32, LanceColumn> = BTreeMap::new();
+        for f in ds.fields.iter().filter(|f| {
+            !f.is_tombstoned
+                && !f.is_system_lineage
+                && fields.as_ref().is_none_or(|s| s.contains(&f.field_id))
+        }) {
+            columns.insert(
+                f.field_id,
+                LanceColumn {
+                    bytes: 0,
+                    width: lance_width(f.logical_type.as_deref().unwrap_or("")),
+                    nested: lists.iter().any(|l| f.path.starts_with(l)),
+                    chunk: 0,
+                    apart: false,
+                },
+            );
+        }
+        let files: HashMap<u64, &FileRow> = r.files.iter().map(|f| (f.file_id, *f)).collect();
+        let mut opened: BTreeSet<u64> = BTreeSet::new();
+        let mut layouts: HashMap<i32, String> = HashMap::new();
+        for (c, u) in ds.chunks.iter().zip(&r.unit_of) {
+            let (Some(col), Some(f)) = (columns.get_mut(&c.field_id), files.get(&c.file_id)) else {
+                continue;
+            };
+            if *u == UNSEEN {
+                continue;
+            }
+            col.bytes += c.compressed_bytes;
+            if let Some(l) = crate::formats::lance::chunk_layout(c) {
+                layouts.entry(c.field_id).or_insert_with(|| l.to_string());
+            }
+            let e = frags.entry(f.fragment_id.unwrap_or(0)).or_default();
+            *e.columns.entry(c.field_id).or_default() += c.compressed_bytes;
+            if opened.insert(c.file_id) {
+                e.files += 1;
+                e.open += f.meta_bytes.unwrap_or(0);
+            }
+        }
+        // A file whose columns are not known is read whole.
+        let known: BTreeSet<u64> = ds.chunks.iter().map(|c| c.file_id).collect();
+        for f in r.files.iter().filter(|f| !known.contains(&f.file_id)) {
+            let e = frags.entry(f.fragment_id.unwrap_or(0)).or_default();
+            e.files += 1;
+            e.open += f.size_bytes.saturating_sub(f.tombstoned_bytes);
+        }
+        let frags: Vec<LanceFrag> = frags.into_values().filter(|f| f.files > 0).collect();
+        let rows: u64 = frags.iter().map(|f| f.rows).sum();
+        for (id, c) in &mut columns {
+            let own = c.bytes / rows.max(1);
+            match layouts.get(id).map(String::as_str) {
+                Some("mini-block") => c.chunk = (own * 256).clamp(1024, LANCE_CHUNK_BYTES),
+                Some(_) => {}
+                None => c.apart = c.width.is_none(),
+            }
         }
         Self {
             r,
             frags,
-            covered: false,
+            columns,
+            maintained: false,
             scale: 1.0,
         }
     }
 
     /// Compacted into the projection's files, every index covering them.
-    fn after(r: &'r Replay<'a>, p: &sim::Projection) -> Self {
-        let now = Self::now(r);
-        let before: u64 = now.frags.iter().map(|f| f.bytes).sum();
+    fn after(r: &'r Replay<'a>, p: &sim::Projection, fields: Option<BTreeSet<i32>>) -> Self {
+        let now = Self::now(r, fields);
+        let before: u64 = r
+            .files
+            .iter()
+            .map(|f| f.size_bytes.saturating_sub(f.tombstoned_bytes))
+            .sum();
         let scale = p.after.data_bytes as f64 / before.max(1) as f64;
         let n = p.after.files.max(1);
         let deleted: u64 = r.s.dataset.fragments.iter().map(|f| f.deleted_rows).sum();
@@ -1914,62 +2228,74 @@ impl<'r, 'a> Lance<'r, 'a> {
             any_index: true,
             ..LanceFrag::default()
         };
-        for f in &now.frags {
-            for (id, b) in &f.columns {
-                *one.columns.entry(*id).or_default() += b;
-            }
+        let mut columns = now.columns;
+        for (id, c) in &mut columns {
+            c.bytes = (c.bytes as f64 * scale) as u64;
+            one.columns.insert(*id, c.bytes / n);
         }
-        for b in one.columns.values_mut() {
-            *b = (*b as f64 * scale) as u64 / n;
-        }
-        one.bytes = (before as f64 * scale) as u64 / n;
         Self {
             r,
             frags: vec![one; n as usize],
-            covered: true,
+            columns,
+            maintained: true,
             scale,
         }
     }
 
-    /// Which fragments the B-tree on `field` covers, and its bytes a row;
-    /// `None` without one.
-    fn index(&self, field: i32) -> Result<Option<(Vec<bool>, f64)>> {
-        let ds = &self.r.s.dataset;
-        let on: Vec<&crate::model::TableIndexRow> =
-            ds.indices.iter().filter(|i| i.fields == [field]).collect();
-        let kinds: Vec<&str> = on
-            .iter()
-            .filter_map(|i| sim::funnel::scalar_index_type(&i.kind))
-            .collect();
-        let Some(i) = on
-            .iter()
-            .filter(|i| sim::funnel::scalar_index_type(&i.kind) == Some("BTREE"))
-            .max_by_key(|i| i.covered_fragments)
-        else {
-            return match kinds.first() {
-                None => Ok(None),
-                Some(k) => Err(no_estimate(format!(
-                    "how many rows a value of a {k} index matches is unknown: measure it"
-                ))),
-            };
-        };
-        let n = self.frags.len() as u64;
-        let mut covered: Vec<bool> = if self.covered || i.uncovered_fragments == 0 {
-            vec![true; n as usize]
-        } else if i.covered_fragments == 0 {
-            vec![false; n as usize]
-        } else {
-            self.frags.iter().map(|f| f.any_index).collect()
-        };
+    fn rows(&self) -> u64 {
+        self.frags.iter().map(|f| f.rows).sum()
+    }
+
+    /// The fragments an index covers.
+    fn covered(&self, i: &crate::model::TableIndexRow) -> Vec<bool> {
+        let n = self.frags.len();
+        if self.maintained || i.uncovered_fragments == 0 {
+            return vec![true; n];
+        }
+        if i.covered_fragments == 0 {
+            return vec![false; n];
+        }
         // Several indexes with different coverage: only the count is known
         // for each. The largest fragments are taken as not covered.
-        if !self.covered {
-            let mut on: Vec<usize> = (0..covered.len()).filter(|k| covered[*k]).collect();
-            on.sort_by_key(|k| self.frags[*k].bytes);
-            for k in on.into_iter().skip(i.covered_fragments as usize) {
-                covered[k] = false;
-            }
+        let mut covered: Vec<bool> = self.frags.iter().map(|f| f.any_index).collect();
+        let mut on: Vec<usize> = (0..n).filter(|k| covered[*k]).collect();
+        on.sort_by_key(|k| self.frags[*k].bytes());
+        for k in on.into_iter().skip(i.covered_fragments as usize) {
+            covered[k] = false;
         }
+        covered
+    }
+
+    /// The scalar index a condition on `field` goes through; `None` when it
+    /// is scanned.
+    fn index(&self, field: i32) -> Result<Option<LanceIndex>> {
+        let ds = &self.r.s.dataset;
+        let kind = |i: &crate::model::TableIndexRow| sim::funnel::scalar_index_type(&i.kind);
+        let on = |k: &'static str| {
+            ds.indices
+                .iter()
+                .filter(move |i| i.fields == [field] && kind(i) == Some(k))
+                .max_by_key(|i| i.covered_fragments)
+        };
+        // A B-tree is read a page at a time, a bitmap index at most whole.
+        let (i, paged) = match (on("BTREE"), on("BITMAP")) {
+            (Some(i), _) => (i, true),
+            (None, Some(i)) => (i, false),
+            // These skip blocks of rows: how many is in the index.
+            (None, None) => {
+                return match on("ZONEMAP")
+                    .map(|_| "ZONEMAP")
+                    .or(on("BLOOMFILTER").map(|_| "BLOOMFILTER"))
+                {
+                    Some(k) => Err(no_estimate(format!(
+                        "how many rows a value of a {k} index matches is unknown: measure it"
+                    ))),
+                    // Text, label and spatial indexes answer other questions.
+                    None => Ok(None),
+                };
+            }
+        };
+        let covered = self.covered(i);
         let rows: u64 = self
             .frags
             .iter()
@@ -1977,23 +2303,267 @@ impl<'r, 'a> Lance<'r, 'a> {
             .filter(|(_, c)| **c)
             .map(|(f, _)| f.rows)
             .sum();
-        let per_row = i.size_bytes.unwrap_or(0) as f64 * self.scale / rows.max(1) as f64;
-        Ok(Some((covered, per_row.clamp(2.0, 16.0))))
+        let size = i.size_bytes.unwrap_or(0) as f64 * self.scale;
+        Ok(Some(if paged {
+            let entry = (size / rows.max(1) as f64).clamp(2.0, 16.0);
+            LanceIndex {
+                covered,
+                lookup: entry * LANCE_INDEX_PAGE_ROWS,
+                entry,
+            }
+        } else {
+            LanceIndex {
+                covered,
+                lookup: size,
+                entry: 0.0,
+            }
+        }))
     }
 
-    fn reads(&self, bound: &[Bound<'_>]) -> Result<QueryReads> {
+    /// Whether the table is on an object store.
+    fn remote(&self) -> bool {
+        let at = &self.r.s.dataset.meta.location;
+        at.contains("://") && !at.starts_with("file:")
+    }
+
+    /// Bytes and requests `n` rows drawn at random cost in the columns `of`
+    /// keeps: each value, and what lies between two that are close.
+    fn fetch(&self, n: u64, of: impl Fn(i32) -> bool) -> (u64, u64) {
+        if n == 0 {
+            return (0, 0);
+        }
+        let rows = self.rows().max(1);
+        let near = if self.remote() {
+            LANCE_BLOCK_CLOUD
+        } else {
+            LANCE_BLOCK_LOCAL
+        } as f64;
+        let count = n as f64;
+        // `n` pieces of `piece` bytes, anywhere in `all`: gaps between
+        // neighbours are exponential around their mean.
+        let spread = |all: u64, piece: u64| {
+            let gap = (all as f64 / count - piece as f64).max(1.0);
+            let apart = (-near / gap).exp();
+            let between = (count - 1.0) * (gap - (gap + near) * apart);
+            let bytes = (count * piece as f64 + between).min(all as f64);
+            (bytes, 1.0 + (count - 1.0) * apart)
+        };
+        let (mut bytes, mut requests) = (0.0, 0.0);
+        for (_, c) in self
+            .columns
+            .iter()
+            .filter(|(id, c)| of(**id) && c.bytes > 0)
+        {
+            let offsets = if c.apart {
+                (rows * 8).min(c.bytes / 2)
+            } else {
+                0
+            };
+            let values = c.bytes - offsets;
+            for (all, piece) in [(offsets, 16), (values, (values / rows).max(c.chunk).max(1))] {
+                if all > 0 {
+                    let (b, r) = spread(all, piece);
+                    bytes += b;
+                    requests += r;
+                }
+            }
+        }
+        (bytes as u64, requests.round() as u64)
+    }
+
+    /// Bytes of those columns to a row, when many are read together.
+    fn row_bytes(&self, of: impl Fn(i32) -> bool) -> u64 {
+        let all: u64 = self
+            .columns
+            .iter()
+            .filter(|(id, _)| of(**id))
+            .map(|(_, c)| c.bytes)
+            .sum();
+        all.div_ceil(self.rows().max(1))
+    }
+
+    /// Bytes read to open the files `n` rows lie in.
+    fn open(&self, n: u64) -> u64 {
+        let all: u64 = self.frags.iter().map(|f| f.open).sum();
+        let k = self.frags.len().max(1) as u64;
+        (all as u128 * n.min(k) as u128 / k as u128) as u64
+    }
+
+    fn deletes(&self) -> u64 {
+        if self.maintained {
+            0
+        } else {
+            self.r.deletes.iter().map(|f| f.size_bytes).sum()
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.frags.iter().map(LanceFrag::bytes).sum::<u64>() + self.deletes()
+    }
+
+    fn query(&self, q: &Query) -> Result<QueryReads> {
+        if let Some(n) = q.take {
+            return Ok(self.take(u64::from(n)));
+        }
+        if q.is_vector() {
+            return self.nearest(q);
+        }
+        self.filter(&self.r.bind(q)?)
+    }
+
+    /// `n` rows by position, each somewhere else.
+    fn take(&self, n: u64) -> QueryReads {
+        let n = n.min(self.rows());
+        let touched = n.min(self.frags.len() as u64);
+        let (fetched, requests) = self.fetch(n, |_| true);
+        let deletes = self.deletes();
+        QueryReads {
+            files: touched.saturating_mul(
+                self.frags
+                    .iter()
+                    .map(|f| f.files)
+                    .sum::<u64>()
+                    .div_ceil(self.frags.len().max(1) as u64),
+            ),
+            units: touched,
+            bytes: (self.open(n) + fetched + deletes).min(self.total()),
+            total_bytes: self.total(),
+            delete_bytes: deletes,
+            unpruned: Vec::new(),
+            basis: ReadsBasis::LanceModel,
+            row_bytes: None,
+            requests: Some(requests),
+        }
+    }
+
+    /// Nearest neighbours: every vector no index holds is read, and of the
+    /// index at most all.
+    fn nearest(&self, q: &Query) -> Result<QueryReads> {
         let ds = &self.r.s.dataset;
-        // Values an equality asks for: one matching row each.
+        let (name, k) = q.nearest().unwrap_or_default();
+        let field = find_field(ds, name)?.ok_or_else(|| bad(format!("unknown column `{name}`")))?;
+        if q.conds.len() > 1 {
+            return Err(no_estimate(
+                "a vector search reads what its other conditions leave: how much is measured, never estimated",
+            ));
+        }
+        let index = ds
+            .indices
+            .iter()
+            .filter(|i| i.fields == [field.field_id] && sim::funnel::is_vector_index(&i.kind))
+            .max_by_key(|i| i.covered_fragments);
+        // The maintenance creates the index a large vector column lacks.
+        let created = index.is_none()
+            && self.maintained
+            && crate::rules::unindexed_vectors(ds)
+                .iter()
+                .any(|(id, _)| *id == field.field_id);
+        let covered = index.map_or_else(|| vec![created; self.frags.len()], |i| self.covered(i));
+        let size = match index {
+            Some(i) => i.size_bytes.map_or_else(
+                || {
+                    Err(no_estimate(
+                        "a vector search reads part of its index, whose size is not recorded",
+                    ))
+                },
+                |b| Ok((b as f64 * self.scale) as u64),
+            )?,
+            None if created => {
+                let dimensions = field
+                    .logical_type
+                    .as_deref()
+                    .and_then(|t| t.rsplit(':').next())
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                sim::lance::vector_index_bytes(self.rows(), dimensions)
+            }
+            None => 0,
+        };
+        // The vector column itself, selected or not.
+        let own = Self::now(self.r, Some(BTreeSet::from([field.field_id])));
+        let own_rows = own.rows().max(1) as f64;
+        let (mut files, mut units, mut bytes) = (0u64, 0u64, 0u64);
+        for (f, _) in self.frags.iter().zip(&covered).filter(|(_, c)| !**c) {
+            files += f.files.max(1);
+            units += 1;
+            bytes += f.open
+                + if self.maintained {
+                    (own.columns.values().map(|c| c.bytes).sum::<u64>() as f64 * f.rows as f64
+                        / own_rows) as u64
+                } else {
+                    0
+                };
+        }
+        if !self.maintained {
+            // By fragment: some may not hold the column yet.
+            let of = |f: &LanceFrag| f.columns.values().sum::<u64>();
+            bytes += if own.frags.len() == self.frags.len() {
+                own.frags
+                    .iter()
+                    .zip(&covered)
+                    .filter(|(_, c)| !**c)
+                    .map(|(f, _)| of(f))
+                    .sum::<u64>()
+            } else {
+                let all: u64 = own.frags.iter().map(of).sum();
+                let out: u64 = self
+                    .frags
+                    .iter()
+                    .zip(&covered)
+                    .filter(|(_, c)| !**c)
+                    .map(|(f, _)| f.rows)
+                    .sum();
+                (all as f64 * out as f64 / self.rows().max(1) as f64) as u64
+            };
+        }
+        let through = covered.iter().any(|c| *c);
+        if through {
+            bytes += size + self.open(u64::from(k));
+        }
+        let scanned = units > 0;
+        let deletes = self.deletes();
+        // The neighbours' other columns.
+        bytes += self
+            .fetch(u64::from(k), |id| id != field.field_id || through)
+            .0
+            + deletes;
+        let own_bytes: u64 = own.columns.values().map(|c| c.bytes).sum();
+        let total = self.total()
+            + if self.columns.contains_key(&field.field_id) {
+                0
+            } else {
+                own_bytes
+            };
+        Ok(QueryReads {
+            files,
+            units,
+            bytes: bytes.min(total + size),
+            total_bytes: total,
+            delete_bytes: deletes,
+            unpruned: if scanned && !through {
+                vec![field.path.clone()]
+            } else {
+                Vec::new()
+            },
+            basis: if through {
+                ReadsBasis::UpperBound
+            } else {
+                ReadsBasis::LanceModel
+            },
+            row_bytes: None,
+            requests: None,
+        })
+    }
+
+    fn filter(&self, bound: &[Bound<'_>]) -> Result<QueryReads> {
+        // Values an equality asks for: at least one matching row each. How
+        // many a range matches is not known: none are counted.
         let values = |b: &Bound<'_>| match b.test {
             Test::Cmp(Cmp::Eq, _) => Some(1u64),
             Test::In(v) => Some(v.len() as u64),
             _ => None,
         };
-        let Some(matched) = bound.iter().filter_map(values).min() else {
-            return Err(no_estimate(
-                "Lance keeps no min/max values, so how many rows a range matches is unknown: measure it",
-            ));
-        };
+        let matched = bound.iter().filter_map(values).min().unwrap_or(0);
         let mut idx = Vec::new();
         for b in bound {
             idx.push(match b.field {
@@ -2001,39 +2571,33 @@ impl<'r, 'a> Lance<'r, 'a> {
                 None => None,
             });
         }
-        let by_index: Vec<usize> = (0..bound.len())
-            .filter(|i| idx[*i].is_some() && values(&bound[*i]).is_some())
-            .collect();
+        let by_index: Vec<usize> = (0..bound.len()).filter(|i| idx[*i].is_some()).collect();
         // A fragment is looked up when every index used covers it.
         let looked_up: Vec<bool> = (0..self.frags.len())
             .map(|k| {
                 !by_index.is_empty()
                     && by_index
                         .iter()
-                        .all(|i| idx[*i].as_ref().is_some_and(|(c, _)| c[k]))
+                        .all(|i| idx[*i].as_ref().is_some_and(|x| x.covered[k]))
             })
             .collect();
         let whole_rows = by_index.len() == bound.len();
-        let limit = if self.r.s.dataset.meta.location.contains("://")
-            && !self.r.s.dataset.meta.location.starts_with("file:")
-        {
+        let limit = if self.remote() {
             EARLY_BYTES_CLOUD
         } else {
             EARLY_BYTES_LOCAL
         };
-        let early: BTreeSet<i32> = ds
-            .fields
+        // What a filtered scan reads whole: the columns it filters on, and
+        // narrow ones it returns.
+        let early: BTreeSet<i32> = self
+            .columns
             .iter()
-            .filter(|f| {
-                lance_width(f.logical_type.as_deref().unwrap_or("")).is_some_and(|w| w < limit)
-            })
-            .map(|f| f.field_id)
+            .filter(|(_, c)| !c.nested && c.width.is_some_and(|w| w < limit))
+            .map(|(id, _)| *id)
             .chain(bound.iter().filter_map(|b| b.field))
             .collect();
-        let rows: u64 = self.frags.iter().map(|f| f.rows).sum();
-        let data: u64 = self.frags.iter().map(|f| f.bytes).sum();
-        let cells = data / rows.max(1)
-            + LANCE_CELL_BYTES * self.frags.first().map_or(0, |f| f.columns.len()) as u64;
+        let up = looked_up.iter().filter(|x| **x).count() as u64;
+        let scanned = self.frags.len() as u64 - up;
         let (mut files, mut units, mut bytes) = (0u64, 0u64, 0u64);
         for (f, up) in self.frags.iter().zip(&looked_up) {
             if *up {
@@ -2042,7 +2606,7 @@ impl<'r, 'a> Lance<'r, 'a> {
             files += f.files;
             units += 1;
             bytes += if whole_rows {
-                f.bytes
+                f.bytes()
             } else {
                 f.open
                     + f.columns
@@ -2052,37 +2616,35 @@ impl<'r, 'a> Lance<'r, 'a> {
                         .sum::<u64>()
             };
         }
-        // Looking up: each index used gives its pages; the rows found (at
-        // most one a value) are fetched.
-        if looked_up.iter().any(|x| *x) {
+        let mut entry = 0.0;
+        if up > 0 {
             for i in &by_index {
-                if let (Some((_, per_row)), Some(n)) = (&idx[*i], values(&bound[*i])) {
-                    bytes += (n as f64 * per_row * LANCE_INDEX_PAGE_ROWS) as u64;
+                if let Some(x) = &idx[*i] {
+                    bytes += (values(&bound[*i]).unwrap_or(1) as f64 * x.lookup) as u64;
+                    entry += x.entry;
                 }
             }
-            units += matched.min(looked_up.iter().filter(|x| **x).count() as u64);
-            files += matched.min(looked_up.iter().filter(|x| **x).count() as u64);
+            let found = matched.min(up);
+            units += found;
+            files += found;
+            bytes += self.open(found);
         }
-        if units > 0 && !whole_rows || looked_up.iter().any(|x| *x) {
-            bytes += matched * cells;
+        // The rest of a matching row, unless the scan read it already.
+        let late = |id: i32| up > 0 || !early.contains(&id);
+        let fetched = up > 0 || !whole_rows;
+        if fetched {
+            bytes += self.fetch(matched, late).0;
         }
-        let deletes: u64 = if self.covered {
-            0
-        } else {
-            self.r.deletes.iter().map(|f| f.size_bytes).sum()
-        };
-        let total = data + deletes;
-        let scanned = looked_up.iter().any(|x| !*x);
-        let delete_bytes = if scanned { deletes } else { 0 };
+        let deletes = self.deletes();
+        let delete_bytes = if scanned > 0 { deletes } else { 0 };
         let mut unpruned: Vec<String> = Vec::new();
-        for (i, b) in bound.iter().enumerate() {
-            let covers = idx[i]
-                .as_ref()
-                .is_some_and(|(c, _)| values(b).is_some() && c.iter().any(|x| *x));
+        for (b, x) in bound.iter().zip(&idx) {
+            let covers = x.as_ref().is_some_and(|x| x.covered.contains(&true));
             if !covers && !unpruned.contains(&b.path) {
                 unpruned.push(b.path.clone());
             }
         }
+        let total = self.total();
         Ok(QueryReads {
             files,
             units,
@@ -2091,6 +2653,10 @@ impl<'r, 'a> Lance<'r, 'a> {
             delete_bytes,
             unpruned,
             basis: ReadsBasis::LanceModel,
+            row_bytes: fetched
+                .then(|| self.row_bytes(late) + entry.round() as u64)
+                .filter(|b| *b > 0),
+            requests: None,
         })
     }
 }
@@ -2101,8 +2667,7 @@ impl<'r, 'a> Lance<'r, 'a> {
 
 /// What `q` reads now: a replay of the recorded min/max values. A unit is
 /// read unless a condition's values miss its bounds. `Unsupported` carries
-/// the reason when there is no honest number (vector searches, ranges on
-/// Lance).
+/// the reason when there is no honest number.
 pub fn reads(s: &Snapshot, q: &Query) -> Result<QueryReads> {
     Replay::new(s)?.reads(q)
 }
@@ -2127,6 +2692,67 @@ pub(crate) fn or_reason<T>(r: Result<T>) -> Result<std::result::Result<T, String
         Err(CoreError::Unsupported(m)) => Ok(Err(m)),
         Err(e) => Err(e),
     }
+}
+
+/// Queries most tables get, for a table whose own are not known: a lookup on
+/// its keys (or the likeliest), a search of its vectors and, on Lance, a
+/// shuffled batch.
+pub fn typical(s: &Snapshot) -> Vec<QueryView> {
+    let ds = &s.dataset;
+    let keys = &s.assessment.keys;
+    let lance = ds.meta.format == Format::Lance;
+    let names: Vec<&String> = if keys.is_empty() {
+        keys.candidates.iter().take(1).collect()
+    } else {
+        keys.keys.iter().map(|k| &k.path).take(2).collect()
+    };
+    let vectors = ds.fields.iter().filter(|f| {
+        lance && !f.is_tombstoned && is_vector_type(f.logical_type.as_deref().unwrap_or(""))
+    });
+    let queries: Vec<Query> = names
+        .into_iter()
+        .filter_map(|n| Query::lookup_in(s, n))
+        .chain(vectors.take(2).map(|f| Query::neighbours(&f.path, 10)))
+        .chain(lance.then(|| Query::batch(256)))
+        .collect();
+    if ds.chunks.is_empty() || queries.is_empty() {
+        return Vec::new();
+    }
+    view(s, &queries, None, false).unwrap_or_default()
+}
+
+/// What a query on one Lance column reads before and after the maintenance
+/// in `p`: a lookup, a range over `pct` percent of the rows, or a search.
+pub(crate) fn lance_reads(
+    s: &Snapshot,
+    p: &sim::Projection,
+    column: &str,
+    range_pct: Option<u32>,
+    vector: Option<u32>,
+) -> Result<(u64, u64)> {
+    let r = Replay::new(s)?;
+    let q = Query {
+        select: None,
+        take: None,
+        conds: vec![Condition {
+            column: column.to_string(),
+            test: match (vector, range_pct) {
+                (Some(k), _) => Test::Vector(k),
+                (_, Some(_)) => Test::Cmp(Cmp::Ge, Lit::Key(Vec::new())),
+                _ => Test::Cmp(Cmp::Eq, Lit::Key(Vec::new())),
+            },
+        }],
+    };
+    let bytes = |x: QueryReads, rows: u64| {
+        let matched = rows as f64 * f64::from(range_pct.unwrap_or(0).min(100)) / 100.0;
+        (x.bytes + (matched * x.row_bytes.unwrap_or(0) as f64) as u64).min(x.total_bytes)
+    };
+    let now = Lance::now(&r, None);
+    let then = Lance::after(&r, p, None);
+    Ok((
+        bytes(now.query(&q)?, now.rows()),
+        bytes(then.query(&q)?, then.rows()),
+    ))
 }
 
 /// Each query of a workload: what it reads now and, with a plan, after.

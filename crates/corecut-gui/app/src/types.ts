@@ -79,6 +79,10 @@ export interface Overview {
   /** 0 when not `assessed`: show "not assessed", never the 0. */
   health_score: number;
   assessed: boolean;
+  /** Why there is no score. */
+  unscored?: "unread" | "partial" | "no_queries";
+  /** What typical queries read, for a table whose own are not known. */
+  typical?: QueryView[];
   totals: Totals;
   findings: Finding[];
   columns: ColumnStats[];
@@ -504,6 +508,10 @@ export interface QueryReads {
   /** Columns whose condition skipped nothing. */
   unpruned: string[];
   basis: string;
+  /** Lance: bytes each further matching row adds. */
+  row_bytes?: number;
+  /** Requests, for rows fetched by position. */
+  requests?: number;
 }
 
 /** One query: what it reads now and, with a plan, after (`QueryView` in Rust). */

@@ -11,7 +11,7 @@ use common::{file, file_uri, has_warning, scan_local};
 use corecut_core::archive::Snapshot;
 use corecut_core::model::{Dataset, Reachability};
 use corecut_core::report;
-use corecut_core::rules::{RuleConfig, Severity};
+use corecut_core::rules::{RuleConfig, Severity, Unscored};
 use corecut_core::scan::ScanOptions;
 use corecut_core::scope;
 use corecut_proto::table::{BasePath, DataFile, DataFragment, DeletionFile, Manifest};
@@ -601,8 +601,9 @@ async fn unreadable_footers_make_the_result_partial() {
     let (out, _) = scan_local(t.path(), &ScanOptions::default()).await;
     assert!(out.partial);
     let s = snap(out.dataset);
-    // One file was read: it has a score, marked partial.
-    assert!(s.assessment.assessed && s.assessment.partial);
+    // One file was read: its findings show, but half a table has no score.
+    assert!(!s.assessment.assessed && s.assessment.partial);
+    assert_eq!(s.assessment.unscored, Some(Unscored::Partial));
     std::fs::write(t.path().join("a.parquet"), b"garbage, not a parquet file").unwrap();
     assert!(!snap(scan(t.path()).await).assessment.assessed);
 }

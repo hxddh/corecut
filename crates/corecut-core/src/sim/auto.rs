@@ -580,7 +580,7 @@ fn auto_lance(
     };
     if !super::lance::helps(s, plan.target_file_mb) {
         out.reason = Some(
-            "nothing to maintain: every index covers every row, and no fragment is small or deleted enough to compact".into(),
+            "nothing to maintain: every index covers every row, no large vector column lacks one, and no fragment is small or deleted enough to compact".into(),
         );
         return Ok(out);
     }
@@ -595,7 +595,12 @@ fn auto_lance(
         .as_ref()
         .map_or(out.query, |f| f.query.on(&f.column));
     out.top = vec![Candidate {
-        summary: "compact_files + optimize_indices".into(),
+        summary: if crate::rules::unindexed_vectors(&s.dataset).is_empty() {
+            "compact_files + optimize_indices"
+        } else {
+            "compact_files + optimize_indices + create_index"
+        }
+        .into(),
         plan: plan.clone(),
         read_before: before,
         read_after: after,

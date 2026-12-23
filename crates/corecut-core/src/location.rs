@@ -21,6 +21,56 @@ pub enum Location {
     S3 { bucket: String, key: String },
     /// A single HTTP(S) object. No listing is possible.
     Https(Url),
+    /// A directory or file of a Hugging Face dataset repository:
+    /// `hf://datasets/owner/name[@revision]/path`.
+    Hf {
+        /// `owner/name`.
+        repo: String,
+        revision: String,
+        key: String,
+    },
+}
+
+/// Whether `s` can be one part of a Hugging Face repository's name or its
+/// revision: it goes into a URL as it is.
+fn is_hf_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 200
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && s != "."
+}
+
+fn parse_hf(rest: &str, whole: &str) -> Result<Location> {
+    let bad = |why: &str| {
+        CoreError::InvalidUri(format!(
+            "`{}`: {why} (hf://datasets/owner/name[@revision]/path)",
+            scrub(whole)
+        ))
+    };
+    let mut parts = rest.trim_start_matches('/').splitn(4, '/');
+    if parts.next() != Some("datasets") {
+        return Err(bad("only dataset repositories can be read"));
+    }
+    let (Some(owner), Some(name)) = (parts.next(), parts.next()) else {
+        return Err(bad("expected an owner and a name"));
+    };
+    let (name, revision) = name.split_once('@').unwrap_or((name, "main"));
+    // `refs/convert/parquet` is written with its slashes encoded.
+    let revision = revision.replace("%2F", "/").replace("%2f", "/");
+    if !is_hf_name(owner) || !is_hf_name(name) || !revision.split('/').all(is_hf_name) {
+        return Err(bad("not a repository name"));
+    }
+    let key = parts.next().unwrap_or("").trim_matches('/');
+    if key.split('/').any(|p| p == ".." || p == ".") {
+        return Err(bad("the path leaves the repository"));
+    }
+    Ok(Location::Hf {
+        repo: format!("{owner}/{name}"),
+        revision,
+        key: key.to_string(),
+    })
 }
 
 impl fmt::Debug for Location {
@@ -129,6 +179,9 @@ impl Location {
                 url::Url::parse(s).map_err(|e| CoreError::InvalidUri(scrub(&e.to_string())))?;
             return Ok(Self::Https(url));
         }
+        if lower.starts_with("hf://") {
+            return parse_hf(&s["hf://".len()..], s);
+        }
         if lower.starts_with("file:") {
             return Ok(Self::Local(file_uri_to_path(s)?));
         }
@@ -139,7 +192,7 @@ impl Location {
                 .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-')
             {
                 return Err(CoreError::Unsupported(format!(
-                    "scheme `{scheme}` (supported: local paths, file://, s3://, https://)"
+                    "scheme `{scheme}` (supported: local paths, file://, s3://, https://, hf://)"
                 )));
             }
         }
@@ -154,6 +207,18 @@ impl Location {
             Self::Local(p) => p.display().to_string(),
             Self::S3 { bucket, key } => scrub(&format!("s3://{bucket}/{key}")),
             Self::Https(u) => scrub(u.as_str()),
+            Self::Hf {
+                repo,
+                revision,
+                key,
+            } => {
+                let at = if revision == "main" {
+                    String::new()
+                } else {
+                    format!("@{}", revision.replace('/', "%2F"))
+                };
+                scrub(&format!("hf://datasets/{repo}{at}/{key}"))
+            }
         }
     }
 
@@ -161,7 +226,7 @@ impl Location {
     pub fn root_key(&self) -> String {
         match self {
             Self::Local(p) => path_to_key(p),
-            Self::S3 { key, .. } => key.clone(),
+            Self::S3 { key, .. } | Self::Hf { key, .. } => key.clone(),
             Self::Https(u) => u.path().to_string(),
         }
     }
@@ -184,6 +249,14 @@ impl Location {
             }
             Self::S3 { bucket, .. } => match Location::parse(uri).ok()? {
                 Self::S3 { bucket: b, key } if &b == bucket => Some(key),
+                _ => None,
+            },
+            Self::Hf { repo, revision, .. } => match Location::parse(uri).ok()? {
+                Self::Hf {
+                    repo: r,
+                    revision: v,
+                    key,
+                } if r == *repo && v == *revision => Some(key),
                 _ => None,
             },
             Self::Https(_) => None,

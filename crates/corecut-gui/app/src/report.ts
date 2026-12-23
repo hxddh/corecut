@@ -10,7 +10,7 @@ import type { SimPlan } from "./types";
 
 const RULES = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10"];
 /** The codes of `workload::REASONS` and `prove::INTEGRITY_CODES` in the core. */
-const REASONS = ["vector_search", "curve", "no_sort_column", "wide_key", "few_values", "no_min_max", "index_matches", "lance_range", "unknown_column"];
+const REASONS = ["vector_search", "curve", "no_sort_column", "wide_key", "few_values", "no_min_max", "index_matches", "unknown_column"];
 const INTEGRITY = ["side", "partial_scan", "uncounted_file", "uncounted_deletes", "rows_differ"];
 const SEVERITIES = ["low", "medium", "high", "critical"];
 

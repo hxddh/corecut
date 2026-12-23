@@ -463,7 +463,8 @@ fn output_schema(name: &str) -> Value {
         json!({
             "dataset": dataset,
             "health_score": {"type": "integer", "minimum": 0, "maximum": 100, "description": "0 and meaningless when assessed is false"},
-            "assessed": {"type": "boolean", "description": "false when nothing of the table could be read"},
+            "assessed": {"type": "boolean", "description": "false when there is no health score: see unscored"},
+            "unscored": {"type": "string", "description": "why there is no health score: unread (nothing could be read), partial (part was not read) or no_queries (no query is known: declare keys)"},
             "totals": totals,
             "findings": arr(finding),
             "columns": arr(object.clone()),
@@ -1047,7 +1048,7 @@ impl Server {
                         self.allowed(p)?;
                     }
                     Location::Https(u) => refuse_internal_host(u)?,
-                    Location::S3 { .. } => {}
+                    Location::S3 { .. } | Location::Hf { .. } => {}
                 }
                 let metadata = str_arg(args, "metadata").map(str::to_string);
                 if let Some(meta) = &metadata {

@@ -354,8 +354,12 @@ async fn metadata_listing(
 ) -> Result<Option<Vec<ListEntry>>> {
     let explicit_iceberg = opts.metadata.is_some();
     let dir = match loc {
-        Location::S3 { key, .. } if key.is_empty() || key.ends_with('/') => key.clone(),
-        Location::S3 { key, .. } => format!("{key}/"),
+        Location::S3 { key, .. } | Location::Hf { key, .. }
+            if key.is_empty() || key.ends_with('/') =>
+        {
+            key.clone()
+        }
+        Location::S3 { key, .. } | Location::Hf { key, .. } => format!("{key}/"),
         Location::Local(p) if p.is_dir() => format!("{}/", root_key.trim_end_matches('/')),
         _ => return Ok(None),
     };
@@ -439,7 +443,7 @@ async fn discover(
                 Ok((None, listing))
             }
         }
-        Location::S3 { key, .. } => {
+        Location::S3 { key, .. } | Location::Hf { key, .. } => {
             let dir = if key.is_empty() || key.ends_with('/') {
                 key.clone()
             } else {
@@ -744,6 +748,8 @@ pub struct Builder {
     pub partial: bool,
     /// Set when historical-only classification cannot be trusted (R8 fused).
     pub retention_fused: bool,
+    /// Lance: fields whose values are stored outside the column (blobs).
+    pub blob_fields: BTreeSet<i32>,
     pub dry_run: Option<DryRunEstimate>,
     /// Decimal scale per (file, field), for aligning keys across files.
     pub decimal_scales: BTreeMap<(u64, i32), i32>,
@@ -786,6 +792,7 @@ impl Builder {
             sort_votes: BTreeMap::new(),
             partial: false,
             retention_fused: false,
+            blob_fields: BTreeSet::new(),
             dry_run: None,
             decimal_scales: BTreeMap::new(),
             orphan_grace_hours: None,

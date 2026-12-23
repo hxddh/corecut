@@ -111,6 +111,9 @@ function Fact(props: { label: string; value: string; testID?: string; hint?: str
 /** A health score in words: the number, or that there is none. */
 export const healthText = (h: { health_score: number; assessed: boolean }) => (h.assessed ? String(h.health_score) : t("ov.notAssessed"));
 
+/** Why there is no score. */
+export const unscoredHint = (o: { unscored?: string }) => t(o.unscored === "partial" ? "ov.unscoredPartial" : o.unscored === "no_queries" ? "ov.unscoredQueries" : "ov.notAssessedHint");
+
 export function Overview() {
   const o = () => dataset()!;
   const totals = () => o().totals;
@@ -134,7 +137,7 @@ export function Overview() {
             <If
               when={top()}
               else={
-                o().assessed ? (
+                o().unscored !== "unread" ? (
                   <EmptyState compact icon={I.CircleCheck} title={t("ov.noFindings")} hint={t("ov.noFindingsHint")} testID="no-findings" />
                 ) : (
                   <EmptyState compact icon={I.CircleHelp} title={t("ov.notAssessed")} hint={t("ov.notAssessedHint")} testID="not-assessed" />
@@ -147,7 +150,7 @@ export function Overview() {
           </Card>
 
           <View testID="telemetry" class="flex-row flex-wrap items-center gap-x-6 gap-y-1.5 px-1">
-            <Fact label={t("ov.health")} testID="health" value={healthText(o())} hint={o().assessed ? t("ov.healthHint") : t("ov.notAssessedHint")} />
+            <Fact label={t("ov.health")} testID="health" value={healthText(o())} hint={o().assessed ? t("ov.healthHint") : unscoredHint(o())} />
             <Fact label={t("ov.size")} value={bytes(totals().active_data_bytes)} hint={t("ov.sizeHint")} />
             <Fact label={t("ov.rows")} value={count(totals().rows)} />
             <Fact label={t("ov.files")} value={count(totals().active_data_files)} />

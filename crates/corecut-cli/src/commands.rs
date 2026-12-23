@@ -290,7 +290,8 @@ fn gate(args: &crate::GateArgs, ov: &report::Overview) -> Result<Option<u8>> {
         if findings.iter().any(|f| f.severity >= t) {
             Some(exit::FINDINGS)
         } else {
-            (ov.dataset.partial || !ov.assessed).then_some(exit::PARTIAL)
+            (ov.dataset.partial || ov.unscored == Some(corecut_core::rules::Unscored::Unread))
+                .then_some(exit::PARTIAL)
         }
     }))
 }
@@ -945,7 +946,12 @@ pub async fn run(cli: Cli) -> u8 {
                     {
                         exit::FINDINGS
                     }
-                    Some(_) if rows.iter().any(|r| r.peek.partial || !r.peek.assessed) => {
+                    Some(_)
+                        if rows.iter().any(|r| {
+                            r.peek.partial
+                                || r.peek.unscored == Some(corecut_core::rules::Unscored::Unread)
+                        }) =>
+                    {
                         exit::PARTIAL
                     }
                     _ => exit::OK,

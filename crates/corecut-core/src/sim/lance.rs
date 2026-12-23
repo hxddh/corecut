@@ -10,24 +10,14 @@ use super::funnel::{self, Funnel, FunnelStage, QueryOp};
 use super::{Basis, ColumnProjection, Freed, Layout, Projection, SimPlan};
 use crate::archive::Snapshot;
 use crate::model::{Dataset, TableIndexRow};
-use crate::rules::{ColumnStats, RuleId};
+use crate::rules::{self, ColumnStats, RuleId};
+use crate::workload;
 
 /// Entries on one page of a Lance BTREE index.
 pub const INDEX_PAGE_ROWS: u64 = 4096;
 
-/// The most a point read takes of a column of small values (one
-/// mini-block chunk).
-const MINI_BLOCK: f64 = 8192.0;
-
-/// Values this wide or wider are read one by one, not by mini-block.
-const WIDE_VALUE: f64 = 128.0;
-
-/// Without an index a filter reads its own column and every column at
-/// most this wide per row; wider ones are fetched for the matching rows.
-const NARROW_VALUE: f64 = 10.0;
-
 /// Rows a nearest-neighbour search returns in the model.
-const NEAREST_K: f64 = 10.0;
+const NEAREST_K: u32 = 10;
 
 /// Lance's default share of deleted rows that makes a fragment worth
 /// rewriting.
@@ -38,6 +28,17 @@ pub const INDEXED_NOTE: &str = "an index lookup reads one page of its index and 
 
 /// How a vector search is counted.
 pub const VECTOR_NOTE: &str = "a nearest-neighbour search is counted as reading its whole index (nprobes decides the real share, the same before and after) and, in fragments the index does not cover, every vector";
+
+/// How a search of vectors no index holds is counted.
+pub const NO_VECTOR_INDEX_NOTE: &str = "no index on this vector column: every search reads every vector. An IVF_PQ index holds a short code of each, and a search reads some of those";
+
+/// Bytes of an IVF_PQ index at Lance's defaults on `rows` vectors: a byte a
+/// 16 dimensions each, their row ids and the codebook. Real ones came out up
+/// to a quarter smaller.
+pub fn vector_index_bytes(rows: u64, dimensions: u64) -> u64 {
+    rows.saturating_mul(dimensions.div_ceil(16) + 28)
+        .saturating_add(dimensions.saturating_mul(1024))
+}
 
 /// What `compact_files` would do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -265,6 +266,7 @@ pub(super) fn project(s: &Snapshot, plan: &SimPlan) -> Projection {
 /// the last two healthy fragments is possible, and not worth a rewrite.)
 pub fn helps(s: &Snapshot, target_file_mb: u64) -> bool {
     s.dataset.indices.iter().any(|i| i.uncovered_fragments > 0)
+        || !crate::rules::unindexed_vectors(&s.dataset).is_empty()
         || s.assessment
             .findings
             .iter()
@@ -307,7 +309,9 @@ fn lance_funnel(s: &Snapshot, p: &Projection, plan: &SimPlan) -> Option<Funnel> 
             .iter()
             .filter(|i| i.uncovered_bytes.is_some_and(|b| b > 0))
             .max_by_key(|i| i.uncovered_bytes)
-            .and_then(|i| cols.iter().find(|c| i.fields.first() == Some(&c.field_id)));
+            .and_then(|i| i.fields.first().copied())
+            .or_else(|| rules::unindexed_vectors(&s.dataset).first().map(|x| x.0))
+            .and_then(|id| cols.iter().find(|c| c.field_id == id));
         vec![(
             gap.or_else(|| funnel::default_key(s, plan))?,
             q.op,
@@ -319,80 +323,35 @@ fn lance_funnel(s: &Snapshot, p: &Projection, plan: &SimPlan) -> Option<Funnel> 
             .map(|x| Some((super::find(cols, &x.column)?, x.op, x.range_pct)))
             .collect::<Option<Vec<_>>>()?
     };
-    let t = &s.assessment.totals;
-    let deleted: u64 = s.dataset.fragments.iter().map(|f| f.deleted_rows).sum();
-    let rows = t.rows.max(1) as f64;
-    let live = t.rows.saturating_sub(deleted) as f64;
-    let width = |c: &ColumnStats| c.compressed_bytes as f64 / rows;
-    let alive = || cols.iter().filter(|c| !c.is_dead);
-    // One row of every column.
-    let one_row: f64 = alive()
-        .map(|c| {
-            let w = width(c);
-            if w >= WIDE_VALUE {
-                w
-            } else {
-                MINI_BLOCK
-                    .min(w * INDEX_PAGE_ROWS as f64)
-                    .min(c.compressed_bytes as f64)
-            }
-        })
-        .sum();
-    let table = p.before.data_bytes as f64;
-    let shrink = p.after.data_bytes as f64 / table.max(1.0);
     let mut notes = Vec::new();
     let mut note = |n: &str| {
         if !notes.iter().any(|x| x == n) {
             notes.push(n.to_string());
         }
     };
-    let mut cost = |c: &ColumnStats, op: QueryOp, pct: u32| -> (f64, f64) {
-        let w = match op {
-            QueryOp::Point => 0.0,
-            QueryOp::Range => f64::from(pct.min(100)) / 100.0,
-        };
+    let mut cost = |c: &ColumnStats, op: QueryOp, pct: u32| -> (u64, u64) {
         let index = index_of(&s.dataset, c.field_id);
-        let vector = index.is_some_and(|i| funnel::is_vector_index(&i.kind));
-        let matches = |bytes: f64| {
-            if vector {
-                (NEAREST_K * one_row).min(bytes)
-            } else {
-                one_row.max(w * bytes).min(bytes)
+        let vector = index.is_some_and(|i| funnel::is_vector_index(&i.kind))
+            || index.is_none()
+                && rules::unindexed_vectors(&s.dataset)
+                    .iter()
+                    .any(|(id, _)| *id == c.field_id);
+        note(match (index, vector) {
+            (Some(_), true) => VECTOR_NOTE,
+            (Some(_), false) => INDEXED_NOTE,
+            (None, true) => NO_VECTOR_INDEX_NOTE,
+            (None, false) => {
+                "no index on this column: its filter reads the whole column (and the narrow ones beside it), then the matching rows. A scalar index would read a page"
             }
-        };
-        let Some(i) = index else {
-            note(
-                "no index on this column: its filter reads the whole column (and the narrow ones beside it), then the matching rows. A scalar index would read a page",
-            );
-            let scan: f64 = alive()
-                .filter(|x| x.field_id == c.field_id || width(x) <= NARROW_VALUE)
-                .map(|x| x.compressed_bytes as f64)
-                .sum();
-            return (
-                scan + matches(table),
-                scan * shrink + matches(table * shrink),
-            );
-        };
-        note(if vector { VECTOR_NOTE } else { INDEXED_NOTE });
-        let size = i.size_bytes.unwrap_or(0) as f64;
-        let covered = coverage(i).max(1e-9);
-        let entries = i.covered_rows.map_or(live * covered, |r| r as f64).max(1.0);
-        let page = |size: f64| {
-            if vector {
-                size
-            } else {
-                (size * w)
-                    .max(size / entries * INDEX_PAGE_ROWS as f64)
-                    .min(size)
-            }
-        };
-        let gap = i
-            .uncovered_bytes
-            .map_or(table * (1.0 - coverage(i)), |b| b as f64);
-        (
-            page(size) + gap + matches(table * covered),
-            (page(size) / if vector { covered } else { 1.0 }) + matches(table * shrink),
+        });
+        workload::lance_reads(
+            s,
+            p,
+            &c.path,
+            (op == QueryOp::Range && !vector).then_some(pct),
+            vector.then_some(NEAREST_K),
         )
+        .unwrap_or((p.before.data_bytes, p.after.data_bytes))
     };
     // The most selective index leads; the other predicates filter the rows
     // it finds.
@@ -416,11 +375,7 @@ fn lance_funnel(s: &Snapshot, p: &Projection, plan: &SimPlan) -> Option<Funnel> 
             stage("table", b0, a0),
             stage("partitions", b0, a0),
             stage("zone_maps", b0, a0),
-            stage(
-                "indexes",
-                (before.round() as u64).min(b0),
-                (after.round() as u64).min(a0),
-            ),
+            stage("indexes", before.min(b0), after.min(a0)),
         ],
         notes,
         predicates: Vec::new(),

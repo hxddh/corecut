@@ -692,6 +692,9 @@ pub struct ArchivePeek {
     /// 0 when not `assessed`.
     pub health_score: u32,
     pub assessed: bool,
+    /// Why there is no health score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unscored: Option<crate::rules::Unscored>,
     pub partial: bool,
     pub totals: crate::rules::Totals,
     /// The findings' rules and severities, most important first.
@@ -847,6 +850,7 @@ fn peek_from(
         redaction,
         health_score: a.health_score,
         assessed: a.assessed,
+        unscored: a.unscored,
         partial: a.partial,
         totals: a.totals.clone(),
         findings: a.findings.iter().map(|f| (f.rule, f.severity)).collect(),

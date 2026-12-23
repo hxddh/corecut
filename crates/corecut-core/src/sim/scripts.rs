@@ -1160,21 +1160,40 @@ pub fn measurable(ds: &crate::model::Dataset, query: &str) -> bool {
 /// A query of the user's as the Lance script runs it: `vector(col, k)` or a
 /// filter.
 fn lance_query(ds: &crate::model::Dataset, text: &str) -> Result<String> {
-    let nearest = text
-        .trim()
-        .strip_prefix("vector(")
-        .and_then(|r| r.strip_suffix(')'))
-        .and_then(|r| r.rsplit_once(','))
-        .and_then(|(c, k)| Some((c.trim(), k.trim().parse::<u32>().ok()?)));
-    Ok(match nearest {
-        Some((c, _)) if !ds.fields.iter().any(|f| f.path == c) => {
-            return Err(CoreError::InvalidArgument(format!(
+    let q = crate::workload::Query::parse(text)?;
+    let known = |c: &str| {
+        if ds.fields.iter().any(|f| f.path == c) {
+            Ok(())
+        } else {
+            Err(CoreError::InvalidArgument(format!(
                 "`{text}`: the table has no column `{c}`"
-            )));
+            )))
         }
-        Some((c, k)) => format!("({}, \"vector\", {}, {k})", py_str(text), py_str(c)),
-        None => format!("({}, \"filter\", None, None)", py_str(text)),
-    })
+    };
+    let columns = match q.columns() {
+        None => "None".to_string(),
+        Some(v) => {
+            v.iter().try_for_each(|c| known(c))?;
+            format!(
+                "[{}]",
+                v.iter().map(|c| py_str(c)).collect::<Vec<_>>().join(", ")
+            )
+        }
+    };
+    let (kind, on, n) = if let Some(n) = q.takes() {
+        ("take", "None".to_string(), n.to_string())
+    } else if let Some((c, k)) = q.nearest() {
+        known(c)?;
+        ("vector", py_str(c), k.to_string())
+    } else if q.columns().is_some() {
+        ("filter", py_str(&q.conditions(true)), "None".to_string())
+    } else {
+        ("filter", py_str(text), "None".to_string())
+    };
+    Ok(format!(
+        "({}, \"{kind}\", {on}, {n}, {columns})",
+        py_str(text)
+    ))
 }
 
 /// The Python script that maintains a Lance dataset and proves it: it
@@ -1213,6 +1232,18 @@ fn lance_python(
             }
         }
     }
+    // Embeddings no index holds: the script creates one for each.
+    let missing: Vec<String> = crate::rules::unindexed_vectors(&s.dataset)
+        .iter()
+        .filter_map(|(id, _)| path(id))
+        .collect();
+    if opts.queries.is_empty() {
+        for c in &missing {
+            if !vectors.contains(c) {
+                vectors.push(c.clone());
+            }
+        }
+    }
     let list = |v: &[String]| v.iter().map(|c| py_str(c)).collect::<Vec<_>>().join(", ");
     let id: String = s
         .dataset
@@ -1239,11 +1270,11 @@ fn lance_python(
         .map(|q| Ok(format!("    {},\n", lance_query(&s.dataset, q)?)))
         .collect::<Result<String>>()?;
     out.push_str(&format!(
-        "import json\nimport sys\nfrom datetime import date, datetime, timedelta\n\nimport lance\n\n\
+        "import json\nimport random\nimport sys\nfrom datetime import date, datetime, timedelta\n\nimport lance\n\n\
          URI = {}\n\
          DATASET_ID = {}\n\
          TARGET_ROWS = {target}\n\
-         # (text, kind, vector column, k)\n\
+         # (text, kind, filter or vector column, neighbours or rows, columns read)\n\
          QUERIES = [\n{queries}]\n\
          # Looked up by a value (or searched by a vector) taken from an existing row.\n\
          SAMPLE_VALUES = [{}]\n\
@@ -1252,6 +1283,14 @@ fn lance_python(
         py_str(&id),
         list(&values),
         list(&vectors),
+    ));
+    out.push_str(&format!(
+        "# Vector columns without an index, which every search reads whole. Creating one reads\n\
+         # the column once; take a column out if nobody searches it.\n\
+         CREATE_INDEXES = [{}]\n\
+         # The distance your searches use: L2, cosine or dot.\n\
+         METRIC = \"L2\"\n",
+        list(&missing)
     ));
     out.push_str(LANCE_BODY);
     out.push_str(&format!(
@@ -1295,13 +1334,21 @@ def quoted(column):
 def measure():
     """Bytes and requests of each query, on a dataset opened for it alone (no warm cache)."""
     out = []
-    for text, kind, column, k in QUERIES:
+    for text, kind, on, n, columns in QUERIES:
         ds = lance.dataset(URI)
+        if kind == "take":
+            rows = ds.count_rows()
+            ids = sorted(random.Random(0).sample(range(rows), min(n, rows)))
+            ds.io_stats_incremental()
+            ds.take(ids, columns=columns)
+            s = ds.io_stats_incremental()
+            out.append({"bytes_read": s.read_bytes, "iops": s.read_iops})
+            continue
         stats = []
-        kw = {"filter": text} if kind == "filter" else {
-            "nearest": {"column": column, "q": VECTORS[column], "k": k}
+        kw = {"filter": on} if kind == "filter" else {
+            "nearest": {"column": on, "q": VECTORS[on], "k": n}
         }
-        ds.scanner(scan_stats_callback=stats.append, **kw).to_table()
+        ds.scanner(columns=columns, scan_stats_callback=stats.append, **kw).to_table()
         out.append({
             "bytes_read": sum(s.bytes_read for s in stats),
             "iops": sum(s.iops for s in stats),
@@ -1318,13 +1365,14 @@ for column in SAMPLE_VALUES:
     if value is None:
         print("not measured:", column, "(no value to look up)")
     else:
-        QUERIES.append((quoted(column) + " = " + value, "filter", None, None))
+        text = quoted(column) + " = " + value
+        QUERIES.append((text, "filter", text, None, None))
 for column in SAMPLE_VECTORS:
-    QUERIES.append(("vector(" + column + ", 10)", "vector", column, 10))
-VECTORS = {c: existing(ds, c) for _, kind, c, _ in QUERIES if kind == "vector"}
+    QUERIES.append(("vector(" + column + ", 10)", "vector", column, 10, None))
+VECTORS = {q[2]: existing(ds, q[2]) for q in QUERIES if q[1] == "vector"}
 for c in [c for c, v in VECTORS.items() if v is None]:
     print("not measured:", c, "(no vector found)")
-    QUERIES = [q for q in QUERIES if q[2] != c]
+    QUERIES = [q for q in QUERIES if q[1] != "vector" or q[2] != c]
 
 before = measure()
 
@@ -1332,6 +1380,21 @@ ds = lance.dataset(URI)
 ds.optimize.compact_files(target_rows_per_fragment=TARGET_ROWS, materialize_deletions=True)
 ds = lance.dataset(URI)
 ds.optimize.optimize_indices()
+for column in CREATE_INDEXES:
+    ds = lance.dataset(URI)
+    rows, dims = ds.count_rows(), len(existing(ds, column) or [])
+    # A partition per 4,096 rows, and a byte per 16 dimensions (8 if short).
+    # The codes need 256 rows to learn from: fewer are quicker to search whole.
+    if rows < 256 or not dims:
+        continue
+    part = next(d for d in (16, 8, 4, 2, 1) if dims % d == 0 and dims // d >= 4)
+    ds.create_index(
+        column,
+        "IVF_PQ",
+        metric=METRIC,
+        num_partitions=max(1, min(rows // 4096, 4096)),
+        num_sub_vectors=dims // part,
+    )
 
 ds = lance.dataset(URI)
 rows_after = ds.count_rows()

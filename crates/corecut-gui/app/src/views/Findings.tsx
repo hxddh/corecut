@@ -139,7 +139,7 @@ export function Findings() {
   return (
     <View testID="page-findings" class="flex-1">
       <PageHeader title={t("nav.findings")} subtitle={datasetLine()} />
-      <If when={list().length > 0} else={dataset()?.assessed === false ? <EmptyState icon={I.CircleHelp} title={t("ov.notAssessed")} hint={t("ov.notAssessedHint")} testID="not-assessed" /> : <EmptyState icon={I.CircleCheck} title={t("ov.noFindings")} hint={t("ov.noFindingsHint")} testID="no-findings" />}>
+      <If when={list().length > 0} else={dataset()?.unscored === "unread" ? <EmptyState icon={I.CircleHelp} title={t("ov.notAssessed")} hint={t("ov.notAssessedHint")} testID="not-assessed" /> : <EmptyState icon={I.CircleCheck} title={t("ov.noFindings")} hint={t("ov.noFindingsHint")} testID="no-findings" />}>
         <View class="flex-1 flex-row border-t border-border">
           <Scroll class="w-[320px] border-r border-border">
             <View class="gap-0.5 p-2">
