@@ -3,3 +3,6 @@ target/
 
 # nsh CLI generated files (types, build scaffolding)
 .nsh/
+
+# Python caches of the test scripts
+__pycache__/
