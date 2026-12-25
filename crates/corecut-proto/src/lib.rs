@@ -383,20 +383,19 @@ pub mod table {
         #[prost(uint32, optional, tag = "9")]
         pub base_id: Option<u32>,
         #[prost(message, repeated, tag = "10")]
-        pub files: Vec<ExternalFile>,
+        pub files: Vec<IndexFile>,
         #[prost(int32, repeated, tag = "11")]
         pub covering_fields: Vec<i32>,
     }
 
-    /// `lance.table.ExternalFile`.
+    /// `lance.table.IndexFile`.
     #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct ExternalFile {
+    pub struct IndexFile {
+        /// Relative to the index's directory.
         #[prost(string, tag = "1")]
         pub path: String,
         #[prost(uint64, tag = "2")]
-        pub offset: u64,
-        #[prost(uint64, tag = "3")]
-        pub size: u64,
+        pub size_bytes: u64,
     }
 }
 

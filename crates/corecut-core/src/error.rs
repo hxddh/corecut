@@ -187,6 +187,7 @@ pub mod warn {
     pub const DELTA_STATS_LIMITED: &str = "W_DELTA_STATS_LIMITED";
     pub const ENCRYPTED: &str = "W_ENCRYPTED";
     pub const ROW_LINEAGE: &str = "W_ROW_LINEAGE";
+    pub const NEWEST_VERSION_LOST: &str = "W_NEWEST_VERSION_LOST";
 }
 
 #[cfg(test)]

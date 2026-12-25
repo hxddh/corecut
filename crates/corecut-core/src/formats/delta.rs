@@ -68,7 +68,7 @@ pub fn is_delta_log(rel: &str) -> bool {
 // Reading whole objects
 // ---------------------------------------------------------------------------
 
-async fn read_whole(ctx: &ScanCtx<'_>, key: &str) -> Result<Bytes> {
+pub(crate) async fn read_whole(ctx: &ScanCtx<'_>, key: &str) -> Result<Bytes> {
     let too_big = || {
         CoreError::corrupt(
             "delta",
@@ -107,7 +107,7 @@ async fn read_whole(ctx: &ScanCtx<'_>, key: &str) -> Result<Bytes> {
 }
 
 /// The actions of a newline-delimited JSON log file.
-fn json_actions(bytes: &[u8], key: &str) -> Result<Vec<Json>> {
+pub(crate) fn json_actions(bytes: &[u8], key: &str) -> Result<Vec<Json>> {
     let text = std::str::from_utf8(bytes).map_err(|e| CoreError::corrupt("delta", key, e))?;
     text.lines()
         .map(str::trim)
@@ -128,7 +128,7 @@ const CHECKPOINT_COLUMNS: &[&str] = &[
 
 /// The actions of a Parquet checkpoint part or sidecar, one JSON object
 /// (`{"add": {…}}`) per non-null action cell.
-fn parquet_actions(bytes: Bytes, key: &str) -> Result<Vec<Json>> {
+pub(crate) fn parquet_actions(bytes: Bytes, key: &str) -> Result<Vec<Json>> {
     let err = |e: parquet::errors::ParquetError| CoreError::corrupt("delta", key, e);
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(err)?;
     let roots: Vec<usize> = builder
@@ -343,7 +343,7 @@ fn parse_log_name(name: &str) -> Option<LogName> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum CpKind {
+pub(crate) enum CpKind {
     Multi,
     Classic,
     V2,
@@ -351,21 +351,21 @@ enum CpKind {
 
 /// A complete checkpoint found in the listing.
 #[derive(Debug, Clone)]
-struct Checkpoint {
-    version: u64,
+pub(crate) struct Checkpoint {
+    pub(crate) version: u64,
     kind: CpKind,
     /// Its part keys, in part order.
-    keys: Vec<String>,
+    pub(crate) keys: Vec<String>,
 }
 
 /// The log as listed: commits by version and complete checkpoints, newest first.
 #[derive(Debug, Default)]
-struct LogListing {
-    commits: BTreeMap<u64, String>,
-    checkpoints: Vec<Checkpoint>,
+pub(crate) struct LogListing {
+    pub(crate) commits: BTreeMap<u64, String>,
+    pub(crate) checkpoints: Vec<Checkpoint>,
 }
 
-fn list_log(ctx: &ScanCtx<'_>) -> LogListing {
+pub(crate) fn list_log(ctx: &ScanCtx<'_>) -> LogListing {
     let mut out = LogListing::default();
     let mut multi: BTreeMap<(u64, u32), BTreeMap<u32, String>> = BTreeMap::new();
     for e in ctx.listing {
@@ -450,7 +450,7 @@ pub struct Dv {
 }
 
 impl Dv {
-    fn parse(j: &Json) -> Option<Self> {
+    pub(crate) fn parse(j: &Json) -> Option<Self> {
         Some(Self {
             storage_type: j.get("storageType")?.as_str()?.to_string(),
             path_or_inline: j.get("pathOrInlineDv")?.as_str()?.to_string(),
@@ -584,7 +584,7 @@ impl FileAction {
     }
 }
 
-fn decode(p: &str) -> String {
+pub(crate) fn decode(p: &str) -> String {
     percent_encoding::percent_decode_str(p)
         .decode_utf8_lossy()
         .into_owned()
@@ -1168,6 +1168,21 @@ pub async fn scan_table(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         .map(|(v, _)| *v)
         .or(segment.checkpoint.as_ref().map(|c| c.version))
         .unwrap_or(0);
+    let checksum = ctx
+        .listing
+        .iter()
+        .filter_map(|e| {
+            ctx.rel(&e.key)?
+                .strip_prefix("_delta_log/")?
+                .strip_suffix(".crc")
+        })
+        .filter_map(|n| n.parse::<u64>().ok())
+        .max();
+    if let Some(v) = checksum.filter(|v| *v > latest) {
+        b.newest_version_lost(&format!(
+            "version {v} has a checksum file, and its commit is gone"
+        ));
+    }
 
     // Protocol first: nothing is reported of a table this reader cannot read.
     let protocol = replay

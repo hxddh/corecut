@@ -344,7 +344,8 @@ async fn lance_over_s3_hits_metadata_with_one_get_per_file() {
     // A wrong hint costs two gap reads: column metadata, then global buffer 0.
     assert_eq!(
         gets,
-        3 + truth.hint_exact_files + 3 * truth.hint_wrong_files
+        // The version hint and 3 manifests.
+        1 + 3 + truth.hint_exact_files + 3 * truth.hint_wrong_files
     );
     assert_eq!(s3.counters().head.load(Ordering::SeqCst), 0);
 }

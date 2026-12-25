@@ -23,7 +23,7 @@ use corecut_core::{Location, formats};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Cli, Command, PlanArgs, QueryArgs, StoreArgs, exit, human};
+use crate::{Cli, Command, PlanArgs, QueryArgs, StoreArgs, exit, human, rescue};
 
 impl StoreArgs {
     pub fn options(&self) -> StoreOptions {
@@ -339,6 +339,16 @@ fn fail(command: &str, json: bool, e: &CoreError) -> u8 {
     exit_code_for(e)
 }
 
+fn finish(command: &str, json: bool, r: Result<rescue::Outcome>) -> u8 {
+    match r {
+        Ok(o) => {
+            emit(json, &o.env, || o.text);
+            o.code
+        }
+        Err(e) => fail(command, json, &e),
+    }
+}
+
 /// The `sim` data of an automatic plan: the chosen plan's projection and
 /// script where a manual plan has them, and the choice under `auto`.
 pub fn auto_data(a: &corecut_core::sim::AutoPlan) -> serde_json::Value {
@@ -399,6 +409,18 @@ pub async fn run(cli: Cli) -> u8 {
         }
     });
     match cli.command {
+        Command::Check {
+            table,
+            rewrite_prefix,
+            store,
+            json,
+        } => {
+            let r = rescue::check(&table, &rewrite_prefix, &store, cancel).await;
+            finish("check", json, r)
+        }
+        Command::Rescue { args, store, json } => {
+            finish("rescue", json, rescue::run(&args, &store, cancel).await)
+        }
         Command::Scan {
             uri,
             output,

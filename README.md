@@ -1,6 +1,18 @@
 # Corecut
 
-Give Corecut the queries a table serves. It shows what they read for
+**A table that no longer opens, readable again.** Metadata files, manifests,
+commits or data files of an Iceberg, Delta or Lance table are gone:
+
+```sh
+corecut check s3://bucket/db/orders                  # what is missing, how many rows are lost; exits with 6 for a scheduled job
+corecut rescue s3://bucket/db/orders -o ./rescued --location s3://bucket/db/orders_rescued   # metadata for a new table over the files that are left
+```
+
+No Spark and no catalog needed, and the broken table is never written to.
+Every row is proven by what the table itself recorded, or reported as lost.
+[More below](#check-and-rescue).
+
+**A table that reads too much, fixed and proven.** Give Corecut the queries a table serves. It shows what they read for
 nothing, writes the script that fixes it, and proves afterwards whether the
 fix delivered. For Lance, Apache Iceberg v1–v3, Delta Lake and Parquet.
 
@@ -18,9 +30,9 @@ A public Lance table needs no setup at all:
 corecut scan hf://datasets/lance-format/squad-v2-lance/data/train.lance   # what typical queries and training batches read
 ```
 
-Corecut is read-only: it reads footers and table metadata with `Range`
-requests, never writes to a table and never runs a fix itself. It works
-offline, on one model of files, row groups (fragments) and column chunks.
+Corecut never writes to a table and never runs a fix itself: it reads
+footers and table metadata with `Range` requests, and writes snapshots,
+reports and rescued metadata to local files only. It works offline, on one model of files, row groups (fragments) and column chunks.
 
 ## What it measures
 
@@ -150,6 +162,58 @@ are history, not orphans. A table that requires a reader feature Corecut
 does not know is refused (`E_UNSUPPORTED`) rather than misread.
 `--as-parquet` reads the directory as plain Parquet files, as before.
 
+### Check and rescue
+
+`corecut check <table>` looks up every file the table's current version
+references: metadata, manifests, commits, data and delete files. It exits
+with 0 when all are there and whole, and with 6 when not, so a scheduled job
+finds a deleted file before a query does. It lists the table's directory and
+reads metadata, not data.
+
+`corecut rescue <table> -o DIR` works out what the table held and writes the
+metadata of a **new** table to `DIR`, which must be empty and outside the old
+one. The new table reads the old one's data files where they are. With
+`--location URI` the metadata is written for another place: copy `DIR` there,
+then open it with the command the rescue prints. Without `-o` it only says
+what it would do. It exits with 0 when no row is lost, with 3 when rows are
+lost with their files (the rest is rescued, and the number is said), and with
+6 when it refuses.
+
+| Gone or cut short | What the rescue uses |
+|---|---|
+| Iceberg `metadata.json`, one or all | older metadata files, and the manifest lists of later commits |
+| Iceberg manifest list | its parent's list and the manifests its commit wrote |
+| Iceberg manifest | older manifests and the files themselves, when exactly one set of them has the files, rows and bytes the snapshot recorded |
+| Delta commits, checkpoints | the version checksum files (`.crc`) Spark writes |
+| Lance manifests | the transaction files |
+| Data files | nothing: their rows are lost, and counted |
+| Delete files, deletion vectors | nothing: it refuses, since deleted rows would come back |
+
+**It refuses rather than guesses.** When more than one answer fits, nothing is
+written; it says why and what would settle it: `--metadata` (the metadata file
+the Iceberg catalog names, there or not), `--snapshot` (a version to go back
+to), `--accept-loss` or `--accept-undeleted`. Every kind of loss is tried on
+tables written by Spark, pyiceberg, delta-rs and Lance before each release,
+and the rows read back are compared one by one (`tests/closed_loop/rescue.py`).
+
+What to know:
+
+- Keep the old table's files, and run no cleanup on the old table (`VACUUM`,
+  `expire_snapshots`, `remove_orphan_files`): the new one reads them. To be
+  free of it, copy the new table with your engine.
+- Only the current version is checked, or the one `--snapshot` names; time
+  travel is not rescued.
+- A file is judged by its presence and size, and by its footer when the size
+  differs: damage that keeps the size is not seen.
+- A Delta table without `.crc` files (delta-rs writes none) whose *last*
+  commit is lost looks whole; a note says that newer data files exist.
+- An Iceberg table copied to another place cannot be rescued there: its
+  metadata holds full paths. `check --rewrite-prefix FROM=TO` checks the copy.
+- Not supported: encrypted Iceberg tables, Hudi, plain Parquet directories
+  (they have no metadata to lose), and Lance datasets with stable row ids or
+  a compaction as the lost version. Lance blob files kept beside the data are
+  not checked.
+
 `corecut report` writes a snapshot's diagnosis as a document to hand on:
 Markdown, or one self-contained HTML page (no scripts, no external
 resources; light and dark; printable).
@@ -233,8 +297,10 @@ finding) or by health score, without decoding Parquet tables.
 compaction keeps the order queries filter on, and says so.
 
 Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
-0 ok, 1 error, 2 usage, 3 partial (budget reached, or part of the table unreadable), 4 cancelled, 5 SQL
-rejected, 6 a finding at or above `--fail-on`.
+0 ok, 1 error, 2 usage, 3 partial (budget reached, part of the table
+unreadable, or rows lost in a rescue), 4 cancelled, 5 SQL rejected, 6 a
+finding at or above `--fail-on`, a broken table (`check`), or a rescue
+refused.
 
 S3 credentials follow the AWS chain: environment, web identity (IRSA:
 `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` through STS), profile (static
@@ -311,7 +377,7 @@ Simplified Chinese, following the system by default.
 
 ## MCP
 
-`corecut mcp` serves the tools `scan_dataset`, `get_overview_and_findings`,
+`corecut mcp` serves the tools `scan_dataset`, `check_table`, `get_overview_and_findings`,
 `inspect_forensics`, `inspect_column_physics`, `simulate_relayout`, `prove_rewrite`, `diff_snapshots`,
 `rank_datasets` and `run_evidence_sql` over stdio. Local paths are limited
 to `--allow-root` directories and archives are the only files it writes;
@@ -378,10 +444,11 @@ cargo test --workspace --locked
 ./scripts/deps-audit.sh
 python tests/real_tables/run.py --bin target/debug/corecut   # needs the network and pylance
 pip install -r tests/closed_loop/requirements.txt && python tests/closed_loop/run.py   # needs Java 17+
+python tests/closed_loop/rescue.py --corecut target/debug/corecut   # breaks tables and rescues them; the same needs
 ```
 
 `real_tables` holds what Corecut says public tables read against what Lance
-counts. The last one builds tables with DuckDB, Spark, Iceberg, Delta and Lance,
+counts. `run.py` builds tables with DuckDB, Spark, Iceberg, Delta and Lance,
 runs the scripts Corecut emits on them, and compares every row and every
 prediction.
 

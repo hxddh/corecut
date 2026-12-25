@@ -215,7 +215,8 @@ async fn check_lance(name: &str) {
     assert_eq!(tel.head, 0);
     assert_eq!(
         tel.get,
-        t["manifests"].as_u64().unwrap() + data_files,
+        // The version hint, each manifest, each data file.
+        1 + t["manifests"].as_u64().unwrap() + data_files,
         "{tel:?}"
     );
 }

@@ -76,7 +76,7 @@ pub async fn read_whole(ctx: &ScanCtx<'_>, key: &str) -> Result<Bytes> {
     Ok(buf.freeze())
 }
 
-fn maybe_gunzip(b: Bytes, key: &str) -> Result<Bytes> {
+pub(crate) fn maybe_gunzip(b: Bytes, key: &str) -> Result<Bytes> {
     const MAX_UNCOMPRESSED: u64 = 256 << 20;
     if b.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
@@ -173,12 +173,12 @@ fn descends_from_all(ctx: &ScanCtx<'_>, chosen: &str, md: &Json) -> bool {
         })
 }
 
-fn is_metadata_json(rel: &str) -> bool {
+pub(crate) fn is_metadata_json(rel: &str) -> bool {
     rel.starts_with("metadata/")
         && (rel.ends_with(".metadata.json") || rel.ends_with(".metadata.json.gz"))
 }
 
-async fn load_json(ctx: &ScanCtx<'_>, key: &str) -> Result<Json> {
+pub(crate) async fn load_json(ctx: &ScanCtx<'_>, key: &str) -> Result<Json> {
     let b = maybe_gunzip(read_whole(ctx, key).await?, key)?;
     serde_json::from_slice(&b).map_err(|e| CoreError::corrupt("iceberg", key, e))
 }
@@ -213,6 +213,7 @@ async fn resolve_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String,
 }
 
 async fn pick_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String, Json)> {
+    let mut hinted = None;
     if let Some(m) = &ctx.opts.metadata {
         let key = ctx.resolve(m).ok_or_else(|| {
             CoreError::Unsupported(format!("metadata file {} is in another store", scrub(m)))
@@ -232,19 +233,20 @@ async fn pick_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String, Js
                 .find(|k| ctx.listed(k).is_some())
         };
         let mut found = None;
-        if let Ok(hinted) = text.parse::<u64>() {
+        if let Ok(n) = text.parse::<u64>() {
+            hinted = Some(n);
             // The hint is written after the commit and may lag: roll forward
             // while a next version exists, as Iceberg does.
-            let mut v = hinted;
+            let mut v = n;
             found = versioned(v);
             while let Some(next) = found.as_ref().and_then(|_| versioned(v + 1)) {
                 found = Some(next);
                 v += 1;
             }
-            b.metadata_resolution = Some(if v == hinted {
+            b.metadata_resolution = Some(if v == n {
                 "metadata/version-hint.text".into()
             } else {
-                format!("metadata/version-hint.text (stale: names v{hinted}, v{v} is newer)")
+                format!("metadata/version-hint.text (stale: names v{n}, v{v} is newer)")
             });
         } else {
             let k = ctx.key(&format!("metadata/{text}"));
@@ -307,6 +309,9 @@ async fn pick_metadata(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<(String, Js
         warn::METADATA_HEURISTIC,
         "current metadata chosen heuristically; pass --metadata for catalog-managed tables",
     );
+    if let Some(why) = crate::rescue::iceberg::later_commit(ctx, &key, &j, hinted).await? {
+        b.newest_version_lost(&why);
+    }
     Ok((key, j))
 }
 
@@ -539,7 +544,7 @@ fn unwrap_union(v: &Avro) -> &Avro {
     }
 }
 
-fn rec<'a>(v: &'a Avro, name: &str) -> Option<&'a Avro> {
+pub(crate) fn rec<'a>(v: &'a Avro, name: &str) -> Option<&'a Avro> {
     match unwrap_union(v) {
         Avro::Record(fields) => fields
             .iter()
@@ -549,7 +554,7 @@ fn rec<'a>(v: &'a Avro, name: &str) -> Option<&'a Avro> {
     }
 }
 
-fn as_i64(v: Option<&Avro>) -> Option<i64> {
+pub(crate) fn as_i64(v: Option<&Avro>) -> Option<i64> {
     match v? {
         Avro::Long(x) => Some(*x),
         Avro::Int(x) => Some(i64::from(*x)),
@@ -557,7 +562,7 @@ fn as_i64(v: Option<&Avro>) -> Option<i64> {
     }
 }
 
-fn as_str(v: Option<&Avro>) -> Option<&str> {
+pub(crate) fn as_str(v: Option<&Avro>) -> Option<&str> {
     match v? {
         Avro::String(s) | Avro::Enum(_, s) => Some(s.as_str()),
         _ => None,
@@ -618,7 +623,10 @@ const MAX_AVRO_RECORDS: usize = 2_000_000;
 /// The records of an Avro file, one at a time and bounded: a small file
 /// cannot inflate past [`MAX_AVRO_BLOCK`] at once or yield more than
 /// [`MAX_AVRO_RECORDS`].
-fn avro_records<'a>(bytes: &'a [u8], key: &'a str) -> Result<impl Iterator<Item = Result<Avro>>> {
+pub(crate) fn avro_records<'a>(
+    bytes: &'a [u8],
+    key: &'a str,
+) -> Result<impl Iterator<Item = Result<Avro>>> {
     // One setting for the process, fixed by its first use.
     apache_avro::util::max_allocation_bytes(MAX_AVRO_BLOCK);
     let reader =

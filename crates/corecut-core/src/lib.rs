@@ -20,6 +20,7 @@ pub mod probe;
 pub mod prove;
 pub mod redact;
 pub mod report;
+pub mod rescue;
 pub mod rules;
 pub mod scan;
 pub mod scope;
