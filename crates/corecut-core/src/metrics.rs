@@ -576,7 +576,7 @@ pub fn partition_overlap_by(
         d += rows * gd;
         ideal += rows / o.intervals.max(1) as f64;
     }
-    let mean = |x: f64| (w > 0.0).then(|| x / w);
+    let mean = |x: f64| (w > 0.0).then_some(x / w);
     Some(PartitionOverlap {
         partitions: groups.len(),
         ebsf: mean(e).map(|x| x.clamp(0.0, 1.0)),

@@ -155,7 +155,7 @@ fn median_u64(mut v: Vec<u64>) -> Option<u64> {
 }
 
 fn share(part: u64, whole: u64) -> Option<f64> {
-    (whole > 0).then(|| part as f64 / whole as f64)
+    (whole > 0).then_some(part as f64 / whole as f64)
 }
 
 /// Writer cohorts and snapshot anatomy of `s`.
@@ -255,7 +255,7 @@ pub fn forensics(s: &Snapshot) -> Forensics {
                     .into_iter()
                     .map(String::from)
                     .collect(),
-                plain_ratio: (pd > 0.0).then(|| pn / pd),
+                plain_ratio: (pd > 0.0).then_some(pn / pd),
                 page_index_ratio: parquet
                     .then(|| share(with(|c| c.has_page_index), chunk_bytes))
                     .flatten(),

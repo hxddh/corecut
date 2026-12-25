@@ -507,7 +507,7 @@ pub fn data_page_plain_ratio(c: &ColumnChunkMetaData) -> Option<f64> {
             }
         }
     }
-    (total > 0).then(|| plain as f64 / total as f64)
+    (total > 0).then_some(plain as f64 / total as f64)
 }
 
 fn dotted(d: &ColumnDescriptor) -> String {
