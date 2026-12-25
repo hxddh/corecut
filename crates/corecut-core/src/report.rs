@@ -436,7 +436,7 @@ pub fn column_physics(
             .filter(|c| has(c))
             .map(|c| c.compressed_bytes)
             .sum();
-        (parquet && total > 0).then(|| b as f64 / total as f64)
+        (parquet && total > 0).then_some(b as f64 / total as f64)
     };
     Ok(ColumnPhysics {
         column: col,

@@ -31,6 +31,7 @@ use corecut_core::error::{CoreError, Result};
 use corecut_core::probe::local::ConfinedLocalReader;
 use corecut_core::probe::{Budget, ProbeCx, RangeReader, StoreOptions, Telemetry, reader_for};
 use corecut_core::report;
+use corecut_core::rescue::{RescueOptions, diagnose_with};
 use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{ScanOptions, scan_with};
 use corecut_core::scope::{self, Scope};
@@ -267,6 +268,14 @@ fn tools() -> Value {
             })), "required": ["uri"]}
         },
         {
+            "name": "check_table",
+            "description": "Is every file an Iceberg, Delta or Lance table references there? Says what is missing (metadata, manifests, commits, data and delete files), whether rows are lost and how many. `state`: intact, recoverable (broken, no row lost), rows_lost, or undecided (see `blocked`). Read-only; `corecut rescue` on the command line writes the repaired table.",
+            "inputSchema": {"type": "object", "properties": with_s3(json!({
+                "uri": {"type": "string", "description": "The table's directory: s3:// or a local path under an allowed root"},
+                "metadata": {"type": "string", "description": "The Iceberg metadata file the catalog names, whether it exists or not"}
+            })), "required": ["uri"]}
+        },
+        {
             "name": "get_overview_and_findings",
             "description": "Health score, totals, findings with evidence SQL ids, and per-column physics summary of an archive. With `queries`, also what each one reads now and which of its columns skip nothing.",
             "inputSchema": {"type": "object", "properties": {"archive": archive, "scope": scope, "queries": queries}, "required": ["archive"]}
@@ -376,6 +385,7 @@ fn tools() -> Value {
 fn tool_traits(name: &str) -> (&'static str, bool, bool) {
     match name {
         "scan_dataset" => ("Scan dataset", false, true),
+        "check_table" => ("Check a table's files", true, true),
         "get_overview_and_findings" => ("Overview and findings", true, false),
         "inspect_forensics" => ("Writer forensics", true, false),
         "inspect_column_physics" => ("Column physics", true, false),
@@ -507,6 +517,37 @@ fn output_schema(name: &str) -> Value {
         &["scope", "files", "bytes"],
     );
     match name {
+        "check_table" => obj(
+            json!({
+                "format": string,
+                "location": string,
+                "state": {"type": "string", "enum": ["intact", "recoverable", "rows_lost", "undecided"]},
+                "version": nullable("integer"),
+                "problems": arr(obj(
+                    json!({"kind": string, "path": string, "detail": string}),
+                    &["kind", "path", "detail"],
+                )),
+                "problem_count": int,
+                "files": int,
+                "rows": nullable("integer"),
+                "deleted_rows": int,
+                "lost_files": int,
+                "lost_rows": nullable("integer"),
+                "checks": arr(object.clone()),
+                "blocked": arr(string.clone()),
+                "fallback_version": nullable("integer"),
+                "notes": arr(string.clone()),
+                "probe_telemetry": object
+            }),
+            &[
+                "format",
+                "location",
+                "state",
+                "problems",
+                "problem_count",
+                "files",
+            ],
+        ),
         "scan_dataset" => obj(
             json!({
                 "archive": {"type": "string", "description": "Handle for the other tools (mem:N)"},
@@ -831,6 +872,8 @@ fn output_schema(name: &str) -> Value {
 const AGENT_MAX_REQUESTS: u64 = 200_000;
 /// Bytes an agent's scan may transfer when it names no budget (4 GiB).
 const AGENT_MAX_TRANSFER_BYTES: u64 = 4 << 30;
+/// How many problems `check_table` lists; `problem_count` has them all.
+const MAX_PROBLEMS: usize = 200;
 
 /// An agent may write archives only: a `.corecut` path that is new or
 /// already an archive (never a data file under an allowed root).
@@ -1042,30 +1085,65 @@ impl Server {
         }
     }
 
+    /// The table a call names and its Iceberg metadata file, where this
+    /// server may read them.
+    fn table_arg(&self, args: &Value) -> Result<(Location, Option<String>)> {
+        let loc = Location::parse(need(args, "uri")?)?;
+        match &loc {
+            Location::Local(p) => {
+                self.allowed(p)?;
+            }
+            Location::Https(u) => refuse_internal_host(u)?,
+            Location::S3 { .. } | Location::Hf { .. } => {}
+        }
+        let metadata = str_arg(args, "metadata").map(str::to_string);
+        if let Some(meta) = &metadata {
+            if meta.contains("://") {
+                if let Ok(Location::Local(mp)) = Location::parse(meta) {
+                    self.allowed(&mp)?;
+                }
+            } else if Path::new(meta).is_absolute() {
+                self.allowed(Path::new(meta))?;
+            } else if let Location::Local(p) = &loc {
+                self.allowed(&p.join(meta))?;
+            }
+        }
+        Ok((loc, metadata))
+    }
+
     async fn call(&self, name: &str, args: &Value, cx: &CallCx) -> Result<Value> {
         match name {
+            "check_table" => {
+                let (loc, metadata) = self.table_arg(args)?;
+                let opts = ScanOptions {
+                    max_requests: Some(AGENT_MAX_REQUESTS),
+                    max_transfer_bytes: Some(AGENT_MAX_TRANSFER_BYTES),
+                    metadata,
+                    store: store_opts(args)?,
+                    ..ScanOptions::default()
+                };
+                let reader: Arc<dyn RangeReader> = match &loc {
+                    Location::Local(_) => Arc::new(ConfinedLocalReader::new(&self.roots)),
+                    _ => reader_for(&loc, &opts.store)?,
+                };
+                let pcx = cx.probe(Budget::new(opts.max_requests, opts.max_transfer_bytes));
+                let rescue = RescueOptions::default();
+                let mut r = cx
+                    .tracked(
+                        "check",
+                        &pcx.telemetry,
+                        diagnose_with(&loc, reader.as_ref(), &rescue, &opts, &pcx),
+                    )
+                    .await?;
+                let problems = r.problems.len();
+                r.problems.truncate(MAX_PROBLEMS);
+                let mut v = serde_json::to_value(&r).unwrap_or_default();
+                v["problem_count"] = json!(problems);
+                v["probe_telemetry"] = json!(r.telemetry);
+                Ok(v)
+            }
             "scan_dataset" => {
-                let uri = need(args, "uri")?;
-                let loc = Location::parse(uri)?;
-                match &loc {
-                    Location::Local(p) => {
-                        self.allowed(p)?;
-                    }
-                    Location::Https(u) => refuse_internal_host(u)?,
-                    Location::S3 { .. } | Location::Hf { .. } => {}
-                }
-                let metadata = str_arg(args, "metadata").map(str::to_string);
-                if let Some(meta) = &metadata {
-                    if meta.contains("://") {
-                        if let Ok(Location::Local(mp)) = Location::parse(meta) {
-                            self.allowed(&mp)?;
-                        }
-                    } else if Path::new(meta).is_absolute() {
-                        self.allowed(Path::new(meta))?;
-                    } else if let Location::Local(p) = &loc {
-                        self.allowed(&p.join(meta))?;
-                    }
-                }
+                let (loc, metadata) = self.table_arg(args)?;
                 let output = str_arg(args, "output")
                     .map(|o| self.allowed(Path::new(o)))
                     .transpose()?;

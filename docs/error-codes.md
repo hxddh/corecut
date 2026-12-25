@@ -35,6 +35,7 @@ test in `corecut-core` (`error::tests::codes_are_documented`).
 |---|---|
 | `W_FOREIGN_TABLE_FORMAT` | `.hoodie/` found, or `_delta_log/` read with `--as-parquet` (or holding no valid log); analysed as plain Parquet |
 | `W_METADATA_HEURISTIC` | Iceberg metadata chosen by file number; pass `--metadata` |
+| `W_NEWEST_VERSION_LOST` | the table's last metadata file, commit or manifest is lost and an older version was read: later rows are not counted (scan exits with 3); `corecut check` says what is missing |
 | `W_ORPHAN_ANALYSIS_DISABLED` | reachability evidence incomplete; R9 disabled |
 | `W_LANCE_UNKNOWN_FEATURE` | a Lance feature bit Corecut does not know |
 | `W_LANCE_FEATURE_FUSE` | a Lance feature bit disabled R8 and/or R9 |

@@ -151,7 +151,8 @@ async fn reference_dataset_matches_truth() {
         Reachability::Active
     );
 
-    // Request accounting: 3 manifests × 1 GET, 3 exact hints × 1 GET, 1 wrong
+    // Request accounting: the version hint (is the newest manifest the last
+    // one?), 3 manifests × 1 GET, 3 exact hints × 1 GET, 1 wrong
     // hint × 3 GETs (tail, column metadata, then global buffer 0).
     let t = cx.telemetry.snapshot();
     assert_eq!(t.head, 0);
@@ -160,7 +161,7 @@ async fn reference_dataset_matches_truth() {
     assert_eq!(t.gap_reads, 2);
     assert_eq!(
         t.get,
-        3 + truth.hint_exact_files + 3 * truth.hint_wrong_files
+        1 + 3 + truth.hint_exact_files + 3 * truth.hint_wrong_files
     );
     // Every v2 data file reports its own row count from the file descriptor.
     assert!(data.iter().all(|f| f.row_count.is_some()));

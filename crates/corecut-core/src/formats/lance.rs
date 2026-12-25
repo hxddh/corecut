@@ -938,6 +938,19 @@ pub async fn scan_dataset(ctx: &ScanCtx<'_>, b: &mut Builder) -> Result<()> {
         b.dry_run = Some(est);
         return Ok(());
     }
+    let hint = ctx.key("_versions/latest_version_hint.json");
+    if ctx.listed(&hint).is_some()
+        && let Some(v) = serde_json::from_slice::<serde_json::Value>(
+            &super::iceberg::read_whole(ctx, &hint).await?,
+        )
+        .ok()
+        .and_then(|j| j.get("version")?.as_u64())
+        && v > latest
+    {
+        b.newest_version_lost(&format!(
+            "latest_version_hint.json names version {v}, whose manifest is gone"
+        ));
+    }
 
     // Every manifest is read: older versions keep their files alive.
     let loaded = ctx

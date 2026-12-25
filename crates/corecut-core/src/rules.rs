@@ -639,7 +639,7 @@ pub fn column_stats(ds: &Dataset) -> Vec<ColumnStats> {
                 compression_ratio: uncompressed
                     .filter(|_| uncomp_comp_sum > 0)
                     .map(|u| u as f64 / uncomp_comp_sum as f64),
-                plain_ratio: (pd > 0.0).then(|| pn / pd),
+                plain_ratio: (pd > 0.0).then_some(pn / pd),
                 dict_present: cs.iter().any(|c| c.dict_present),
                 codecs: codecs.into_iter().map(String::from).collect(),
                 is_dead: f.is_some_and(|f| f.is_tombstoned),

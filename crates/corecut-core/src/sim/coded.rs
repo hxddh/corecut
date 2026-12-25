@@ -252,6 +252,14 @@ pub const WARNINGS: &[(&str, &str)] = &[
     ("range_ignored", "the server ignored HTTP Range …"),
     ("orphans_skipped", "orphan listing skipped (--no-orphans)"),
     (
+        "later_commit_lost",
+        "the version read is not the table's last one: …",
+    ),
+    (
+        "later_commit_files",
+        "files of a later, lost commit would look like orphans",
+    ),
+    (
         "newer_metadata",
         "a newer metadata file than the one read exists: …",
     ),

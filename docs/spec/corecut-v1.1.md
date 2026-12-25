@@ -373,6 +373,22 @@
 | 发布门槛 | `tests/real_tables` 增加成块读取与两张公开 Parquet 表（对照 pyarrow 实际读取的字节） |
 | 规则版本 | 不变，`RULES_VERSION = 8` |
 
+### 0.25 v10.0：检查与抢救（2026-12-25）
+
+| 主题 | 修订 |
+|---|---|
+| 命令 | `corecut check`、`corecut rescue`，MCP `check_table`；适用于 Iceberg、Delta、Lance |
+| 写入 | 只写本地：`rescue -o DIR` 把**新表**的元数据写进表之外的空目录；对原表和远端存储仍然没有写路径 |
+| 判定 | `intact` / `recoverable` / `rows_lost` / `undecided`。每一行要么由表自己的记录（行数、字节数、序列号）证明，要么不收并计入丢失；证据符合多种答案时为 `undecided`，不写任何文件 |
+| 退出码 | `check`：0 完好，6 其余。`rescue`：0 没有丢行，3 有行丢失，6 拒绝 |
+| Iceberg | 丢失的 metadata.json 由旧文件和之后提交的 manifest list 补齐；没有版本提示也没有 `--metadata` 时，无法区分丢失与未完成的提交，拒绝。丢失的 manifest list 由父快照的列表与本次提交写的 manifest 重建，须与快照汇总一致。丢失的 manifest 按写入批次匹配文件，文件数、行数、总字节须只有一组解。新表 `gc.enabled=false`，新的 `table-uuid` |
+| Delta | 状态取自最近的检查点或带全部文件的 `.crc`；缺失的提交由之后的 `.crc` 证明（文件数与字节数一致才收）。新表以绝对路径引用原文件 |
+| Lance | 丢失的 manifest 由事务文件重做（追加、删除、覆盖、更新、建索引）；压缩与稳定行 ID 不重做，拒绝。新表是浅克隆 |
+| 删除文件 | 丢失即拒绝（被删的行会回来），`--accept-undeleted` 除外 |
+| `scan` | 最后一次提交已丢失时（版本提示、更晚的 manifest list、更晚的 `.crc`）结果为不完整，以 3 退出，警告 `W_NEWEST_VERSION_LOST`，不做孤儿分析 |
+| 发布门槛 | `tests/closed_loop/rescue.py`：Spark、pyiceberg、delta-rs、pylance 写的表逐个文件破坏、抢救、逐行比对，并核对原表一个字节没变 |
+| 规则版本 | 不变，`RULES_VERSION = 8` |
+
 ---
 
 ## 1. 产品定义
@@ -383,7 +399,7 @@
   - 对远端存储**严格只读**：代码中不存在任何对存储的 PUT / POST(写) / DELETE 请求路径（唯一的 PUT 是向固定的 IMDSv2 地址取会话令牌；唯一的 POST 是向 STS 发 `AssumeRoleWithWebIdentity`，令牌放在表单体里）。
   - **默认不泄露业务明文**：MCP 不返回任何原始统计值（min/max、坐标轴跨度）或行数据（分区值只以数据集自己的路径与标签出现）；CLI 与 GUI 只显示截断后的统计值。
   - 无常驻守护进程、无外部数据库服务、无遥测外联。
-- **非目标（v1.1 明确不做）**：Hive/Glue Catalog 接入（v2.6 起支持 Iceberg REST catalog 的表地址，只解析位置，见 §0.16；其余通过 `--metadata` 显式指定元数据文件）；Delta Lake / Hudi 解析（只做识别与告警）；GCS / Azure 原生协议（S3 兼容端点可用）；任何对远端的写入或自动修复。
+- **非目标（v1.1 明确不做）**：Hive/Glue Catalog 接入（v2.6 起支持 Iceberg REST catalog 的表地址，只解析位置，见 §0.16；其余通过 `--metadata` 显式指定元数据文件）；Delta Lake / Hudi 解析（只做识别与告警）；GCS / Azure 原生协议（S3 兼容端点可用）；任何对远端的写入；对原表的修改（v10.0 起 `rescue` 只在本地另写一张新表的元数据，见 §0.25）。
 
 ---
 
@@ -824,6 +840,9 @@ corecut sim <in.corecut> [--order-by c1,c2] [--curve zorder|hilbert] [--codec zs
             [--auto] [--sample-mb M] [--source <uri>] [--emit-sql <dialect>] [--json]
 corecut diff <before.corecut> <after.corecut> [--json]
 corecut sql <in.corecut> "<readonly_sql>" [--json] [--timeout 10s]
+corecut check <uri> [--metadata <path>] [--rewrite-prefix FROM=TO]... [--json]
+corecut rescue <uri> [-o DIR] [--location <uri>] [--metadata <path>] [--snapshot ID]
+               [--accept-loss] [--accept-undeleted] [--json]
 corecut mcp [--allow-root <path|uri>]...
 ```
 

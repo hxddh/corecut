@@ -339,6 +339,30 @@ pub async fn scan_with(
     Ok(b.finish(&ctx))
 }
 
+/// Run `f` over a full listing of `loc`.
+pub(crate) async fn with_listing<R>(
+    loc: &Location,
+    reader: &dyn RangeReader,
+    opts: &ScanOptions,
+    cx: &ProbeCx,
+    f: impl AsyncFnOnce(ScanCtx<'_>) -> Result<R>,
+) -> Result<R> {
+    let calib = WindowCalibrator::new(opts.initial_window);
+    let root_key = loc.root_key();
+    let (_, listing) = discover(loc, reader, &root_key, cx).await?;
+    f(ScanCtx {
+        loc,
+        reader,
+        cx,
+        calib: &calib,
+        opts,
+        root_key: root_key.trim_end_matches('/').to_string(),
+        listing: &listing,
+        now_ms: chrono::Utc::now().timestamp_millis(),
+    })
+    .await
+}
+
 /// Why orphan analysis is off under [`ScanOptions::skip_orphans`].
 pub const SKIPPED_ORPHANS: &str = "orphan listing skipped (--no-orphans)";
 
@@ -926,6 +950,20 @@ impl Builder {
         row.file_id = id;
         self.files.push(row);
         id
+    }
+
+    /// Record that commits after the version read are lost, by what `why`
+    /// says: their rows are missing here and their files would look like
+    /// orphans.
+    pub fn newest_version_lost(&mut self, why: &str) {
+        self.partial = true;
+        self.warn(
+            warn::NEWEST_VERSION_LOST,
+            format!(
+                "the version read is not the table's last one: {why}. Rows committed after it are not counted; `corecut check` says what is missing and `corecut rescue` brings it back"
+            ),
+        );
+        self.disable_orphans("files of a later, lost commit would look like orphans");
     }
 
     /// Record a live file that could not be read: the result is partial.

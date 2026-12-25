@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 mod commands;
 mod human;
 mod mcp;
+mod rescue;
 mod sql_worker;
 
 /// Exit codes (spec §8.3).
@@ -123,8 +124,74 @@ pub struct PlanArgs {
     pub shuffle: bool,
 }
 
+/// The table `check` and `rescue` look at.
+#[derive(Debug, clap::Args, Clone)]
+pub struct TableArgs {
+    /// The table's directory (local path, file://, s3://, hf://) or its URL in
+    /// an Iceberg REST catalog.
+    pub uri: String,
+    /// The Iceberg metadata file the catalog names, whether it is there or
+    /// not: without a catalog only this tells the last commit from one that
+    /// never finished.
+    #[arg(long, value_name = "PATH")]
+    pub metadata: Option<String>,
+}
+
+#[derive(Debug, clap::Args, Clone)]
+pub struct RescueArgs {
+    #[command(flatten)]
+    pub table: TableArgs,
+    /// Write the new table's metadata to this new directory.
+    #[arg(short, long, value_name = "DIR")]
+    pub output: Option<PathBuf>,
+    /// Where the new table will live, when its metadata is copied elsewhere
+    /// after (s3://bucket/table_rescued).
+    #[arg(long, value_name = "URI", requires = "output")]
+    pub location: Option<String>,
+    /// Rescue this snapshot (Iceberg) or version (Delta, Lance) instead of
+    /// the last one.
+    #[arg(
+        long,
+        visible_alias = "version-id",
+        value_name = "ID",
+        allow_hyphen_values = true
+    )]
+    pub snapshot: Option<i64>,
+    /// Go on without rows whose files cannot be told apart from strangers.
+    #[arg(long)]
+    pub accept_loss: bool,
+    /// Go on without lost delete files: the rows they deleted come back.
+    #[arg(long)]
+    pub accept_undeleted: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Check that every file a table references exists: exits with 6 when
+    /// one is missing, for a scheduled job.
+    Check {
+        #[command(flatten)]
+        table: TableArgs,
+        /// Rewrite metadata path prefixes, FROM=TO (repeatable): for a table
+        /// that was copied from where its metadata says.
+        #[arg(long = "rewrite-prefix", value_name = "FROM=TO")]
+        rewrite_prefix: Vec<String>,
+        #[command(flatten)]
+        store: StoreArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make a broken Iceberg, Delta or Lance table readable again: say what
+    /// is gone, and with -o write metadata for a new table over the files
+    /// that are left. The broken table is never written to.
+    Rescue {
+        #[command(flatten)]
+        args: RescueArgs,
+        #[command(flatten)]
+        store: StoreArgs,
+        #[arg(long)]
+        json: bool,
+    },
     /// Probe a dataset and optionally write a .corecut snapshot.
     Scan {
         /// Local path, file://, s3://, hf://datasets/… or https:// location, or an Iceberg
