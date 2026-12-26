@@ -116,7 +116,7 @@ def run_corecut(cmd, uri, *args):
     return p.returncode, out["data"], ""
 
 
-def attempt(store, label, files, gone, read, want, args=(), must="restorable", forget=(), then=None, wipe=None, s3=None):
+def attempt(store, label, files, gone, read, want, args=(), must="restorable", forget=(), then=None, wipe=None, tick=False):
     """Upload, delete, restore, compare."""
     name = f"{store} {label}"
     kind = store
@@ -125,6 +125,13 @@ def attempt(store, label, files, gone, read, want, args=(), must="restorable", f
     later(store)
     if wipe:
         clouds.delete_directory(b.s, wipe, clock())
+    if tick:
+        # The clock's second turns after the first file.
+        global AHEAD
+        AHEAD += 0.997 - clock() % 1 if clock() % 1 < 0.99 else 0
+        b.delete(list(gone)[:1])
+        AHEAD += 1 - clock() % 1
+        gone = list(gone)[1:]
     b.delete(list(gone))
     for k in forget:
         b.forget(k)
@@ -337,6 +344,9 @@ def iceberg(spark, stores):
             hint = (str(n).encode(), files[head][1])
             read = lambda home: rows_of(spark.read.format("iceberg").load(f"{address(s)}/{head}"))
             for store in [x for x in stores if x[:2] == s]:
+                if store != "s3":
+                    attempt(store, f"iceberg {version}: whole, as the second turns", files,
+                            [head, *(k for k in files if k != head)], read, want, tick=True)
                 cases(store, f"iceberg {version}", files, meta, [p for c, p in live if c == 0],
                       sorted({p for c, p in live if c}), read, want, head)
                 # A table without a catalog names its last version itself.

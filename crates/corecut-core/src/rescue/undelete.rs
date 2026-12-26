@@ -34,6 +34,9 @@ use crate::scan::ScanOptions;
 const INCIDENT_MS: i64 = 60 * 60 * 1000;
 /// A metadata file that lived shorter than this may be a commit that failed.
 const SHORT_LIFE_MS: i64 = 10 * 60 * 1000;
+/// Times told to the second differ by 1000 ms when a moment apart; from here
+/// on, more than a second lies between them.
+const APART_MS: i64 = 2000;
 /// Requests in one batch of the script; the most S3 takes.
 const BATCH: usize = 1000;
 
@@ -501,7 +504,7 @@ pub async fn undelete(
             let doubtful = last_live.is_some()
                 || heads.len() > 1
                 || outlived > INCIDENT_MS
-                || brief && outlived >= 1000;
+                || brief && outlived >= APART_MS;
             if doubtful {
                 out.table.blocked.push(
                     "the newest metadata file is a deleted one, and may be of a commit that failed rather than the table's last: only the catalog knows. Pass --metadata with the path the catalog names, or one of the choices".into(),
