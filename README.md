@@ -101,14 +101,13 @@ a salt, comparable with `corecut diff` or in the app.
 
 ## Install
 
-The command line tool, on any platform of the table below:
+Download from [Releases](https://github.com/hxddh/corecut/releases) and
+check against `SHA256SUMS`. The command line tool is there as a wheel for each
+platform too, for `pip`, `pipx` or `uv` (it is not on PyPI):
 
 ```sh
-pip install corecut      # or: uvx corecut, pipx install corecut
+pip install https://github.com/hxddh/corecut/releases/download/v11.0.0/corecut-11.0.0-py3-none-manylinux_2_34_x86_64.whl
 ```
-
-Or download from [Releases](https://github.com/hxddh/corecut/releases) and
-check against `SHA256SUMS`.
 
 | Platform | CLI | Desktop app |
 |---|---|---|
