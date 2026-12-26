@@ -308,3 +308,49 @@ fn an_agent_can_check_a_table() {
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+#[cfg(unix)]
+fn a_directory_of_tables_is_checked_whole() {
+    let t = tempfile::tempdir().unwrap();
+    let wh = t.path().join("wh");
+    iceberg(&wh.join("a/whole"));
+    iceberg(&wh.join("b/one row's gone"));
+    std::fs::create_dir_all(wh.join("plain")).unwrap();
+    std::fs::write(wh.join("plain/x.parquet"), b"PAR1").unwrap();
+    let (code, v) = run(&["check", p(&wh)]);
+    assert_eq!(
+        (code, v["data"]["tables"].as_array().unwrap().len()),
+        (0, 2)
+    );
+    assert_eq!(v["data"]["other_files"], 1);
+
+    let broken = wh.join("b/one row's gone");
+    std::fs::remove_file(broken.join("data/c.parquet")).unwrap();
+    let before = tree(&wh);
+    let (code, v) = run(&["check", p(&wh)]);
+    let (whole, lost) = (&v["data"]["tables"][0], &v["data"]["tables"][1]);
+    assert_eq!((code, &whole["state"]), (6, &json!("intact")), "{v}");
+    assert_eq!(whole["report"], Value::Null);
+    assert_eq!(
+        (&lost["state"], &lost["uri"]),
+        (&json!("rows_lost"), &json!(p(&broken)))
+    );
+    assert_eq!(lost["report"]["lost_rows"], 100);
+    let o = Command::new(BIN).args(["check", p(&wh)]).output().unwrap();
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        text.contains("2 table(s), 1 intact, 1 broken, 0 not checked"),
+        "{text}"
+    );
+    let quoted = p(&broken).replace('\'', r"'\''");
+    assert!(
+        text.contains(&format!("next: corecut rescue '{quoted}'\n")),
+        "{text}"
+    );
+    assert_eq!(tree(&wh), before);
+
+    // The same options do not make one table's file many tables'.
+    let (code, v) = run(&["check", "https://h/v1/namespaces", "--metadata", "x"]);
+    assert_eq!((code, &v["ok"]), (2, &json!(false)), "{v}");
+}

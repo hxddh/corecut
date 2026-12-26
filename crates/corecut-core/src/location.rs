@@ -345,6 +345,22 @@ impl Location {
         }
     }
 
+    /// The directory `rel` below this one (`""`: this one).
+    #[must_use]
+    pub fn below(&self, rel: &str) -> Self {
+        let mut l = self.clone();
+        match &mut l {
+            _ if rel.is_empty() => {}
+            Self::Local(p) => p.push(rel),
+            Self::S3 { key, .. }
+            | Self::Gcs { key, .. }
+            | Self::Azure { key, .. }
+            | Self::Hf { key, .. } => *key = join_key(key, rel),
+            Self::Https(_) => {}
+        }
+        l
+    }
+
     /// Map an absolute URI found inside table metadata (Iceberg paths, Lance
     /// base paths) into this location's key space. Returns `None` when the URI
     /// points at a different store. The path is taken as written: Iceberg

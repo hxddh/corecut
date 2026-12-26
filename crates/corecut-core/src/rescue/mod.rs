@@ -14,6 +14,7 @@ mod avro;
 mod delta;
 pub(crate) mod iceberg;
 mod lance;
+pub mod survey;
 pub mod undelete;
 
 use bytes::Bytes;
