@@ -121,7 +121,15 @@ fn patterns() -> &'static Patterns {
 pub fn scrub(text: &str) -> String {
     let p = patterns();
     let s = p.userinfo.replace_all(text, |c: &regex::Captures<'_>| {
-        format!("{}{REDACTED}@", &c[1])
+        // An Azure address names its container where others put a user.
+        let azure = ["abfs", "wasb"]
+            .iter()
+            .any(|a| c[1].get(..4).is_some_and(|s| s.eq_ignore_ascii_case(a)));
+        if azure && !c[0][c[1].len()..].contains(':') {
+            c[0].to_string()
+        } else {
+            format!("{}{REDACTED}@", &c[1])
+        }
     });
     let s = p.url_query.replace_all(&s, |c: &regex::Captures<'_>| {
         let kept: Vec<String> = c[2]

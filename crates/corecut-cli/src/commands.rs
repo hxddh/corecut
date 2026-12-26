@@ -418,6 +418,11 @@ pub async fn run(cli: Cli) -> u8 {
             let r = rescue::check(&table, &rewrite_prefix, &store, cancel).await;
             finish("check", json, r)
         }
+        Command::Undelete { args, store, json } => finish(
+            "undelete",
+            json,
+            rescue::undelete(&args, &store, cancel).await,
+        ),
         Command::Rescue { args, store, json } => {
             finish("rescue", json, rescue::run(&args, &store, cancel).await)
         }

@@ -1,4 +1,4 @@
-//! `corecut check` and `corecut rescue`.
+//! `corecut check`, `corecut undelete` and `corecut rescue`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::commands::parse_rewrites;
 use crate::human::{bytes, one_line};
-use crate::{RescueArgs, StoreArgs, TableArgs, exit};
+use crate::{RescueArgs, StoreArgs, TableArgs, UndeleteArgs, exit};
 
 /// How many problems the text output lists of each kind.
 const SHOWN: usize = 20;
@@ -24,13 +24,13 @@ pub struct Outcome {
     pub code: u8,
 }
 
-async fn diagnose(
+/// The table's place, the options to read it with, and its address as the
+/// user wrote it.
+async fn locate(
     table: &TableArgs,
     rewrite: &[String],
     store: &StoreArgs,
-    mut opts: RescueOptions,
-    cancel: CancellationToken,
-) -> Result<(Location, Report)> {
+) -> Result<(Location, ScanOptions, String)> {
     let mut scan = ScanOptions {
         metadata: table.metadata.clone(),
         store: store.options(),
@@ -39,12 +39,26 @@ async fn diagnose(
     };
     let token = corecut_core::catalog::token_from_env();
     let loc = corecut_core::catalog::locate(&table.uri, token.as_deref(), &mut scan).await?;
-    opts.source = match &loc {
-        Location::S3 { .. } if !corecut_core::catalog::is_table_url(&table.uri) => {
+    let source = match &loc {
+        Location::S3 { .. } | Location::Azure { .. }
+            if !corecut_core::catalog::is_table_url(&table.uri) =>
+        {
             table.uri.trim().to_string()
         }
         l => l.display_safe(),
     };
+    Ok((loc, scan, source))
+}
+
+async fn diagnose(
+    table: &TableArgs,
+    rewrite: &[String],
+    store: &StoreArgs,
+    mut opts: RescueOptions,
+    cancel: CancellationToken,
+) -> Result<(Location, Report)> {
+    let (loc, scan, source) = locate(table, rewrite, store).await?;
+    opts.source = source;
     let r = rescue::diagnose(&loc, &opts, &scan, cancel).await?;
     Ok((loc, r))
 }
@@ -63,7 +77,7 @@ pub async fn check(
     };
     let mut text = verdict(&r);
     if matches!(r.state, State::Recoverable | State::RowsLost) {
-        text.push_str("\n`corecut rescue` with the same arguments writes a table that opens\n");
+        text.push_str("\n`corecut rescue` with the same arguments writes a table that opens; `corecut undelete` looks for the files among what the storage keeps after deletion\n");
     }
     let mut env = Envelope::ok("check", &r);
     env.probe_telemetry = r.telemetry;
@@ -112,7 +126,7 @@ pub async fn run(
                     "-o must be outside the table: a rescue never writes into it".into(),
                 ));
             }
-            written = write(dir, &r)?;
+            written = write_files(dir, &r.output)?;
             let _ = write!(text, "{}", how_to_open(&r, dir, args.location.as_deref()));
         }
     }
@@ -168,9 +182,9 @@ fn within(dir: &Path, root: &Path) -> bool {
     real(dir).starts_with(real(root))
 }
 
-fn write(dir: &Path, r: &Report) -> Result<Vec<String>> {
+fn write_files(dir: &Path, files: &[(String, bytes::Bytes)]) -> Result<Vec<String>> {
     let mut written = Vec::new();
-    for (rel, b) in &r.output {
+    for (rel, b) in files {
         let path = dir.join(rel);
         let err = |e: std::io::Error| CoreError::io(&path.display().to_string(), e);
         if let Some(up) = path.parent() {
@@ -305,6 +319,161 @@ fn verdict(r: &Report) -> String {
         s.push_str("\nnotes\n");
         for n in &r.notes {
             let _ = writeln!(s, "  {}", one_line(n));
+        }
+    }
+    s
+}
+
+/// `corecut undelete`.
+pub async fn undelete(
+    args: &UndeleteArgs,
+    store: &StoreArgs,
+    cancel: CancellationToken,
+) -> Result<Outcome> {
+    use corecut_core::rescue::undelete::{self, Outcome as Found};
+    let out = args
+        .output
+        .as_deref()
+        .map(|p| std::path::absolute(p).map_err(|e| CoreError::io(&p.display().to_string(), e)))
+        .transpose()?;
+    if let Some(p) = &out {
+        vacant(p)?;
+    }
+    let (loc, scan, source) = locate(&args.table, &[], store).await?;
+    let opts = RescueOptions {
+        source,
+        version: args.snapshot,
+        ..RescueOptions::default()
+    };
+    let reader = corecut_core::probe::reader_for(&loc, &scan.store)?;
+    let cx = corecut_core::probe::ProbeCx::new(
+        corecut_core::probe::Budget::new(scan.max_requests, scan.max_transfer_bytes),
+        cancel,
+    );
+    let u = undelete::undelete(&loc, reader.as_ref(), &opts, &scan, &cx).await?;
+    let mut text = match u.outcome {
+        Found::Undecided => verdict(&u.table),
+        _ => found(&u),
+    };
+    let mut written = Vec::new();
+    if u.script.is_empty() {
+        if u.outcome == Found::Undecided {
+            text.push_str("\nnothing was written\n");
+        }
+    } else if let Some(dir) = &out {
+        written = write_files(dir, &u.script)?;
+        let mut then = format!(
+            "corecut {} {}",
+            if u.outcome == Found::MetadataFirst {
+                "undelete"
+            } else {
+                "check"
+            },
+            shell_word(&args.table.uri)
+        );
+        if let Some(m) = &u.metadata {
+            let _ = write!(then, " --metadata {}", shell_word(m));
+        }
+        if let Some(v) = args.snapshot.filter(|_| u.outcome == Found::MetadataFirst) {
+            let _ = write!(then, " --snapshot {v}");
+        }
+        if u.outcome == Found::MetadataFirst {
+            then.push_str(" -o <another new directory>");
+        }
+        let _ = write!(
+            text,
+            "\nwrote {d}. Look at files.tsv, then run\n  bash {}\nand after it, with the same storage options\n  {}\n",
+            shell_word(&dir.join("restore.sh").display().to_string()),
+            one_line(&then),
+            d = one_line(&dir.display().to_string()),
+        );
+    } else {
+        text.push_str("\nPass -o DIR to write the script that restores them\n");
+    }
+    let mut data = serde_json::to_value(&u).unwrap_or_default();
+    data["written"] = serde_json::json!(written);
+    let mut env = Envelope::ok("undelete", data);
+    env.partial = matches!(
+        u.outcome,
+        Found::Partly | Found::Lost | Found::MetadataFirst
+    );
+    env.probe_telemetry = Some(cx.telemetry.snapshot());
+    Ok(Outcome {
+        env,
+        text,
+        code: match u.outcome {
+            Found::NothingMissing | Found::Restorable | Found::MetadataFirst => exit::OK,
+            Found::Partly | Found::Lost => exit::PARTIAL,
+            Found::Undecided => exit::FINDINGS,
+        },
+    })
+}
+
+fn shell_word(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/:._-@+=,".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+fn found(u: &corecut_core::rescue::undelete::Undelete) -> String {
+    use corecut_core::rescue::undelete::Outcome as Found;
+    let mut s = String::new();
+    let n = u.restore.len();
+    let size = bytes(u.restore_bytes);
+    let _ = match u.outcome {
+        Found::NothingMissing => {
+            writeln!(s, "NOTHING MISSING: every file the table needs is there")
+        }
+        Found::Restorable => writeln!(
+            s,
+            "RESTORABLE: {n} deleted file(s), {size}, bring the whole table back"
+        ),
+        Found::MetadataFirst => writeln!(
+            s,
+            "STEP 1: restore {n} deleted metadata file(s), {size}. This storage lets no one read a deleted file, so which data files are needed shows only after that"
+        ),
+        Found::Partly => writeln!(
+            s,
+            "PARTLY RESTORABLE: {n} deleted file(s), {size}, can come back; what is listed below cannot"
+        ),
+        _ => writeln!(
+            s,
+            "NOT RESTORABLE: {}",
+            if u.store_keeps_deleted {
+                "the storage no longer keeps what is missing"
+            } else {
+                "the storage keeps no deleted files (versioning or soft delete is off, or their time ran out)"
+            }
+        ),
+    };
+    if let Some(t) = u.restore.iter().filter_map(|i| i.expires_ms).min() {
+        let at = corecut_core::rescue::undelete::day(t);
+        let _ = writeln!(s, "the first of them is gone for good on {at}");
+    } else if n > 0 {
+        s.push_str("how long the storage keeps them is not known here: a lifecycle rule may remove them at any time\n");
+    }
+    for i in u.restore.iter().take(SHOWN) {
+        let _ = writeln!(s, "  {} ({})", one_line(&i.path), bytes(i.size));
+    }
+    if n > SHOWN {
+        let _ = writeln!(s, "  … {} more (--json lists all)", n - SHOWN);
+    }
+    if u.outcome == Found::MetadataFirst {
+        for n in &u.table.notes {
+            let _ = writeln!(s, "{}", one_line(n));
+        }
+    } else {
+        s.push_str(if n > 0 {
+            "\nthe table with them back:\n"
+        } else {
+            "\n"
+        });
+        s.push_str(&verdict(&u.table));
+        if n > 0 {
+            s.push_str("earlier versions of the table are not looked at: files only they need stay deleted\n");
         }
     }
     s

@@ -24,6 +24,7 @@ pub mod http;
 pub mod local;
 pub mod sigv4;
 pub mod tail;
+pub mod tokens;
 
 /// Result of a suffix read.
 #[derive(Debug, Clone)]
@@ -43,6 +44,54 @@ pub struct ListEntry {
     pub etag: Option<String>,
 }
 
+/// How a deleted object is brought back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Restore {
+    /// Remove these delete markers (S3).
+    Unmark(Vec<String>),
+    /// Undelete it: it cannot be read before.
+    Undelete,
+    /// The same for a directory, which hides what was in it.
+    Directory,
+    /// Copy the earlier version back.
+    Copy,
+}
+
+/// A deleted object the store still keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gone {
+    pub key: String,
+    pub size: u64,
+    pub created_ms: Option<i64>,
+    pub deleted_ms: Option<i64>,
+    /// When the store lets go of it for good, where it says.
+    pub expires_ms: Option<i64>,
+    /// Its version, generation or deletion id.
+    pub id: String,
+    /// The MD5 of its content in hex, where the store tells.
+    pub md5: Option<String>,
+    pub how: Restore,
+}
+
+impl Gone {
+    /// Whether it can be read without being restored first.
+    pub fn readable(&self) -> bool {
+        matches!(self.how, Restore::Unmark(_) | Restore::Copy)
+    }
+}
+
+/// The deleted objects a store keeps: the last version of each object that
+/// is not there now.
+#[derive(Debug, Clone, Default)]
+pub struct Deleted {
+    /// Whether anything says that the store keeps deleted objects at all.
+    pub kept: bool,
+    pub files: Vec<Gone>,
+    /// A restored object gets a new creation time. `files` then also has the
+    /// deleted versions of objects that are there.
+    pub times_reset: bool,
+}
+
 /// Read-only object access.
 #[async_trait]
 pub trait RangeReader: Send + Sync + fmt::Debug {
@@ -60,6 +109,18 @@ pub trait RangeReader: Send + Sync + fmt::Debug {
     ) -> Result<Bytes>;
     /// List every object below `prefix` (recursive), sorted by key.
     async fn list_prefix(&self, prefix: &str, cx: &ProbeCx) -> Result<Vec<ListEntry>>;
+    /// The deleted objects below `prefix` that the store still keeps.
+    async fn list_deleted(&self, _prefix: &str, _cx: &ProbeCx) -> Result<Deleted> {
+        Err(CoreError::Unsupported(
+            "this storage keeps no deleted files".into(),
+        ))
+    }
+    /// Read a deleted object that is [`Gone::readable`].
+    async fn get_gone(&self, gone: &Gone, _range: Range<u64>, _cx: &ProbeCx) -> Result<Bytes> {
+        Err(CoreError::not_found(&gone.key))
+    }
+    /// A table was found to need `key`, by its listing alone.
+    fn needed(&self, _key: &str) {}
 }
 
 /// Connection options for remote stores.
@@ -85,6 +146,13 @@ pub fn reader_for(loc: &Location, opts: &StoreOptions) -> Result<Arc<dyn RangeRe
     Ok(match loc {
         Location::Local(_) => Arc::new(local::LocalReader),
         Location::S3 { bucket, .. } => Arc::new(http::HttpReader::s3(bucket, opts)?),
+        Location::Gcs { bucket, .. } => Arc::new(http::HttpReader::gcs(bucket, opts)?),
+        Location::Azure {
+            account,
+            suffix,
+            container,
+            ..
+        } => Arc::new(http::HttpReader::azure(account, suffix, container, opts)?),
         Location::Https(url) => Arc::new(http::HttpReader::https(url)?),
         Location::Hf { repo, revision, .. } => {
             Arc::new(http::HttpReader::hugging_face(repo, revision)?)

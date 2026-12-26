@@ -139,7 +139,7 @@ impl Vended {
 /// Environment lookup, injectable for tests.
 pub type EnvFn = fn(&str) -> Option<String>;
 
-fn real_env(k: &str) -> Option<String> {
+pub(super) fn real_env(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.is_empty())
 }
 
@@ -600,9 +600,16 @@ const EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 /// `aws configure export-credentials --profile NAME --format process`.
 async fn export_credentials(program: String, profile: String) -> Result<Credentials> {
     let shown = profile.clone();
-    let out = tokio::task::spawn_blocking(move || run_with_timeout(&program, &profile))
-        .await
-        .map_err(|e| CoreError::Credentials(format!("AWS CLI: {e}")))?;
+    let out = tokio::task::spawn_blocking(move || {
+        let args = ["configure", "export-credentials", "--profile"]
+            .map(str::to_string)
+            .into_iter()
+            .chain([profile, "--format".into(), "process".into()])
+            .collect::<Vec<_>>();
+        command_output(&program, &args)
+    })
+    .await
+    .map_err(|e| CoreError::Credentials(format!("AWS CLI: {e}")))?;
     let fail = |why: String| {
         CoreError::Credentials(crate::redact::scrub(&format!(
             "AWS profile `{shown}` needs a login: {why}. Run `aws sso login --profile {shown}` (or fix the profile) and try again"
@@ -630,18 +637,15 @@ async fn export_credentials(program: String, profile: String) -> Result<Credenti
         .map_err(|_| fail("the AWS CLI returned no credentials".into()))
 }
 
-fn run_with_timeout(program: &str, profile: &str) -> std::io::Result<std::process::Output> {
+/// Run a cloud's command line tool, for at most [`EXPORT_TIMEOUT`].
+pub(super) fn command_output(
+    program: &str,
+    args: &[String],
+) -> std::io::Result<std::process::Output> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = Command::new(program)
-        .args([
-            "configure",
-            "export-credentials",
-            "--profile",
-            profile,
-            "--format",
-            "process",
-        ])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -672,7 +676,7 @@ fn run_with_timeout(program: &str, profile: &str) -> std::io::Result<std::proces
             let _ = child.wait();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "the AWS CLI did not answer within 30 s",
+                "the command did not answer within 30 s",
             ));
         }
         std::thread::sleep(Duration::from_millis(25));

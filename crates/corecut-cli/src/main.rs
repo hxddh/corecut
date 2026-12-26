@@ -127,7 +127,8 @@ pub struct PlanArgs {
 /// The table `check` and `rescue` look at.
 #[derive(Debug, clap::Args, Clone)]
 pub struct TableArgs {
-    /// The table's directory (local path, file://, s3://, hf://) or its URL in
+    /// The table's directory (local path, file://, s3://, gs://,
+    /// abfss://, hf://) or its URL in
     /// an Iceberg REST catalog.
     pub uri: String,
     /// The Iceberg metadata file the catalog names, whether it is there or
@@ -165,6 +166,24 @@ pub struct RescueArgs {
     pub accept_undeleted: bool,
 }
 
+#[derive(Debug, clap::Args, Clone)]
+pub struct UndeleteArgs {
+    #[command(flatten)]
+    pub table: TableArgs,
+    /// Write the restore script to this new directory.
+    #[arg(short, long, value_name = "DIR")]
+    pub output: Option<PathBuf>,
+    /// Bring back this snapshot (Iceberg) or version (Delta, Lance) instead
+    /// of the last one.
+    #[arg(
+        long,
+        visible_alias = "version-id",
+        value_name = "ID",
+        allow_hyphen_values = true
+    )]
+    pub snapshot: Option<i64>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Check that every file a table references exists: exits with 6 when
@@ -176,6 +195,18 @@ pub enum Command {
         /// that was copied from where its metadata says.
         #[arg(long = "rewrite-prefix", value_name = "FROM=TO")]
         rewrite_prefix: Vec<String>,
+        #[command(flatten)]
+        store: StoreArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find a table's deleted files among what the storage still keeps (S3
+    /// versioning, Google Cloud and Azure soft delete), and with -o write a
+    /// script that restores the ones it needs. Corecut restores nothing
+    /// itself.
+    Undelete {
+        #[command(flatten)]
+        args: UndeleteArgs,
         #[command(flatten)]
         store: StoreArgs,
         #[arg(long)]
@@ -194,7 +225,7 @@ pub enum Command {
     },
     /// Probe a dataset and optionally write a .corecut snapshot.
     Scan {
-        /// Local path, file://, s3://, hf://datasets/… or https:// location, or an Iceberg
+        /// Local path, file://, s3://, gs://, abfss://, hf://datasets/… or https:// location, or an Iceberg
         /// REST catalog's table URL (…/v1/{prefix}/namespaces/{ns}/tables/{t};
         /// a bearer token from CORECUT_CATALOG_TOKEN).
         uri: String,

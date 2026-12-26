@@ -255,7 +255,7 @@ fn tools() -> Value {
             "name": "scan_dataset",
             "description": "Probe a Parquet/Iceberg/Lance dataset (footers and metadata only, read-only) and return an archive handle with the overview and findings.",
             "inputSchema": {"type": "object", "properties": with_s3(json!({
-                "uri": {"type": "string", "description": "s3://, https:// or a local path under an allowed root"},
+                "uri": {"type": "string", "description": "s3://, gs://, abfss://, https:// or a local path under an allowed root"},
                 "output": {"type": "string", "description": "Optional .corecut path under an allowed root"},
                 "metadata": {"type": "string", "description": "Explicit Iceberg metadata file"},
                 "max_requests": {"type": "integer", "minimum": 1},
@@ -271,7 +271,7 @@ fn tools() -> Value {
             "name": "check_table",
             "description": "Is every file an Iceberg, Delta or Lance table references there? Says what is missing (metadata, manifests, commits, data and delete files), whether rows are lost and how many. `state`: intact, recoverable (broken, no row lost), rows_lost, or undecided (see `blocked`). Read-only; `corecut rescue` on the command line writes the repaired table.",
             "inputSchema": {"type": "object", "properties": with_s3(json!({
-                "uri": {"type": "string", "description": "The table's directory: s3:// or a local path under an allowed root"},
+                "uri": {"type": "string", "description": "The table's directory: s3://, gs://, abfss:// or a local path under an allowed root"},
                 "metadata": {"type": "string", "description": "The Iceberg metadata file the catalog names, whether it exists or not"}
             })), "required": ["uri"]}
         },
@@ -1094,7 +1094,10 @@ impl Server {
                 self.allowed(p)?;
             }
             Location::Https(u) => refuse_internal_host(u)?,
-            Location::S3 { .. } | Location::Hf { .. } => {}
+            Location::S3 { .. }
+            | Location::Gcs { .. }
+            | Location::Azure { .. }
+            | Location::Hf { .. } => {}
         }
         let metadata = str_arg(args, "metadata").map(str::to_string);
         if let Some(meta) = &metadata {

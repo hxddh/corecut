@@ -1,4 +1,5 @@
-//! HTTP(S), S3 and Hugging Face reader. Only `GET` requests are built here:
+//! HTTP(S), S3, Google Cloud Storage, Azure Blob Storage and Hugging Face
+//! reader. Only `GET` requests are built here:
 //! object reads with `Range`, and listings.
 
 use std::ops::Range;
@@ -12,11 +13,14 @@ use reqwest::header::{CONTENT_RANGE, ETAG, HeaderMap, RETRY_AFTER};
 use reqwest::{Response, StatusCode};
 use url::Url;
 
+use base64::Engine as _;
+
 use super::creds::CredentialChain;
 use super::sigv4::{self, EMPTY_SHA256, SignRequest};
+use super::tokens::{AzureAuth, Cloud, Tokens, shared_key};
 use super::{
-    AimdPermit, InflightGuard, ListEntry, ProbeCx, RangeReader, Reservation, StoreOptions,
-    SuffixRead,
+    AimdPermit, Deleted, Gone, InflightGuard, ListEntry, ProbeCx, RangeReader, Reservation,
+    Restore, StoreOptions, SuffixRead,
 };
 use crate::error::{CoreError, Result};
 use crate::redact::scrub;
@@ -28,6 +32,23 @@ enum Kind {
         endpoint: Url,
         region: String,
         path_style: bool,
+    },
+    /// Read and listed through the S3-compatible API, signed in with a
+    /// Google token.
+    Gcs {
+        bucket: String,
+        endpoint: Url,
+        tokens: Option<Tokens>,
+    },
+    Azure {
+        account: String,
+        container: String,
+        endpoint: Url,
+        /// The store as it is written in addresses.
+        shown: String,
+        auth: AzureAuth,
+        /// Sizes learnt from listings: Azure reads no range from the end.
+        sizes: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     },
     Https {
         url: Url,
@@ -44,6 +65,9 @@ enum Kind {
 
 /// Where Hugging Face repositories are.
 const HF_ENDPOINT: &str = "https://huggingface.co";
+const GCS_ENDPOINT: &str = "https://storage.googleapis.com";
+/// The Blob service version asked for.
+const AZURE_VERSION: &str = "2021-12-02";
 /// Redirects followed for one Hugging Face file.
 const MAX_REDIRECTS: u32 = 4;
 
@@ -55,6 +79,45 @@ pub struct HttpReader {
     kind: Kind,
     creds: Option<Arc<CredentialChain>>,
     anonymous_fallback: AtomicBool,
+}
+
+fn owned(q: &[(&str, &str)]) -> Vec<(String, String)> {
+    q.iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
+}
+
+fn no_s3_endpoint(opts: &StoreOptions) -> Result<()> {
+    if opts.endpoint.is_some() {
+        return Err(CoreError::InvalidArgument(
+            "an endpoint is for S3-compatible stores (s3://)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `endpoint/bucket/key?query`, and its path.
+fn path_style(
+    endpoint: &Url,
+    bucket: &str,
+    key: &str,
+    query: &[(String, String)],
+) -> (Url, String) {
+    let mut path = endpoint.path().trim_end_matches('/').to_string();
+    path.push('/');
+    path.push_str(&sigv4::encode_query(bucket));
+    if !key.is_empty() {
+        path.push('/');
+        path.push_str(&sigv4::encode_path(key));
+    }
+    let mut u = endpoint.clone();
+    u.set_path(&path);
+    let q: Vec<String> = query
+        .iter()
+        .map(|(k, v)| format!("{}={}", sigv4::encode_query(k), sigv4::encode_query(v)))
+        .collect();
+    u.set_query((!q.is_empty()).then(|| q.join("&")).as_deref());
+    (u, path)
 }
 
 fn build_client() -> Result<reqwest::Client> {
@@ -133,6 +196,68 @@ impl HttpReader {
         })
     }
 
+    /// Reader for `gs://bucket/...`. Only `STORAGE_EMULATOR_HOST` names
+    /// another server, which is sent no one's login.
+    pub fn gcs(bucket: &str, opts: &StoreOptions) -> Result<Self> {
+        no_s3_endpoint(opts)?;
+        let emulator = super::creds::real_env("STORAGE_EMULATOR_HOST");
+        let endpoint = match &emulator {
+            Some(e) if e.contains("://") => crate::location::parse_endpoint(e)?,
+            Some(e) => crate::location::parse_endpoint(&format!("http://{e}"))?,
+            None => crate::location::parse_endpoint(GCS_ENDPOINT)?,
+        };
+        Ok(Self {
+            client: build_client()?,
+            kind: Kind::Gcs {
+                bucket: bucket.to_string(),
+                endpoint,
+                tokens: (!opts.anonymous && emulator.is_none())
+                    .then(|| Tokens::new(Cloud::Google, super::creds::real_env)),
+            },
+            creds: None,
+            anonymous_fallback: AtomicBool::new(false),
+        })
+    }
+
+    /// Reader for a container of an Azure account. Only
+    /// `AZURE_STORAGE_BLOB_ENDPOINT` names another server.
+    pub fn azure(
+        account: &str,
+        suffix: &str,
+        container: &str,
+        opts: &StoreOptions,
+    ) -> Result<Self> {
+        no_s3_endpoint(opts)?;
+        let env = super::creds::real_env;
+        let emulator = env("AZURE_STORAGE_BLOB_ENDPOINT");
+        let endpoint = crate::location::parse_endpoint(
+            &emulator
+                .clone()
+                .unwrap_or_else(|| format!("https://{account}.blob.{suffix}")),
+        )?;
+        let auth = if opts.anonymous {
+            AzureAuth::None
+        } else {
+            match AzureAuth::from_env(account, suffix, env)? {
+                AzureAuth::Token(_) if emulator.is_some() => AzureAuth::None,
+                a => a,
+            }
+        };
+        Ok(Self {
+            client: build_client()?,
+            kind: Kind::Azure {
+                account: account.to_string(),
+                container: container.to_string(),
+                endpoint,
+                shown: format!("abfss://{container}@{account}.dfs.{suffix}"),
+                auth,
+                sizes: std::sync::Mutex::default(),
+            },
+            creds: None,
+            anonymous_fallback: AtomicBool::new(false),
+        })
+    }
+
     /// Reader for one HTTPS object; the `key` argument of reads is ignored.
     pub fn https(url: &Url) -> Result<Self> {
         Ok(Self {
@@ -197,6 +322,21 @@ impl HttpReader {
                 );
                 u.set_path(&path);
                 Ok((u, path))
+            }
+            Kind::Gcs {
+                bucket, endpoint, ..
+            } => Ok(path_style(endpoint, bucket, key, query)),
+            Kind::Azure {
+                container,
+                endpoint,
+                auth,
+                ..
+            } => {
+                let mut q = query.to_vec();
+                if let AzureAuth::Sas(s) = auth {
+                    q.extend(s.0.iter().cloned());
+                }
+                Ok(path_style(endpoint, container, key, &q))
             }
             Kind::S3 {
                 bucket,
@@ -276,6 +416,8 @@ impl HttpReader {
             Kind::Https { url } => scrub(url.as_str()),
             Kind::Hf { repo, .. } => format!("hf://datasets/{repo}/{key}"),
             Kind::S3 { bucket, .. } => format!("s3://{bucket}/{key}"),
+            Kind::Gcs { bucket, .. } => format!("gs://{bucket}/{key}"),
+            Kind::Azure { shown, .. } => format!("{shown}/{key}"),
         }
     }
 
@@ -284,7 +426,45 @@ impl HttpReader {
         url: &Url,
         path: &str,
         query: &[(String, String)],
+        headers: &[(&'static str, String)],
     ) -> Result<Vec<(&'static str, String)>> {
+        let bearer = |t: Option<String>| {
+            if t.is_none() {
+                self.anonymous_fallback.store(true, Ordering::SeqCst);
+            }
+            t.map(|t| ("authorization", format!("Bearer {t}")))
+        };
+        match &self.kind {
+            Kind::Gcs { tokens, .. } => {
+                let t = match tokens {
+                    Some(t) => bearer(t.get().await?),
+                    None => None,
+                };
+                return Ok(t.into_iter().collect());
+            }
+            Kind::Azure { account, auth, .. } => {
+                let mut h = vec![("x-ms-version", AZURE_VERSION.to_string())];
+                match auth {
+                    AzureAuth::None | AzureAuth::Sas(_) => {}
+                    AzureAuth::Token(t) => h.extend(bearer(t.get().await?)),
+                    AzureAuth::Key(k) => {
+                        let now = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT");
+                        h.push(("x-ms-date", now.to_string()));
+                        let of = |n: &str| {
+                            headers
+                                .iter()
+                                .find(|(k, _)| *k == n)
+                                .map_or("", |(_, v)| v.as_str())
+                        };
+                        let a =
+                            shared_key(account, &k.0, path, query, &h, of("range"), of("if-match"));
+                        h.push(("authorization", a));
+                    }
+                }
+                return Ok(h);
+            }
+            _ => {}
+        }
         if let Kind::Hf {
             token: Some(t),
             endpoint,
@@ -369,7 +549,7 @@ impl HttpReader {
             let reservation = cx.budget.reserve(reserve)?;
             let guard = InflightGuard::new(&cx.telemetry);
             let mut req = self.client.get(url.clone());
-            for (k, v) in self.auth_headers(&url, &path, query).await? {
+            for (k, v) in self.auth_headers(&url, &path, query, headers).await? {
                 req = req.header(k, v);
             }
             for (k, v) in headers {
@@ -586,6 +766,388 @@ fn parse_hf_tree(body: &[u8], prefix: &str) -> Result<Vec<ListEntry>> {
         .collect())
 }
 
+/// A version of an S3 object, or a delete marker.
+struct StoredVersion {
+    marker: bool,
+    latest: bool,
+    entry: ListEntry,
+    id: String,
+}
+
+/// Every version and marker of a page of `ListObjectVersions`, as listed.
+fn parse_versions_page(xml: &str) -> Vec<StoredVersion> {
+    let url_encoded = xml_tag(xml, "EncodingType").is_some_and(|v| v.trim() == "url");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    loop {
+        let (v, m) = (rest.find("<Version>"), rest.find("<DeleteMarker>"));
+        let (at, name, marker) = match (v, m) {
+            (Some(v), Some(m)) if m < v => (m, "DeleteMarker", true),
+            (Some(v), _) => (v, "Version", false),
+            (None, Some(m)) => (m, "DeleteMarker", true),
+            (None, None) => break,
+        };
+        let close = format!("</{name}>");
+        let from = at + name.len() + 2;
+        let Some(len) = rest[from..].find(&close) else {
+            break;
+        };
+        let block = &rest[from..from + len];
+        rest = &rest[from + len + close.len()..];
+        let (Some(key), Some(id)) = (xml_tag(block, "Key"), xml_tag(block, "VersionId")) else {
+            continue;
+        };
+        let key = xml_unescape(key);
+        out.push(StoredVersion {
+            marker,
+            latest: xml_tag(block, "IsLatest").is_some_and(|v| v.trim() == "true"),
+            entry: ListEntry {
+                key: if url_encoded {
+                    url_decode_key(&key)
+                } else {
+                    key
+                },
+                size: xml_tag(block, "Size")
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0),
+                mtime_ms: xml_tag(block, "LastModified").and_then(millis),
+                etag: xml_tag(block, "ETag").map(xml_unescape),
+            },
+            id: xml_unescape(id),
+        });
+    }
+    out
+}
+
+/// A deleted object of a page of Google's JSON listing.
+fn gcs_gone(v: &serde_json::Value) -> Option<Gone> {
+    let s = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
+    let soft = s("softDeleteTime").is_some();
+    Some(Gone {
+        key: s("name")?.to_string(),
+        size: s("size")?.parse().ok()?,
+        created_ms: s("timeCreated").and_then(millis),
+        deleted_ms: Some(
+            s("softDeleteTime")
+                .or_else(|| s("timeDeleted"))
+                .and_then(millis)?,
+        ),
+        expires_ms: s("hardDeleteTime").and_then(millis),
+        id: s("generation")?.to_string(),
+        md5: s("md5Hash")
+            .and_then(|h| base64::engine::general_purpose::STANDARD.decode(h).ok())
+            .map(hex::encode),
+        how: if soft {
+            Restore::Undelete
+        } else {
+            Restore::Copy
+        },
+    })
+}
+
+impl HttpReader {
+    /// A listing page's text; the error of a refused one.
+    async fn page_text(
+        &self,
+        url: Url,
+        path: String,
+        q: &[(String, String)],
+        prefix: &str,
+        cx: &ProbeCx,
+    ) -> Result<String> {
+        let mut attempt = 0u32;
+        loop {
+            cx.telemetry.add(&cx.telemetry.list, 1);
+            let inflight = self
+                .send_to(url.clone(), path.clone(), prefix, q, &[], 0, cx)
+                .await?;
+            let st = inflight.resp.status();
+            if !st.is_success() {
+                drop(inflight);
+                return Err(self.status_error(st, prefix));
+            }
+            match inflight.read(64 << 20, cx).await? {
+                Body::Complete(b) => return Ok(String::from_utf8_lossy(&b).into_owned()),
+                Body::Overflow => {
+                    return Err(CoreError::corrupt("http", prefix, "listing page too large"));
+                }
+                Body::Interrupted { err, .. } if attempt >= cx.retry.max_retries => {
+                    return Err(err);
+                }
+                Body::Interrupted { .. } => {
+                    cx.telemetry.add(&cx.telemetry.retries, 1);
+                    cx.sleep(cx.retry.delay(attempt, None)).await?;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// Deleted objects of a versioned bucket: those whose newest version is
+    /// a delete marker.
+    async fn deleted_s3(&self, prefix: &str, cx: &ProbeCx) -> Result<Deleted> {
+        let mut all: Vec<StoredVersion> = Vec::new();
+        let mut at: Option<(String, String)> = None;
+        loop {
+            let mut q = owned(&[
+                ("versions", ""),
+                ("encoding-type", "url"),
+                ("prefix", prefix),
+            ]);
+            if let Some((k, v)) = &at {
+                q.push(("key-marker".into(), k.clone()));
+                q.push(("version-id-marker".into(), v.clone()));
+            }
+            let (url, path) = self.object_url("", &q)?;
+            let xml = self.page_text(url, path, &q, prefix, cx).await?;
+            all.extend(parse_versions_page(&xml));
+            if xml_tag(&xml, "IsTruncated").map(str::trim) != Some("true") {
+                break;
+            }
+            let encoded = xml_tag(&xml, "EncodingType").is_some_and(|v| v.trim() == "url");
+            let next = xml_tag(&xml, "NextKeyMarker").map(|k| {
+                let k = xml_unescape(k);
+                (
+                    if encoded { url_decode_key(&k) } else { k },
+                    xml_tag(&xml, "NextVersionIdMarker")
+                        .map(xml_unescape)
+                        .unwrap_or_default(),
+                )
+            });
+            if next.is_none() || next == at {
+                return Err(CoreError::corrupt("s3", prefix, "repeated listing page"));
+            }
+            at = next;
+        }
+        // Versions other than `null` exist only where versioning was on.
+        let kept = all.iter().any(|v| v.marker || v.id != "null");
+        // Newest first within a key; some servers list the markers apart.
+        all.sort_by(|a, b| a.entry.key.cmp(&b.entry.key));
+        let mut out = Vec::new();
+        for of in all.chunk_by(|a, b| a.entry.key == b.entry.key) {
+            if !of.iter().any(|v| v.marker && v.latest) {
+                continue;
+            }
+            let Some(at) = of.iter().position(|v| !v.marker) else {
+                continue;
+            };
+            let data = &of[at];
+            // Every marker over the version. One below it hides nothing.
+            let markers: Vec<&StoredVersion> = of
+                .iter()
+                .enumerate()
+                .filter(|(i, v)| v.marker && (*i < at || v.entry.mtime_ms >= data.entry.mtime_ms))
+                .map(|(_, v)| v)
+                .collect();
+            out.push(Gone {
+                key: data.entry.key.clone(),
+                size: data.entry.size,
+                created_ms: data.entry.mtime_ms,
+                deleted_ms: markers.iter().filter_map(|m| m.entry.mtime_ms).min(),
+                expires_ms: None,
+                id: data.id.clone(),
+                md5: None,
+                how: Restore::Unmark(markers.iter().map(|m| m.id.clone()).collect()),
+            });
+        }
+        Ok(Deleted {
+            kept,
+            files: out,
+            times_reset: false,
+        })
+    }
+
+    /// Soft-deleted and noncurrent objects of a Google bucket.
+    async fn deleted_gcs(&self, prefix: &str, cx: &ProbeCx) -> Result<Deleted> {
+        let Kind::Gcs {
+            bucket, endpoint, ..
+        } = &self.kind
+        else {
+            return Ok(Deleted::default());
+        };
+        let mut files: Vec<Gone> = Vec::new();
+        let mut kept = false;
+        for which in ["softDeleted", "versions"] {
+            let mut token: Option<String> = None;
+            loop {
+                let mut q = owned(&[(which, "true"), ("prefix", prefix), ("maxResults", "1000")]);
+                if let Some(t) = &token {
+                    q.push(("pageToken".into(), t.clone()));
+                }
+                let (mut url, _) = path_style(endpoint, bucket, "", &q);
+                let path = format!("/storage/v1/b/{}/o", sigv4::encode_query(bucket));
+                url.set_path(&path);
+                let text = match self.page_text(url, path, &q, prefix, cx).await {
+                    Ok(t) => t,
+                    // The bucket has no soft delete.
+                    Err(CoreError::Http { status: 400, .. })
+                        if which == "softDeleted" && token.is_none() =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let v: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|_| CoreError::corrupt("gcs", prefix, "not a listing"))?;
+                kept |= which == "softDeleted";
+                files.extend(
+                    v.get("items")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(gcs_gone),
+                );
+                let next = v
+                    .get("nextPageToken")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                if next.is_none() {
+                    break;
+                }
+                if next == token {
+                    return Err(CoreError::corrupt("gcs", prefix, "repeated listing page"));
+                }
+                token = next;
+            }
+        }
+        kept |= !files.is_empty();
+        Ok(Deleted {
+            kept,
+            files: newest(files),
+            times_reset: true,
+        })
+    }
+
+    /// Soft-deleted blobs and earlier versions in an Azure container.
+    async fn deleted_azure(&self, prefix: &str, cx: &ProbeCx) -> Result<Deleted> {
+        let mut files = Vec::new();
+        let mut live = std::collections::HashSet::new();
+        // A flat account lists them among the others; one with directories
+        // only on their own.
+        let mut ways = vec![
+            ("showonly", "deleted"),
+            ("include", "deleted"),
+            ("include", "deleted,versions"),
+        ];
+        let mut how = ways.pop().unwrap_or_default();
+        let mut listed = false;
+        let mut token: Option<String> = None;
+        loop {
+            let mut q = owned(&[
+                ("restype", "container"),
+                ("comp", "list"),
+                ("prefix", prefix),
+                how,
+            ]);
+            if let Some(t) = &token {
+                q.push(("marker".into(), t.clone()));
+            }
+            let (url, path) = self.object_url("", &q)?;
+            let xml = match self.page_text(url, path, &q, prefix, cx).await {
+                Ok(x) => x,
+                Err(
+                    e @ CoreError::Http {
+                        status: 400 | 409, ..
+                    },
+                ) if token.is_none() => match ways.pop() {
+                    Some(w) => {
+                        how = w;
+                        continue;
+                    }
+                    None if listed => break,
+                    None => return Err(e),
+                },
+                Err(e) => return Err(e),
+            };
+            listed = true;
+            for b in xml_blocks(&xml, "Blob") {
+                let Some(e) = azure_entry(b) else { continue };
+                let is = |k: &str| xml_tag(b, k) == Some("true");
+                let version = xml_tag(b, "VersionId").map(xml_unescape);
+                if xml_tag(b, "Snapshot").is_some() {
+                    continue;
+                }
+                let time = |k: &str| {
+                    xml_tag(b, k)
+                        .and_then(|t| chrono::DateTime::parse_from_rfc2822(t.trim()).ok())
+                        .map(|d| d.timestamp_millis())
+                };
+                let how = if is("Deleted") {
+                    // A version deleted on its own comes back with the blob
+                    // but never as its current one.
+                    if version.is_some() && !is("IsCurrentVersion") {
+                        continue;
+                    }
+                    if xml_tag(b, "ResourceType") == Some("directory") {
+                        Restore::Directory
+                    } else {
+                        Restore::Undelete
+                    }
+                } else if version.is_some() && !is("IsCurrentVersion") {
+                    Restore::Copy
+                } else {
+                    live.insert(e.key);
+                    continue;
+                };
+                let deleted_ms = time("DeletedTime");
+                files.push(Gone {
+                    created_ms: e.mtime_ms.or_else(|| time("Creation-Time")),
+                    expires_ms: deleted_ms
+                        .zip(
+                            xml_tag(b, "RemainingRetentionDays")
+                                .and_then(|d| d.trim().parse::<i64>().ok()),
+                        )
+                        .map(|(_, days)| chrono::Utc::now().timestamp_millis() + days * 86_400_000),
+                    deleted_ms,
+                    id: xml_tag(b, "DeletionId")
+                        .map(xml_unescape)
+                        .or(version)
+                        .unwrap_or_default(),
+                    key: e.key,
+                    size: e.size,
+                    md5: None,
+                    how,
+                });
+            }
+            let next = xml_tag(&xml, "NextMarker")
+                .map(xml_unescape)
+                .filter(|t| !t.is_empty());
+            if next.is_none() {
+                let soft = |g: &Gone| g.how != Restore::Copy;
+                if how.0 == "showonly" || files.iter().any(soft) {
+                    break;
+                }
+                how = ("showonly", "deleted");
+                ways.clear();
+                token = None;
+                continue;
+            }
+            if next == token {
+                return Err(CoreError::corrupt("azure", prefix, "repeated listing page"));
+            }
+            token = next;
+        }
+        files.retain(|g| !live.contains(&g.key));
+        Ok(Deleted {
+            kept: !files.is_empty(),
+            files: newest(files),
+            times_reset: false,
+        })
+    }
+}
+
+/// The last deleted version of each object.
+fn newest(mut files: Vec<Gone>) -> Vec<Gone> {
+    files.sort_by(|a, b| {
+        a.key
+            .cmp(&b.key)
+            .then(b.created_ms.cmp(&a.created_ms))
+            .then(b.deleted_ms.cmp(&a.deleted_ms))
+    });
+    files.dedup_by(|a, b| a.key == b.key);
+    files
+}
+
 fn header_str(h: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
     h.get(name)?.to_str().ok().map(str::to_string)
 }
@@ -598,9 +1160,11 @@ impl HttpReader {
     /// Fetch the rest of `span` after a body broke off with `got` bytes:
     /// the remaining range only, pinned to `etag`, with the same backoff
     /// and attempt cap as status retries.
+    #[allow(clippy::too_many_arguments)]
     async fn resume(
         &self,
         key: &str,
+        query: &[(String, String)],
         span: Range<u64>,
         got: Bytes,
         etag: Option<&str>,
@@ -624,7 +1188,7 @@ impl HttpReader {
                 headers.push(("if-match", e.to_string()));
             }
             cx.telemetry.add(&cx.telemetry.get, 1);
-            let inflight = self.send(key, &[], &headers, span.end - from, cx).await?;
+            let inflight = self.send(key, query, &headers, span.end - from, cx).await?;
             let st = inflight.resp.status();
             if st != StatusCode::PARTIAL_CONTENT {
                 drop(inflight);
@@ -670,6 +1234,177 @@ impl HttpReader {
             }
         }
         Ok(buf.freeze())
+    }
+
+    /// A range of an object, or of the version of it that `query` names.
+    async fn range_of(
+        &self,
+        key: &str,
+        query: &[(String, String)],
+        range: Range<u64>,
+        if_match: Option<&str>,
+        cx: &ProbeCx,
+    ) -> Result<Bytes> {
+        if range.start >= range.end {
+            return Ok(Bytes::new());
+        }
+        cx.telemetry.add(&cx.telemetry.get, 1);
+        let len = range.end - range.start;
+        let mut headers = vec![("range", format!("bytes={}-{}", range.start, range.end - 1))];
+        if let Some(e) = if_match {
+            headers.push(("if-match", e.to_string()));
+        }
+        let inflight = self.send(key, query, &headers, len, cx).await?;
+        let st = inflight.resp.status();
+        let etag = if_match
+            .map(str::to_string)
+            .or_else(|| header_str(inflight.resp.headers(), ETAG));
+        match st {
+            StatusCode::PARTIAL_CONTENT => {
+                let b = match inflight.read(len, cx).await? {
+                    Body::Complete(b) => b,
+                    Body::Overflow => Bytes::new(),
+                    Body::Interrupted { got, err } => {
+                        self.resume(key, query, range.clone(), got, etag.as_deref(), err, cx)
+                            .await?
+                    }
+                };
+                if b.len() as u64 == len {
+                    Ok(b)
+                } else {
+                    Err(CoreError::corrupt(
+                        "http",
+                        &self.display_key(key),
+                        "short or long range body",
+                    ))
+                }
+            }
+            StatusCode::OK => {
+                let whole = range.start == 0 && inflight.resp.content_length() == Some(len);
+                if !whole {
+                    cx.telemetry.range_ignored.store(true, Ordering::SeqCst);
+                    drop(inflight);
+                    return Err(CoreError::RangeIgnored(self.display_key(key)));
+                }
+                match inflight.read(len, cx).await? {
+                    Body::Complete(b) if b.len() as u64 == len => Ok(b),
+                    Body::Complete(_) => Err(CoreError::corrupt(
+                        "http",
+                        &self.display_key(key),
+                        "short 200 range body",
+                    )),
+                    Body::Overflow => Err(CoreError::RangeIgnored(self.display_key(key))),
+                    // A server that ignores Range cannot resume a body.
+                    Body::Interrupted { err, .. } => Err(err),
+                }
+            }
+            other => {
+                drop(inflight);
+                Err(self.status_error(other, key))
+            }
+        }
+    }
+
+    /// The end of an Azure object: by its listed size, else from its start,
+    /// which tells the size.
+    async fn azure_suffix(&self, key: &str, n: u64, cx: &ProbeCx) -> Result<SuffixRead> {
+        let known = match &self.kind {
+            Kind::Azure { sizes, .. } => sizes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(key)
+                .copied(),
+            _ => None,
+        };
+        let n = n.max(1);
+        let mut at = known.map_or(0..n, |s| s.saturating_sub(n)..s.max(1));
+        for _ in 0..3 {
+            cx.telemetry.add(&cx.telemetry.get, 1);
+            let want = at.end - at.start;
+            let range = format!("bytes={}-{}", at.start, at.end - 1);
+            let inflight = self.send(key, &[], &[("range", range)], want, cx).await?;
+            let st = inflight.resp.status();
+            let headers = inflight.resp.headers().clone();
+            let etag = header_str(&headers, ETAG);
+            if st == StatusCode::RANGE_NOT_SATISFIABLE {
+                drop(inflight);
+                if at.start > 0 {
+                    // Shorter than its listing said.
+                    at = 0..n;
+                    continue;
+                }
+                return Ok(SuffixRead {
+                    bytes: Bytes::new(),
+                    total_size: 0,
+                    etag,
+                });
+            }
+            if !st.is_success() {
+                drop(inflight);
+                return Err(self.status_error(st, key));
+            }
+            let total = header_str(&headers, CONTENT_RANGE)
+                .and_then(|v| parse_content_range(&v))
+                .and_then(|(_, t)| t)
+                .ok_or_else(|| {
+                    CoreError::corrupt("http", &self.display_key(key), "no Content-Range total")
+                })?;
+            if at.end.min(total) == total && at.start <= total.saturating_sub(n) {
+                let bytes = match inflight.read(want, cx).await? {
+                    Body::Complete(b) => b,
+                    Body::Overflow => {
+                        return Err(CoreError::corrupt(
+                            "http",
+                            &self.display_key(key),
+                            "206 body longer than requested",
+                        ));
+                    }
+                    Body::Interrupted { got, err } => {
+                        self.resume(key, &[], at.start..total, got, etag.as_deref(), err, cx)
+                            .await?
+                    }
+                };
+                let from = bytes.len().saturating_sub(n as usize);
+                return Ok(SuffixRead {
+                    bytes: bytes.slice(from..),
+                    total_size: total,
+                    etag,
+                });
+            }
+            drop(inflight);
+            at = total.saturating_sub(n)..total;
+        }
+        Err(CoreError::ObjectChanged(scrub(&self.display_key(key))))
+    }
+
+    /// The query of a listing page: `token` continues an earlier one.
+    fn list_query(
+        &self,
+        prefix: &str,
+        delimited: bool,
+        token: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let azure = matches!(self.kind, Kind::Azure { .. });
+        let mut q: Vec<(&str, &str)> = if azure {
+            vec![("restype", "container"), ("comp", "list")]
+        } else {
+            vec![("list-type", "2"), ("encoding-type", "url")]
+        };
+        q.push(("prefix", prefix));
+        if delimited {
+            q.push(("delimiter", "/"));
+        }
+        if let Some(t) = token {
+            q.push((
+                if azure {
+                    "marker"
+                } else {
+                    "continuation-token"
+                },
+                t,
+            ));
+        }
+        owned(&q)
     }
 
     /// Every file below `prefix` of a Hugging Face repository. A directory
@@ -775,7 +1510,18 @@ impl HttpReader {
                 return Err(self.status_error(st, prefix));
             }
             match inflight.read(64 << 20, cx).await? {
-                Body::Complete(b) => return Ok(parse_list_page(&String::from_utf8_lossy(&b))),
+                Body::Complete(b) => {
+                    let text = String::from_utf8_lossy(&b);
+                    let Kind::Azure { sizes, .. } = &self.kind else {
+                        return Ok(parse_list_page(&text));
+                    };
+                    let page = parse_azure_page(&text);
+                    let mut known = sizes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    known.extend(page.entries.iter().map(|e| (e.key.clone(), e.size)));
+                    return Ok(page);
+                }
                 Body::Overflow => {
                     return Err(CoreError::corrupt("s3", prefix, "listing page too large"));
                 }
@@ -804,17 +1550,7 @@ impl HttpReader {
         let mut token: Option<String> = None;
         let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {
-            let mut q = vec![
-                ("list-type".to_string(), "2".to_string()),
-                ("prefix".to_string(), prefix.to_string()),
-                ("encoding-type".to_string(), "url".to_string()),
-            ];
-            if delimited {
-                q.push(("delimiter".to_string(), "/".to_string()));
-            }
-            if let Some(t) = &token {
-                q.push(("continuation-token".to_string(), t.clone()));
-            }
+            let q = self.list_query(prefix, delimited, token.as_deref());
             let page = self.list_page(&q, prefix, cx).await?;
             entries.extend(page.entries);
             prefixes.extend(page.prefixes);
@@ -859,6 +1595,9 @@ impl HttpReader {
 #[async_trait]
 impl RangeReader for HttpReader {
     async fn get_suffix(&self, key: &str, n: u64, cx: &ProbeCx) -> Result<SuffixRead> {
+        if matches!(self.kind, Kind::Azure { .. }) {
+            return self.azure_suffix(key, n, cx).await;
+        }
         cx.telemetry.add(&cx.telemetry.get, 1);
         let inflight = self
             .send(key, &[], &[("range", format!("bytes=-{n}"))], n, cx)
@@ -889,7 +1628,7 @@ impl RangeReader for HttpReader {
                     }
                     Body::Interrupted { got, err } => match start {
                         Some(start) if start < total && total - start <= n => {
-                            self.resume(key, start..total, got, etag.as_deref(), err, cx)
+                            self.resume(key, &[], start..total, got, etag.as_deref(), err, cx)
                                 .await?
                         }
                         _ => return Err(err),
@@ -958,64 +1697,28 @@ impl RangeReader for HttpReader {
         if_match: Option<&str>,
         cx: &ProbeCx,
     ) -> Result<Bytes> {
-        if range.start >= range.end {
-            return Ok(Bytes::new());
+        self.range_of(key, &[], range, if_match, cx).await
+    }
+    async fn list_deleted(&self, prefix: &str, cx: &ProbeCx) -> Result<Deleted> {
+        match &self.kind {
+            Kind::S3 { .. } => self.deleted_s3(prefix, cx).await,
+            Kind::Gcs { .. } => self.deleted_gcs(prefix, cx).await,
+            Kind::Azure { .. } => self.deleted_azure(prefix, cx).await,
+            _ => Err(CoreError::Unsupported(
+                "this storage keeps no deleted files".into(),
+            )),
         }
-        cx.telemetry.add(&cx.telemetry.get, 1);
-        let len = range.end - range.start;
-        let mut headers = vec![("range", format!("bytes={}-{}", range.start, range.end - 1))];
-        if let Some(e) = if_match {
-            headers.push(("if-match", e.to_string()));
-        }
-        let inflight = self.send(key, &[], &headers, len, cx).await?;
-        let st = inflight.resp.status();
-        let etag = if_match
-            .map(str::to_string)
-            .or_else(|| header_str(inflight.resp.headers(), ETAG));
-        match st {
-            StatusCode::PARTIAL_CONTENT => {
-                let b = match inflight.read(len, cx).await? {
-                    Body::Complete(b) => b,
-                    Body::Overflow => Bytes::new(),
-                    Body::Interrupted { got, err } => {
-                        self.resume(key, range.clone(), got, etag.as_deref(), err, cx)
-                            .await?
-                    }
-                };
-                if b.len() as u64 == len {
-                    Ok(b)
-                } else {
-                    Err(CoreError::corrupt(
-                        "http",
-                        &self.display_key(key),
-                        "short or long range body",
-                    ))
-                }
-            }
-            StatusCode::OK => {
-                let whole = range.start == 0 && inflight.resp.content_length() == Some(len);
-                if !whole {
-                    cx.telemetry.range_ignored.store(true, Ordering::SeqCst);
-                    drop(inflight);
-                    return Err(CoreError::RangeIgnored(self.display_key(key)));
-                }
-                match inflight.read(len, cx).await? {
-                    Body::Complete(b) if b.len() as u64 == len => Ok(b),
-                    Body::Complete(_) => Err(CoreError::corrupt(
-                        "http",
-                        &self.display_key(key),
-                        "short 200 range body",
-                    )),
-                    Body::Overflow => Err(CoreError::RangeIgnored(self.display_key(key))),
-                    // A server that ignores Range cannot resume a body.
-                    Body::Interrupted { err, .. } => Err(err),
-                }
-            }
-            other => {
-                drop(inflight);
-                Err(self.status_error(other, key))
-            }
-        }
+    }
+
+    async fn get_gone(&self, gone: &Gone, range: Range<u64>, cx: &ProbeCx) -> Result<Bytes> {
+        let name = match &self.kind {
+            Kind::S3 { .. } => "versionId",
+            Kind::Gcs { .. } => "generation",
+            Kind::Azure { .. } => "versionid",
+            _ => return Err(CoreError::not_found(&self.display_key(&gone.key))),
+        };
+        self.range_of(&gone.key, &owned(&[(name, &gone.id)]), range, None, cx)
+            .await
     }
 
     /// A prefix whose first page is not truncated is that one page.
@@ -1035,11 +1738,7 @@ impl RangeReader for HttpReader {
         }
         // One plain page first: a prefix that fits in it (most tables'
         // metadata, small tables) costs a single request.
-        let q = vec![
-            ("list-type".to_string(), "2".to_string()),
-            ("prefix".to_string(), prefix.to_string()),
-            ("encoding-type".to_string(), "url".to_string()),
-        ];
+        let q = self.list_query(prefix, false, None);
         let first = self.list_page(&q, prefix, cx).await?;
         if !first.truncated {
             let mut out = first.entries;
@@ -1132,6 +1831,73 @@ fn url_decode_key(s: &str) -> String {
     percent_encoding::percent_decode_str(&s)
         .decode_utf8_lossy()
         .into_owned()
+}
+
+fn millis(rfc3339: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(rfc3339.trim())
+        .ok()
+        .map(|d| d.timestamp_millis())
+}
+
+/// The bodies of each `<name>` element of `xml`.
+fn xml_blocks<'a>(xml: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
+    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+    let mut rest = xml;
+    std::iter::from_fn(move || {
+        let from = rest.find(&open)? + open.len();
+        let to = from + rest[from..].find(&close)?;
+        let body = &rest[from..to];
+        rest = &rest[to + close.len()..];
+        Some(body)
+    })
+}
+
+fn azure_name(block: &str) -> Option<String> {
+    if let Some(n) = xml_tag(block, "Name") {
+        return Some(xml_unescape(n));
+    }
+    // A name XML cannot hold is percent-encoded, and says so.
+    let at = block.find("<Name Encoded=\"true\">")? + "<Name Encoded=\"true\">".len();
+    let end = at + block[at..].find("</Name>")?;
+    Some(
+        percent_encoding::percent_decode_str(&block[at..end])
+            .decode_utf8_lossy()
+            .into_owned(),
+    )
+}
+
+fn azure_entry(block: &str) -> Option<ListEntry> {
+    let rfc2822 = |t: &str| {
+        chrono::DateTime::parse_from_rfc2822(t.trim())
+            .ok()
+            .map(|d| d.timestamp_millis())
+    };
+    Some(ListEntry {
+        key: azure_name(block)?,
+        size: xml_tag(block, "Content-Length")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0),
+        mtime_ms: xml_tag(block, "Last-Modified").and_then(rfc2822),
+        etag: xml_tag(block, "Etag").map(xml_unescape),
+    })
+}
+
+/// Parse a page of Azure's `List Blobs`; directories are left out.
+fn parse_azure_page(xml: &str) -> ListPage {
+    let next = xml_tag(xml, "NextMarker")
+        .map(xml_unescape)
+        .filter(|t| !t.is_empty());
+    ListPage {
+        truncated: next.is_some(),
+        next_token: next,
+        entries: xml_blocks(xml, "Blob")
+            .filter(|b| xml_tag(b, "ResourceType") != Some("directory"))
+            .filter_map(azure_entry)
+            .collect(),
+        prefixes: xml_blocks(xml, "BlobPrefix")
+            .filter_map(azure_name)
+            .collect(),
+    }
 }
 
 /// Parse a `ListObjectsV2` XML response. Keys and prefixes are decoded when
