@@ -187,7 +187,8 @@ pub struct UndeleteArgs {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Check that every file a table references exists: exits with 6 when
-    /// one is missing, for a scheduled job.
+    /// one is missing, for a scheduled job. Give a directory of tables, or
+    /// an Iceberg REST catalog's namespaces, to check every table in it.
     Check {
         #[command(flatten)]
         table: TableArgs,

@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Check a whole warehouse: every broken table found, no whole one accused.
+
+pyiceberg, delta-rs and pylance write tables, which are put side by side in S3
+(moto), Google Cloud Storage and Azure (clouds.py) and on disk, among files of
+no table. Some lose a file their current version needs, some only what it does
+not. `corecut check` of the directory, and of an Iceberg REST catalog, must
+name the first and not the others, judge each as a check of it alone does, and
+say which tables it could not read.
+
+    warehouse.py --corecut target/debug/corecut
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import warnings
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+import clouds
+import undelete
+from home import HOME
+from undelete import Fake, MotoServer, address, clock, fail, upload
+
+warnings.filterwarnings("ignore")
+WH = "ware house"
+
+
+def check(uri, *args):
+    p = subprocess.run([ARGS.corecut, "check", uri, "--json", *args], capture_output=True, text=True, env=ENV)
+    if not p.stdout.strip():
+        return p.returncode, {}, p.stderr
+    out = json.loads(p.stdout)
+    return p.returncode, out.get("data") or {}, (out.get("error") or {}).get("message", "")
+
+
+# -- tables ----------------------------------------------------------------
+# Each writer makes one table at a time below `root`, and returns the files its
+# current version needs, by what they are, and those it does not need.
+
+def iceberg(root, at, name):
+    """`at`: the address the table believes to be at."""
+    import pyarrow as pa
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    HOME.update(root=root, at=at)
+    # Its files go to `root`, and say they are at `at`.
+    cat = SqlCatalog("w", uri="sqlite:///:memory:", warehouse=at, **{"py-io-impl": "home.Mapped"})
+    cat.create_namespace("db")
+    rows = lambda lo: pa.table({"id": pa.array(range(lo, lo + 50), pa.int64())})
+    t = cat.create_table(f"db.t{abs(hash(name))}", rows(0).schema, location=f"{at}/{name}")
+    t.append(rows(0))
+    old = [f.file.file_path for f in t.scan().plan_files()]
+    t.overwrite(rows(100))
+    t.append(rows(200))
+    snap = t.current_snapshot()
+    key = lambda uri: uri[len(at) + 1:]
+    need = {
+        "head": [key(t.metadata_location)],
+        "log": [key(snap.manifest_list), *(key(m.manifest_path) for m in snap.manifests(t.io) if m.added_files_count)],
+        "data": [key(f.file.file_path) for f in t.scan().plan_files()],
+    }
+    return need, [key(f) for f in old]
+
+
+def delta(root, at, name):
+    import pyarrow as pa
+    from deltalake import DeltaTable, write_deltalake
+
+    path = f"{root}/{name}"
+    rows = lambda lo: pa.table({"id": list(range(lo, lo + 50))})
+    data = lambda: {os.path.relpath(p, root) for p in glob.glob(f"{glob.escape(path)}/*.parquet")}
+    write_deltalake(path, rows(0))
+    old = data()
+    write_deltalake(path, rows(100), mode="overwrite")
+    write_deltalake(path, rows(200), mode="append")
+    DeltaTable(path).create_checkpoint()
+    write_deltalake(path, rows(300), mode="append")
+    write_deltalake(path, rows(400), mode="append")
+    log = f"{name}/_delta_log/"
+    # That the last commit ever was, nothing else tells: delta-rs keeps no sums.
+    return {"log": [f"{log}{3:020}.json"], "data": sorted(data() - old)}, sorted(old)
+
+
+def lance(root, at, name):
+    import lance as ln
+    import pyarrow as pa
+
+    path = f"{root}/{name}"
+    rows = lambda lo: pa.table({"id": list(range(lo, lo + 50))})
+    data = lambda: {os.path.relpath(p, root) for p in glob.glob(f"{glob.escape(path)}/data/*")}
+    ln.write_dataset(rows(0), path)
+    old = data()
+    ln.write_dataset(rows(100), path, mode="overwrite")
+    ln.write_dataset(rows(200), path, mode="append")
+    ln.dataset(path).delete("id = 105")
+    ln.dataset(path).create_branch("dev")
+    live = {f"{name}/data/{f.path}" for fr in ln.dataset(path).get_fragments() for f in fr.data_files()}
+    newest = lambda k: 2 ** 64 - 1 - int(k) if len(k) == 20 else int(k)
+    heads = glob.glob(f"{glob.escape(path)}/_versions/*.manifest")
+    head = max(heads, key=lambda p: newest(os.path.basename(p)[:-9]))
+    gone = [os.path.relpath(p, root) for p in glob.glob(f"{glob.escape(path)}/_deletions/*")]
+    return {"head": [os.path.relpath(head, root)], "data": sorted(live), "deletes": gone}, sorted(old - live)
+
+
+WRITERS = {"iceberg": iceberg, "delta": delta, "lance": lance}
+
+
+def warehouse(at):
+    """Files by key, and each table's verdict: broken, or None."""
+    root = tempfile.mkdtemp(dir=WORK)
+    os.makedirs(f"{root}/{WH}")
+    truth, lose, cut = {}, [], []
+    for fmt, write in WRITERS.items():
+        make = lambda n: write(root, at, f"{WH}/{n}")
+        need, _ = make(f"{fmt}/good")
+        truth[f"{fmt}/good"] = False
+        _, old = make(f"{fmt}/deep/é x/good, older file gone")
+        truth[f"{fmt}/deep/é x/good, older file gone"] = False
+        lose += old
+        for kind, files in need.items():
+            for i in range(len(files)):
+                name = f"{fmt}/bad {kind} {i}"
+                n, _ = make(name)
+                truth[name] = True
+                lose.append(n[kind][i])
+        for kind in ("head", "data"):
+            if kind in need:
+                name = f"{fmt}/bad cut {kind}"
+                cut.append(make(name)[0][kind][0])
+                truth[name] = True
+        # Its data is left and nothing says of what.
+        n, _ = make(f"{fmt}/forgotten")
+        for d in ("metadata", "_delta_log", "_versions", "_transactions", "tree"):
+            shutil.rmtree(f"{root}/{WH}/{fmt}/forgotten/{d}", ignore_errors=True)
+    files = upload(root, WH)
+    for k in ("part-0.parquet", "metadata/readme.txt", "metadata/export.avro", "x/_SUCCESS"):
+        files[f"{WH}/plain/{k}"] = (b"PAR1", 1.0)
+    files[f"{WH}/iceberg/good/data/orphan.parquet"] = (b"PAR1", 1.0)
+    for k in lose:
+        del files[k]
+    for k in cut:
+        files[k] = (files[k][0][:-7], files[k][1])
+    return files, truth
+
+
+def judged(label, data, base, truth, unread=()):
+    """The verdicts against the truth."""
+    got = {unquote(t["uri"])[len(base) + 1:]: t for t in data.get("tables", [])}
+    if set(got) != set(truth) | set(unread):
+        fail(f"{label}: not found {sorted((set(truth) | set(unread)) - set(got))}, made up {sorted(set(got) - set(truth) - set(unread))}")
+    for name, t in got.items():
+        if name in unread:
+            if not t["error"] or t["state"]:
+                fail(f"{label}: {name} could not be read, and is called {t['state']}")
+        elif name in truth and (t["error"] or (t["state"] != "intact") != truth[name]):
+            fail(f"{label}: {name} is {t['state']} {t['error']} {(t['report'] or {}).get('problems')}")
+    return got
+
+
+def store(s, files, truth):
+    label, base = s, f"{address(s)}/{WH}"
+    if s == "s3":
+        MOTO.reset()
+        b = MOTO.new()
+    else:
+        b = Fake("none")
+        HTTP[s + "bkt"] = b.s
+    b.put(files)
+    code, data, err = check(base)
+    if code != 6:
+        return fail(f"{label}: exits {code}: {err}")
+    got = judged(label, data, base, truth)
+    others = sum(1 for k in files if re.search("/forgotten/|/plain/", k))
+    if data["other_files"] != others:
+        fail(f"{label}: {data['other_files']} files of no table, {others} right")
+    for name, t in got.items():
+        _, one, err = check(t["uri"])
+        if one.get("state") != t["state"] or one.get("problems", []) != ((t["report"] or {}).get("problems") or []):
+            fail(f"{label}: {name} is {t['state']} among others and {one.get('state')} {err} alone")
+    print(f"{label}: {len(got)} tables, {sum(truth.values())} broken", flush=True)
+
+    # The bucket itself, and with nothing broken.
+    good = {n: False for n, bad in truth.items() if not bad}
+    b.delete([k for k in files if not any(k.startswith(f"{WH}/{n}/") for n in good)])
+    for uri, base in ((address(s), address(s)), (address(s) + "/", address(s))):
+        code, data, err = check(uri)
+        if code:
+            fail(f"{label}: exits {code} when all is well: {err}")
+        judged(f"{label}, whole", data, base, {f"{WH}/{n}": False for n in good})
+    if s == "s3":
+        return
+    base = f"{address(s)}/{WH}"
+    shut = [n for n in good if n.endswith("/good")]
+    b.s.denied = [f"{WH}/{n}/{d}" for n in shut for d in ("metadata", "_delta_log", "_versions")]
+    code, data, err = check(base)
+    if code != 3:
+        fail(f"{label}: exits {code} when tables cannot be read: {err}")
+    judged(f"{label}, shut", data, base, {n: False for n in good if n not in shut}, shut)
+    b.s.denied = ()
+
+    # Commits and a cleanup, after the listing and before the table is read:
+    # the metadata that was listed is gone.
+    root = tempfile.mkdtemp(dir=WORK)
+    os.makedirs(f"{root}/{WH}")
+    iceberg(root, address(s), f"{WH}/iceberg/good")
+    new = upload(root, f"{WH}/iceberg/good")
+
+    def rewrite():
+        gone = [k for k in list(b.s.live) if k.startswith(f"{WH}/iceberg/good/")]
+        b.put(new)
+        b.delete(gone)
+
+    b.s.first = rewrite
+    code, data, err = check(base)
+    if code or b.s.first:
+        fail(f"{label}: exits {code} when a table is rewritten meanwhile: {err}")
+    judged(f"{label}, rewritten meanwhile", data, base, good)
+
+
+class Catalog(BaseHTTPRequestHandler):
+    """An Iceberg REST catalog: pages of two, namespaces in namespaces."""
+
+    tables, denied = {}, ()
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, status, body):
+        body = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if self.headers.get("Authorization") != "Bearer t0k":
+            return self.reply(401, {})
+        parts = [unquote(p) for p in u.path.removeprefix("/v1/wh/namespaces").strip("/").split("/") if p]
+        at = int(q.get("pageToken") or 0)
+
+        def page(field, items):
+            more = {"next-page-token": str(at + 2)} if at + 2 < len(items) else {"next-page-token": None}
+            self.reply(200, {field: items[at:at + 2], **more})
+
+        spaces = {ns[:i] for ns, _ in self.tables for i in range(1, len(ns) + 1)}
+        if not parts:
+            up = tuple(q["parent"].split("\x1f")) if "parent" in q else ()
+            if up and up not in spaces:
+                return self.reply(404, {})
+            return page("namespaces", sorted(list(n) for n in spaces if n[:-1] == up))
+        ns = tuple(parts[0].split("\x1f"))
+        if ns in self.denied:
+            return self.reply(403, {})
+        if ns not in spaces:
+            return self.reply(404, {})
+        if len(parts) == 2:
+            return page("identifiers", [{"namespace": list(n), "name": t} for n, t in self.tables if n == ns])
+        head = self.tables.get((ns, parts[2]))
+        if head is None:
+            # What a catalog says that cannot read the table's metadata.
+            return self.reply(500, {"error": {"message": "NotFoundException"}})
+        self.reply(200, {"metadata-location": head, "metadata": {"location": head.rsplit("/metadata/", 1)[0]}, "config": {}})
+
+
+def catalog():
+    """Tables a catalog knows, wherever they are."""
+    at = address("gs")
+    root = tempfile.mkdtemp(dir=WORK)
+    os.makedirs(f"{root}/c")
+    b = Fake("none")
+    HTTP["gsbkt"] = b.s
+    tables, truth, lose, heads = {}, {}, [], {}
+    for ns, name, kind in [(("a",), "good", None), (("a",), "good 2/é", None), (("a",), "bad", "data"), (("a",), "bad log", "log"),
+                           (("a", "in ner"), "bad head", "head"), (("a", "in ner"), "good", None), (("b",), "good", None),
+                           (("c",), "gone", "all"), (("shut",), "good", None)]:
+        need, _ = iceberg(root, at, f"c/{len(tables)}")
+        tables[ns, name] = f"{at}/{need['head'][0]}"
+        heads[ns, name] = f"c/{len(tables) - 1}/"
+        truth["\x1f".join(ns) + "/tables/" + name] = kind is not None
+        if kind == "all":
+            lose.append(heads[ns, name])
+        elif kind:
+            lose.append(need[kind][0])
+    iceberg(root, at, "c/dropped")
+    files = upload(root, "c")
+    b.put({k: v for k, v in files.items() if not k.startswith(tuple(lose)) and not ("dropped" in k and "/data/" in k)})
+    Catalog.tables = tables | {(("b",), "dangling"): None}
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Catalog)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}/v1/wh/namespaces"
+    code, data, err = check(url)
+    if code != 6:
+        fail(f"catalog: exits {code}: {err}")
+    got = judged("catalog", data, url, truth, ["b/tables/dangling"])
+    for name, t in got.items():
+        if name in truth and check(t["uri"])[1].get("state") != t["state"]:
+            fail(f"catalog: {name} is judged otherwise alone")
+    print(f"catalog: {len(got)} tables, {sum(truth.values())} broken", flush=True)
+    within = lambda *ns: {n: v for n, v in truth.items() if n.split("/")[0] in ns}
+    for ns, code_, names, unread in (("a", 6, within("a", "a\x1fin ner"), []), ("a\x1fin ner", 6, within("a\x1fin ner"), []),
+                                     ("b", 3, within("b"), ["b/tables/dangling"])):
+        code, data, err = check(f"{url}/{quote(ns, safe='')}")
+        if code != code_:
+            fail(f"catalog {ns!r}: exits {code}: {err}")
+        judged(f"catalog {ns!r}", data, url, names, unread)
+    # A namespace that may not be listed is said; one asked for is an error.
+    Catalog.denied = (("shut",),)
+    _, data, _ = check(url)
+    judged("catalog, one namespace shut", data, url, {n: v for n, v in truth.items() if n[:4] != "shut"}, ["b/tables/dangling", "shut"])
+    for bad in (f"{url}/shut", f"{url}/none"):
+        code, data, err = check(bad)
+        if code in (0, 3, 6) or data:
+            fail(f"catalog: {bad} exits {code}: {err}")
+    srv.shutdown()
+
+
+def main():
+    global ARGS, WORK, ENV, HTTP, MOTO
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--corecut", required=True, type=os.path.abspath)
+    ARGS = p.parse_args()
+    WORK = tempfile.mkdtemp(prefix="warehouse-")
+    HTTP = {}
+    srv, url = clouds.serve(HTTP, clock)
+    MOTO = MotoServer()
+    ENV = {**{k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "AZURE_", "GOOGLE_", "CORECUT_"))},
+           "STORAGE_EMULATOR_HOST": url, "AZURE_STORAGE_BLOB_ENDPOINT": url,
+           "GOOGLE_OAUTH_ACCESS_TOKEN": "tok&en", "AZURE_ACCESS_TOKEN": "tok&en", "CORECUT_CATALOG_TOKEN": "t0k",
+           "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1", "AWS_ENDPOINT_URL": MOTO.url, "AWS_ACCESS_KEY_ID": "k",
+           "AWS_SECRET_ACCESS_KEY": "s", "AWS_DEFAULT_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true"}
+    try:
+        for s in ("s3", "gs", "az"):
+            store(s, *warehouse(address(s)))
+        # On disk, as it is.
+        disk = f"{WORK}/disk"
+        files, truth = warehouse(f"file://{disk}")
+        for k, (b, _) in files.items():
+            os.makedirs(os.path.dirname(f"{disk}/{k}"), exist_ok=True)
+            with open(f"{disk}/{k}", "wb") as f:
+                f.write(b)
+        code, data, err = check(f"{disk}/{WH}")
+        if code != 6:
+            fail(f"disk: exits {code}: {err}")
+        judged("disk", data, f"{disk}/{WH}", truth)
+        catalog()
+    finally:
+        srv.shutdown()
+        shutil.rmtree(WORK, ignore_errors=True)
+    print(f"{len(undelete.FAILED)} failure(s)" if undelete.FAILED else "every broken table was found, and no other")
+    sys.exit(bool(undelete.FAILED))
+
+
+if __name__ == "__main__":
+    main()

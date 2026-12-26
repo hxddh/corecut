@@ -144,6 +144,21 @@ jobs:
       # writes, and read back: the same rows, or it said what is gone.
       - run: python tests/closed_loop/undelete.py --corecut target/debug/corecut --only ${{ matrix.format }} --cloud ${{ matrix.store }}
 
+  warehouse:
+    name: Warehouse (every broken table, and no other)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r tests/closed_loop/requirements.txt
+      - run: cargo build -p corecut-cli --locked
+      - run: python tests/closed_loop/warehouse.py --corecut target/debug/corecut
+
   real-tables:
     name: Real tables (predicted against measured)
     runs-on: ubuntu-latest

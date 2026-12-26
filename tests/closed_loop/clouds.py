@@ -37,6 +37,8 @@ class Store:
     def __init__(self, mode):
         self.mode, self.live, self.old = mode, {}, {}
         self.gen, self.lock, self.writes = 1000, threading.Lock(), []
+        # Prefixes no one may read, and what happens before the first read.
+        self.denied, self.first = (), None
 
     def put(self, key, data, t):
         with self.lock:
@@ -189,6 +191,11 @@ class Handler(BaseHTTPRequestHandler):
         azure = "x-ms-version" in self.headers
         if not key:
             return self.azure_list(s, q) if azure else self.google_list(s, q)
+        first, s.first = s.first, None
+        if first:
+            first()
+        if key.startswith(tuple(s.denied)):
+            return self.reply(403)
         which = q.get("generation") or q.get("versionid")
         if which:
             v = next((v for v in s.old.get(key, []) if not v.soft and str(v.gen) == which.rsplit(".")[-1]), None)

@@ -11,6 +11,7 @@
 //! advertises it in `/v1/config`, else `loadTable` again) before the first
 //! ones expire.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde_json::Value as Json;
@@ -58,6 +59,146 @@ pub fn is_table_url(uri: &str) -> bool {
         && !segs[n - 1].is_empty()
         && !segs[n - 3].is_empty()
         && segs[..n - 4].contains(&"v1")
+}
+
+/// Whether `uri` names a REST catalog's namespaces, all
+/// (`…/v1/{prefix}/namespaces`) or one (`…/namespaces/{namespace}`).
+pub fn is_list_url(uri: &str) -> bool {
+    list_url(uri).is_some()
+}
+
+/// The URL of all namespaces, and the one asked for.
+fn list_url(uri: &str) -> Option<(url::Url, Vec<String>)> {
+    let mut u = url::Url::parse(uri.trim()).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let path = u.path().trim_end_matches('/').to_string();
+    let segs: Vec<&str> = path.split('/').collect();
+    let n = segs.len();
+    let (at, one) = match segs[..] {
+        [.., "namespaces"] => (n - 1, None),
+        [.., "namespaces", ns] => (n - 2, Some(ns)),
+        [.., "namespaces", ns, "tables"] => (n - 3, Some(ns)),
+        _ => return None,
+    };
+    if !segs[..at].contains(&"v1") {
+        return None;
+    }
+    let ns = one.map_or(Vec::new(), |s| {
+        percent_encoding::percent_decode_str(s)
+            .decode_utf8_lossy()
+            .split('\u{1f}')
+            .map(str::to_string)
+            .collect()
+    });
+    u.set_path(&segs[..=at].join("/"));
+    u.set_query(None);
+    u.set_fragment(None);
+    Some((u, ns))
+}
+
+/// Every page of a catalog's list, the arrays under `field` together.
+async fn pages(
+    client: &reqwest::Client,
+    url: &url::Url,
+    token: Option<&str>,
+    field: &str,
+    cx: &crate::probe::ProbeCx,
+) -> Result<Vec<Json>> {
+    let mut all = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut at = url.clone();
+    loop {
+        cx.check_cancel()?;
+        let mut body = get_json(client, at.as_str(), token).await?;
+        let Some(Json::Array(items)) = body.get_mut(field).map(Json::take) else {
+            return Err(CoreError::corrupt(
+                "iceberg",
+                &scrub(url.as_str()),
+                format!("the response has no {field}"),
+            ));
+        };
+        all.extend(items);
+        let next = body.get("next-page-token").and_then(Json::as_str);
+        let Some(next) = next.filter(|t| !t.is_empty()) else {
+            return Ok(all);
+        };
+        if !seen.insert(next.to_string()) {
+            return Err(CoreError::corrupt(
+                "iceberg",
+                &scrub(url.as_str()),
+                "the catalog's pages repeat",
+            ));
+        }
+        at = url.clone();
+        at.query_pairs_mut().append_pair("pageToken", next);
+    }
+}
+
+/// The `loadTable` URLs of every table in the catalog or namespace at `uri`
+/// (a [`is_list_url`]), namespaces inside it included; and the namespaces
+/// that could not be listed.
+pub async fn tables(
+    uri: &str,
+    token: Option<&str>,
+    cx: &crate::probe::ProbeCx,
+) -> Result<(Vec<String>, Vec<(String, CoreError)>)> {
+    let Some((root, start)) = list_url(uri) else {
+        return Err(CoreError::InvalidArgument(format!(
+            "{} does not name a catalog's namespaces",
+            scrub(uri)
+        )));
+    };
+    let client = catalog_client()?;
+    let below = |more: &[&str]| {
+        let mut u = root.clone();
+        if let Ok(mut p) = u.path_segments_mut() {
+            p.extend(more);
+        }
+        u
+    };
+    let names = |v: &Json| -> Option<Vec<String>> {
+        v.as_array()?
+            .iter()
+            .map(|s| s.as_str().map(str::to_string))
+            .collect()
+    };
+    let (mut found, mut unread) = (BTreeSet::new(), Vec::new());
+    let mut seen = BTreeSet::from([start.clone()]);
+    let mut todo = vec![start.clone()];
+    while let Some(ns) = todo.pop() {
+        let joined = ns.join("\u{1f}");
+        let mut children = root.clone();
+        if !ns.is_empty() {
+            children.query_pairs_mut().append_pair("parent", &joined);
+            let url = below(&[&joined, "tables"]);
+            match pages(&client, &url, token, "identifiers", cx).await {
+                Ok(ids) => {
+                    for name in ids.iter().filter_map(|i| i.get("name")?.as_str()) {
+                        found.insert(below(&[&joined, "tables", name]).to_string());
+                    }
+                }
+                // What was asked for must be there.
+                Err(e) if ns == start => return Err(e),
+                Err(e @ CoreError::Cancelled) => return Err(e),
+                Err(e) => unread.push((below(&[&joined]).to_string(), e)),
+            }
+        }
+        match pages(&client, &children, token, "namespaces", cx).await {
+            Ok(all) => todo.extend(
+                all.iter()
+                    .filter_map(names)
+                    .filter(|n| !n.is_empty() && seen.insert(n.clone())),
+            ),
+            // A catalog whose namespaces hold no others.
+            Err(CoreError::NotFound(_)) if !ns.is_empty() => {}
+            Err(e) if ns.is_empty() => return Err(e),
+            Err(e @ CoreError::Cancelled) => return Err(e),
+            Err(e) => unread.push((below(&[&joined]).to_string(), e)),
+        }
+    }
+    Ok((found.into_iter().collect(), unread))
 }
 
 fn catalog_client() -> Result<reqwest::Client> {
@@ -396,6 +537,27 @@ pub async fn locate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_urls() {
+        let l = |u: &str| list_url(u).map(|(u, ns)| (u.to_string(), ns));
+        let all = "https://h/api/catalog/v1/wh/namespaces";
+        assert_eq!(l(&format!("{all}/?x=1")), Some((all.into(), vec![])));
+        for end in ["", "/", "/tables"] {
+            assert_eq!(
+                l(&format!("{all}/a%1Fb%20c{end}")),
+                Some((all.into(), vec!["a".into(), "b c".into()]))
+            );
+        }
+        for no in [
+            "https://h/v1/namespaces/db/tables/t",
+            "https://h/namespaces",
+            "https://h/v1/wh",
+            "s3://b/v1/namespaces",
+        ] {
+            assert!(!is_list_url(no), "{no}");
+        }
+    }
 
     #[test]
     fn vended_credentials_prefer_the_longest_matching_prefix() {

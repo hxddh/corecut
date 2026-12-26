@@ -4,7 +4,8 @@
 commits or data files of an Iceberg, Delta or Lance table are gone:
 
 ```sh
-corecut check s3://bucket/db/orders                  # what is missing, how many rows are lost; exits with 6 for a scheduled job
+corecut check s3://bucket/warehouse                  # every table below: which are broken; exits with 6 for a scheduled job
+corecut check s3://bucket/db/orders                  # what is missing, how many rows are lost
 corecut undelete s3://bucket/db/orders -o ./restore  # the deleted files the storage still keeps, and a script that brings them back
 corecut rescue s3://bucket/db/orders -o ./rescued --location s3://bucket/db/orders_rescued   # metadata for a new table over the files that are left
 ```
@@ -106,7 +107,7 @@ check against `SHA256SUMS`. The command line tool is there as a wheel for each
 platform too, for `pip`, `pipx` or `uv` (it is not on PyPI):
 
 ```sh
-pip install https://github.com/hxddh/corecut/releases/download/v11.0.0/corecut-11.0.0-py3-none-manylinux_2_34_x86_64.whl
+pip install https://github.com/hxddh/corecut/releases/download/v12.0.0/corecut-12.0.0-py3-none-manylinux_2_34_x86_64.whl
 ```
 
 | Platform | CLI | Desktop app |
@@ -179,6 +180,14 @@ with 0 when all are there and whole, and with 6 when not, so a scheduled job
 finds a deleted file before a query does. It lists the table's directory and
 reads metadata, not data.
 
+Give it a directory with many tables, or a whole bucket, and it finds every
+Iceberg, Delta and Lance table below, checks them all and lists the broken
+ones, each with the command to go on with. An Iceberg REST catalog works too:
+`https://host/…/v1/{prefix}/namespaces` for all its tables, or
+`…/namespaces/{namespace}` for one namespace and those inside it. It exits
+with 6 when a table is broken, and with 3 when none is but one could not be
+read: that is never counted as intact.
+
 `corecut undelete <table> -o DIR` looks for what is missing among the files the
 storage still keeps after deletion, and writes a script that restores the ones
 the table's current version needs, and no others. A table deleted as a whole is
@@ -226,6 +235,9 @@ and the rows read back are compared one by one (`tests/closed_loop/rescue.py`).
 
 What to know:
 
+- In a directory, a table is known by its metadata. One that lost its whole
+  log leaves only data files, which `check` counts but cannot name; a catalog
+  still names it.
 - Be quick with `undelete`: storage lets go of deleted files after a time.
   Google and Azure say when; on S3 a lifecycle rule decides, which Corecut
   does not read. Without versioning or soft delete nothing is kept.

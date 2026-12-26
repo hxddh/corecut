@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use corecut_core::Location;
 use corecut_core::error::{CoreError, Result};
+use corecut_core::probe::{Budget, ProbeCx};
 use corecut_core::report::Envelope;
+use corecut_core::rescue::survey::{self, Checked, Survey};
 use corecut_core::rescue::{self, Report, RescueOptions, State};
 use corecut_core::scan::ScanOptions;
 use tokio_util::sync::CancellationToken;
@@ -69,7 +71,23 @@ pub async fn check(
     store: &StoreArgs,
     cancel: CancellationToken,
 ) -> Result<Outcome> {
-    let (_, r) = diagnose(table, rewrite, store, RescueOptions::default(), cancel).await?;
+    let cx = ProbeCx::new(Budget::unlimited(), cancel);
+    if corecut_core::catalog::is_list_url(&table.uri) {
+        let scan = ScanOptions {
+            metadata: table.metadata.clone(),
+            store: store.options(),
+            rewrite_prefixes: parse_rewrites(rewrite)?,
+            ..ScanOptions::default()
+        };
+        let token = corecut_core::catalog::token_from_env();
+        let s = survey::check_catalog(&table.uri, token.as_deref(), &scan, &cx).await?;
+        return Ok(surveyed(&table.uri, &s, &cx));
+    }
+    let (loc, scan, _) = locate(table, rewrite, store).await?;
+    let r = match survey::check(&loc, &scan, &cx).await? {
+        Checked::One(r) => *r,
+        Checked::Many(s) => return Ok(surveyed(&table.uri, &s, &cx)),
+    };
     let code = if r.state == State::Intact {
         exit::OK
     } else {
@@ -82,6 +100,78 @@ pub async fn check(
     let mut env = Envelope::ok("check", &r);
     env.probe_telemetry = r.telemetry;
     Ok(Outcome { env, text, code })
+}
+
+/// The outcome of a check of many tables: 6 when one is broken, 3 when none
+/// is but one could not be checked.
+fn surveyed(uri: &str, s: &Survey, cx: &ProbeCx) -> Outcome {
+    let is = |t: &&survey::Table| t.state == Some(State::Intact);
+    let whole = s.tables.iter().filter(is).count();
+    let unread = s.tables.iter().filter(|t| t.error.is_some()).count();
+    let broken = s.tables.len() - whole - unread;
+    let mut text = format!(
+        "{}: {} table(s), {whole} intact, {broken} broken, {unread} not checked\n",
+        one_line(&corecut_core::redact::scrub(uri)),
+        s.tables.len()
+    );
+    for t in &s.tables {
+        let at = one_line(&t.uri);
+        if let Some(e) = &t.error {
+            let _ = writeln!(text, "\nNOT CHECKED {at}\n  {}", one_line(&e.message));
+        }
+        let Some(r) = &t.report else { continue };
+        let rows = r.lost_rows.map_or("some".into(), |n| n.to_string());
+        let _ = match r.state {
+            State::RowsLost => writeln!(
+                text,
+                "\nBROKEN {at}: {rows} row(s) in {} file(s) lost",
+                r.lost_files
+            ),
+            State::Undecided => writeln!(text, "\nBROKEN {at}: what it held is not settled"),
+            _ => writeln!(text, "\nBROKEN {at}: no row lost"),
+        };
+        if let Some(p) = r.problems.first() {
+            let more = match r.problems.len() - 1 {
+                0 => String::new(),
+                n => format!(" (and {n} more)"),
+            };
+            let _ = writeln!(
+                text,
+                "  {}: {}{more}",
+                one_line(&p.path),
+                one_line(&p.detail)
+            );
+        } else if let Some(b) = r.blocked.first() {
+            let _ = writeln!(text, "  {}", one_line(b));
+        }
+        let kept = ["s3://", "gs://", "abfss://"]
+            .iter()
+            .any(|s| r.location.starts_with(s));
+        let next = if kept { "undelete" } else { "rescue" };
+        let _ = writeln!(text, "  next: corecut {next} {}", shell_word(&t.uri));
+    }
+    if broken > 0 {
+        text.push_str("\ngive each command the options this check had\n");
+    }
+    if s.other_files > 0 {
+        let _ = writeln!(
+            text,
+            "\n{} file(s) are in none of these tables. A table that lost its whole log or metadata cannot be told from them: give `corecut undelete` its old address",
+            s.other_files
+        );
+    }
+    let mut env = Envelope::ok("check", s);
+    env.partial = unread > 0;
+    env.probe_telemetry = Some(cx.telemetry.snapshot());
+    Outcome {
+        env,
+        text,
+        code: match (broken, unread) {
+            (0, 0) => exit::OK,
+            (0, _) => exit::PARTIAL,
+            _ => exit::FINDINGS,
+        },
+    }
 }
 
 pub async fn run(
