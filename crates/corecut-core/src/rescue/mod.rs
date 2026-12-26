@@ -14,6 +14,7 @@ mod avro;
 mod delta;
 pub(crate) mod iceberg;
 mod lance;
+pub mod undelete;
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -254,7 +255,9 @@ async fn verify(ctx: &ScanCtx<'_>, wanted: Vec<Wanted>) -> Result<Vec<Found>> {
     for (i, w) in wanted.into_iter().enumerate() {
         match &w.key {
             None => out[i] = Found::Unchecked,
-            Some(k) if ctx.listed(k).is_some_and(|e| fits(w.size, e.size)) => {}
+            Some(k) if ctx.listed(k).is_some_and(|e| fits(w.size, e.size)) => {
+                ctx.reader.needed(k);
+            }
             Some(_) => doubtful.push((i, w)),
         }
     }
@@ -291,8 +294,11 @@ async fn verify(ctx: &ScanCtx<'_>, wanted: Vec<Wanted>) -> Result<Vec<Found>> {
             }))
         })
         .await?;
-    for ((i, _), f) in asked {
+    for ((i, w), f) in asked {
         out[i] = f?;
+        if let (Found::Whole, Some(k)) = (&out[i], &w.key) {
+            ctx.reader.needed(k);
+        }
     }
     Ok(out)
 }

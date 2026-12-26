@@ -1,0 +1,36 @@
+name: PyPI
+
+# Started by hand, after a release: uploads the wheels that release carries,
+# byte for byte. Needs the repository as a trusted publisher of `corecut` on
+# PyPI (workflow pypi.yml, environment pypi).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Released tag whose wheels to upload (e.g. v11.0.0)'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Wheels of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --dir got --pattern '*.whl' --pattern SHA256SUMS
+          cd got
+          grep '\.whl$' SHA256SUMS | sha256sum --check --strict
+          mkdir ../dist && mv ./*.whl ../dist/
+          [[ $(ls ../dist | wc -l) == 4 ]]
+      - uses: pypa/gh-action-pypi-publish@release/v1

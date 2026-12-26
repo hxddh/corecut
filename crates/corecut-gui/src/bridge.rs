@@ -1019,9 +1019,7 @@ impl AppBridge {
                 // A remote table is shown from its metadata tree first; its
                 // full listing (orphans, sizes and times of listed files)
                 // follows in the background (spec §9.3).
-                let two_phase = !opts.dry_run
-                    && !opts.skip_orphans
-                    && matches!(loc, Location::S3 { .. } | Location::Hf { .. });
+                let two_phase = !opts.dry_run && !opts.skip_orphans && loc.store_key().is_some();
                 if two_phase {
                     let fast = ScanOptions {
                         skip_orphans: true,
@@ -1578,7 +1576,7 @@ impl AppBridge {
                 cx.telemetry = tel2;
                 // A remote table is compared from its metadata first; its
                 // orphan listing follows, as a scan's does.
-                if !opts.skip_orphans && matches!(loc, Location::S3 { .. } | Location::Hf { .. }) {
+                if !opts.skip_orphans && loc.store_key().is_some() {
                     let fast = ScanOptions {
                         skip_orphans: true,
                         ..opts.clone()

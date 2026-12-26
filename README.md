@@ -5,12 +5,16 @@ commits or data files of an Iceberg, Delta or Lance table are gone:
 
 ```sh
 corecut check s3://bucket/db/orders                  # what is missing, how many rows are lost; exits with 6 for a scheduled job
+corecut undelete s3://bucket/db/orders -o ./restore  # the deleted files the storage still keeps, and a script that brings them back
 corecut rescue s3://bucket/db/orders -o ./rescued --location s3://bucket/db/orders_rescued   # metadata for a new table over the files that are left
 ```
 
-No Spark and no catalog needed, and the broken table is never written to.
+Deleted by mistake, the whole table even? Try `undelete` first: when the
+bucket keeps deleted files (S3 versioning, Google Cloud and Azure soft
+delete), every row can come back. `rescue` is for what is gone for good. No
+Spark and no catalog needed, and Corecut itself never writes to the table.
 Every row is proven by what the table itself recorded, or reported as lost.
-[More below](#check-and-rescue).
+[More below](#check-undelete-and-rescue).
 
 **A table that reads too much, fixed and proven.** Give Corecut the queries a table serves. It shows what they read for
 nothing, writes the script that fixes it, and proves afterwards whether the
@@ -98,7 +102,12 @@ a salt, comparable with `corecut diff` or in the app.
 ## Install
 
 Download from [Releases](https://github.com/hxddh/corecut/releases) and
-check against `SHA256SUMS`.
+check against `SHA256SUMS`. The command line tool is there as a wheel for each
+platform too, for `pip`, `pipx` or `uv` (it is not on PyPI):
+
+```sh
+pip install https://github.com/hxddh/corecut/releases/download/v11.0.0/corecut-11.0.0-py3-none-manylinux_2_34_x86_64.whl
+```
 
 | Platform | CLI | Desktop app |
 |---|---|---|
@@ -162,13 +171,32 @@ are history, not orphans. A table that requires a reader feature Corecut
 does not know is refused (`E_UNSUPPORTED`) rather than misread.
 `--as-parquet` reads the directory as plain Parquet files, as before.
 
-### Check and rescue
+### Check, undelete and rescue
 
 `corecut check <table>` looks up every file the table's current version
 references: metadata, manifests, commits, data and delete files. It exits
 with 0 when all are there and whole, and with 6 when not, so a scheduled job
 finds a deleted file before a query does. It lists the table's directory and
 reads metadata, not data.
+
+`corecut undelete <table> -o DIR` looks for what is missing among the files the
+storage still keeps after deletion, and writes a script that restores the ones
+the table's current version needs, and no others. A table deleted as a whole is
+found by its old address. **Corecut restores nothing itself**: look at
+`files.tsv`, then run `restore.sh` with your own permissions; it overwrites and
+deletes nothing. Then `corecut check` tells whether every file is back.
+
+| Storage | Kept when | Steps | `restore.sh` needs |
+|---|---|---|---|
+| S3 | versioning is on (off by default) | one | `aws`, `s3:DeleteObjectVersion` |
+| Google Cloud | soft delete (on by default for 7 days), or versioning | two | `curl`, `gcloud` or `GOOGLE_OAUTH_ACCESS_TOKEN` |
+| Azure | soft delete (on by default when made in the portal), or versioning | two | `curl`, `az` or `AZURE_STORAGE_SAS_TOKEN` |
+
+Google and Azure let no one read a soft-deleted file. So the metadata comes
+back first, and a second `undelete`, whose command is printed, names the data
+files. It exits with 0 when everything can come back, with 3 when a part
+is gone for good (the rest can still be restored), and with 6 when it cannot
+tell what the table held: then it says which option settles it. On Windows, run the script in Git Bash or WSL.
 
 `corecut rescue <table> -o DIR` works out what the table held and writes the
 metadata of a **new** table to `DIR`, which must be empty and outside the old
@@ -198,6 +226,11 @@ and the rows read back are compared one by one (`tests/closed_loop/rescue.py`).
 
 What to know:
 
+- Be quick with `undelete`: storage lets go of deleted files after a time.
+  Google and Azure say when; on S3 a lifecycle rule decides, which Corecut
+  does not read. Without versioning or soft delete nothing is kept.
+- `undelete` brings the current version back, not the files only older
+  versions need: time travel to them stays broken.
 - Keep the old table's files, and run no cleanup on the old table (`VACUUM`,
   `expire_snapshots`, `remove_orphan_files`): the new one reads them. To be
   free of it, copy the new table with your engine.
@@ -298,9 +331,18 @@ compaction keeps the order queries filter on, and says so.
 
 Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
 0 ok, 1 error, 2 usage, 3 partial (budget reached, part of the table
-unreadable, or rows lost in a rescue), 4 cancelled, 5 SQL rejected, 6 a
+unreadable, rows lost in a rescue, or files gone for good in an undelete), 4 cancelled, 5 SQL rejected, 6 a
 finding at or above `--fail-on`, a broken table (`check`), or a rescue
-refused.
+or undelete refused.
+
+Google Cloud (`gs://`): `GOOGLE_OAUTH_ACCESS_TOKEN`, the application default
+credentials (`GOOGLE_APPLICATION_CREDENTIALS`: a user's login or a service
+account's key), `gcloud auth print-access-token`, or the metadata server.
+Azure (`abfss://container@account.dfs.core.windows.net/path`, also `abfs`,
+`wasbs`, and `az://container/path` with `AZURE_STORAGE_ACCOUNT`):
+`AZURE_STORAGE_SAS_TOKEN`, `AZURE_STORAGE_KEY`, `AZURE_ACCESS_TOKEN`, a client
+secret or workload identity (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, …), `az`, or
+the managed identity.
 
 S3 credentials follow the AWS chain: environment, web identity (IRSA:
 `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` through STS), profile (static
@@ -377,7 +419,7 @@ Simplified Chinese, following the system by default.
 
 ## MCP
 
-`corecut mcp` serves the tools `scan_dataset`, `check_table`, `get_overview_and_findings`,
+`corecut mcp` serves the tools `scan_dataset`, `check_table`, `find_deleted_files`, `get_overview_and_findings`,
 `inspect_forensics`, `inspect_column_physics`, `simulate_relayout`, `prove_rewrite`, `diff_snapshots`,
 `rank_datasets` and `run_evidence_sql` over stdio. Local paths are limited
 to `--allow-root` directories and archives are the only files it writes;

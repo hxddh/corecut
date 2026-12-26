@@ -296,7 +296,7 @@ fn decimal_text(v: i128, scale: i32) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum LogName {
+pub(crate) enum LogName {
     Commit(u64),
     Classic(u64),
     /// Part `k` of `n`.
@@ -307,7 +307,7 @@ enum LogName {
 
 /// A file directly in `_delta_log/`, as the protocol names it. Log
 /// compaction files, `.crc` files and anything else are `None`.
-fn parse_log_name(name: &str) -> Option<LogName> {
+pub(crate) fn parse_log_name(name: &str) -> Option<LogName> {
     if name.contains('/') || name.len() < 21 {
         return None;
     }

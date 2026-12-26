@@ -117,6 +117,33 @@ jobs:
       # exactly the rows it should, or the rescue refuses.
       - run: python tests/closed_loop/rescue.py --corecut target/debug/corecut --only ${{ matrix.format }}
 
+  undelete:
+    name: Undelete (${{ matrix.format }}, ${{ matrix.store }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [lance, iceberg, delta]
+        store: [s3, gs, azure]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        if: matrix.format != 'lance'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: pip install -r tests/closed_loop/requirements.txt
+      - run: cargo build -p corecut-cli --locked
+      # Deleted from each store in every way, restored by the script undelete
+      # writes, and read back: the same rows, or it said what is gone.
+      - run: python tests/closed_loop/undelete.py --corecut target/debug/corecut --only ${{ matrix.format }} --cloud ${{ matrix.store }}
+
   real-tables:
     name: Real tables (predicted against measured)
     runs-on: ubuntu-latest

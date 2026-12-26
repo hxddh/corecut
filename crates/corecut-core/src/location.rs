@@ -19,6 +19,17 @@ pub enum Location {
     Local(PathBuf),
     /// An S3 or S3-compatible bucket and key prefix (no leading `/`).
     S3 { bucket: String, key: String },
+    /// A Google Cloud Storage bucket and object prefix: `gs://bucket/path`.
+    Gcs { bucket: String, key: String },
+    /// An Azure Blob Storage or Data Lake container and path:
+    /// `abfss://container@account.dfs.core.windows.net/path`.
+    Azure {
+        account: String,
+        /// The cloud the account is in (`core.windows.net`).
+        suffix: String,
+        container: String,
+        key: String,
+    },
     /// A single HTTP(S) object. No listing is possible.
     Https(Url),
     /// A directory or file of a Hugging Face dataset repository:
@@ -70,6 +81,61 @@ fn parse_hf(rest: &str, whole: &str) -> Result<Location> {
         repo: format!("{owner}/{name}"),
         revision,
         key: key.to_string(),
+    })
+}
+
+/// The Azure clouds an account can be in: a host name of any other suffix
+/// is not sent a token.
+const AZURE_SUFFIXES: [&str; 3] = [
+    "core.windows.net",
+    "core.chinacloudapi.cn",
+    "core.usgovcloudapi.net",
+];
+
+fn is_azure_name(s: &str, dash: bool) -> bool {
+    (1..=63).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || dash && b == b'-')
+        && !s.starts_with('-')
+}
+
+/// An address on Azure: `abfss://container@account.dfs.<suffix>/path` (also
+/// `abfs`, `wasb`, `wasbs`) or `az://container/path`, whose account is the
+/// one AZURE_STORAGE_ACCOUNT names.
+fn parse_azure(rest: &str, short: bool, whole: &str) -> Result<Location> {
+    let bad = |why: &str| {
+        CoreError::InvalidUri(format!(
+            "`{}`: {why} (abfss://container@account.dfs.core.windows.net/path)",
+            scrub(whole)
+        ))
+    };
+    let (host, key) = rest.split_once('/').unwrap_or((rest, ""));
+    let (container, account, suffix) = if let Some((c, h)) = host.split_once('@') {
+        let h = h.to_ascii_lowercase();
+        let (a, at) = h.split_once('.').ok_or_else(|| bad("no account"))?;
+        let suffix = at
+            .strip_prefix("dfs.")
+            .or_else(|| at.strip_prefix("blob."))
+            .filter(|s| AZURE_SUFFIXES.contains(s))
+            .ok_or_else(|| bad("not an Azure storage host"))?;
+        (c, a.to_string(), suffix.to_string())
+    } else if short {
+        let a = std::env::var("AZURE_STORAGE_ACCOUNT")
+            .or_else(|_| std::env::var("AZURE_STORAGE_ACCOUNT_NAME"))
+            .map_err(|_| bad("set AZURE_STORAGE_ACCOUNT, or write the account in the address"))?;
+        (host, a, AZURE_SUFFIXES[0].to_string())
+    } else {
+        return Err(bad("no container"));
+    };
+    let special = matches!(container, "$web" | "$root");
+    if !(special || is_azure_name(container, true)) || !is_azure_name(&account, false) {
+        return Err(bad("not a container and an account name"));
+    }
+    Ok(Location::Azure {
+        account,
+        suffix,
+        container: container.to_string(),
+        key: key.trim_start_matches('/').to_string(),
     })
 }
 
@@ -174,6 +240,32 @@ impl Location {
                 });
             }
         }
+        for scheme in ["gs://", "gcs://"] {
+            if lower.starts_with(scheme) {
+                let rest = &s[scheme.len()..];
+                let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
+                if !is_bucket_name(bucket) {
+                    return Err(CoreError::InvalidUri(format!(
+                        "`{}` is not a Google Cloud Storage bucket name",
+                        scrub(bucket)
+                    )));
+                }
+                return Ok(Self::Gcs {
+                    bucket: bucket.to_string(),
+                    key: key.trim_start_matches('/').to_string(),
+                });
+            }
+        }
+        for scheme in ["abfss://", "abfs://", "wasbs://", "wasb://"] {
+            if lower.starts_with(scheme) {
+                return parse_azure(&s[scheme.len()..], false, s);
+            }
+        }
+        for scheme in ["az://", "azure://"] {
+            if lower.starts_with(scheme) {
+                return parse_azure(&s[scheme.len()..], true, s);
+            }
+        }
         if lower.starts_with("https://") || lower.starts_with("http://") {
             let url =
                 url::Url::parse(s).map_err(|e| CoreError::InvalidUri(scrub(&e.to_string())))?;
@@ -192,7 +284,7 @@ impl Location {
                 .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-')
             {
                 return Err(CoreError::Unsupported(format!(
-                    "scheme `{scheme}` (supported: local paths, file://, s3://, https://, hf://)"
+                    "scheme `{scheme}` (supported: local paths, file://, s3://, gs://, abfss://, https://, hf://)"
                 )));
             }
         }
@@ -206,6 +298,13 @@ impl Location {
         match self {
             Self::Local(p) => p.display().to_string(),
             Self::S3 { bucket, key } => scrub(&format!("s3://{bucket}/{key}")),
+            Self::Gcs { bucket, key } => scrub(&format!("gs://{bucket}/{key}")),
+            Self::Azure {
+                account,
+                suffix,
+                container,
+                key,
+            } => scrub(&format!("abfss://{container}@{account}.dfs.{suffix}/{key}")),
             Self::Https(u) => scrub(u.as_str()),
             Self::Hf {
                 repo,
@@ -226,8 +325,23 @@ impl Location {
     pub fn root_key(&self) -> String {
         match self {
             Self::Local(p) => path_to_key(p),
-            Self::S3 { key, .. } | Self::Hf { key, .. } => key.clone(),
+            Self::S3 { key, .. }
+            | Self::Gcs { key, .. }
+            | Self::Azure { key, .. }
+            | Self::Hf { key, .. } => key.clone(),
             Self::Https(u) => u.path().to_string(),
+        }
+    }
+
+    /// The key prefix of a store that is listed by prefix; `None` for local
+    /// paths and single HTTPS objects.
+    pub fn store_key(&self) -> Option<&str> {
+        match self {
+            Self::S3 { key, .. }
+            | Self::Gcs { key, .. }
+            | Self::Azure { key, .. }
+            | Self::Hf { key, .. } => Some(key),
+            Self::Local(_) | Self::Https(_) => None,
         }
     }
 
@@ -249,6 +363,21 @@ impl Location {
             }
             Self::S3 { bucket, .. } => match Location::parse(uri).ok()? {
                 Self::S3 { bucket: b, key } if &b == bucket => Some(key),
+                _ => None,
+            },
+            Self::Gcs { bucket, .. } => match Location::parse(uri).ok()? {
+                Self::Gcs { bucket: b, key } if &b == bucket => Some(key),
+                _ => None,
+            },
+            Self::Azure {
+                account, container, ..
+            } => match Location::parse(uri).ok()? {
+                Self::Azure {
+                    account: a,
+                    container: c,
+                    key,
+                    ..
+                } if &a == account && &c == container => Some(key),
                 _ => None,
             },
             Self::Hf { repo, revision, .. } => match Location::parse(uri).ok()? {
@@ -377,6 +506,19 @@ pub fn normalize_uri(uri: &str) -> std::borrow::Cow<'_, str> {
         return normalize_key(uri);
     };
     let scheme = &uri[..pos];
+    // The same Azure object under its four schemes and two hosts.
+    if ["abfss", "abfs", "wasbs", "wasb"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        let rest = &uri[pos + 3..];
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let host = host.replacen(".blob.", ".dfs.", 1);
+        let at = format!("abfss://{host}");
+        return std::borrow::Cow::Owned(
+            collapse_slashes(&format!("{at}{path}"), at.len()).into_owned(),
+        );
+    }
     let s3_alias = scheme.eq_ignore_ascii_case("s3a") || scheme.eq_ignore_ascii_case("s3n");
     // The path starts after the authority (`file:///x` has an empty one).
     let after = pos + 3;
@@ -487,9 +629,47 @@ mod tests {
     #[test]
     fn unknown_schemes_are_rejected() {
         assert!(matches!(
-            Location::parse("gs://b/k"),
+            Location::parse("ftp://b/k"),
             Err(CoreError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn google_and_azure_uris() {
+        let g = Location::parse("gs://bkt/a/b").unwrap();
+        assert_eq!(g.display_safe(), "gs://bkt/a/b");
+        assert_eq!(g.resolve_uri("gs://bkt/a/b/x").as_deref(), Some("a/b/x"));
+        assert_eq!(g.resolve_uri("s3://bkt/a/b/x"), None);
+        assert!(Location::parse("gs://b%2Eevil.com/x").is_err());
+        let a = Location::parse("abfss://c-1@acct.dfs.core.windows.net/t/x").unwrap();
+        assert_eq!(
+            a.display_safe(),
+            "abfss://c-1@acct.dfs.core.windows.net/t/x"
+        );
+        assert_eq!(a.root_key(), "t/x");
+        for same in [
+            "wasbs://c-1@acct.blob.core.windows.net/t/x/f",
+            "abfs://c-1@acct.dfs.core.windows.net/t/x/f",
+        ] {
+            assert_eq!(a.resolve_uri(same).as_deref(), Some("t/x/f"), "{same}");
+            assert_eq!(
+                normalize_uri(same),
+                "abfss://c-1@acct.dfs.core.windows.net/t/x/f"
+            );
+        }
+        assert_eq!(
+            a.resolve_uri("abfss://c-1@other.dfs.core.windows.net/t/x/f"),
+            None
+        );
+        for bad in [
+            "abfss://c@acct.dfs.evil.com/t",
+            "abfss://c@acct.core.windows.net/t",
+            "abfss://acct.dfs.core.windows.net/t",
+            "abfss://c@a.b.dfs.core.windows.net/t",
+            "abfss://C%2F@acct.dfs.core.windows.net/t",
+        ] {
+            assert!(Location::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

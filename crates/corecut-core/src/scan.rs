@@ -377,14 +377,12 @@ async fn metadata_listing(
     cx: &ProbeCx,
 ) -> Result<Option<Vec<ListEntry>>> {
     let explicit_iceberg = opts.metadata.is_some();
-    let dir = match loc {
-        Location::S3 { key, .. } | Location::Hf { key, .. }
-            if key.is_empty() || key.ends_with('/') =>
-        {
-            key.clone()
+    let dir = match (loc, loc.store_key()) {
+        (_, Some(key)) if key.is_empty() || key.ends_with('/') => key.to_string(),
+        (_, Some(key)) => format!("{key}/"),
+        (Location::Local(p), _) if p.is_dir() => {
+            format!("{}/", root_key.trim_end_matches('/'))
         }
-        Location::S3 { key, .. } | Location::Hf { key, .. } => format!("{key}/"),
-        Location::Local(p) if p.is_dir() => format!("{}/", root_key.trim_end_matches('/')),
         _ => return Ok(None),
     };
     let list = |name: &'static str| {
@@ -467,7 +465,10 @@ async fn discover(
                 Ok((None, listing))
             }
         }
-        Location::S3 { key, .. } | Location::Hf { key, .. } => {
+        Location::S3 { key, .. }
+        | Location::Gcs { key, .. }
+        | Location::Azure { key, .. }
+        | Location::Hf { key, .. } => {
             let dir = if key.is_empty() || key.ends_with('/') {
                 key.clone()
             } else {
