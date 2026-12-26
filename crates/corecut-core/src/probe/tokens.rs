@@ -521,6 +521,40 @@ mod tests {
         ));
     }
 
+    /// Signed by Microsoft's azure-storage-blob for the same requests.
+    #[test]
+    fn shared_keys_match_the_azure_sdk() {
+        let own = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
+        };
+        let common = |id: &str| {
+            vec![
+                ("x-ms-version", "2026-10-06".to_string()),
+                ("x-ms-date", "Sat, 26 Dec 2026 03:12:47 GMT".to_string()),
+                ("x-ms-client-request-id", id.to_string()),
+            ]
+        };
+        let mut h = common("399c1000-00da-11f2-8762-35b938e07b0d");
+        h.push(("x-ms-range", "bytes=5-14".to_string()));
+        let key = b"0123456789abcdef";
+        let path = "/con/a%20b/%C3%BC.parquet";
+        assert_eq!(
+            shared_key("acct", key, path, &[], &h, "", "\"0x1\""),
+            "SharedKey acct:QG+gl68ZroKlp01jkLEo+oAWq7QU4tyOKF7bhuT2C7M="
+        );
+        let q = own(&[
+            ("restype", "container"),
+            ("comp", "list"),
+            ("prefix", "t/x"),
+            ("include", "deleted,versions"),
+        ]);
+        let h = common("39c84ab2-00da-11f2-8e59-99caccc5a14d");
+        assert_eq!(
+            shared_key("acct", key, "/con", &q, &h, "", ""),
+            "SharedKey acct:TgK083RZnvSrh41BzcAPrcN3azXFVO6EYJrr5qHxyDo="
+        );
+    }
+
     #[test]
     fn tokens_parse_with_numbers_as_text() {
         let t = parse_token("x", r#"{"access_token":"T","expires_in":"3599"}"#).unwrap();

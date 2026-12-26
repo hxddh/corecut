@@ -31,6 +31,7 @@ use corecut_core::error::{CoreError, Result};
 use corecut_core::probe::local::ConfinedLocalReader;
 use corecut_core::probe::{Budget, ProbeCx, RangeReader, StoreOptions, Telemetry, reader_for};
 use corecut_core::report;
+use corecut_core::rescue::undelete::undelete;
 use corecut_core::rescue::{RescueOptions, diagnose_with};
 use corecut_core::rules::RuleConfig;
 use corecut_core::scan::{ScanOptions, scan_with};
@@ -276,6 +277,14 @@ fn tools() -> Value {
             })), "required": ["uri"]}
         },
         {
+            "name": "find_deleted_files",
+            "description": "For an Iceberg, Delta or Lance table on S3, Google Cloud or Azure that misses files (see check_table): which of them the storage still keeps after deletion (S3 versioning, soft delete), and until when. `outcome`: nothing_missing, restorable (everything comes back), metadata_first (restore these, then ask again), partly, lost, or undecided (see `table.blocked`). Read-only: it restores nothing; `corecut undelete -o DIR` on the command line writes the script that does.",
+            "inputSchema": {"type": "object", "properties": with_s3(json!({
+                "uri": {"type": "string", "description": "The table's directory: s3://, gs:// or abfss://"},
+                "metadata": {"type": "string", "description": "The Iceberg metadata file the catalog names, whether it exists or not"}
+            })), "required": ["uri"]}
+        },
+        {
             "name": "get_overview_and_findings",
             "description": "Health score, totals, findings with evidence SQL ids, and per-column physics summary of an archive. With `queries`, also what each one reads now and which of its columns skip nothing.",
             "inputSchema": {"type": "object", "properties": {"archive": archive, "scope": scope, "queries": queries}, "required": ["archive"]}
@@ -386,6 +395,7 @@ fn tool_traits(name: &str) -> (&'static str, bool, bool) {
     match name {
         "scan_dataset" => ("Scan dataset", false, true),
         "check_table" => ("Check a table's files", true, true),
+        "find_deleted_files" => ("Find a table's deleted files", true, true),
         "get_overview_and_findings" => ("Overview and findings", true, false),
         "inspect_forensics" => ("Writer forensics", true, false),
         "inspect_column_physics" => ("Column physics", true, false),
@@ -517,6 +527,33 @@ fn output_schema(name: &str) -> Value {
         &["scope", "files", "bytes"],
     );
     match name {
+        "find_deleted_files" => obj(
+            json!({
+                "outcome": {"type": "string", "enum": ["nothing_missing", "restorable", "metadata_first", "partly", "lost", "undecided"]},
+                "store_keeps_deleted": boolean,
+                "restore": arr(obj(
+                    json!({
+                        "path": string,
+                        "size": int,
+                        "deleted_ms": nullable("integer"),
+                        "expires_ms": nullable("integer")
+                    }),
+                    &["path", "size"],
+                )),
+                "restore_count": int,
+                "restore_bytes": int,
+                "metadata": nullable("string"),
+                "table": object,
+                "probe_telemetry": object
+            }),
+            &[
+                "outcome",
+                "restore",
+                "restore_count",
+                "restore_bytes",
+                "table",
+            ],
+        ),
         "check_table" => obj(
             json!({
                 "format": string,
@@ -1143,6 +1180,36 @@ impl Server {
                 let mut v = serde_json::to_value(&r).unwrap_or_default();
                 v["problem_count"] = json!(problems);
                 v["probe_telemetry"] = json!(r.telemetry);
+                Ok(v)
+            }
+            "find_deleted_files" => {
+                let (loc, metadata) = self.table_arg(args)?;
+                let opts = ScanOptions {
+                    max_requests: Some(AGENT_MAX_REQUESTS),
+                    max_transfer_bytes: Some(AGENT_MAX_TRANSFER_BYTES),
+                    metadata,
+                    store: store_opts(args)?,
+                    ..ScanOptions::default()
+                };
+                let reader: Arc<dyn RangeReader> = match &loc {
+                    Location::Local(_) => Arc::new(ConfinedLocalReader::new(&self.roots)),
+                    _ => reader_for(&loc, &opts.store)?,
+                };
+                let pcx = cx.probe(Budget::new(opts.max_requests, opts.max_transfer_bytes));
+                let rescue = RescueOptions::default();
+                let mut u = cx
+                    .tracked(
+                        "undelete",
+                        &pcx.telemetry,
+                        undelete(&loc, reader.as_ref(), &rescue, &opts, &pcx),
+                    )
+                    .await?;
+                let count = u.restore.len();
+                u.restore.truncate(MAX_PROBLEMS);
+                u.table.problems.truncate(MAX_PROBLEMS);
+                let mut v = serde_json::to_value(&u).unwrap_or_default();
+                v["restore_count"] = json!(count);
+                v["probe_telemetry"] = json!(pcx.telemetry.snapshot());
                 Ok(v)
             }
             "scan_dataset" => {

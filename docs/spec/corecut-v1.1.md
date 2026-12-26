@@ -389,6 +389,23 @@
 | 发布门槛 | `tests/closed_loop/rescue.py`：Spark、pyiceberg、delta-rs、pylance 写的表逐个文件破坏、抢救、逐行比对，并核对原表一个字节没变 |
 | 规则版本 | 不变，`RULES_VERSION = 8` |
 
+### 0.26 v11.0：找回被删的表（2026-12-26）
+
+| 主题 | 修订 |
+|---|---|
+| 命令 | `corecut undelete <uri> [-o DIR]`，MCP `find_deleted_files`；适用于 S3、Google Cloud Storage、Azure 上的 Iceberg、Delta、Lance |
+| 写入 | 只写本地：`-o DIR` 写 `restore.sh`、请求文件与 `files.tsv`。恢复由用户以自己的权限执行；Corecut 对远端存储仍然没有写路径 |
+| 判定 | 把现有文件与存储仍保留的已删文件合成"删除前的表"，在其上运行 §0.25 的诊断；诊断读过或核对过、而现在不在的文件就是要恢复的，不多恢复 |
+| 步骤 | S3 旧版本可直接读，一步完成。Google 与 Azure 的软删除文件恢复前不可读：先恢复元数据，再运行一次得到数据文件。Azure 分层命名空间的已删目录整体恢复 |
+| 不覆盖 | S3 只移除删除标记（只输出来自 `DeleteMarker` 的版本号）；Google 以 `ifGenerationMatch=0`、Azure 复制以 `If-None-Match: *` 保证不覆盖现有文件 |
+| 同址重建 | 版本号更高、却在更低版本的提交写入之前已被删除的日志文件属于旧表，不混入；不能确定时拒绝，要求 `--snapshot` 或 `--metadata` |
+| Iceberg | 最新的 metadata.json 已删而更早的还在，或它存在时间过短、同号多份时，无法区分丢失与失败的提交，拒绝并列出候选 |
+| 退出码 | 0 可全部恢复或无需恢复（含第一步），3 有文件已彻底删除，6 拒绝 |
+| 存储 | 新增 `gs://` 与 `abfss://`（`abfs`、`wasb(s)`、`az`）；自实现请求与登录，仍不引入云 SDK。Azure 不支持尾部 Range，按列表中的大小读取，未知时先从头读一段 |
+| 分发 | Release 附 wheel（内含同一份 CLI 二进制）；PyPI 由手动工作流发布 |
+| 发布门槛 | `tests/closed_loop/undelete.py`：三种格式 × 三家云（S3 用 moto，Google 与 Azure 用 `clouds.py` 按官方文档模拟），逐个文件、日志、整表删除，执行脚本后逐行比对，并核对现有文件一个字节没变 |
+| 规则版本 | 不变，`RULES_VERSION = 8` |
+
 ---
 
 ## 1. 产品定义
@@ -439,7 +456,7 @@ corecut/
 
 ### 3.1 URI 解析
 
-- 判定顺序：`s3://bucket/prefix` → `https://`（仅单对象，无 LIST） → `file://` → 其余一律按本地路径处理。
+- 判定顺序：`s3://bucket/prefix` → `gs://` → `abfss://` 等 Azure 地址 → `https://`（仅单对象，无 LIST） → `file://` → 其余一律按本地路径处理。
 - Windows 盘符（`C:\x`、`C:/x`）、UNC（`\\server\share`）、`\\?\` 前缀**不得**进入 `Url::parse`；用 `std::path` 判定绝对路径后再转为内部 `Location::Local(PathBuf)`。
 - S3 配置来源：环境变量（`AWS_ACCESS_KEY_ID` 等）→ web identity（`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`，可选 `AWS_ROLE_SESSION_NAME`，经区域 STS 端点 `AssumeRoleWithWebIdentity`，不签名；`AWS_ENDPOINT_URL_STS` 可覆盖端点）→ `AWS_PROFILE`（或显式 `--profile`）指定的 profile → 容器凭据（ECS；EKS Pod Identity 的 `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` 每次重读，优先于 `AWS_CONTAINER_AUTHORIZATION_TOKEN`）→ IMDSv2。REST catalog 下发的临时凭证在到期前 5 分钟重新获取（catalog 在 `/v1/config` 声明了 `/credentials` 端点就用它，否则重新 `loadTable`）；刷新失败时继续用旧钥匙直到真正过期，30 秒内不重试。profile 先取 credentials 文件 `[name]`、再取 config 文件 `[profile name]` 中的静态密钥；只配置了登录方式（`sso_session` / `sso_start_url` / `role_arn` / `credential_process`）的 profile 调用一次 `aws configure export-credentials --profile <name> --format process`（30 秒超时，按 `Expiration` 缓存），不解析 SSO 私有缓存、除 web identity 外不实现 STS；本机没有 AWS CLI v2 或登录过期时给出一句可操作的错误。region：显式 profile 的 region 优先于 `AWS_REGION` / `AWS_DEFAULT_REGION`，否则环境变量优先。自定义端点用 `--endpoint` 或 `AWS_ENDPOINT_URL`；支持 path-style（`--path-style`）。
 
@@ -843,6 +860,7 @@ corecut sql <in.corecut> "<readonly_sql>" [--json] [--timeout 10s]
 corecut check <uri> [--metadata <path>] [--rewrite-prefix FROM=TO]... [--json]
 corecut rescue <uri> [-o DIR] [--location <uri>] [--metadata <path>] [--snapshot ID]
                [--accept-loss] [--accept-undeleted] [--json]
+corecut undelete <uri> [-o DIR] [--metadata <path>] [--snapshot ID] [--json]
 corecut mcp [--allow-root <path|uri>]...
 ```
 

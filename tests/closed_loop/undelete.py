@@ -8,7 +8,7 @@ runs, and the engine reads the table that is then in the store. Either it holds
 exactly the rows it held, every file is the one it was and none that was there
 is touched, or undelete says what is gone. Anything else fails.
 
-    undelete.py --corecut target/debug/corecut [--only iceberg|delta|lance] [--store s3|gs|azure …]
+    undelete.py --corecut target/debug/corecut [--only iceberg|delta|lance] [--cloud s3|gs|azure]
 """
 
 import argparse
@@ -473,10 +473,11 @@ def main():
     p.add_argument("--corecut", required=True, type=os.path.abspath)
     p.add_argument("--only", action="append", choices=["iceberg", "delta", "lance"])
     p.add_argument("--store", action="append", choices=STORES)
+    p.add_argument("--cloud", choices=["s3", "gs", "azure"], help="every store of one cloud")
     p.add_argument("--packages", nargs="*", default=[
         "org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0", "io.delta:delta-spark_4.1_2.13:4.5.0"])
     ARGS = p.parse_args()
-    stores = ARGS.store or STORES
+    stores = ARGS.store or [s for s in STORES if s.startswith(ARGS.cloud or "")]
     only = ARGS.only or ["iceberg", "delta", "lance"]
     WORK = tempfile.mkdtemp(prefix="undelete-")
     ROOTS = {s: f"{WORK}/{s}" for s in ("s3", "gs", "az")}

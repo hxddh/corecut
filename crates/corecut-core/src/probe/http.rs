@@ -2058,4 +2058,44 @@ mod tests {
             assert!(r.object_url("k", &[]).is_err(), "{bad}");
         }
     }
+
+    #[test]
+    fn versions_are_read_in_the_order_listed() {
+        let xml = "<ListVersionsResult><EncodingType>url</EncodingType>\
+            <DeleteMarker><Key>t/a%20b</Key><VersionId>m</VersionId><IsLatest>true</IsLatest><LastModified>2026-01-02T00:00:00.000Z</LastModified></DeleteMarker>\
+            <Version><Key>t/a%20b</Key><VersionId>v</VersionId><IsLatest>false</IsLatest><LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>7</Size></Version>\
+            <Version><Key>t/c</Key><VersionId>null</VersionId><IsLatest>true</IsLatest><Size>1</Size></Version></ListVersionsResult>";
+        let v = parse_versions_page(xml);
+        let short: Vec<_> = v
+            .iter()
+            .map(|v| (v.marker, v.latest, v.entry.key.as_str(), v.id.as_str()))
+            .collect();
+        assert_eq!(
+            short,
+            [
+                (true, true, "t/a b", "m"),
+                (false, false, "t/a b", "v"),
+                (false, true, "t/c", "null")
+            ]
+        );
+        assert_eq!(v[1].entry.size, 7);
+    }
+
+    #[test]
+    fn azure_pages_leave_directories_out() {
+        let xml = "\u{feff}<EnumerationResults><Blobs>\
+            <Blob><Name>t/a&amp;b</Name><Properties><Last-Modified>Sat, 12 Oct 2019 15:44:26 GMT</Last-Modified><Etag>0x8</Etag><Content-Length>5</Content-Length></Properties></Blob>\
+            <Blob><Name Encoded=\"true\">t/%EF%BF%BE</Name><Properties><Content-Length>1</Content-Length></Properties></Blob>\
+            <Blob><Name>t/d</Name><Properties><ResourceType>directory</ResourceType><Content-Length>0</Content-Length></Properties></Blob>\
+            <BlobPrefix><Name>t/p/</Name></BlobPrefix></Blobs><NextMarker>n&amp;1</NextMarker></EnumerationResults>";
+        let p = parse_azure_page(xml);
+        let keys: Vec<_> = p.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["t/a&b", "t/\u{fffe}"]);
+        assert_eq!(p.entries[0].mtime_ms, Some(1_570_895_066_000));
+        assert_eq!(p.prefixes, ["t/p/"]);
+        assert_eq!(p.next_token.as_deref(), Some("n&1"));
+        let last =
+            parse_azure_page("<EnumerationResults><Blobs/><NextMarker /></EnumerationResults>");
+        assert!(!last.truncated);
+    }
 }
