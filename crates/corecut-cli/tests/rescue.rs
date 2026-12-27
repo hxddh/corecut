@@ -345,7 +345,7 @@ fn a_directory_of_tables_is_checked_whole() {
     );
     let quoted = p(&broken).replace('\'', r"'\''");
     assert!(
-        text.contains(&format!("next: corecut rescue '{quoted}'\n")),
+        text.contains(&format!("next: corecut rescue '{quoted}' -o ./rescued-")),
         "{text}"
     );
     assert_eq!(tree(&wh), before);

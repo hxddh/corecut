@@ -1,11 +1,12 @@
-//! `corecut check` on more than one table: every Iceberg, Delta and Lance
-//! table below a directory, or in an Iceberg REST catalog.
+//! `corecut check` and `corecut undelete` on more than one table: every
+//! Iceberg, Delta and Lance table below a directory, or, for `check`, in an
+//! Iceberg REST catalog.
 //!
 //! A directory is listed once, and each table is judged from its part of the
 //! listing. A table found broken is judged again from a listing of its own:
 //! a commit or a cleanup may have run since the first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use async_trait::async_trait;
@@ -13,12 +14,15 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use serde::Serialize;
 
+use super::undelete::{self, Outcome, Undelete};
 use super::{Report, RescueOptions, State, diagnose_with};
 use crate::catalog;
 use crate::error::{CoreError, ErrorInfo, Result};
 use crate::location::Location;
 use crate::model::Format;
-use crate::probe::{ListEntry, ProbeCx, RangeReader, SuffixRead, reader_for};
+use crate::probe::{
+    Deleted, Gone, ListEntry, ProbeCx, RangeReader, Restore, SuffixRead, reader_for,
+};
 use crate::scan::ScanOptions;
 
 /// Tables judged at a time.
@@ -110,6 +114,15 @@ struct Listed<'a> {
     /// The directory, without a slash at its end.
     dir: &'a str,
     files: &'a [ListEntry],
+    /// Its deleted files, where they were asked for.
+    deleted: Option<Deleted>,
+}
+
+/// The part of `all`, sorted by key, whose keys start with `p`.
+fn starting<'a, T>(all: &'a [T], key: impl Fn(&T) -> &str, p: &str) -> &'a [T] {
+    let from = all.partition_point(|e| key(e) < p);
+    let n = all[from..].partition_point(|e| key(e).starts_with(p));
+    &all[from..from + n]
 }
 
 #[async_trait]
@@ -131,6 +144,15 @@ impl RangeReader for Listed<'_> {
             return Ok(self.files.to_vec());
         }
         self.inner.list_prefix(prefix, cx).await
+    }
+    async fn list_deleted(&self, prefix: &str, cx: &ProbeCx) -> Result<Deleted> {
+        match &self.deleted {
+            Some(d) if prefix == self.dir => Ok(d.clone()),
+            _ => self.inner.list_deleted(prefix, cx).await,
+        }
+    }
+    async fn get_gone(&self, gone: &Gone, range: Range<u64>, cx: &ProbeCx) -> Result<Bytes> {
+        self.inner.get_gone(gone, range, cx).await
     }
 }
 
@@ -167,6 +189,7 @@ pub async fn check(loc: &Location, scan: &ScanOptions, cx: &ProbeCx) -> Result<C
             inner: reader,
             dir,
             files: &files,
+            deleted: None,
         })
         .await;
     }
@@ -182,15 +205,13 @@ pub async fn check(loc: &Location, scan: &ScanOptions, cx: &ProbeCx) -> Result<C
             let below = if t.is_empty() {
                 files.as_slice()
             } else {
-                let inside = format!("{dir}/");
-                let from = files.partition_point(|e| e.key < inside);
-                let n = files[from..].partition_point(|e| e.key.starts_with(&inside));
-                &files[from..from + n]
+                starting(files, |e| &e.key, &format!("{dir}/"))
             };
             let known = Listed {
                 inner: reader,
                 dir,
                 files: below,
+                deleted: None,
             };
             let opts = RescueOptions::default();
             let mut r = diagnose_with(&at, &known, &opts, scan, cx).await;
@@ -204,6 +225,269 @@ pub async fn check(loc: &Location, scan: &ScanOptions, cx: &ProbeCx) -> Result<C
         tables: gather(tables.iter().map(|t| (*t).to_string()).map(judge)).await?,
         other_files,
     }))
+}
+
+/// A table that is there, and what `undelete` finds for it.
+#[derive(Debug, Serialize)]
+pub struct Recovered {
+    pub uri: String,
+    /// The table is whole as it is, and later versions of it were deleted.
+    /// The script leaves it alone.
+    pub set_back: bool,
+    /// What it needs; `None` when that is nothing, or could not be told.
+    pub undelete: Option<Undelete>,
+    pub error: Option<ErrorInfo>,
+}
+
+/// A table without any metadata left. It may have been dropped on purpose,
+/// so the script leaves it alone.
+#[derive(Debug, Serialize)]
+pub struct Dropped {
+    pub uri: String,
+    /// Its deleted files the store still keeps.
+    pub files: u64,
+    /// Its deleted directories: the store does not tell what was in them.
+    pub directories: u64,
+    pub bytes: u64,
+    /// Files of it that are still there.
+    pub left: u64,
+    /// When the last of them was deleted.
+    pub deleted_ms: Option<i64>,
+    /// When the store lets go of the first of them, where it says.
+    pub expires_ms: Option<i64>,
+}
+
+/// What `undelete` found below a directory.
+#[derive(Debug, Default, Serialize)]
+pub struct Recovery {
+    pub store_keeps_deleted: bool,
+    pub tables: Vec<Recovered>,
+    pub dropped: Vec<Dropped>,
+    /// How many files the script restores, and their bytes.
+    pub restore_count: u64,
+    pub restore_bytes: u64,
+    /// One script for every table it is not left out for.
+    #[serde(skip)]
+    pub script: Vec<(String, Bytes)>,
+}
+
+/// One table, or many.
+#[derive(Debug)]
+pub enum Found {
+    One(Box<Undelete>),
+    Many(Recovery),
+}
+
+/// Tables without metadata of their own, by the deleted files of each:
+/// `gone` are names relative to one directory, with the deleted
+/// directories apart, whose content is not known.
+fn dropped_among<'a>(
+    live: &BTreeSet<&str>,
+    gone: impl Iterator<Item = &'a str>,
+    dirs: impl Iterator<Item = &'a str>,
+) -> BTreeSet<&'a str> {
+    let mut out: BTreeSet<&str> = gone.filter_map(table_of).collect();
+    let mut unknown = Vec::new();
+    for d in dirs {
+        let (up, name) = d.rsplit_once('/').unwrap_or(("", d));
+        match name {
+            "_delta_log" | "_versions" | "_transactions" | "metadata" => {
+                out.insert(up);
+            }
+            _ if name.starts_with(['_', '.']) => {}
+            _ => unknown.push(d),
+        }
+    }
+    let known: BTreeSet<&str> = live.iter().copied().chain(out.iter().copied()).collect();
+    out.extend(
+        unknown
+            .into_iter()
+            .filter(|d| !d.is_empty() && !above(d).any(|(up, _)| known.contains(up))),
+    );
+    out.retain(|t| !live.contains(t));
+    out
+}
+
+/// Look for what the table at `loc` misses among the deleted files its store
+/// keeps, or for what every broken table below it does.
+pub async fn undelete(
+    loc: &Location,
+    opts: &RescueOptions,
+    scan: &ScanOptions,
+    cx: &ProbeCx,
+) -> Result<Found> {
+    let reader = reader_for(loc, &scan.store)?;
+    let reader = reader.as_ref();
+    let one = async |reader: &dyn RangeReader| {
+        undelete::undelete(loc, reader, opts, scan, cx)
+            .await
+            .map(|u| Found::One(Box::new(u)))
+    };
+    if scan.metadata.is_some()
+        || opts.version.is_some()
+        || !matches!(
+            loc,
+            Location::S3 { .. } | Location::Gcs { .. } | Location::Azure { .. }
+        )
+    {
+        return one(reader).await;
+    }
+    let dir = loc.store_key().unwrap_or_default().trim_end_matches('/');
+    let base = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut files = reader.list_prefix(&base, cx).await?;
+    files.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut deleted = reader.list_deleted(dir, cx).await?;
+    deleted.files.sort_by(|a, b| a.key.cmp(&b.key));
+    let there = |k: &str| files.binary_search_by(|e| e.key.as_str().cmp(k)).is_ok();
+    // The directory itself, when it was deleted, says nothing of its tables.
+    let gone: Vec<(&str, &Gone)> = deleted
+        .files
+        .iter()
+        .filter(|g| !there(&g.key))
+        .filter_map(|g| Some((g.key.strip_prefix(&base)?, g)))
+        .collect();
+    let live: BTreeSet<&str> = files
+        .iter()
+        .filter_map(|e| table_of(e.key.strip_prefix(&base)?))
+        .collect();
+    let of = |dirs: bool| {
+        gone.iter()
+            .filter(move |(_, g)| (g.how == Restore::Directory) == dirs)
+            .map(|(k, _)| *k)
+    };
+    let dropped = dropped_among(&live, of(false), of(true));
+    let part = |t: &str| {
+        above(t).any(|(up, rest)| {
+            (live.contains(up) || dropped.contains(up))
+                && (rest.starts_with('_') || rest.starts_with("tree/"))
+        })
+    };
+    let tables: Vec<&str> = live.iter().copied().filter(|t| !part(t)).collect();
+    let dropped: Vec<&str> = dropped.iter().copied().filter(|t| !part(t)).collect();
+    let known = |t: &str| {
+        let key = format!("{base}{t}");
+        let key = key.trim_end_matches('/').to_string();
+        let below = if key.is_empty() {
+            String::new()
+        } else {
+            format!("{key}/")
+        };
+        let files = starting(&files, |e| &e.key, &below);
+        let d = Deleted {
+            files: starting(&deleted.files, |g| &g.key, &key)
+                .iter()
+                .filter(|g| g.key == key || g.key.starts_with(&below))
+                .cloned()
+                .collect(),
+            ..Deleted {
+                files: Vec::new(),
+                ..deleted
+            }
+        };
+        (key, files, d)
+    };
+    let only = tables.is_empty() && dropped.iter().all(|t| t.is_empty());
+    if only || tables.first() == Some(&"") {
+        let (key, files, deleted) = known("");
+        return one(&Listed {
+            inner: reader,
+            dir: &key,
+            files,
+            deleted: Some(deleted),
+        })
+        .await;
+    }
+
+    let judge = |t: String| {
+        let (key, files, deleted) = known(&t);
+        let at = loc.below(&t);
+        async move {
+            let none = RescueOptions::default();
+            let listed = Listed {
+                inner: reader,
+                dir: &key,
+                files,
+                deleted: Some(deleted),
+            };
+            let whole =
+                |r: &Result<Undelete>| matches!(r, Ok(u) if u.outcome == Outcome::NothingMissing);
+            let mut set_back = false;
+            let mut r = undelete::undelete(&at, &listed, &none, scan, cx).await;
+            if !whole(&r) {
+                r = undelete::undelete(&at, reader, &none, scan, cx).await;
+            }
+            if !whole(&r)
+                && let Ok(u) = &r
+                && matches!(diagnose_with(&at, reader, &none, scan, cx).await, Ok(r) if r.state == State::Intact)
+            {
+                // Whole as it is. A deleted version after its last one may be
+                // of a commit that failed.
+                set_back = !matches!(u.outcome, Outcome::Undecided | Outcome::Lost);
+                if !set_back {
+                    return Ok((recovered(&at, false, None, None), Vec::new()));
+                }
+            }
+            Ok(match r {
+                Ok(mut u) => {
+                    let files = std::mem::take(&mut u.files);
+                    let need = (u.outcome != Outcome::NothingMissing).then_some(u);
+                    let files = if set_back { Vec::new() } else { files };
+                    (recovered(&at, set_back, need, None), files)
+                }
+                Err(e @ CoreError::Cancelled) => return Err(e),
+                Err(e) => (recovered(&at, false, None, Some(e.to_info())), Vec::new()),
+            })
+        }
+    };
+    let mut out = Recovery {
+        store_keeps_deleted: deleted.kept,
+        ..Recovery::default()
+    };
+    // Two tables may need the same file.
+    let mut restore: BTreeMap<String, Gone> = BTreeMap::new();
+    for (t, files) in gather(tables.iter().map(|t| (*t).to_string()).map(judge)).await? {
+        out.tables.push(t);
+        restore.extend(files.into_iter().map(|g| (g.key.clone(), g)));
+    }
+    for t in &dropped {
+        let (_, left, d) = known(t);
+        let d: Vec<&Gone> = d.files.iter().filter(|g| !there(&g.key)).collect();
+        out.dropped.push(Dropped {
+            uri: loc.below(t).display_safe(),
+            files: d.iter().filter(|g| g.how != Restore::Directory).count() as u64,
+            directories: d.iter().filter(|g| g.how == Restore::Directory).count() as u64,
+            bytes: d.iter().map(|g| g.size).sum(),
+            left: left.len() as u64,
+            deleted_ms: d.iter().filter_map(|g| g.deleted_ms).max(),
+            expires_ms: d.iter().filter_map(|g| g.expires_ms).min(),
+        });
+    }
+    out.dropped.sort_by_key(|d| std::cmp::Reverse(d.deleted_ms));
+    let restore: Vec<Gone> = restore.into_values().collect();
+    out.restore_count = restore.len() as u64;
+    out.restore_bytes = restore.iter().map(|g| g.size).sum();
+    if !restore.is_empty() {
+        out.script = undelete::script(loc, scan, &restore)?;
+    }
+    Ok(Found::Many(out))
+}
+
+fn recovered(
+    at: &Location,
+    set_back: bool,
+    undelete: Option<Undelete>,
+    error: Option<ErrorInfo>,
+) -> Recovered {
+    Recovered {
+        uri: at.display_safe(),
+        set_back,
+        undelete,
+        error,
+    }
 }
 
 /// Judge every table of a catalog, or of one of its namespaces
@@ -267,9 +551,7 @@ fn table(uri: String, r: Result<Report>) -> Result<Table> {
     })
 }
 
-async fn gather(
-    each: impl Iterator<Item = impl Future<Output = Result<Table>>>,
-) -> Result<Vec<Table>> {
+async fn gather<T>(each: impl Iterator<Item = impl Future<Output = Result<T>>>) -> Result<Vec<T>> {
     let mut all = Vec::new();
     let mut s = std::pin::pin!(futures::stream::iter(each).buffered(AT_ONCE));
     while let Some(t) = s.next().await {
@@ -307,6 +589,37 @@ mod tests {
         );
         assert_eq!(found(&["_delta_log/0.json", "data/x.parquet"]), [""]);
         assert!(found(&["x.parquet", "_delta_log"]).is_empty());
+    }
+
+    #[test]
+    fn dropped_tables_are_told_from_parts_of_others() {
+        let live = BTreeSet::from(["a", "db/b"]);
+        let found = |files: &[&'static str], dirs: &[&'static str]| -> Vec<&'static str> {
+            dropped_among(&live, files.iter().copied(), dirs.iter().copied())
+                .into_iter()
+                .collect()
+        };
+        // A table that is there, whatever it lost, was not dropped.
+        assert_eq!(
+            found(
+                &[
+                    "a/_delta_log/3.json",
+                    "c/_delta_log/0.json",
+                    "c/x.parquet",
+                    "y.parquet"
+                ],
+                &["db/b/data", "a/k=1"]
+            ),
+            ["c"]
+        );
+        // What a deleted directory held is not known: it may be a table.
+        assert_eq!(
+            found(
+                &[],
+                &["d/_delta_log", "d/k=1", "e", "db", "_temporary", "f/.tmp"]
+            ),
+            ["d", "db", "e"]
+        );
     }
 
     #[test]

@@ -79,6 +79,9 @@ pub struct Undelete {
     pub metadata: Option<String>,
     /// The table as it will be with those files back.
     pub table: Report,
+    /// What the script restores.
+    #[serde(skip)]
+    pub(super) files: Vec<Gone>,
     /// The script and its request files, by name.
     #[serde(skip)]
     pub script: Vec<(String, Bytes)>,
@@ -417,6 +420,7 @@ pub async fn undelete(
             lost_rows: Some(0),
             ..Report::default()
         },
+        files: Vec::new(),
         script: Vec::new(),
     };
 
@@ -739,6 +743,7 @@ fn finish(
         .collect();
     if !files.is_empty() {
         out.script = script(loc, scan, &files)?;
+        out.files = files;
     }
     Ok(out)
 }
@@ -774,7 +779,11 @@ done
 echo "restored $n file(s)"
 "#;
 
-fn script(loc: &Location, scan: &ScanOptions, files: &[Gone]) -> Result<Vec<(String, Bytes)>> {
+pub(super) fn script(
+    loc: &Location,
+    scan: &ScanOptions,
+    files: &[Gone],
+) -> Result<Vec<(String, Bytes)>> {
     let mut out: Vec<(String, Bytes)> = Vec::new();
     let mut sh = String::from(HEAD);
     let mut list = String::from("path\tbytes\tdeleted\tkept until\n");
