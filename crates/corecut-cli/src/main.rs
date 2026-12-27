@@ -44,11 +44,40 @@ pub struct GateArgs {
     pub keys: Vec<String>,
 }
 
+/// `corecut --help`: the commands by what they are for.
+const HELP: &str = "\
+{about}
+
+{usage-heading} {usage}
+
+Repair Iceberg, Delta and Lance tables that lost files:
+  check     Which tables miss a file: one table, a directory or bucket of them, a catalog
+  undelete  Bring back the deleted files the storage still keeps (writes a script)
+  rescue    Make what is left readable as a new table (writes its metadata)
+
+Make tables read less:
+  scan      Read a table's physical layout, and keep it as a snapshot
+  inspect   What your queries read, from a snapshot
+  sim       What a rewrite would change, and the script that does it
+  prove     Whether a rewrite did what it promised, and lost no row
+  report    A snapshot's diagnosis as Markdown or HTML
+  diff      Compare two snapshots
+  sql       Query a snapshot
+  rank      Rank the snapshots of a directory by what they waste
+
+  mcp       Serve all of this to agents, read-only
+  help      `corecut help <command>`: its options
+
+{options}
+
+Corecut only reads your tables. Start with: corecut check s3://bucket/warehouse";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "corecut",
     version,
-    about = "Physical inspector for Parquet, Iceberg, Delta Lake and Lance datasets"
+    about = "Repairs broken Iceberg, Delta and Lance tables, and makes them read less",
+    help_template = HELP
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -170,7 +199,8 @@ pub struct RescueArgs {
 pub struct UndeleteArgs {
     #[command(flatten)]
     pub table: TableArgs,
-    /// Write the restore script to this new directory.
+    /// Write the restore script to this directory: a new one, or the one of
+    /// an earlier run for the same address, whose script it replaces.
     #[arg(short, long, value_name = "DIR")]
     pub output: Option<PathBuf>,
     /// Bring back this snapshot (Iceberg) or version (Delta, Lance) instead
@@ -204,7 +234,8 @@ pub enum Command {
     /// Find a table's deleted files among what the storage still keeps (S3
     /// versioning, Google Cloud and Azure soft delete), and with -o write a
     /// script that restores the ones it needs. Corecut restores nothing
-    /// itself.
+    /// itself. Give a directory of tables for one script for all of them;
+    /// those deleted whole are listed, each with a command of its own.
     Undelete {
         #[command(flatten)]
         args: UndeleteArgs,
