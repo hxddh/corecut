@@ -7,7 +7,12 @@ engine reads the result back. The rule is the same everywhere: the rows are
 exactly those the table held (less the rows of data files that were taken
 away, which must be reported), or the rescue refuses. Anything else fails.
 
+Then the same with damage nobody thought of: files taken or cut at random,
+several at once (`--random` rounds for each table, from `--seed`). And a
+table that is whole and written to all the while is never called broken.
+
     rescue.py --corecut target/debug/corecut [--only iceberg|delta|lance]
+              [--random 8] [--seed 0]
 """
 
 import argparse
@@ -15,10 +20,12 @@ import glob
 import itertools
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 FAILED = []
@@ -43,20 +50,39 @@ def corecut(cmd, table, *args):
     return p.returncode, out["data"], ""
 
 
+AGED = set()
+
+
+def age(table):
+    """Make the table an hour old: a commit that may still be under way gets
+    a second look a second later, which would double the time all this takes."""
+    if table in AGED:
+        return
+    AGED.add(table)
+    for p, _, ns in tree(table):
+        os.utime(p, ns=(ns - 3600 * 10**9,) * 2)
+
+
 class Broken:
-    """Files taken away from a table, or cut short, and put back after."""
+    """Files taken away from a table, or cut short (in half, or to the length
+    given with the name), and put back after."""
 
     def __init__(self, table, gone=(), cut=(), added=()):
-        self.table, self.gone, self.cut, self.added = table, list(gone), list(cut), list(added)
+        cut = [c if isinstance(c, tuple) else (c, None) for c in cut]
+        self.length = [n for _, n in cut]
+        self.table, self.gone, self.cut, self.added = table, list(gone), [c for c, _ in cut], list(added)
 
     def __enter__(self):
+        age(self.table)
         self.keep = tempfile.mkdtemp(dir=WORK)
         for i, f in enumerate(self.gone + self.cut):
             shutil.move(f, f"{self.keep}/{i}")
         for i, f in enumerate(self.cut, len(self.gone)):
             with open(f"{self.keep}/{i}", "rb") as src, open(f, "wb") as dst:
                 b = src.read()
-                dst.write(b[: len(b) // 2])
+                n = self.length[i - len(self.gone)]
+                dst.write(b[: len(b) // 2 if n is None else n])
+            shutil.copystat(f"{self.keep}/{i}", f)
         for src, dst in self.added:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copyfile(src, dst)
@@ -80,7 +106,7 @@ def tree(d):
                   for r, _, fs in os.walk(d) for p in (os.path.join(r, f) for f in fs))
 
 
-def attempt(kind, label, table, broken, want, read, gone_data=(), args=(), must=None):
+def attempt(kind, label, table, broken, want, read, gone_data=(), args=(), must=None, newest=0):
     """Break, check, rescue, read back. `want` maps each row to its file."""
     with broken:
         code, seen, err = corecut("check", table, *[a for a in args if a not in ("--accept-loss",)][:2]
@@ -88,6 +114,9 @@ def attempt(kind, label, table, broken, want, read, gone_data=(), args=(), must=
         if code not in (0, 6):
             return fail(f"{label}: check exits {code}: {err}")
         if code == 0 and must != "intact":
+            if newest is None:
+                # Every trace of the last commit is gone.
+                return note(kind, "intact, as of an earlier commit")
             # Nothing a reader of the current version needs may be missing.
             got = read(None)
             if got != sorted(want) and not any("log file is lost" in n for n in seen["notes"]):
@@ -111,6 +140,11 @@ def attempt(kind, label, table, broken, want, read, gone_data=(), args=(), must=
             return r
         if state == "intact":
             return r
+        if newest is None or newest and r["version"] != newest:
+            if newest:
+                fail(f"{label}: version {r['version']} was rescued, not {newest}, without a word")
+            shutil.rmtree(os.path.dirname(out))
+            return note(kind, "an earlier commit")
         try:
             got = read(out)
         except Exception as e:
@@ -119,13 +153,94 @@ def attempt(kind, label, table, broken, want, read, gone_data=(), args=(), must=
         kept = sorted(row for row, f in want.items() if os.path.basename(f) not in gone_data)
         if got != kept:
             fail(f"{label}: {state} with {len(got)} rows, {len(kept)} right "
-                 f"({len(set(got) - set(kept))} wrong, {len(set(kept) - set(got))} missing)")
+                 f"({len(set(got) - set(kept))} wrong, {len(set(kept) - set(got))} missing): "
+                 f"{r['problems'][:4]} {r['checks']} {r['notes']}")
         elif state == "recoverable" and len(kept) != len(want):
             fail(f"{label}: {len(want) - len(kept)} rows lost without a word")
         elif state == "rows_lost" and len(want) - len(kept) > (r["lost_rows"] or 0):
             fail(f"{label}: {len(want) - len(kept)} rows lost, {r['lost_rows']} reported")
         shutil.rmtree(os.path.dirname(out))
         return r
+
+
+def ends(path):
+    """Where the records of a file end: cut there, what is left still reads."""
+    b = open(path, "rb").read()
+    mark = b"\n" if path.endswith((".json", ".crc")) else b[-16:] if path.endswith(".avro") else None
+    if not mark:
+        return []
+    at, out = b.find(mark), []
+    while 0 <= at < len(b) - len(mark):
+        out.append(at + len(mark))
+        at = b.find(mark, at + 1)
+    return out
+
+
+def shaken(fmt, name, table, want, read, newest, traces):
+    """Damage at random. `newest` is the table's version, and `traces` the
+    files that say so: with all of them gone nothing can tell."""
+    # Hadoop's own checksums, which no other writer leaves.
+    for p, *_ in tree(table):
+        if os.path.basename(p).startswith(".") and p.endswith(".crc"):
+            os.remove(p)
+    data = {os.path.basename(f) for f in want.values()}
+    files = [p for p, *_ in tree(table)]
+    meta = [p for p in files if os.path.basename(p) not in data]
+    for i in range(ARGS.random):
+        rng = random.Random(f"{ARGS.seed}/{fmt}/{name}/{i}")
+        hit = {rng.choice(meta if rng.random() < 0.8 else files) for _ in range(rng.randint(1, 4))}
+        # The newest metadata matters most.
+        if rng.random() < 0.5:
+            hit.add(rng.choice(sorted(meta, key=os.path.getmtime)[-6:]))
+        gone, cut = [], []
+        for p in sorted(hit):
+            size, e = os.path.getsize(p), ends(p)
+            how = rng.random()
+            if how < 0.55 or size < 2:
+                gone.append(p)
+            elif how < 0.85 and e:
+                cut.append((p, rng.choice(e)))
+            else:
+                cut.append((p, rng.choice([size - 1, size - 4, rng.randrange(1, size)]) if size > 8 else 1))
+        what = ", ".join([f"-{os.path.relpath(p, table)}" for p in gone]
+                         + [f"{os.path.relpath(p, table)}[:{n}]" for p, n in cut])
+        label = f"{fmt}/{name}: random {ARGS.seed}/{i}: {what}"
+        hurt = [os.path.basename(p) for p in gone + [c for c, _ in cut]]
+        cut_names = [c for c, _ in cut]
+        older = all(t in gone or t in cut_names and t.endswith("hint.json") for t in traces if t in files)
+        try:
+            attempt(f"{fmt} random", label, table, Broken(table, gone, cut), want, read,
+                    gone_data=[h for h in hurt if h in data], newest=None if older else newest)
+        except Exception as e:
+            fail(f"{label}: called intact, and does not read: {str(e)[:300]}")
+
+
+def busy(kind, table, write, looks=25):
+    """Check a table over and over while `write` adds to it."""
+    fill = f"{table}/data/zz"
+    for n in (0, 8000):
+        os.makedirs(fill, exist_ok=True)
+        for i in range(n):
+            open(f"{fill}/{i}.txt", "w").close()
+        stop = threading.Event()
+
+        def writer():
+            while not stop.is_set():
+                write()
+                time.sleep(0.03)
+
+        t = threading.Thread(target=writer)
+        t.start()
+        try:
+            for _ in range(looks):
+                code, r, err = corecut("check", table)
+                note(f"{kind} being written", r["state"] if r else "error")
+                if code != 0:
+                    fail(f"{kind}: whole, and check exits {code} while it is written: "
+                         f"{err or r['problems'][:2] + r['blocked']}")
+        finally:
+            stop.set()
+            t.join()
 
 
 # --------------------------------------------------------------------------
@@ -271,6 +386,7 @@ def iceberg(spark):
             run("manifest, with strangers", [m], added=stray, kind="manifest, strangers")
         run("list, with strangers", [strip(head["manifest-list"])], added=stray, kind="manifest list")
         # What is not refused as lost can be left out knowingly.
+        shaken("iceberg", name, table, want, read, head["snapshot-id"], [CURRENT, hint, strip(head["manifest-list"])])
         r = run("back to a parent", [strip(head["manifest-list"]), *live[:1]], kind="chosen snapshot") if parent else None
         if r and r.get("fallback_version"):
             old = with_files(spark.sql(f"SELECT *, _file FROM c.db.{name} VERSION AS OF {r['fallback_version']}"))
@@ -510,6 +626,14 @@ def delta(spark):
         run("data file cut", [], cut=[data[-1]], gone_data=[os.path.basename(data[-1])], kind="data file", must="rows_lost")
         for f in glob.glob(f"{glob.escape(table)}/**/deletion_vector_*.bin", recursive=True):
             run("vector", [f], kind="deletion vector")
+        last = int(os.path.basename(commits[-1])[:20])
+        traces = [f for f in commits[-1:] + checks[-1:] + cps if f"{last:020}" in f]
+        hint = f"{log}/_last_checkpoint"
+        if os.path.exists(hint) and json.load(open(hint))["version"] == last:
+            traces.append(hint)
+        shaken("delta", name, table, want, read, last, traces)
+        with Thin(checks):
+            shaken("delta", f"{name}, large", table, want, read, last, traces)
         stray = [(data[0], os.path.dirname(data[0]) + "/part-00000-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.c000.snappy.parquet")]
         for c in commits[-3:]:
             with Thin(checks):
@@ -653,6 +777,8 @@ def lance_():
         run("manifest and data file", [manifests[0], f"{table}/data/{sorted(want.values())[0]}"],
             gone_data=[sorted(want.values())[0]], kind="manifest + data file")
 
+        shaken("lance", name, table, want, read, len(manifests), [manifests[0], hint, txns[-1]])
+
         # Write to the result.
         with Broken(table, manifests[:1]):
             out = tempfile.mkdtemp(dir=WORK) + "/t.lance"
@@ -666,12 +792,49 @@ def lance_():
                 note("lance write", "ran")
 
 
+def rows3():
+    import pyarrow as pa
+    return pa.table({"a": pa.array([1, 2, 3], pa.int64())})
+
+
+def busy_iceberg():
+    from pyiceberg.catalog.sql import SqlCatalog
+    root = f"{WORK}/busy"
+    os.makedirs(root)
+    cat = SqlCatalog("busy", uri=f"sqlite:///{root}/c.db", warehouse=f"file://{root}")
+    cat.create_namespace("n")
+    t = cat.create_table("n.t", schema=rows3().schema)
+    t.append(rows3())
+    busy("iceberg", t.location().replace("file://", ""), lambda: t.append(rows3()))
+
+
+def busy_delta():
+    from deltalake import DeltaTable, write_deltalake
+    t = f"{WORK}/busy_delta"
+
+    def write():
+        write_deltalake(t, rows3(), mode="append")
+        DeltaTable(t).create_checkpoint()
+
+    write()
+    busy("delta", t, write)
+
+
+def busy_lance():
+    import lance
+    t = f"{WORK}/busy.lance"
+    lance.write_dataset(rows3(), t)
+    busy("lance", t, lambda: lance.write_dataset(rows3(), t, mode="append"))
+
+
 def main():
     global ARGS, WORK
     p = argparse.ArgumentParser()
     p.add_argument("--corecut", required=True)
     p.add_argument("--only", choices=["iceberg", "delta", "lance"], action="append")
     p.add_argument("--table", action="append")
+    p.add_argument("--random", type=int, default=8, help="rounds of random damage for each table")
+    p.add_argument("--seed", type=int, default=0)
     p.add_argument("--verbose", action="store_true", help="print why a rescue refused")
     p.add_argument("--packages", nargs="*", default=[
         "org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0", "io.delta:delta-spark_4.1_2.13:4.5.0"])
@@ -685,11 +848,14 @@ def main():
         if "iceberg" in only:
             iceberg(s)
             pyiceberg_()
+            busy_iceberg()
         if "delta" in only:
             delta(s)
             delta_rs()
+            busy_delta()
         if "lance" in only:
             lance_()
+            busy_lance()
     finally:
         shutil.rmtree(WORK, ignore_errors=True)
     for k, v in TALLY.items():

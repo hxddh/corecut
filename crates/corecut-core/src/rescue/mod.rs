@@ -27,7 +27,7 @@ use crate::error::{CoreError, Result};
 use crate::formats::parquet::{PageKeys, read_footer};
 use crate::location::Location;
 use crate::model::Format;
-use crate::probe::{Budget, ProbeCx, ProbeTelemetry, RangeReader, reader_for};
+use crate::probe::{Budget, ListEntry, ProbeCx, ProbeTelemetry, RangeReader, reader_for};
 use crate::scan::{ScanCtx, ScanOptions};
 
 /// What the caller decides.
@@ -44,6 +44,8 @@ pub struct RescueOptions {
     pub accept_loss: bool,
     /// Go on without lost delete files: the rows they deleted come back.
     pub accept_undeleted: bool,
+    /// Only the verdict is wanted, not the metadata of a new table.
+    pub verdict_only: bool,
 }
 
 /// The verdict.
@@ -180,7 +182,63 @@ pub async fn diagnose(
     diagnose_with(loc, reader.as_ref(), opts, scan, &cx).await
 }
 
+/// The directories a table's metadata is in.
+const METADATA: [&str; 4] = ["metadata/", "_delta_log/", "_versions/", "_transactions/"];
+
+/// The most looks at a table that changes while it is judged.
+const LOOKS: usize = 6;
+
+/// The listing with the metadata directories in it listed again.
+async fn listed_again(
+    loc: &Location,
+    reader: &dyn RangeReader,
+    listing: &[ListEntry],
+    cx: &ProbeCx,
+) -> Result<Vec<ListEntry>> {
+    let root = loc.root_key();
+    let root = root.trim_end_matches('/');
+    let base = if root.is_empty() && loc.store_key().is_some() {
+        String::new()
+    } else {
+        format!("{root}/")
+    };
+    let mut out = listing.to_vec();
+    for dir in METADATA {
+        let dir = format!("{base}{dir}");
+        let known = out.len();
+        out.retain(|e| !e.key.starts_with(&dir));
+        if out.len() == known {
+            continue;
+        }
+        match reader.list_prefix(&dir, cx).await {
+            Ok(l) => out.extend(l.into_iter().filter(|e| e.key.starts_with(&dir))),
+            Err(CoreError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(out)
+}
+
+/// Whether any of the table's metadata was written within the last minute:
+/// a commit may be under way.
+fn fresh(loc: &Location, listing: &[ListEntry]) -> bool {
+    let now = chrono::Utc::now().timestamp_millis();
+    let root = loc.root_key();
+    listing.iter().any(|e| {
+        e.mtime_ms.is_some_and(|t| (now - t).abs() < 60_000)
+            && e.key
+                .strip_prefix(root.trim_end_matches('/'))
+                .map(|r| r.trim_start_matches('/'))
+                .is_some_and(|r| METADATA.iter().any(|d| r.starts_with(d)))
+    })
+}
+
 /// [`diagnose`] through a reader and a budget of the caller's.
+///
+/// A listing is not of one moment, and a commit is several files: a table
+/// that is written to can look broken. None is called so before its
+/// metadata was listed again and had not changed.
 pub async fn diagnose_with(
     loc: &Location,
     reader: &dyn RangeReader,
@@ -188,8 +246,50 @@ pub async fn diagnose_with(
     scan: &ScanOptions,
     cx: &ProbeCx,
 ) -> Result<Report> {
+    let mut listing = crate::scan::list_all(loc, reader, cx).await?;
+    let mut waited = false;
+    for _ in 1..LOOKS {
+        let r = look(loc, reader, opts, scan, cx, &listing).await;
+        match &r {
+            Ok(r) if matches!(r.state, State::Intact | State::Unchecked) => return Ok(r.clone()),
+            Err(e) if !is_gone(e) => return r,
+            _ => {}
+        }
+        loop {
+            let now = listed_again(loc, reader, &listing, cx).await?;
+            if now != listing {
+                listing = now;
+                break;
+            }
+            if waited || !fresh(loc, &listing) {
+                return r;
+            }
+            waited = true;
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                () = cx.cancel.cancelled() => return Err(CoreError::Cancelled),
+            }
+        }
+    }
+    let mut r = look(loc, reader, opts, scan, cx, &listing).await?;
+    if !r.problems.is_empty() || !r.blocked.is_empty() {
+        r.notes.push(
+            "the table is being written to, and changed at every look: check it again once it is quiet".into(),
+        );
+    }
+    Ok(r)
+}
+
+async fn look(
+    loc: &Location,
+    reader: &dyn RangeReader,
+    opts: &RescueOptions,
+    scan: &ScanOptions,
+    cx: &ProbeCx,
+    listing: &[ListEntry],
+) -> Result<Report> {
     let abroad = abroad::Abroad::new(loc, reader, &scan.store);
-    let r = crate::scan::with_listing(loc, &abroad, scan, cx, async |ctx| {
+    let r = crate::scan::with_listing(loc, &abroad, scan, cx, listing, async |ctx| {
         let format = detect(&ctx)?;
         let mut r = Report {
             format: Some(format),
@@ -249,6 +349,25 @@ fn detect(ctx: &ScanCtx<'_>) -> Result<Format> {
     } else if any("metadata/") {
         Ok(Format::Iceberg)
     } else {
+        // One level too deep: the address of a part of a table.
+        let root = ctx.root_key.as_str();
+        let up = METADATA.iter().find_map(|d| {
+            let d = d.trim_end_matches('/');
+            root.strip_suffix(d)
+                .filter(|r| r.ends_with('/'))
+                .or_else(|| root.rfind(&format!("/{d}/")).map(|i| &root[..=i]))
+        });
+        if let Some(up) = up {
+            let shown = ctx.loc.display_safe();
+            let shown = shown.trim_end_matches('/');
+            let cut = root.len() - up.len() + 1;
+            return Err(CoreError::InvalidArgument(format!(
+                "this is part of a table, not the table itself. Give the directory above: {}",
+                shown
+                    .get(..shown.len().saturating_sub(cut))
+                    .unwrap_or_default()
+            )));
+        }
         Err(CoreError::InvalidArgument(
             "no table here: none of metadata/, _delta_log/, _versions/ or _transactions/ holds a file. Give the table's own directory; a table with none of them left has no record of what it held".into(),
         ))

@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::commands::parse_rewrites;
 use crate::human::{bytes, one_line};
+use crate::progress::watched;
 use crate::{RescueArgs, StoreArgs, TableArgs, UndeleteArgs, exit};
 
 /// How many problems the text output lists of each kind.
@@ -223,7 +224,13 @@ async fn diagnose(
 ) -> Result<(Location, Report)> {
     let (loc, scan, source) = locate(table, rewrite, store).await?;
     opts.source = source;
-    let r = rescue::diagnose(&loc, &opts, &scan, cancel).await?;
+    let reader = corecut_core::probe::reader_for(&loc, &scan.store)?;
+    let cx = ProbeCx::new(
+        Budget::new(scan.max_requests, scan.max_transfer_bytes),
+        cancel,
+    );
+    let look = rescue::diagnose_with(&loc, reader.as_ref(), &opts, &scan, &cx);
+    let r = watched(&cx.telemetry, look).await?;
     Ok((loc, r))
 }
 
@@ -242,11 +249,15 @@ pub async fn check(
             ..ScanOptions::default()
         };
         let token = corecut_core::catalog::token_from_env();
-        let s = survey::check_catalog(&table.uri, token.as_deref(), &scan, &cx).await?;
+        let s = watched(
+            &cx.telemetry,
+            survey::check_catalog(&table.uri, token.as_deref(), &scan, &cx),
+        )
+        .await?;
         return Ok(surveyed(&table.uri, None, &s, store, &cx));
     }
     let (loc, scan, _) = locate(table, rewrite, store).await?;
-    let r = match survey::check(&loc, &scan, &cx).await? {
+    let r = match watched(&cx.telemetry, survey::check(&loc, &scan, &cx)).await? {
         Checked::One(r) => *r,
         Checked::Many(s) => return Ok(surveyed(&table.uri, Some(&loc), &s, store, &cx)),
     };
@@ -323,6 +334,9 @@ fn surveyed(
                 "\nBROKEN {at}: {rows} row(s) in {} file(s) lost",
                 r.lost_files
             ),
+            State::Undecided if r.problems.is_empty() => {
+                writeln!(text, "\nNOT SETTLED {at}: what is there does not add up")
+            }
             State::Undecided => writeln!(text, "\nBROKEN {at}: what it held is not settled"),
             _ => writeln!(text, "\nBROKEN {at}: no row lost"),
         };
@@ -409,6 +423,7 @@ pub async fn run(
         version: args.snapshot,
         accept_loss: args.accept_loss,
         accept_undeleted: args.accept_undeleted,
+        verdict_only: args.output.is_none(),
     };
     let (loc, r) = diagnose(&args.table, &[], store, opts, cancel).await?;
     let mut text = verdict(&r);
@@ -617,6 +632,12 @@ fn verdict(r: &Report) -> String {
             rows(r.lost_rows),
             r.lost_files
         ),
+        State::Undecided if r.problems.is_empty() => {
+            writeln!(
+                s,
+                "NOT SETTLED: no file is missing, but what is there does not add up"
+            )
+        }
         State::Undecided => writeln!(s, "BROKEN, and what it held is not settled"),
     };
     let mut kinds: Vec<&str> = r.problems.iter().map(|p| p.kind).collect();
@@ -756,7 +777,17 @@ pub async fn undelete(
         Budget::new(scan.max_requests, scan.max_transfer_bytes),
         cancel,
     );
-    let u = match survey::undelete(&loc, &opts, &scan, &cx).await? {
+    let look = watched(&cx.telemetry, survey::undelete(&loc, &opts, &scan, &cx)).await;
+    let look = match look {
+        Err(CoreError::Unsupported(why)) if !keeps(&loc.display_safe()) => {
+            return Err(CoreError::Unsupported(format!(
+                "{why}. To see what is left of the table, and make a new one of it: {}",
+                Next::new(store).run("rescue", uri, &[])
+            )));
+        }
+        l => l?,
+    };
+    let u = match look {
         Looked::One(u) => *u,
         Looked::Many(r) => return recovered(args, &r, out.as_deref(), store, &cx),
     };

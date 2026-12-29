@@ -15,10 +15,114 @@ use super::{
 };
 use crate::error::{CoreError, Result};
 use crate::formats::delta::{
-    Dv, LogListing, check_protocol, decode, json_actions, list_log, parquet_actions, read_whole,
+    Dv, LogListing, check_protocol, decode, each_json_action, each_parquet_action, json_actions,
+    list_log, read_whole,
 };
 use crate::redact::scrub;
 use crate::scan::ScanCtx;
+
+/// A live file, as small as it can be: a table may have millions.
+#[derive(Debug, Clone)]
+struct Add {
+    size: Option<u64>,
+    rows: Option<u64>,
+    vector: Option<Box<Dv>>,
+    /// The action as the log has it, where a new table is to be written.
+    text: Option<Box<str>>,
+}
+
+impl Add {
+    fn new(body: &Json, keep: bool) -> Self {
+        Self {
+            size: size_of(body),
+            rows: records(body),
+            vector: dv(body).map(Box::new),
+            text: keep.then(|| body.to_string().into()),
+        }
+    }
+}
+
+/// An action of the log.
+#[derive(Debug, Clone)]
+enum Act {
+    Add(Box<str>, Add),
+    /// With the vector its entry had, and its size where that is on record.
+    Remove(Box<str>, Option<String>, Option<u64>),
+    Change(Box<str>),
+    Other(Json),
+}
+
+impl Act {
+    fn new(action: Json, keep: bool) -> Vec<Self> {
+        let Json::Object(o) = action else {
+            return Vec::new();
+        };
+        o.into_iter()
+            .filter(|(_, body)| !body.is_null())
+            .map(|(kind, body)| {
+                let path = body.get("path").and_then(Json::as_str).map(decode);
+                match (kind.as_str(), path) {
+                    ("add", Some(p)) => Self::Add(p.into(), Add::new(&body, keep)),
+                    ("remove", Some(p)) => Self::Remove(p.into(), vector(&body), size_of(&body)),
+                    ("cdc", Some(p)) => Self::Change(p.into()),
+                    _ => Self::Other(json!({ kind: body })),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Whether a commit holds fewer files than it says it added or removed: a
+/// log file cut between two lines still reads.
+fn cut_short(commit: &[Act]) -> bool {
+    let Some(metrics) = commit.iter().find_map(|a| match a {
+        Act::Other(a) => a.pointer("/commitInfo/operationMetrics"),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let said = |names: &[&str]| {
+        names.iter().find_map(|k| match metrics.get(k)? {
+            Json::String(s) => s.parse::<u64>().ok(),
+            n => n.as_u64(),
+        })
+    };
+    let (mut added, mut removed, mut marked, mut rows) = (0u64, 0u64, 0u64, Some(0u64));
+    for a in commit {
+        match a {
+            Act::Add(_, a) => {
+                added += 1;
+                marked += u64::from(a.vector.is_some());
+                rows = rows.zip(a.rows).map(|(x, y)| x + y);
+            }
+            Act::Remove(..) => removed += 1,
+            // Counted with the others by some.
+            Act::Change(_) => return false,
+            Act::Other(_) => {}
+        }
+    }
+    let less = |have: u64, names: &[&str]| said(names).is_some_and(|n| n > have);
+    less(
+        added,
+        &[
+            "numAddedFiles",
+            "numTargetFilesAdded",
+            "num_added_files",
+            "num_target_files_added",
+        ],
+    ) || less(
+        removed,
+        &[
+            "numRemovedFiles",
+            "numTargetFilesRemoved",
+            "num_removed_files",
+            "num_target_files_removed",
+        ],
+    ) || less(
+        marked,
+        &["numDeletionVectorsAdded", "numTargetDeletionVectorsAdded"],
+    ) || less(added, &["numFiles"]) && rows.is_some_and(|n| less(n, &["numOutputRows"]))
+}
 
 /// The table after some version.
 #[derive(Debug, Clone, Default)]
@@ -26,32 +130,59 @@ struct Table {
     protocol: Option<Json>,
     metadata: Option<Json>,
     domains: BTreeMap<String, Json>,
-    /// Live `add`s by decoded path.
-    adds: BTreeMap<String, Json>,
-    /// Every path an action named.
-    mentioned: HashSet<String>,
+    /// Live files by decoded path.
+    adds: BTreeMap<Box<str>, Add>,
+    /// Every other path an action named.
+    past: HashSet<Box<str>>,
 }
 
 impl Table {
-    fn apply(&mut self, action: &Json) {
+    /// Whether a commit gives a live file another deletion vector and does
+    /// not remove it as it was: engines would then read it twice.
+    fn twice(&self, commit: &[Act]) -> bool {
+        let id = |a: &Add| a.vector.as_ref().map(|d| d.unique_id());
+        let removed: HashSet<&str> = commit
+            .iter()
+            .filter_map(|a| match a {
+                Act::Remove(p, ..) => Some(&**p),
+                _ => None,
+            })
+            .collect();
+        commit.iter().any(|a| match a {
+            Act::Add(p, a) if a.vector.is_some() && !removed.contains(&**p) => {
+                self.adds.get(p).is_some_and(|old| id(old) != id(a))
+            }
+            _ => false,
+        })
+    }
+
+    fn apply(&mut self, action: Act) {
+        let action = match action {
+            Act::Add(p, a) => {
+                self.adds.insert(p, a);
+                return;
+            }
+            Act::Remove(p, vector, _) => {
+                // The removal of an old vector's entry leaves the file
+                // added again with a new one.
+                let same = |a: &Add| a.vector.as_ref().map(|d| d.unique_id()) == vector;
+                if self.adds.get(&p).is_none_or(same) {
+                    self.adds.remove(&p);
+                    self.past.insert(p);
+                }
+                return;
+            }
+            Act::Change(p) => {
+                self.past.insert(p);
+                return;
+            }
+            Act::Other(a) => a,
+        };
         for (kind, body) in action.as_object().into_iter().flatten() {
-            let path = body.get("path").and_then(Json::as_str).map(decode);
-            match (kind.as_str(), path) {
-                ("add", Some(p)) => {
-                    self.mentioned.insert(p.clone());
-                    self.adds.insert(p, body.clone());
-                }
-                ("remove", Some(p)) => {
-                    // The removal of an old vector's entry leaves the file
-                    // added again with a new one.
-                    if self.adds.get(&p).is_some_and(|a| vector(a) == vector(body)) {
-                        self.adds.remove(&p);
-                    }
-                    self.mentioned.insert(p);
-                }
-                ("metaData", _) => self.metadata = Some(body.clone()),
-                ("protocol", _) => self.protocol = Some(body.clone()),
-                ("domainMetadata", _) => {
+            match kind.as_str() {
+                "metaData" => self.metadata = Some(body.clone()),
+                "protocol" => self.protocol = Some(body.clone()),
+                "domainMetadata" => {
                     if let Some(d) = body.get("domain").and_then(Json::as_str) {
                         if body.get("removed").and_then(Json::as_bool) == Some(true) {
                             self.domains.remove(d);
@@ -65,15 +196,38 @@ impl Table {
         }
     }
 
+    fn mentions(&self, path: &str) -> bool {
+        self.adds.contains_key(path) || self.past.contains(path)
+    }
+
     fn bytes(&self) -> u64 {
-        self.adds.values().filter_map(size_of).sum()
+        self.adds.values().filter_map(|a| a.size).sum()
     }
 
     fn vectors(&self) -> (u64, u64) {
         self.adds
             .values()
-            .filter_map(dv)
+            .filter_map(|a| a.vector.as_ref())
             .fold((0, 0), |a, d| (a.0 + 1, a.1 + d.cardinality))
+    }
+
+    /// The totals a checksum records, against this state.
+    fn totals(&self, c: &Json) -> Vec<(&'static str, Option<u64>, u64)> {
+        let n = |k: &str| c.get(k).and_then(Json::as_u64);
+        let mut v = vec![
+            ("data files", n("numFiles"), self.adds.len() as u64),
+            ("bytes", n("tableSizeBytes"), self.bytes()),
+        ];
+        if let Some(d) = n("numDeletedRecordsOpt") {
+            v.push(("deleted rows", Some(d), self.vectors().1));
+        }
+        v
+    }
+
+    fn agrees(&self, c: &Json) -> bool {
+        self.totals(c)
+            .iter()
+            .all(|(_, recorded, found)| recorded.is_none_or(|r| r == *found))
     }
 }
 
@@ -90,30 +244,51 @@ fn size_of(a: &Json) -> Option<u64> {
 }
 
 fn records(a: &Json) -> Option<u64> {
-    let stats = match a.get("stats") {
-        Some(Json::String(s)) => serde_json::from_str::<Json>(s).ok()?,
-        _ => a.get("stats_parsed")?.clone(),
-    };
-    stats.get("numRecords")?.as_u64()
+    #[derive(serde::Deserialize)]
+    struct Stats {
+        #[serde(rename = "numRecords")]
+        rows: Option<u64>,
+    }
+    match a.get("stats") {
+        Some(Json::String(s)) => serde_json::from_str::<Stats>(s).ok()?.rows,
+        _ => a.pointer("/stats_parsed/numRecords")?.as_u64(),
+    }
+}
+
+/// A log file; `None` when it is gone or empty.
+async fn log_file(ctx: &ScanCtx<'_>, key: &str) -> Result<Option<bytes::Bytes>> {
+    match read_whole(ctx, key).await {
+        Ok(b) => Ok((!b.is_empty()).then_some(b)),
+        Err(e) if is_gone(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Read the actions of a log file; `None` when it is gone or unreadable.
-async fn actions(ctx: &ScanCtx<'_>, key: &str) -> Result<Option<Vec<Json>>> {
-    let bytes = match read_whole(ctx, key).await {
-        Ok(b) => b,
-        Err(e) if is_gone(&e) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if bytes.is_empty() {
+async fn actions(ctx: &ScanCtx<'_>, key: &str, keep: bool) -> Result<Option<Vec<Act>>> {
+    let Some(bytes) = log_file(ctx, key).await? else {
         return Ok(None);
-    }
+    };
+    let mut out = Vec::new();
     let r = if key.ends_with(".parquet") {
-        parquet_actions(bytes, key)
+        each_parquet_action(bytes, key, |a| out.extend(Act::new(a, keep)))
     } else {
-        json_actions(&bytes, key)
+        each_json_action(&bytes, key, |a| out.extend(Act::new(a, keep)))
     };
     match r {
-        Ok(a) => Ok(Some(a)),
+        Ok(()) => Ok(Some(out)),
+        Err(e) if is_gone(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The last JSON value in a small file of the log.
+async fn json_file(ctx: &ScanCtx<'_>, key: &str) -> Result<Option<Json>> {
+    let Some(bytes) = log_file(ctx, key).await? else {
+        return Ok(None);
+    };
+    match json_actions(&bytes, key) {
+        Ok(mut a) => Ok(a.pop()),
         Err(e) if is_gone(&e) => Ok(None),
         Err(e) => Err(e),
     }
@@ -123,30 +298,33 @@ async fn actions(ctx: &ScanCtx<'_>, key: &str) -> Result<Option<Vec<Json>>> {
 async fn checkpoint(
     ctx: &ScanCtx<'_>,
     keys: &[String],
+    keep: bool,
 ) -> Result<std::result::Result<Table, String>> {
     let mut t = Table::default();
     let mut sidecars = Vec::new();
     for k in keys {
-        let Some(a) = actions(ctx, k).await? else {
+        let Some(a) = actions(ctx, k, keep).await? else {
             return Ok(Err(k.clone()));
         };
-        for a in &a {
-            t.apply(a);
-            if let Some(p) = a.pointer("/sidecar/path").and_then(Json::as_str) {
+        for a in a {
+            if let Act::Other(a) = &a
+                && let Some(p) = a.pointer("/sidecar/path").and_then(Json::as_str)
+            {
                 sidecars.push(if p.contains('/') {
                     ctx.reach(p).map(|k| decode(&k)).unwrap_or_default()
                 } else {
                     ctx.key(&format!("_delta_log/_sidecars/{}", decode(p)))
                 });
             }
+            t.apply(a);
         }
     }
     let read = ctx
-        .probe_all(sidecars, |k| async move { actions(ctx, &k).await })
+        .probe_all(sidecars, |k| async move { actions(ctx, &k, keep).await })
         .await?;
     for (k, a) in read {
         let Some(a) = a? else { return Ok(Err(k)) };
-        a.iter().for_each(|a| t.apply(a));
+        a.into_iter().for_each(|a| t.apply(a));
     }
     Ok(Ok(t))
 }
@@ -157,11 +335,11 @@ async fn checksum(ctx: &ScanCtx<'_>, version: u64) -> Result<Option<Json>> {
     if ctx.listed(&key).is_none() {
         return Ok(None);
     }
-    Ok(actions(ctx, &key).await?.and_then(|mut a| a.pop()))
+    json_file(ctx, &key).await
 }
 
 /// The state a checksum holds when it lists every file.
-fn from_checksum(c: &Json) -> Option<Table> {
+fn from_checksum(c: &Json, keep: bool) -> Option<Table> {
     let files = c.get("allFiles")?.as_array()?;
     if c.get("numFiles")?.as_u64()? != files.len() as u64 {
         return None;
@@ -169,7 +347,8 @@ fn from_checksum(c: &Json) -> Option<Table> {
     let mut t = Table::default();
     head_from_checksum(&mut t, c)?;
     for f in files {
-        t.apply(&json!({ "add": f }));
+        let p = decode(f.get("path")?.as_str()?);
+        t.apply(Act::Add(p.into(), Add::new(f, keep)));
     }
     Some(t)
 }
@@ -180,7 +359,7 @@ fn head_from_checksum(t: &mut Table, c: &Json) -> Option<()> {
     t.protocol = Some(c.get("protocol").filter(|m| m.is_object())?.clone());
     t.domains.clear();
     for d in c.get("domainMetadata").and_then(Json::as_array)? {
-        t.apply(&json!({ "domainMetadata": d }));
+        t.apply(Act::Other(json!({ "domainMetadata": d })));
     }
     Some(())
 }
@@ -191,15 +370,68 @@ struct Replayed {
     table: Table,
     /// Commits that are gone, oldest first.
     gap: Vec<u64>,
+    /// Commits that hold less than they say.
+    cut: Vec<u64>,
+    /// Commits after which a file is in the table twice.
+    twice: Vec<u64>,
 }
 
 struct Log<'a> {
     ctx: &'a ScanCtx<'a>,
     files: LogListing,
     checksums: BTreeSet<u64>,
+    opts: &'a RescueOptions,
+}
+
+/// A file a commit after a gap removed and none on record added.
+struct Ghost {
+    path: Box<str>,
+    size: Option<u64>,
+}
+
+/// What the commits from a checksum's version on say about it.
+#[derive(Default)]
+struct Later {
+    named: HashSet<Box<str>>,
+    ghosts: Vec<Ghost>,
+}
+
+impl Later {
+    fn new(commits: &BTreeMap<u64, Vec<Act>>, at: u64) -> Self {
+        let mut l = Self::default();
+        let mut added: HashSet<&str> = HashSet::new();
+        for (v, a) in commits.range(at..) {
+            for a in a {
+                match a {
+                    Act::Add(p, _) => {
+                        added.insert(p);
+                        l.named.insert(p.clone());
+                    }
+                    Act::Remove(p, _, size) => {
+                        if *v > at && !added.contains(&**p) && !l.named.contains(p) {
+                            l.ghosts.push(Ghost {
+                                path: p.clone(),
+                                size: *size,
+                            });
+                        }
+                        l.named.insert(p.clone());
+                    }
+                    Act::Change(p) => {
+                        l.named.insert(p.clone());
+                    }
+                    Act::Other(_) => {}
+                }
+            }
+        }
+        l
+    }
 }
 
 impl Log<'_> {
+    fn keep(&self) -> bool {
+        !self.opts.verdict_only
+    }
+
     async fn replay(&self, version: u64, r: &mut Report) -> Result<Option<Replayed>> {
         // The latest full state on record: a checkpoint or a checksum.
         let mut start: Option<(u64, Table)> = None;
@@ -213,7 +445,7 @@ impl Log<'_> {
             if !tried.insert((cp.version, cp.keys.clone())) {
                 continue;
             }
-            match checkpoint(self.ctx, &cp.keys).await? {
+            match checkpoint(self.ctx, &cp.keys, self.keep()).await? {
                 Ok(t) => {
                     start = Some((cp.version, t));
                     break;
@@ -227,7 +459,7 @@ impl Log<'_> {
                 .collect()
         };
         let from = start.as_ref().map(|s| s.0);
-        let mut commits: BTreeMap<u64, Vec<Json>> = BTreeMap::new();
+        let mut commits: BTreeMap<u64, Vec<Act>> = BTreeMap::new();
         let wanted: Vec<(u64, String)> = self
             .files
             .commits
@@ -237,8 +469,9 @@ impl Log<'_> {
             .collect();
         let mut gap = missing(from);
         let ctx = self.ctx;
+        let keep = self.keep();
         let read = ctx
-            .probe_all(wanted, |(_, k)| async move { actions(ctx, &k).await })
+            .probe_all(wanted, |(_, k)| async move { actions(ctx, &k, keep).await })
             .await?;
         for ((v, k), a) in read {
             match a? {
@@ -276,13 +509,16 @@ impl Log<'_> {
         let mut after = from.map_or(0, |v| v + 1);
         if let Some(last) = gap.last().copied() {
             for v in self.checksums.range(last..=version).rev() {
-                if let Some(t) = checksum(ctx, *v).await?.as_ref().and_then(from_checksum) {
+                if let Some(t) = checksum(ctx, *v)
+                    .await?
+                    .and_then(|c| from_checksum(&c, keep))
+                {
                     r.notes.push(format!(
                         "the state of version {v} comes from its checksum file, which lists every file"
                     ));
-                    let mentioned = std::mem::take(&mut state.mentioned);
-                    state = t;
-                    state.mentioned.extend(mentioned);
+                    let before = std::mem::replace(&mut state, t);
+                    state.past = before.past;
+                    state.past.extend(before.adds.into_keys());
                     after = v + 1;
                     gap.clear();
                     break;
@@ -299,21 +535,34 @@ impl Log<'_> {
                 }
             }
         }
-        for (v, a) in commits.range(after..) {
-            a.iter().for_each(|a| state.apply(a));
+        let later = proof
+            .as_ref()
+            .map_or_else(Later::default, |(at, _)| Later::new(&commits, *at));
+        let read: BTreeSet<u64> = commits.keys().copied().collect();
+        let cut = commits
+            .range(after..)
+            .filter(|(_, a)| cut_short(a))
+            .map(|(v, _)| *v)
+            .collect();
+        let mut twice = Vec::new();
+        for (v, a) in commits.split_off(&after) {
+            if state.twice(&a) {
+                twice.push(v);
+            }
+            a.into_iter().for_each(|a| state.apply(a));
             if let Some((at, c)) = &proof
-                && at == v
-                && let Err(why) = self.close_gap(&mut state, c, &commits, *at).await?
+                && *at == v
+                && let Err(why) = self.close_gap(&mut state, c, &later, *at).await?
             {
                 r.blocked.push(blocked_gap(&gap, &why));
                 return Ok(None);
             }
         }
         if let Some((at, c)) = &proof
-            && !commits.contains_key(at)
+            && !read.contains(at)
             && let Err(why) = {
                 // The checksum of the lost commit itself, the last one.
-                self.close_gap(&mut state, c, &commits, *at).await?
+                self.close_gap(&mut state, c, &later, *at).await?
             }
         {
             r.blocked.push(blocked_gap(&gap, &why));
@@ -326,13 +575,24 @@ impl Log<'_> {
             ));
             return Ok(None);
         }
+        if self.opts.accept_loss && proof.is_some() {
+            r.notes.push(format!(
+                "taken on trust: where nothing on storage shows what commit(s) {} did, they changed no file",
+                numbers(&gap)
+            ));
+        }
         if let Some((at, _)) = proof {
             r.notes.push(format!(
                 "what commit(s) {} did was worked out from the checksum of version {at} and the files on storage",
                 numbers(&gap)
             ));
         }
-        Ok(Some(Replayed { table: state, gap }))
+        Ok(Some(Replayed {
+            table: state,
+            gap,
+            cut,
+            twice,
+        }))
     }
 
     /// Bring `state`, replayed without the lost commits, to what the
@@ -343,7 +603,7 @@ impl Log<'_> {
         &self,
         state: &mut Table,
         c: &Json,
-        commits: &BTreeMap<u64, Vec<Json>>,
+        later: &Later,
         at: u64,
     ) -> Result<std::result::Result<(), String>> {
         let ctx = self.ctx;
@@ -369,36 +629,45 @@ impl Log<'_> {
                 "it deleted rows, which files".to_string() + " do not show"
             ));
         }
-        let mut mentioned = state.mentioned.clone();
-        for a in commits.range(at..).flat_map(|(_, a)| a) {
-            for k in ["add", "remove", "cdc"] {
-                if let Some(p) = a.get(k).and_then(|b| b.get("path")).and_then(Json::as_str) {
-                    mentioned.insert(decode(p));
-                }
-            }
-        }
         let strange: Vec<_> = ctx
             .listing
             .iter()
             .filter_map(|e| Some((ctx.rel(&e.key)?.to_string(), e)))
             .filter(|(rel, _)| {
                 rel.ends_with(".parquet")
-                    && !mentioned.contains(rel)
+                    && !state.mentions(rel)
+                    && !later.named.contains(rel.as_str())
                     && !rel
                         .split('/')
                         .any(|s| s.starts_with(['_', '.']) && !s.contains('='))
             })
             .collect();
         let have = (state.adds.len() as u64, state.bytes());
+        // A file a later commit removed, and none on record added, is one
+        // the lost commits did.
+        let ghosts = || {
+            let live = |g: &&Ghost| !state.adds.contains_key(&g.path);
+            later.ghosts.iter().filter(live)
+        };
+        let Some(past) = ghosts().map(|g| g.size).sum::<Option<u64>>() else {
+            return Ok(Err(
+                "it added files that were removed since, of a size that is not on record".into(),
+            ));
+        };
         let found = (
-            strange.len() as u64,
-            strange.iter().map(|(_, e)| e.size).sum::<u64>(),
+            (strange.len() + ghosts().count()) as u64,
+            strange.iter().map(|(_, e)| e.size).sum::<u64>() + past,
         );
         if (have.0 + found.0, have.1 + found.1) != (files, bytes) {
             return Ok(Err(format!(
                 "version {at} held {files} file(s) of {bytes} bytes; the log leads to {} of {} bytes, and storage has {} of {} bytes that no commit mentions",
                 have.0, have.1, found.0, found.1
             )));
+        }
+        if found.0 == 0 && !self.opts.accept_loss {
+            return Ok(Err(
+                "it changed no file, or it replaced files by as many of the same size that are gone too: nothing left tells which. Pass --accept-loss to take it that no file changed".into(),
+            ));
         }
         let md = state.metadata.clone().unwrap_or(Json::Null);
         let conf = |k: &str| {
@@ -447,17 +716,15 @@ impl Log<'_> {
                     (k, v)
                 })
                 .collect();
-            state.adds.insert(
-                rel.clone(),
-                json!({
-                    "path": encode(&rel),
-                    "partitionValues": values,
-                    "size": e.size,
-                    "modificationTime": e.mtime_ms.unwrap_or(ctx.now_ms),
-                    "dataChange": true,
-                    "stats": json!({"numRecords": facts.rows}).to_string(),
-                }),
-            );
+            let add = json!({
+                "path": encode(&rel),
+                "partitionValues": values,
+                "size": e.size,
+                "modificationTime": e.mtime_ms.unwrap_or(ctx.now_ms),
+                "dataChange": true,
+                "stats": json!({"numRecords": facts.rows}).to_string(),
+            });
+            state.adds.insert(rel.into(), Add::new(&add, self.keep()));
         }
         Ok(Ok(()))
     }
@@ -549,6 +816,7 @@ pub(super) async fn diagnose(
         ctx,
         files: list_log(ctx),
         checksums,
+        opts,
     };
     let newest = [
         log.files.commits.keys().next_back().copied(),
@@ -570,9 +838,9 @@ pub(super) async fn diagnose(
     };
     let hint = ctx.key("_delta_log/_last_checkpoint");
     if ctx.listed(&hint).is_some()
-        && let Some(v) = actions(ctx, &hint)
+        && let Some(v) = json_file(ctx, &hint)
             .await?
-            .and_then(|a| a.first()?.get("version")?.as_u64())
+            .and_then(|a| a.get("version")?.as_u64())
         && !log.files.checkpoints.iter().any(|c| c.version >= v)
     {
         r.problem(
@@ -598,7 +866,21 @@ pub(super) async fn diagnose(
             format!("version {version} was asked for; the log goes on to {newest}"),
         );
     }
-    let Some(Replayed { table, gap }) = log.replay(version, r).await? else {
+    const MANAGED: &str =
+        "a Delta table whose commits a catalog manages: its newest commits are not in the log";
+    let Some(Replayed {
+        mut table,
+        gap,
+        mut cut,
+        twice,
+    }) = log.replay(version, r).await?
+    else {
+        if ctx.listing.iter().any(|e| {
+            ctx.rel(&e.key)
+                .is_some_and(|k| k.starts_with("_delta_log/_staged_commits/"))
+        }) {
+            return Err(CoreError::Unsupported(MANAGED.into()));
+        }
         // The last version before the first lost commit.
         let mut probe = Report::default();
         let first_lost = r
@@ -641,23 +923,80 @@ pub(super) async fn diagnose(
                     .any(|f| f.starts_with("catalogManaged") || f.starts_with("catalogOwned"))
             });
     if managed {
-        return Err(CoreError::Unsupported(
-            "a Delta table whose commits a catalog manages: its newest commits are not in the log"
-                .into(),
-        ));
+        return Err(CoreError::Unsupported(MANAGED.into()));
     }
     if !gap.is_empty() || !r.problems.is_empty() {
         r.notes
             .push("transaction ids of streaming writers (`txn`) are not carried over".into());
     }
-    if version == newest
-        && let Some(c) = checksum(ctx, version).await?
-    {
-        let n = |k: &str| c.get(k).and_then(Json::as_u64);
-        r.check("data files", n("numFiles"), table.adds.len() as u64);
-        r.check("bytes", n("tableSizeBytes"), table.bytes());
-        if n("numDeletedRecordsOpt").is_some() {
-            r.check("deleted rows", n("numDeletedRecordsOpt"), table.vectors().1);
+    let sum = checksum(ctx, version).await?;
+    // Totals tell that the files are the right ones; engines read one of
+    // them twice all the same.
+    for v in &twice {
+        r.problem(
+            "log",
+            &format!("_delta_log/{v:020}.json"),
+            format!("commit {v} is cut short: it adds a file again, and its old entry stays"),
+        );
+    }
+    // Where no totals tell, what the commits say of themselves does.
+    cut.retain(|v| !twice.contains(v));
+    if sum.is_none() && !(cut.is_empty() && twice.is_empty()) {
+        for v in &cut {
+            r.problem(
+                "log",
+                &format!("_delta_log/{v:020}.json"),
+                format!(
+                    "commit {v} is cut short: it holds fewer files than it says it added or removed"
+                ),
+            );
+        }
+        cut.extend(twice);
+        cut.sort_unstable();
+        if opts.accept_loss {
+            r.lose(0, None);
+        } else {
+            r.blocked.push(format!(
+                "what commit(s) {} did is not all there. Pass --accept-loss to go on with what is",
+                numbers(&cut)
+            ));
+            r.fallback_version = cut[0].checked_sub(1).map(|v| v as i64);
+            return Ok(());
+        }
+    }
+    if let Some(c) = sum {
+        for (what, recorded, found) in table.totals(&c) {
+            r.check(what, recorded, found);
+        }
+        if !table.agrees(&c) {
+            let files = c.get("numFiles").and_then(Json::as_u64);
+            let short = files.and_then(|n| n.checked_sub(table.adds.len() as u64));
+            let short = short.filter(|n| *n > 0);
+            r.problem(
+                "log",
+                &format!("_delta_log/{version:020}.crc"),
+                "the totals this checksum records are not those the log leads to: a commit was cut short or changed",
+            );
+            match short {
+                Some(n) if opts.accept_loss => r.lose(n, None),
+                _ => {
+                    r.blocked.push(format!(
+                        "the log does not add up to the totals recorded for version {version}{}",
+                        if short.is_some() {
+                            ". Pass --accept-loss to go on with the files it does lead to"
+                        } else {
+                            ""
+                        }
+                    ));
+                    if let Some(v) = version.checked_sub(1)
+                        && let Some(t) = log.replay(v, &mut Report::default()).await?
+                        && checksum(ctx, v).await?.is_none_or(|c| t.table.agrees(&c))
+                    {
+                        r.fallback_version = Some(v as i64);
+                    }
+                    return Ok(());
+                }
+            }
         }
     }
 
@@ -674,7 +1013,7 @@ pub(super) async fn diagnose(
         let vectors: HashSet<String> = table
             .adds
             .values()
-            .filter_map(|a| dv(a)?.file())
+            .filter_map(|a| a.vector.as_ref()?.file())
             .map(|f| decode(&f))
             .collect();
         let newer = ctx
@@ -684,7 +1023,7 @@ pub(super) async fn diagnose(
             .filter_map(|e| ctx.rel(&e.key))
             .filter(|rel| !rel.starts_with("_delta_log/") && !rel.starts_with("_change_data/"))
             .filter(|rel| rel.ends_with(".parquet") || rel.ends_with(".bin"))
-            .filter(|rel| !table.mentioned.contains(*rel) && !vectors.contains(*rel))
+            .filter(|rel| !table.mentions(rel) && !vectors.contains(*rel))
             .count();
         if newer > 0 {
             r.notes.push(format!(
@@ -701,25 +1040,25 @@ pub(super) async fn diagnose(
             Some(ctx.key(p))
         }
     };
-    let adds: Vec<(&String, &Json)> = table.adds.iter().collect();
+    table.past = HashSet::new();
+    let adds: Vec<(&str, &Add)> = table.adds.iter().map(|(p, a)| (&**p, a)).collect();
     let files = verify(
         ctx,
         adds.iter()
             .map(|(p, a)| Wanted {
                 key: key(p),
-                size: size_of(a).map_or(Size::AtLeast(1), Size::Exact),
-                parquet_rows: records(a),
+                size: a.size.map_or(Size::AtLeast(1), Size::Exact),
+                parquet_rows: a.rows,
             })
             .collect(),
     )
     .await?;
-    let vectors: Vec<(usize, Dv, String)> = adds
+    let vectors: Vec<(usize, &Dv, String)> = adds
         .iter()
         .enumerate()
         .filter_map(|(i, (_, a))| {
-            let d = dv(a)?;
-            let f = d.file()?;
-            Some((i, d, f))
+            let d = a.vector.as_deref()?;
+            Some((i, d, d.file()?))
         })
         .collect();
     let vector_files = verify(
@@ -728,7 +1067,8 @@ pub(super) async fn diagnose(
             .iter()
             .map(|(_, d, f)| Wanted {
                 key: key(&decode(f)),
-                size: Size::AtLeast(d.offset.unwrap_or(0) + d.size_in_bytes),
+                // Its length goes before it, and a checksum after.
+                size: Size::AtLeast(d.offset.unwrap_or(0) + 4 + d.size_in_bytes + 4),
                 parquet_rows: None,
             })
             .collect(),
@@ -746,7 +1086,8 @@ pub(super) async fn diagnose(
             Found::Missing => "gone".to_string(),
             Found::Damaged(d) => format!("damaged: {d}"),
         };
-        let rows = records(a).map(|n| n.saturating_sub(dv(a).map_or(0, |d| d.cardinality)));
+        let deleted = a.vector.as_ref().map_or(0, |d| d.cardinality);
+        let rows = a.rows.map(|n| n.saturating_sub(deleted));
         let shown = rows.map_or("an unrecorded number of rows".into(), |n| {
             format!("{n} row(s)")
         });
@@ -791,6 +1132,22 @@ pub(super) async fn diagnose(
     }
     r.unchecked += unchecked;
 
+    r.files = 0;
+    r.rows = Some(0);
+    for (i, (_, a)) in adds.iter().enumerate() {
+        if lost.contains(&i) {
+            continue;
+        }
+        r.files += 1;
+        r.rows = r.rows.zip(a.rows).map(|(x, y)| x + y);
+        if let Some(d) = a.vector.as_ref().filter(|_| !undeleted.contains_key(&i)) {
+            r.deleted_rows += d.cardinality;
+        }
+    }
+    if opts.verdict_only {
+        return Ok(());
+    }
+
     let root = root_uri(&opts.source);
     let absolute = |p: &str| {
         if p.contains("://") || p.starts_with('/') || p.starts_with("file:") {
@@ -799,7 +1156,6 @@ pub(super) async fn diagnose(
             join_uri(&root, p)
         }
     };
-    let mut lines = vec![commit_info(ctx, &metadata), json!({ "protocol": protocol })];
     let mut md = metadata.clone();
     md["id"] = json!(new_uuid()?);
     if let Some(c) = md.get_mut("configuration").and_then(Json::as_object_mut) {
@@ -809,23 +1165,31 @@ pub(super) async fn diagnose(
                 && !k.starts_with("delta.universalFormat")
         });
     }
-    lines.push(json!({ "metaData": md }));
-    lines.extend(
-        table
-            .domains
-            .values()
-            .map(|d| json!({ "domainMetadata": d })),
-    );
-    r.files = 0;
-    r.rows = Some(0);
-    for (i, (_, a)) in adds.iter().enumerate() {
+    let mut out = String::new();
+    let mut line = |l: Json| {
+        out.push_str(&l.to_string());
+        out.push('\n');
+    };
+    line(commit_info(ctx, &metadata));
+    line(json!({ "protocol": protocol }));
+    line(json!({ "metaData": md }));
+    for d in table.domains.values() {
+        line(json!({ "domainMetadata": d }));
+    }
+    for (i, (p, a)) in adds.iter().enumerate() {
         if lost.contains(&i) {
             continue;
         }
-        let mut a = Json::clone(a);
+        let mut a: Json = serde_json::from_str(a.text.as_deref().unwrap_or_default())
+            .map_err(|e| CoreError::corrupt("delta", p, e))?;
         if let Some(o) = a.as_object_mut() {
             o.retain(|_, v| !v.is_null());
-            o.remove("stats_parsed");
+            // A checkpoint may keep the statistics as columns only.
+            if let Some(s) = o.remove("stats_parsed")
+                && !o.contains_key("stats")
+            {
+                o.insert("stats".into(), json!(s.to_string()));
+            }
             o.remove("partitionValues_parsed");
             o.insert("dataChange".into(), json!(true));
         }
@@ -834,21 +1198,13 @@ pub(super) async fn diagnose(
             if let Some(o) = a.as_object_mut() {
                 o.remove("deletionVector");
             }
-        } else if let Some(d) = dv(&a) {
-            r.deleted_rows += d.cardinality;
-            if let Some(f) = d.file().filter(|_| d.storage_type == "u") {
-                a["deletionVector"]["storageType"] = json!("p");
-                a["deletionVector"]["pathOrInlineDv"] = json!(join_uri(&root, &encode(&f)));
-            }
+        } else if let Some(d) = dv(&a)
+            && let Some(f) = d.file().filter(|_| d.storage_type == "u")
+        {
+            a["deletionVector"]["storageType"] = json!("p");
+            a["deletionVector"]["pathOrInlineDv"] = json!(join_uri(&root, &encode(&f)));
         }
-        r.files += 1;
-        r.rows = r.rows.zip(records(&a)).map(|(x, y)| x + y);
-        lines.push(json!({ "add": a }));
-    }
-    let mut out = String::new();
-    for l in lines {
-        out.push_str(&l.to_string());
-        out.push('\n');
+        line(json!({ "add": a }));
     }
     r.output
         .push((format!("_delta_log/{:020}.json", 0), out.into()));

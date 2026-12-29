@@ -11,7 +11,7 @@ use corecut_core::probe::{ProbeCx, StoreOptions, reader_for};
 use corecut_core::redact::Redactor;
 use corecut_core::report::{self, Envelope, PriceProfile};
 use corecut_core::rules::RuleConfig;
-use corecut_core::scan::{ScanOptions, scan};
+use corecut_core::scan::ScanOptions;
 use corecut_core::scope::{self as scope_mod, Scope};
 use corecut_core::sim::{
     self, QueryShape, SimPlan,
@@ -475,7 +475,16 @@ pub async fn run(cli: Cli) -> u8 {
                 // and current metadata file.
                 let token = corecut_core::catalog::token_from_env();
                 let loc = corecut_core::catalog::locate(&uri, token.as_deref(), &mut opts).await?;
-                let out = scan(&loc, &opts, cancel.clone()).await?;
+                let reader = corecut_core::probe::reader_for(&loc, &opts.store)?;
+                let cx = ProbeCx::new(
+                    corecut_core::probe::Budget::new(opts.max_requests, opts.max_transfer_bytes),
+                    cancel.clone(),
+                );
+                let out = crate::progress::watched(
+                    &cx.telemetry,
+                    corecut_core::scan::scan_with(&loc, reader, &opts, &cx),
+                )
+                .await?;
                 if let Some(est) = &out.dry_run {
                     let mut env = ok("scan", est);
                     env.probe_telemetry = Some(out.telemetry.clone());

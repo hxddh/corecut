@@ -17,6 +17,15 @@ with 0 when all are there and whole, and with 6 when not, so a scheduled job
 finds a deleted file before a query does. It lists the table's directory and
 reads metadata, not data.
 
+It also adds up what it read. When that is not what the table itself recorded
+(a commit or a manifest list cut short still reads, with fewer files), the
+table is not called intact: `BROKEN`, or `NOT SETTLED` where a writer may have
+miscounted, and the exit code is 6.
+
+A table may be written to while it is checked. Before one is called broken, its
+metadata is looked at again, until it holds still. On a terminal, a line says
+what has been read so far.
+
 Give it a directory with many tables, or a whole bucket, and it finds every
 Iceberg, Delta and Lance table below, checks them all and lists the broken
 ones, with the command to go on with. An Iceberg REST catalog works too:
@@ -80,7 +89,7 @@ lost with their files (the rest is rescued, and the number is said), and with
 | Iceberg `metadata.json`, one or all | older metadata files, and the manifest lists of later commits |
 | Iceberg manifest list | its parent's list and the manifests its commit wrote |
 | Iceberg manifest | older manifests and the files themselves, when exactly one set of them has the files, rows and bytes the snapshot recorded |
-| Delta commits, checkpoints | the version checksum files (`.crc`) Spark writes |
+| Delta commits, checkpoints | the version checksum files (`.crc`) Spark writes, and the files the lost commits added. Where a commit left no trace of what it did, it refuses |
 | Lance manifests | the transaction files |
 | Data files | nothing: their rows are lost, and counted |
 | Delete files, deletion vectors | nothing: it refuses, since deleted rows would come back |
@@ -90,7 +99,8 @@ written; it says why and what would settle it: `--metadata` (the metadata file
 the Iceberg catalog names, there or not), `--snapshot` (a version to go back
 to), `--accept-loss` or `--accept-undeleted`. Every kind of loss is tried on
 tables written by Spark, pyiceberg, delta-rs and Lance before each release,
-and the rows read back are compared one by one (`tests/closed_loop/rescue.py`).
+then files are taken or cut at random, several at once, and the rows read back
+are compared one by one (`tests/closed_loop/rescue.py`).
 
 What to know:
 
@@ -109,8 +119,10 @@ What to know:
   that; delta-rs (Python `deltalake`) does not.
 - Only the current version is checked, or the one `--snapshot` names; time
   travel is not rescued.
-- A file is judged by its presence and size, and by its footer when the size
-  differs: damage that keeps the size is not seen.
+- A file is judged by its presence and size, by its footer when the size
+  differs, and by its end when the table records no size: damage that keeps
+  the size is not seen.
+- Statistics files of Iceberg (Puffin) are not checked: they hold no rows.
 - A Delta table without `.crc` files (delta-rs writes none) whose *last*
   commit is lost looks whole; a note says that newer data files exist.
 - An Iceberg table copied to another place cannot be rescued there: its
@@ -334,6 +346,9 @@ IMDSv2. Keys a REST catalog vends are fetched again before they expire.
 override it.
 
 ## Desktop app
+
+The app is for making a table read less. It does not check or repair: use
+`corecut check` for that.
 
 `corecut-app` is a native window in the order of an investigation. **Summary** takes your
 queries, shows what each one reads for nothing, and names the first thing to

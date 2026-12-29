@@ -1169,7 +1169,10 @@ impl Server {
                     _ => reader_for(&loc, &opts.store)?,
                 };
                 let pcx = cx.probe(Budget::new(opts.max_requests, opts.max_transfer_bytes));
-                let rescue = RescueOptions::default();
+                let rescue = RescueOptions {
+                    verdict_only: true,
+                    ..RescueOptions::default()
+                };
                 let mut r = cx
                     .tracked(
                         "check",

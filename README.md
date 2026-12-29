@@ -7,7 +7,7 @@ catalog, no server: one program that only reads your tables.
 ## Install
 
 ```sh
-pip install https://github.com/hxddh/corecut/releases/download/v13.1.0/corecut-13.1.0-py3-none-manylinux_2_34_x86_64.whl
+pip install https://github.com/hxddh/corecut/releases/download/v13.2.0/corecut-13.2.0-py3-none-manylinux_2_34_x86_64.whl
 ```
 
 That is Linux x86_64. Wheels for other platforms, plain archives and the
@@ -63,7 +63,8 @@ corecut sim before.corecut --order-by user_id --query "user_id = 42" --emit-sql 
 corecut prove before.corecut after.corecut --order-by user_id --query "user_id = 42" -o proof.html
 ```
 
-For Iceberg, Delta, Lance and plain Parquet. A public table needs no setup:
+For Iceberg, Delta, Lance and plain Parquet. The desktop app shows this part only;
+repair is on the command line. A public table needs no setup:
 
 ```sh
 corecut scan hf://datasets/lance-format/squad-v2-lance/data/train.lance

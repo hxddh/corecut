@@ -345,11 +345,11 @@ pub(crate) async fn with_listing<R>(
     reader: &dyn RangeReader,
     opts: &ScanOptions,
     cx: &ProbeCx,
+    listing: &[ListEntry],
     f: impl AsyncFnOnce(ScanCtx<'_>) -> Result<R>,
 ) -> Result<R> {
     let calib = WindowCalibrator::new(opts.initial_window);
     let root_key = loc.root_key();
-    let (_, listing) = discover(loc, reader, &root_key, cx).await?;
     f(ScanCtx {
         loc,
         reader,
@@ -357,10 +357,19 @@ pub(crate) async fn with_listing<R>(
         calib: &calib,
         opts,
         root_key: root_key.trim_end_matches('/').to_string(),
-        listing: &listing,
+        listing,
         now_ms: chrono::Utc::now().timestamp_millis(),
     })
     .await
+}
+
+/// Everything at `loc`.
+pub(crate) async fn list_all(
+    loc: &Location,
+    reader: &dyn RangeReader,
+    cx: &ProbeCx,
+) -> Result<Vec<ListEntry>> {
+    Ok(discover(loc, reader, &loc.root_key(), cx).await?.1)
 }
 
 /// Why orphan analysis is off under [`ScanOptions::skip_orphans`].
