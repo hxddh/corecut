@@ -137,6 +137,25 @@ struct Table {
 }
 
 impl Table {
+    /// Whether a commit gives a live file another deletion vector and does
+    /// not remove it as it was: engines would then read it twice.
+    fn twice(&self, commit: &[Act]) -> bool {
+        let id = |a: &Add| a.vector.as_ref().map(|d| d.unique_id());
+        let removed: HashSet<&str> = commit
+            .iter()
+            .filter_map(|a| match a {
+                Act::Remove(p, ..) => Some(&**p),
+                _ => None,
+            })
+            .collect();
+        commit.iter().any(|a| match a {
+            Act::Add(p, a) if a.vector.is_some() && !removed.contains(&**p) => {
+                self.adds.get(p).is_some_and(|old| id(old) != id(a))
+            }
+            _ => false,
+        })
+    }
+
     fn apply(&mut self, action: Act) {
         let action = match action {
             Act::Add(p, a) => {
@@ -353,6 +372,8 @@ struct Replayed {
     gap: Vec<u64>,
     /// Commits that hold less than they say.
     cut: Vec<u64>,
+    /// Commits after which a file is in the table twice.
+    twice: Vec<u64>,
 }
 
 struct Log<'a> {
@@ -523,7 +544,11 @@ impl Log<'_> {
             .filter(|(_, a)| cut_short(a))
             .map(|(v, _)| *v)
             .collect();
+        let mut twice = Vec::new();
         for (v, a) in commits.split_off(&after) {
+            if state.twice(&a) {
+                twice.push(v);
+            }
             a.into_iter().for_each(|a| state.apply(a));
             if let Some((at, c)) = &proof
                 && *at == v
@@ -566,6 +591,7 @@ impl Log<'_> {
             table: state,
             gap,
             cut,
+            twice,
         }))
     }
 
@@ -845,7 +871,8 @@ pub(super) async fn diagnose(
     let Some(Replayed {
         mut table,
         gap,
-        cut,
+        mut cut,
+        twice,
     }) = log.replay(version, r).await?
     else {
         if ctx.listing.iter().any(|e| {
@@ -903,8 +930,18 @@ pub(super) async fn diagnose(
             .push("transaction ids of streaming writers (`txn`) are not carried over".into());
     }
     let sum = checksum(ctx, version).await?;
+    // Totals tell that the files are the right ones; engines read one of
+    // them twice all the same.
+    for v in &twice {
+        r.problem(
+            "log",
+            &format!("_delta_log/{v:020}.json"),
+            format!("commit {v} is cut short: it adds a file again, and its old entry stays"),
+        );
+    }
     // Where no totals tell, what the commits say of themselves does.
-    if sum.is_none() && !cut.is_empty() {
+    cut.retain(|v| !twice.contains(v));
+    if sum.is_none() && !(cut.is_empty() && twice.is_empty()) {
         for v in &cut {
             r.problem(
                 "log",
@@ -914,6 +951,8 @@ pub(super) async fn diagnose(
                 ),
             );
         }
+        cut.extend(twice);
+        cut.sort_unstable();
         if opts.accept_loss {
             r.lose(0, None);
         } else {

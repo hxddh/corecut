@@ -193,3 +193,21 @@ async fn a_commit_that_holds_less_than_it_says_is_not_intact() {
     let none = json!({"numFiles": "1", "numOutputRows": "0"});
     assert_eq!(state(commit(none, "")).await, State::Intact);
 }
+
+#[tokio::test]
+async fn a_file_that_is_in_the_table_twice_is_not_intact() {
+    let marked = json!({"add": {"path": "a.parquet", "partitionValues": {}, "size": 10,
+        "modificationTime": 1, "dataChange": true, "deletionVector":
+        {"storageType": "i", "pathOrInlineDv": "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
+         "sizeInBytes": 44, "cardinality": 6}}});
+    let state = async |c: String| {
+        let d = table(&[(0, first()), (1, c)], &[], &["a.parquet"]);
+        look(d.path(), RescueOptions::default())
+            .await
+            .unwrap()
+            .state
+    };
+    assert_eq!(state(format!("{marked}\n")).await, State::Undecided);
+    let whole = format!("{marked}\n{}", remove("a.parquet"));
+    assert_eq!(state(whole).await, State::Intact);
+}
