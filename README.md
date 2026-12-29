@@ -7,7 +7,7 @@ catalog, no server: one program that only reads your tables.
 ## Install
 
 ```sh
-pip install https://github.com/hxddh/corecut/releases/download/v13.0.0/corecut-13.0.0-py3-none-manylinux_2_34_x86_64.whl
+pip install https://github.com/hxddh/corecut/releases/download/v13.1.0/corecut-13.1.0-py3-none-manylinux_2_34_x86_64.whl
 ```
 
 That is Linux x86_64. Wheels for other platforms, plain archives and the
@@ -44,7 +44,8 @@ exits with 6 when one is broken, for a scheduled job. Then run what it prints:
    brings them back. Read it, run it. Tables deleted whole are listed apart,
    for you to pick.
 2. **`corecut rescue`** is for files that are gone for good: it writes the
-   metadata of a new table over the rows that are left.
+   metadata of a new table over the rows that are left, and prints how to put
+   it next to the old one, check it and open it.
 
 Each command ends with the next one, ready to paste, until `check` says all is
 intact. All three take a single table too. Every row is proven by what the

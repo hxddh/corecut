@@ -232,15 +232,16 @@ class MotoServer:
         return Moto(self.c)
 
 
-def upload(root, key):
-    """Files below root/key, as (bytes, time): the order they were made in."""
+def upload(root, key, to=None):
+    """Files below root/key, named below `to` or as they are, as (bytes, time): the order they were made in."""
     out = {}
     for d, _, fs in os.walk(f"{root}/{key}"):
         for f in fs:
             p = os.path.join(d, f)
             if not f.endswith(".crc") or "_delta_log" in d and not f.startswith("."):
                 with open(p, "rb") as h:
-                    out[os.path.relpath(p, root)] = (h.read(), os.stat(p).st_mtime)
+                    name = os.path.relpath(p, root)
+                    out[name if to is None else f"{to}/{name}"] = (h.read(), os.stat(p).st_mtime)
     return dict(sorted(out.items(), key=lambda e: e[1][1]))
 
 

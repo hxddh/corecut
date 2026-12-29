@@ -8,9 +8,13 @@ not. `corecut check` of the directory, and of an Iceberg REST catalog, must
 name the first and not the others, judge each as a check of it alone does, and
 say which tables it could not read.
 
+Tables that keep their files in another bucket must be judged by what is there,
+and one whose files cannot be looked at is never called whole.
+
 Then deleted files are kept, and only the commands the screen shows are run,
 from the first `check` on: every broken table must come back as it was, and
-none that was deleted whole unless its own command is run.
+none that was deleted whole unless its own command is run. A table that lost a
+file for good must end as a new one, in its place, that engines read.
 
     warehouse.py --corecut target/debug/corecut
 """
@@ -20,6 +24,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -235,15 +240,39 @@ def shell(line, env, cwd):
     return p.returncode, p.stdout + p.stderr
 
 
-def follow(label, line, env, cwd):
+def put_in_place(label, line, env, cwd, b):
+    """Run the command that copies a rescued table to the storage."""
+    if line.startswith("aws "):
+        code, out = shell(line, env, cwd)
+        return code and fail(f"{label}: {line}: {out}")
+    # No such tool talks to the stand-ins: what it would do.
+    words = shlex.split(line)
+    if words[:4] == ["gcloud", "storage", "rsync", "--recursive"]:
+        src, to = words[4:]
+        to = to.removeprefix(address("gs") + "/")
+    else:
+        opts = dict(zip(words[4::2], words[5::2]))
+        if words[:4] != ["az", "storage", "blob", "upload-batch"] or opts["--account-name"] != "acct" or opts["--destination"] != "azbkt":
+            return fail(f"{label}: {line}")
+        src, to = opts["--source"], opts["--destination-path"]
+    b.put(upload(os.path.join(cwd, src), "", to))
+
+
+def follow(label, line, env, cwd, b=None):
     """Run `line` and the one command each output names next, to the last."""
     seen = []
     for _ in range(12):
         code, out = shell(line, env, cwd)
         seen.append(line)
+        copy = re.search(r" with\n  ((?:aws|gcloud|az) .*)\ncheck it with\n  (corecut check .*)$", out, re.M)
+        if copy:
+            put_in_place(label, copy[1], env, cwd, b)
+            seen.append(copy[1])
+            line = copy[2]
+            continue
         then = re.search(r"^  (bash .*)$", out, re.M) or re.search(r"^next[^:]*: (corecut .*)$", out, re.M) \
             or re.search(r"^nothing [^.]*\. next[^:]*: (corecut .*)$", out, re.M)
-        if not then or line.startswith("corecut check") and seen.count(line) > 1:
+        if not then:
             return code, out, seen
         line = then[1]
     fail(f"{label}: no end to it: {seen}")
@@ -274,6 +303,97 @@ def rows(files, at, table, head):
     return sorted(t["id"].to_pylist())
 
 
+def opened(label, uri, whole):
+    """A rescued table, read where it is by an engine that takes files
+    outside the table's directory: the rows of the `whole` one less those of
+    one file. Each file was written with the ids of one half hundred."""
+    import duckdb
+
+    s3 = {"s3.endpoint": MOTO.url, "s3.access-key-id": "k", "s3.secret-access-key": "s", "s3.region": "us-east-1"}
+    try:
+        if "/iceberg/" in uri:
+            from pyiceberg.table import StaticTable
+
+            bucket, _, key = uri[5:].partition("/")
+            heads = [o["Key"] for o in MOTO.c.list_objects_v2(Bucket=bucket, Prefix=f"{key}/")["Contents"]]
+            head, = (k for k in heads if k.endswith(".metadata.json"))
+            got = StaticTable.from_metadata(f"s3://{bucket}/{head}", s3).scan().to_arrow()["id"].to_pylist()
+        elif "/delta/" in uri:
+            c = duckdb.connect()
+            c.execute("INSTALL delta; LOAD delta; INSTALL httpfs; LOAD httpfs")
+            c.execute(f"CREATE SECRET (TYPE s3, KEY_ID 'k', SECRET 's', REGION 'us-east-1', URL_STYLE 'path', USE_SSL false, ENDPOINT '{MOTO.url[7:]}')")
+            got = [r[0] for r in c.execute("SELECT id FROM delta_scan(?)", [uri]).fetchall()]
+        else:
+            import lance as ln
+
+            got = ln.dataset(uri, storage_options=LANCE).to_table()["id"].to_pylist()
+    except Exception as e:
+        return fail(f"{label}: does not open: {str(e)[:300]}")
+    gone = {i // 50 for i in whole} - {i // 50 for i in got}
+    if len(gone) != 1 or sorted(got) != [i for i in whole if i // 50 not in gone]:
+        fail(f"{label}: {len(got)} rows of {len(whole)}, without those of {sorted(gone)}")
+
+
+def elsewhere():
+    """Tables that keep their data in another bucket."""
+    import lance as ln
+    import pyarrow as pa
+    from deltalake import write_deltalake
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    MOTO.reset()
+    b, c = MOTO.new(), MOTO.c
+    c.create_bucket(Bucket="other")
+    rows = pa.table({"id": list(range(50))})
+    s3 = {"s3.endpoint": MOTO.url, "s3.access-key-id": "k", "s3.secret-access-key": "s", "s3.region": "us-east-1"}
+    cat = SqlCatalog("w", uri="sqlite:///:memory:", warehouse="s3://s3bkt/wh", **s3)
+    cat.create_namespace("db")
+    cat.create_table("db.t", rows.schema, location="s3://s3bkt/wh/iceberg", properties={"write.data.path": "s3://other/iceberg"}).append(rows)
+    ln.write_dataset(rows, "s3://other/lance", storage_options=LANCE).shallow_clone("s3://s3bkt/wh/lance", 1, storage_options=LANCE)
+    root = tempfile.mkdtemp(dir=WORK)
+    write_deltalake(f"{root}/delta", rows)
+    files = upload(root, "delta")
+
+    def clone(name, at):
+        """What Spark's SHALLOW CLONE writes: a log of absolute paths."""
+        k = "delta/_delta_log/00000000000000000000.json"
+        log = [json.loads(line) for line in files[k][0].splitlines()]
+        for a in log:
+            if "add" in a:
+                a["add"]["path"] = f"{at}/{a['add']['path']}"
+        b.put({f"wh/{name}/{k.split('/', 1)[1]}": ("\n".join(map(json.dumps, log)).encode(), 1.0)})
+
+    clone("delta", "s3://other/delta")
+    for k, (d, _) in files.items():
+        c.put_object(Bucket="other", Key=k, Body=d)
+    gs = HTTP["shut"] = Fake("none").s
+    gs.denied = [""]
+
+    def expect(label, code, **states):
+        got, data, err = check("s3://s3bkt/wh")
+        states = {f"s3://s3bkt/wh/{k}": v for k, v in states.items()}
+        if got != code or {t["uri"]: t["state"] for t in data.get("tables", [])} != states:
+            fail(f"elsewhere, {label}: exits {got} {err}: {[(t['uri'], t['state'], t['error']) for t in data.get('tables', [])]}")
+        for uri, state in states.items():
+            for cmd, codes in (("check", {"intact": 0, "unchecked": 3}), ("undelete", {"intact": 0, "unchecked": 3, "rows_lost": 3})):
+                p = subprocess.run([ARGS.corecut, cmd, uri], capture_output=True, text=True, env=ENV)
+                if p.returncode != codes.get(state, 6) or (state != "intact") == ("INTACT" in p.stdout):
+                    fail(f"elsewhere, {label}: {cmd} of {uri}, {state}, exits {p.returncode}: {p.stdout}{p.stderr}")
+
+    whole = {"iceberg": "intact", "delta": "intact", "lance": "intact"}
+    expect("whole", 0, **whole)
+    for name, at in (("machine", "file:///elsewhere/delta"), ("denied", "gs://shut/delta")):
+        clone(name, at)
+    expect("out of reach", 3, **whole, machine="unchecked", denied="unchecked")
+    for k in ("machine", "denied"):
+        b.delete([f"wh/{k}/_delta_log/00000000000000000000.json"])
+    for o in c.list_objects_v2(Bucket="other")["Contents"]:
+        if o["Key"].endswith((".parquet", ".lance")):
+            c.delete_object(Bucket="other", Key=o["Key"])
+    expect("deleted", 6, **dict.fromkeys(whole, "rows_lost"))
+    print("elsewhere: 3 tables with their data in another bucket", flush=True)
+
+
 def by_the_screen(s, files, tables):
     """`tables`: each one's files by what they are, as its writer said."""
     base = f"{address(s)}/{WH}"
@@ -282,8 +402,8 @@ def by_the_screen(s, files, tables):
     later(s)
     whole = lambda n: [k for k in files if k.startswith(f"{WH}/{n}/")]
     broken, dropped, unsettled = [], [], []
-    # Whole without its last commit; and one whose file is gone for good.
-    back, lost = "delta/set back", "delta/lost"
+    # Whole without its last commit; and those whose file is gone for good.
+    back, lost = "delta/set back", [n for n in tables if n.endswith("/lost")]
     for n, need in tables.items():
         kind = "dropped" if "dropped" in n else n.split("/")[1]
         if kind == "dropped" and s == "azure-directories":
@@ -292,12 +412,12 @@ def by_the_screen(s, files, tables):
             b.delete(whole(n))
         elif n == back:
             b.delete([f"{WH}/{n}/_delta_log/{4:020}.json"])
-        elif n == lost:
+        elif n in lost:
             b.delete(need["data"][:1])
             b.forget(need["data"][0])
         elif kind != "good":
             b.delete(need[kind][:1])
-        if n in (back, lost):
+        if n in (back, *lost):
             continue
         # Only a catalog knows which Iceberg metadata file is the last.
         (dropped if kind == "dropped" else unsettled if n == "iceberg/head" else broken if kind != "good" else []).append(n)
@@ -310,8 +430,11 @@ def by_the_screen(s, files, tables):
         options = f" --endpoint {env.pop('AWS_ENDPOINT_URL')} --region us-east-1 --path-style"
     before = b.all()
     code, out, seen = follow(s, f"corecut check '{base}'{options}", env, cwd)
+    if not re.search(r"^no deleted file is left to restore", out, re.M):
+        fail(f"{s}: {seen} ends with {code}: {out}")
+    code, out = shell(f"corecut check '{base}'{options}", env, cwd)
     now = b.all()
-    if code != 6 or f"{len(unsettled) + 1} broken" not in out:
+    if code != 6 or f"{len(unsettled) + len(lost)} broken" not in out:
         fail(f"{s}: ends with {code} after {seen}: {out}")
     want = {k: v[0] for k, v in files.items()}
     if any(now.get(k) != v for k, v in before.items()) or any(want.get(k) != v for k, v in now.items()):
@@ -319,18 +442,20 @@ def by_the_screen(s, files, tables):
     unasked = [k for n in dropped for k in whole(n) if k in now]
     if unasked:
         fail(f"{s}: brought back though no one asked: {unasked[:3]}")
-    for n in (*unsettled, back, lost):
+    for n in (*unsettled, back, *lost):
         if any(k not in before and k in now for k in whole(n)):
             fail(f"{s}: {n} is not settled, and files of it are back")
     code, out = shell(f"corecut undelete '{base}'{options}", env, cwd)
-    for n, what, ends in ((back, "if that was a mistake", 0), (lost, "next, to keep what is left", 3)):
+    for n, what in ((back, "if that was a mistake"), *((n, "next, to keep what is left") for n in lost)):
         line = re.search(rf" {re.escape(f'{base}/{n}')}: .*\n  {what}: (corecut .*)$", out, re.M)
         if not line:
             fail(f"{s}: {n} is not said: {out}")
             continue
-        code, said, seen = follow(f"{s} {n}", line[1], env, cwd)
-        if code != ends:
+        code, said, seen = follow(f"{s} {n}", line[1], env, cwd, b)
+        if code or "INTACT" not in said:
             fail(f"{s}: {n} ends with {code} after {seen}: {said}")
+        elif n in lost and s == "s3":
+            opened(f"{s} {n}", f"{base}/{n}-rescued", rows(want, address(s), f"{WH}/{n}", tables[n].get("head", [""])[0]))
     for n in dropped:
         line = re.search(rf"^  {re.escape(f'{base}/{n}')}: .*\n    (corecut undelete .*)$", out, re.M)
         if not line:
@@ -367,8 +492,8 @@ def kept():
                         tables[n] = need
                     else:
                         shutil.rmtree(f"{root}/{WH}/{n}")
-            for n in ("delta/set back", "delta/lost"):
-                tables[n] = delta(root, at, f"{WH}/{n}")[0]
+            for n in ("delta/set back", "delta/lost", "iceberg/lost", "lance/lost"):
+                tables[n] = WRITERS[n.split("/")[0]](root, at, f"{WH}/{n}")[0]
             made[at] = upload(root, WH), tables
         by_the_screen(s, *made[at])
 
@@ -473,7 +598,7 @@ def catalog():
 
 
 def main():
-    global ARGS, WORK, ENV, HTTP, MOTO
+    global ARGS, WORK, ENV, HTTP, MOTO, LANCE
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--corecut", required=True, type=os.path.abspath)
     p.add_argument("--only", choices=("check", "kept"), help="half of it")
@@ -487,11 +612,13 @@ def main():
            "GOOGLE_OAUTH_ACCESS_TOKEN": "tok&en", "AZURE_ACCESS_TOKEN": "tok&en", "CORECUT_CATALOG_TOKEN": "t0k",
            "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1", "AWS_ENDPOINT_URL": MOTO.url, "AWS_ACCESS_KEY_ID": "k",
            "AWS_SECRET_ACCESS_KEY": "s", "AWS_DEFAULT_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true"}
+    LANCE = {"endpoint": MOTO.url, "allow_http": "true", "access_key_id": "k", "secret_access_key": "s", "region": "us-east-1"}
     try:
         if ARGS.only != "check":
             kept()
         if ARGS.only == "kept":
             return
+        elsewhere()
         for s in ("s3", "gs", "az"):
             store(s, *warehouse(address(s)))
         # On disk, as it is.

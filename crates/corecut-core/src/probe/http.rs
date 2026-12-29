@@ -639,6 +639,14 @@ impl HttpReader {
         let k = self.display_key(key);
         match st.as_u16() {
             404 => CoreError::not_found(&k),
+            401 | 403 if self.used_anonymous_fallback() => CoreError::access_denied(&format!(
+                "{k} (no {} login was found on this machine, so it was asked for without one)",
+                match self.kind {
+                    Kind::Gcs { .. } => "Google Cloud",
+                    Kind::Azure { .. } => "Azure",
+                    _ => "AWS",
+                }
+            )),
             401 | 403 => CoreError::access_denied(&k),
             412 => CoreError::ObjectChanged(scrub(&k)),
             s => CoreError::http(s, &k),

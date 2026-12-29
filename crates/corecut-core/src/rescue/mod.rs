@@ -10,6 +10,7 @@
 //! said to be. Where the evidence fits more than one answer the rescue is
 //! blocked, with the choices listed.
 
+mod abroad;
 mod avro;
 mod delta;
 pub(crate) mod iceberg;
@@ -17,6 +18,7 @@ mod lance;
 pub mod survey;
 pub mod undelete;
 
+use abroad::{is_far, shown};
 use bytes::Bytes;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -51,6 +53,9 @@ pub enum State {
     /// Every file the table references is there.
     #[default]
     Intact,
+    /// Nothing is known to be missing, and some files could not be looked
+    /// at: see `unchecked`.
+    Unchecked,
     /// Something is missing and no row is lost.
     Recoverable,
     /// Rows are lost with their files; the rest is recoverable.
@@ -102,6 +107,10 @@ pub struct Report {
     /// The newest earlier version found whole, when `blocked`.
     pub fallback_version: Option<i64>,
     pub notes: Vec<String>,
+    /// Files that could not be looked at.
+    pub unchecked: u64,
+    /// The other stores the table's files are missing from.
+    pub elsewhere: Vec<String>,
     /// The new table's metadata, by path below its root.
     #[serde(skip)]
     pub output: Vec<(String, Bytes)>,
@@ -141,7 +150,11 @@ impl Report {
             State::Undecided
         } else if self.problems.is_empty() {
             self.output.clear();
-            State::Intact
+            if self.unchecked > 0 {
+                State::Unchecked
+            } else {
+                State::Intact
+            }
         } else if self.lost_files > 0 || self.lost_rows != Some(0) {
             State::RowsLost
         } else {
@@ -175,7 +188,8 @@ pub async fn diagnose_with(
     scan: &ScanOptions,
     cx: &ProbeCx,
 ) -> Result<Report> {
-    crate::scan::with_listing(loc, reader, scan, cx, async |ctx| {
+    let abroad = abroad::Abroad::new(loc, reader, &scan.store);
+    let r = crate::scan::with_listing(loc, &abroad, scan, cx, async |ctx| {
         let format = detect(&ctx)?;
         let mut r = Report {
             format: Some(format),
@@ -192,7 +206,30 @@ pub async fn diagnose_with(
         r.telemetry = Some(cx.telemetry.snapshot());
         Ok(r.finish())
     })
-    .await
+    .await;
+    let seen = abroad.seen();
+    r.map(|mut r| {
+        r.elsewhere = seen.missing.into_iter().collect();
+        if r.unchecked > 0 {
+            let mut note = format!("{} file(s) could not be looked at", r.unchecked);
+            for (store, why) in &seen.shut {
+                note.push_str(&format!("; {store}: {why}"));
+            }
+            if seen.shut.is_empty() {
+                note.push_str(
+                    ": they are not in the table's storage, nor in a cloud Corecut reads",
+                );
+            }
+            r.notes.push(note);
+        }
+        if !r.elsewhere.is_empty() {
+            r.notes.push(format!(
+                "files are missing from {}: `undelete` looks for deleted files in the table's own storage only, so look there yourself for what it keeps",
+                r.elsewhere.join(", ")
+            ));
+        }
+        r
+    })
 }
 
 /// The table's format from whatever part of its metadata survives.
@@ -228,7 +265,7 @@ enum Size {
 /// A file the table references.
 #[derive(Debug, Clone)]
 struct Wanted {
-    /// Its key, or `None` in another store.
+    /// Its key, or `None` in a store that is not read.
     key: Option<String>,
     size: Size,
     /// The rows a Parquet file must hold: some writers record a wrong size,
@@ -241,7 +278,7 @@ enum Found {
     Whole,
     Missing,
     Damaged(String),
-    /// Out of reach: another store, or no permission.
+    /// Out of reach: a store that is not read, or no permission.
     Unchecked,
 }
 
@@ -269,6 +306,8 @@ async fn verify(ctx: &ScanCtx<'_>, wanted: Vec<Wanted>) -> Result<Vec<Found>> {
             let total = match ctx.reader.get_suffix(&key, 8, ctx.cx).await {
                 Ok(s) => s.total_size,
                 Err(CoreError::NotFound(_)) => return Ok(Found::Missing),
+                Err(e @ (CoreError::Cancelled | CoreError::BudgetExceeded(_))) => return Err(e),
+                Err(_) if is_far(&key) => return Ok(Found::Unchecked),
                 Err(CoreError::AccessDenied(_)) => {
                     return Ok(if ctx.rel(&key).is_some() {
                         Found::Missing

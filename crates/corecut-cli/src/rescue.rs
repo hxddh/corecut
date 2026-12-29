@@ -96,7 +96,15 @@ impl<'a> Next<'a> {
             dir = format!("{stem}-{n}");
         }
         self.named.insert(dir.clone());
-        let more: Vec<_> = more.iter().copied().chain([("-o", dir.as_str())]).collect();
+        let new = (verb == "rescue" && more.iter().all(|(k, _)| *k != "--location"))
+            .then(|| beside(uri))
+            .flatten();
+        let more: Vec<_> = more
+            .iter()
+            .copied()
+            .chain([("-o", dir.as_str())])
+            .chain(new.as_deref().map(|l| ("--location", l)))
+            .collect();
         self.run(verb, uri, &more)
     }
 }
@@ -106,6 +114,78 @@ fn keeps(uri: &str) -> bool {
     ["s3://", "gs://", "abfss://"]
         .iter()
         .any(|s| uri.starts_with(s))
+}
+
+/// The place a table in a cloud gets its rescued copy: next to it, where
+/// everyone who reads the one can read the other.
+fn beside(uri: &str) -> Option<String> {
+    let uri = uri.trim().trim_end_matches('/');
+    let loc = Location::parse(uri).ok()?;
+    let named = loc.store_key().is_some_and(|k| !k.is_empty());
+    (named && keeps(&loc.display_safe())).then(|| match &loc {
+        Location::S3 { .. } | Location::Azure { .. } if !uri.starts_with("az") => {
+            format!("{uri}-rescued")
+        }
+        l => format!("{}-rescued", l.display_safe().trim_end_matches('/')),
+    })
+}
+
+/// The command that copies what is in `dir` to `to`, with the cloud's own
+/// tool.
+fn copy(dir: &str, to: &str, store: &StoreArgs) -> Option<String> {
+    let loc = Location::parse(to).ok()?;
+    let at = shell_word(&loc.display_safe());
+    let dir = shell_word(dir);
+    let c = match &loc {
+        Location::S3 { .. } => {
+            let mut c = format!("aws s3 cp --recursive {dir} {at}");
+            for (k, v) in [
+                ("--endpoint-url", &store.endpoint),
+                ("--region", &store.region),
+                ("--profile", &store.profile),
+            ] {
+                if let Some(v) = v {
+                    let _ = write!(c, " {k} {}", shell_word(v));
+                }
+            }
+            c
+        }
+        Location::Gcs { .. } => format!("gcloud storage rsync --recursive {dir} {at}"),
+        Location::Azure {
+            account,
+            container,
+            key,
+            ..
+        } => format!(
+            "az storage blob upload-batch --auth-mode login --account-name {} --destination {} --destination-path {} --source {dir}",
+            shell_word(account),
+            shell_word(container),
+            shell_word(key.trim_end_matches('/'))
+        ),
+        _ => return None,
+    };
+    Some(one_line(&c))
+}
+
+/// Refuse a place for the new table that holds anything: two tables' files
+/// in one directory make neither.
+async fn free(to: &str, store: &StoreArgs, cx: &ProbeCx) -> Result<()> {
+    let loc = Location::parse(to)?;
+    if !keeps(&loc.display_safe()) {
+        return Ok(());
+    }
+    let prefix = format!("{}/", loc.store_key().unwrap_or("").trim_end_matches('/'));
+    let reader = corecut_core::probe::reader_for(&loc, &store.options())?;
+    match reader.list_prefix(&prefix, cx).await {
+        Ok(l) if !l.is_empty() => Err(CoreError::InvalidArgument(format!(
+            "{} holds files already: name an empty place for the new table with --location, such as {}-2",
+            one_line(&loc.display_safe()),
+            one_line(to.trim_end_matches('/'))
+        ))),
+        Err(e @ CoreError::Cancelled) => Err(e),
+        // Whoever copies the files there will see what is wrong with it.
+        _ => Ok(()),
+    }
 }
 
 /// The table's place, the options to read it with, and its address as the
@@ -170,14 +250,14 @@ pub async fn check(
         Checked::One(r) => *r,
         Checked::Many(s) => return Ok(surveyed(&table.uri, Some(&loc), &s, store, &cx)),
     };
-    let code = if r.state == State::Intact {
-        exit::OK
-    } else {
-        exit::FINDINGS
+    let code = match r.state {
+        State::Intact => exit::OK,
+        State::Unchecked => exit::PARTIAL,
+        _ => exit::FINDINGS,
     };
     let mut text = verdict(&r);
     // Neither of the other commands takes rewritten prefixes.
-    if r.state != State::Intact && rewrite.is_empty() {
+    if code == exit::FINDINGS && rewrite.is_empty() {
         let metadata = table.metadata.as_deref().map(|m| ("--metadata", m));
         let more: Vec<_> = metadata.into_iter().collect();
         let mut next = Next::new(store);
@@ -190,6 +270,7 @@ pub async fn check(
         }
     }
     let mut env = Envelope::ok("check", &r);
+    env.partial = code == exit::PARTIAL;
     env.probe_telemetry = r.telemetry;
     Ok(Outcome { env, text, code })
 }
@@ -213,7 +294,11 @@ fn surveyed(
     });
     let is = |t: &&survey::Table| t.state == Some(State::Intact);
     let whole = s.tables.iter().filter(is).count();
-    let unread = s.tables.iter().filter(|t| t.error.is_some()).count();
+    let unread = s
+        .tables
+        .iter()
+        .filter(|t| t.error.is_some() || t.state == Some(State::Unchecked))
+        .count();
     let broken = s.tables.len() - whole - unread;
     let mut text = format!(
         "{}: {} table(s), {whole} intact, {broken} broken, {unread} not checked\n",
@@ -226,6 +311,11 @@ fn surveyed(
             let _ = writeln!(text, "\nNOT CHECKED {at}\n  {}", one_line(&e.message));
         }
         let Some(r) = &t.report else { continue };
+        if r.state == State::Unchecked {
+            let why = r.notes.last().map_or("", String::as_str);
+            let _ = writeln!(text, "\nNOT CHECKED {at}\n  {}", one_line(why));
+            continue;
+        }
         let rows = r.lost_rows.map_or("some".into(), |n| n.to_string());
         let _ = match r.state {
             State::RowsLost => writeln!(
@@ -304,6 +394,10 @@ pub async fn run(
     if let Some(p) = &out {
         vacant(p)?;
     }
+    if let Some(l) = &args.location {
+        let cx = ProbeCx::new(Budget::unlimited(), cancel.clone());
+        free(l, store, &cx).await?;
+    }
     let destination = match (&args.location, &out) {
         (Some(l), _) => l.trim_end_matches('/').to_string(),
         (None, Some(p)) => p.display().to_string(),
@@ -320,11 +414,17 @@ pub async fn run(
     let mut text = verdict(&r);
     let mut written = Vec::new();
     match (&out, r.state) {
-        (_, State::Intact) => text.push_str("\nnothing to rescue\n"),
+        (_, State::Intact | State::Unchecked) => text.push_str("\nnothing to rescue\n"),
         (_, State::Undecided) => text.push_str("\nnothing was written\n"),
         (None, _) => {
             let version = args.snapshot.map(|v| v.to_string());
+            let place = args.location.clone().or_else(|| {
+                corecut_core::catalog::is_table_url(&args.table.uri)
+                    .then(|| beside(&r.location))
+                    .flatten()
+            });
             let more: Vec<_> = [
+                ("--location", place.as_deref()),
                 ("--metadata", args.table.metadata.as_deref()),
                 ("--snapshot", version.as_deref()),
             ]
@@ -354,7 +454,7 @@ pub async fn run(
                 ));
             }
             written = write_files(dir, &r.output)?;
-            let _ = write!(text, "{}", how_to_open(&r, dir, args.location.as_deref()));
+            text.push_str(&how_to_open(&r, dir, args, store));
         }
     }
     let mut data = serde_json::to_value(&r).unwrap_or_default();
@@ -367,7 +467,7 @@ pub async fn run(
         text,
         code: match r.state {
             State::Intact | State::Recoverable => exit::OK,
-            State::RowsLost => exit::PARTIAL,
+            State::RowsLost | State::Unchecked => exit::PARTIAL,
             State::Undecided => exit::FINDINGS,
         },
     })
@@ -425,8 +525,11 @@ fn write_files(dir: &Path, files: &[(String, bytes::Bytes)]) -> Result<Vec<Strin
     Ok(written)
 }
 
-fn how_to_open(r: &Report, dir: &Path, location: Option<&str>) -> String {
+/// What to do with a rescued table: put it in its place, check it, open it.
+fn how_to_open(r: &Report, dir: &Path, args: &RescueArgs, store: &StoreArgs) -> String {
     use corecut_core::model::Format;
+    let location = args.location.as_deref();
+    let written = args.output.as_deref().unwrap_or(dir).display().to_string();
     let at = location.map_or_else(|| dir.display().to_string(), str::to_string);
     let at = one_line(at.trim_end_matches('/'));
     let mut s = format!(
@@ -435,8 +538,18 @@ fn how_to_open(r: &Report, dir: &Path, location: Option<&str>) -> String {
         r.output.len(),
         bytes(r.output.iter().map(|(_, b)| b.len() as u64).sum())
     );
-    if location.is_some() {
-        let _ = writeln!(s, "copy its contents to {at} first");
+    if let Some(l) = location {
+        let _ = match copy(&written, l, store) {
+            Some(c) => writeln!(s, "copy it to its place, {at}, with\n  {c}"),
+            None => writeln!(s, "copy its contents to {at} first"),
+        };
+    } else if beside(&r.location).is_some() {
+        s.push_str("it is on this machine only: for others to read it, rescue again with --location, the place in the storage it is to have\n");
+    }
+    let known = location.is_none_or(|l| Location::parse(l).is_ok());
+    if known {
+        let next = Next::new(store).run("check", location.unwrap_or(&written), &[]);
+        let _ = writeln!(s, "check it with\n  {next}");
     }
     let _ = match r.format {
         Some(Format::Iceberg) => {
@@ -452,7 +565,7 @@ fn how_to_open(r: &Report, dir: &Path, location: Option<&str>) -> String {
         }
         Some(Format::Delta) => writeln!(
             s,
-            "open it with: spark.read.format(\"delta\").load(\"{at}\")"
+            "open it with: spark.read.format(\"delta\").load(\"{at}\")\nDuckDB reads it too; delta-rs (Python `deltalake`) does not, as it takes no file outside the table's own directory"
         ),
         _ => writeln!(s, "open it with: lance.dataset(\"{at}\")"),
     };
@@ -492,6 +605,11 @@ fn verdict(r: &Report) -> String {
     );
     let _ = match r.state {
         State::Intact => writeln!(s, "INTACT: {left}"),
+        State::Unchecked => writeln!(
+            s,
+            "NOT CHECKED WHOLE: nothing is known to be missing, but {} file(s) could not be looked at. On record: {left}",
+            r.unchecked
+        ),
         State::Recoverable => writeln!(s, "BROKEN, nothing lost: recoverable {left}"),
         State::RowsLost => writeln!(
             s,
@@ -652,11 +770,17 @@ pub async fn undelete(
     let named: Vec<_> = metadata.map(|m| ("--metadata", m)).into_iter().collect();
     let mut asked = named.clone();
     asked.extend(version.as_deref().map(|v| ("--snapshot", v)));
+    // A catalog's address says nothing of where the table is.
+    let place = beside(&loc.display_safe());
+    let mut left = asked.clone();
+    if corecut_core::catalog::is_table_url(uri) {
+        left.extend(place.as_deref().map(|l| ("--location", l)));
+    }
     let mut written = Vec::new();
     if u.script.is_empty() {
         match u.outcome {
             Found::Lost => {
-                let c = next.write("rescue", uri, &asked);
+                let c = next.write("rescue", uri, &left);
                 let _ = writeln!(text, "\nnext, to keep what is left: {c}");
             }
             Found::Undecided => text
@@ -670,7 +794,7 @@ pub async fn undelete(
                 asked.push(("-o", &at));
                 next.run("undelete", uri, &asked)
             }
-            Found::Partly => next.write("rescue", uri, &asked),
+            Found::Partly => next.write("rescue", uri, &left),
             _ => next.run("check", uri, &named),
         };
         written = write_script(dir, uri, &u.script, &then)?;
@@ -694,6 +818,9 @@ pub async fn undelete(
         env,
         text,
         code: match u.outcome {
+            Found::NothingMissing | Found::Restorable if u.table.state == State::Unchecked => {
+                exit::PARTIAL
+            }
             Found::NothingMissing | Found::Restorable | Found::MetadataFirst => exit::OK,
             Found::Partly | Found::Lost => exit::PARTIAL,
             Found::Undecided => exit::FINDINGS,
@@ -743,6 +870,14 @@ fn recovered(
             code = code.max(exit::PARTIAL);
             let _ = writeln!(text, "\nNOT CHECKED {at}\n  {}", one_line(&e.message));
         }
+        if t.unchecked > 0 {
+            code = code.max(exit::PARTIAL);
+            let _ = writeln!(
+                text,
+                "\nNOT CHECKED {at}\n  {} file(s) could not be looked at",
+                t.unchecked
+            );
+        }
         let Some(u) = &t.undelete else { continue };
         let files = format!(
             "{} deleted file(s), {}",
@@ -783,7 +918,15 @@ fn recovered(
                 let c = rescue(&mut next, "next, to keep what is left");
                 writeln!(
                     text,
-                    "\nNOT RESTORABLE {at}: the storage does not keep what is missing{c}"
+                    "\nNOT RESTORABLE {at}: {}{c}",
+                    if u.table.elsewhere.is_empty() {
+                        "the storage does not keep what is missing".into()
+                    } else {
+                        format!(
+                            "files are missing from {}, which is not searched for deleted ones",
+                            one_line(&u.table.elsewhere.join(", "))
+                        )
+                    }
                 )
             }
             Found::Undecided => {
@@ -856,11 +999,7 @@ fn recovered(
         if need.is_empty() {
             text.push_str("\nno table that is there needs a deleted file\n");
         } else {
-            let _ = writeln!(
-                text,
-                "\nnothing more for a script to restore. next: {}",
-                next.run("check", uri, &[])
-            );
+            text.push_str("\nno deleted file is left to restore: go on with the command under each table above\n");
         }
     } else if let Some(dir) = out {
         let at = args.output.as_deref().unwrap_or(dir).display().to_string();
@@ -902,6 +1041,12 @@ fn found(u: &Undelete) -> String {
     let n = u.restore.len();
     let size = bytes(u.restore_bytes);
     let _ = match u.outcome {
+        Found::NothingMissing if u.table.state == State::Unchecked => {
+            writeln!(
+                s,
+                "NOTHING FOUND MISSING, but not every file could be looked at"
+            )
+        }
         Found::NothingMissing => {
             writeln!(s, "NOTHING MISSING: every file the table needs is there")
         }
@@ -920,7 +1065,9 @@ fn found(u: &Undelete) -> String {
         _ => writeln!(
             s,
             "NOT RESTORABLE: {}",
-            if u.store_keeps_deleted {
+            if !u.table.elsewhere.is_empty() {
+                "what is missing is in another store, or no longer kept in this one"
+            } else if u.store_keeps_deleted {
                 "the storage no longer keeps what is missing"
             } else {
                 "the storage keeps no deleted files (versioning or soft delete is off, or their time ran out)"
@@ -989,6 +1136,42 @@ mod tests {
         assert_eq!(
             n.write("rescue", "/d/o", &[]),
             "corecut rescue /d/o -o ./rescued-o"
+        );
+    }
+
+    #[test]
+    fn a_rescued_table_goes_beside_the_old_one() {
+        for (uri, to) in [
+            ("s3a://b/x/t/", Some("s3a://b/x/t-rescued")),
+            ("gcs://b/t", Some("gs://b/t-rescued")),
+            (
+                "abfss://c@a.dfs.core.windows.net/t",
+                Some("abfss://c@a.dfs.core.windows.net/t-rescued"),
+            ),
+            // Next to a whole bucket is another bucket.
+            ("s3://b/", None),
+            ("/d/t", None),
+            ("https://h/v1/p/namespaces/n/tables/t", None),
+        ] {
+            assert_eq!(beside(uri).as_deref(), to, "{uri}");
+        }
+        let store = StoreArgs {
+            region: Some("r-1".into()),
+            ..StoreArgs::default()
+        };
+        assert_eq!(
+            copy("./rescued-t x", "s3a://b/t x-rescued", &store).unwrap(),
+            "aws s3 cp --recursive './rescued-t x' 's3://b/t x-rescued' --region r-1"
+        );
+        assert_eq!(copy("d", "/e", &store), None);
+        // The user's own place is kept.
+        assert_eq!(
+            Next::new(&StoreArgs::default()).write(
+                "rescue",
+                "s3://b/t",
+                &[("--location", "s3://b/n")]
+            ),
+            "corecut rescue s3://b/t --location s3://b/n -o ./rescued-t"
         );
     }
 

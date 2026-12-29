@@ -566,8 +566,8 @@ async fn check_files(
     let key = |base: Option<u32>, dir: &str, rel: &str| -> Option<String> {
         match base.and_then(|b| bases.get(&b)) {
             None => Some(ctx.key(&format!("{dir}/{rel}"))),
-            Some((path, true)) => Some(join_key(&ctx.resolve(path)?, &format!("{dir}/{rel}"))),
-            Some((path, false)) => Some(join_key(&ctx.resolve(path)?, rel)),
+            Some((path, true)) => Some(join_key(&ctx.reach(path)?, &format!("{dir}/{rel}"))),
+            Some((path, false)) => Some(join_key(&ctx.reach(path)?, rel)),
         }
     };
     let mut wanted = Vec::new();
@@ -614,7 +614,7 @@ async fn check_files(
             Found::Damaged(d) => format!("damaged: {d}"),
         };
         let path = w.key.as_deref().unwrap_or_default();
-        let path = ctx.rel(path).unwrap_or(path);
+        let path = ctx.rel(path).unwrap_or(super::shown(path));
         match deletes {
             None => {
                 let f = &full.fragments[*i];
@@ -664,11 +664,7 @@ async fn check_files(
             ));
         }
     }
-    if unchecked > 0 {
-        r.notes.push(format!(
-            "{unchecked} file(s) are in another store and were not checked"
-        ));
-    }
+    r.unchecked += unchecked;
     r.rows = Some(0);
     for (i, f) in full.fragments.iter().enumerate() {
         if lost.contains(&i) {
