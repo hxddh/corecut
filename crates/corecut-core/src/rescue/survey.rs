@@ -234,6 +234,8 @@ pub struct Recovered {
     /// The table is whole as it is, and later versions of it were deleted.
     /// The script leaves it alone.
     pub set_back: bool,
+    /// Files that could not be looked at, where nothing is known to be missing.
+    pub unchecked: u64,
     /// What it needs; `None` when that is nothing, or could not be told.
     pub undelete: Option<Undelete>,
     pub error: Option<ErrorInfo>,
@@ -415,6 +417,7 @@ pub async fn undelete(
             };
             let whole =
                 |r: &Result<Undelete>| matches!(r, Ok(u) if u.outcome == Outcome::NothingMissing);
+            let missing_none = |s| matches!(s, State::Intact | State::Unchecked);
             let mut set_back = false;
             let mut r = undelete::undelete(&at, &listed, &none, scan, cx).await;
             if !whole(&r) {
@@ -422,21 +425,27 @@ pub async fn undelete(
             }
             if !whole(&r)
                 && let Ok(u) = &r
-                && matches!(diagnose_with(&at, reader, &none, scan, cx).await, Ok(r) if r.state == State::Intact)
+                && let Ok(now) = diagnose_with(&at, reader, &none, scan, cx).await
+                && missing_none(now.state)
             {
                 // Whole as it is. A deleted version after its last one may be
                 // of a commit that failed.
                 set_back = !matches!(u.outcome, Outcome::Undecided | Outcome::Lost);
                 if !set_back {
-                    return Ok((recovered(&at, false, None, None), Vec::new()));
+                    let mut t = recovered(&at, false, None, None);
+                    t.unchecked = now.unchecked;
+                    return Ok((t, Vec::new()));
                 }
             }
             Ok(match r {
                 Ok(mut u) => {
                     let files = std::mem::take(&mut u.files);
-                    let need = (u.outcome != Outcome::NothingMissing).then_some(u);
+                    let whole = u.outcome == Outcome::NothingMissing;
+                    let unchecked = if whole { u.table.unchecked } else { 0 };
                     let files = if set_back { Vec::new() } else { files };
-                    (recovered(&at, set_back, need, None), files)
+                    let mut t = recovered(&at, set_back, (!whole).then_some(u), None);
+                    t.unchecked = unchecked;
+                    (t, files)
                 }
                 Err(e @ CoreError::Cancelled) => return Err(e),
                 Err(e) => (recovered(&at, false, None, Some(e.to_info())), Vec::new()),
@@ -485,6 +494,7 @@ fn recovered(
     Recovered {
         uri: at.display_safe(),
         set_back,
+        unchecked: 0,
         undelete,
         error,
     }

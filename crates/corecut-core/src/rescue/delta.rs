@@ -134,7 +134,7 @@ async fn checkpoint(
             t.apply(a);
             if let Some(p) = a.pointer("/sidecar/path").and_then(Json::as_str) {
                 sidecars.push(if p.contains('/') {
-                    ctx.resolve(p).map(|k| decode(&k)).unwrap_or_default()
+                    ctx.reach(p).map(|k| decode(&k)).unwrap_or_default()
                 } else {
                     ctx.key(&format!("_delta_log/_sidecars/{}", decode(p)))
                 });
@@ -696,7 +696,7 @@ pub(super) async fn diagnose(
     // Every file, and every vector's file.
     let key = |p: &str| {
         if p.contains("://") || p.starts_with('/') || p.starts_with("file:") {
-            ctx.resolve(p)
+            ctx.reach(p)
         } else {
             Some(ctx.key(p))
         }
@@ -789,11 +789,7 @@ pub(super) async fn diagnose(
             ));
         }
     }
-    if unchecked > 0 {
-        r.notes.push(format!(
-            "{unchecked} file(s) are in another store and were not checked"
-        ));
-    }
+    r.unchecked += unchecked;
 
     let root = root_uri(&opts.source);
     let absolute = |p: &str| {

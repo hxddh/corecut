@@ -270,7 +270,7 @@ fn tools() -> Value {
         },
         {
             "name": "check_table",
-            "description": "Is every file an Iceberg, Delta or Lance table references there? Says what is missing (metadata, manifests, commits, data and delete files), whether rows are lost and how many. `state`: intact, recoverable (broken, no row lost), rows_lost, or undecided (see `blocked`). Read-only; `corecut rescue` on the command line writes the repaired table.",
+            "description": "Is every file an Iceberg, Delta or Lance table references there? Says what is missing (metadata, manifests, commits, data and delete files), whether rows are lost and how many. `state`: intact, unchecked (nothing is known to be missing, but `unchecked` files could not be looked at), recoverable (broken, no row lost), rows_lost, or undecided (see `blocked`). Read-only; `corecut rescue` on the command line writes the repaired table.",
             "inputSchema": {"type": "object", "properties": with_s3(json!({
                 "uri": {"type": "string", "description": "The table's directory: s3://, gs://, abfss:// or a local path under an allowed root"},
                 "metadata": {"type": "string", "description": "The Iceberg metadata file the catalog names, whether it exists or not"}
@@ -558,7 +558,7 @@ fn output_schema(name: &str) -> Value {
             json!({
                 "format": string,
                 "location": string,
-                "state": {"type": "string", "enum": ["intact", "recoverable", "rows_lost", "undecided"]},
+                "state": {"type": "string", "enum": ["intact", "unchecked", "recoverable", "rows_lost", "undecided"]},
                 "version": nullable("integer"),
                 "problems": arr(obj(
                     json!({"kind": string, "path": string, "detail": string}),
@@ -574,6 +574,8 @@ fn output_schema(name: &str) -> Value {
                 "blocked": arr(string.clone()),
                 "fallback_version": nullable("integer"),
                 "notes": arr(string.clone()),
+                "unchecked": int,
+                "elsewhere": arr(string.clone()),
                 "probe_telemetry": object
             }),
             &[

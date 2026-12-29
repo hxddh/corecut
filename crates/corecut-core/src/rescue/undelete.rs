@@ -660,8 +660,8 @@ pub async fn undelete(
         .collect();
     let outcome = match (out.table.state, files.is_empty()) {
         (State::Undecided, _) => return Ok(out),
-        (State::Intact, true) => Outcome::NothingMissing,
-        (State::Intact, false) => Outcome::Restorable,
+        (State::Intact | State::Unchecked, true) => Outcome::NothingMissing,
+        (State::Intact | State::Unchecked, false) => Outcome::Restorable,
         (_, false) => Outcome::Partly,
         (_, true) => Outcome::Lost,
     };

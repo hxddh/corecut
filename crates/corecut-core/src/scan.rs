@@ -522,6 +522,10 @@ fn detect_format(ctx: &ScanCtx<'_>) -> Format {
     }
 }
 
+/// Starts the key of a file in another store than the table's: no store
+/// lists such a name.
+pub(crate) const FAR: char = '\u{1}';
+
 /// Shared scan context.
 #[derive(Debug)]
 pub struct ScanCtx<'a> {
@@ -539,6 +543,9 @@ pub struct ScanCtx<'a> {
 impl ScanCtx<'_> {
     /// Key relative to the dataset root.
     pub fn rel<'k>(&self, key: &'k str) -> Option<&'k str> {
+        if key.starts_with(FAR) {
+            return None;
+        }
         strip_key_prefix(key, &self.root_key)
     }
     pub fn key(&self, rel: &str) -> String {
@@ -553,11 +560,15 @@ impl ScanCtx<'_> {
     /// Resolve a URI from table metadata into this location's key space,
     /// after applying `rewrite_prefixes` (first match wins).
     pub fn resolve(&self, uri: &str) -> Option<String> {
-        let rewritten = self.opts.rewrite_prefixes.iter().find_map(|(from, to)| {
+        self.loc.resolve_uri(&self.rewritten(uri))
+    }
+
+    pub(crate) fn rewritten<'u>(&self, uri: &'u str) -> std::borrow::Cow<'u, str> {
+        let to = self.opts.rewrite_prefixes.iter().find_map(|(from, to)| {
             uri.strip_prefix(from.as_str())
                 .map(|rest| format!("{to}{rest}"))
         });
-        self.loc.resolve_uri(rewritten.as_deref().unwrap_or(uri))
+        to.map_or(uri.into(), Into::into)
     }
 
     pub fn grace_ms(&self) -> i64 {

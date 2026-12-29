@@ -427,7 +427,7 @@ impl Table<'_> {
         let mut settled = false;
         let mut found: Option<(String, Json)> = None;
         if let Some(m) = &ctx.opts.metadata {
-            let key = ctx.resolve(m).ok_or_else(|| {
+            let key = ctx.reach(m).ok_or_else(|| {
                 CoreError::Unsupported(format!("metadata file {} is in another store", scrub(m)))
             })?;
             match load_json(ctx, &key).await {
@@ -709,13 +709,13 @@ impl Table<'_> {
             let schema = rows
                 .iter()
                 .filter(|m| m.snapshot == l.id)
-                .filter_map(|m| headers.get(&ctx.resolve(&m.path)?))
+                .filter_map(|m| headers.get(&ctx.reach(&m.path)?))
                 .filter_map(schema_id)
                 .chain(
                     (self.md["current-schema-id"] == json!(-1))
                         .then(|| {
                             rows.iter()
-                                .filter_map(|m| headers.get(&ctx.resolve(&m.path)?))
+                                .filter_map(|m| headers.get(&ctx.reach(&m.path)?))
                                 .filter_map(schema_id)
                                 .max()
                         })
@@ -850,7 +850,7 @@ impl Table<'_> {
     fn uri_of(&self, key: &str) -> String {
         let rel = self.ctx.rel(key).unwrap_or(key);
         let own = self.md.get("location").and_then(Json::as_str).filter(|l| {
-            self.ctx.resolve(l).is_some_and(|k| {
+            self.ctx.reach(l).is_some_and(|k| {
                 k.trim_end_matches('/') == self.ctx.root_key && !self.ctx.root_key.is_empty()
             })
         });
@@ -874,7 +874,7 @@ impl Table<'_> {
             .collect();
         let read = ctx
             .probe_all(todo, |row| async move {
-                let key = ctx.resolve(&row.path).ok_or_else(|| {
+                let key = ctx.reach(&row.path).ok_or_else(|| {
                     CoreError::Unsupported(format!("{} is in another store", scrub(&row.path)))
                 })?;
                 let bytes = read_whole(ctx, &key).await?;
@@ -913,7 +913,7 @@ impl Table<'_> {
     /// Whether the file at `path` is not there but in this directory, where
     /// the metadata does not look for it.
     fn moved(&self, path: &str) -> bool {
-        let key = self.ctx.resolve(path);
+        let key = self.ctx.reach(path);
         let name = path.rsplit('/').next().unwrap_or(path);
         key.is_none_or(|k| self.ctx.rel(&k).is_none())
             && self
@@ -942,7 +942,7 @@ impl Table<'_> {
                     "a snapshot that lists its manifests inline (Iceberg v1)".into(),
                 ));
             };
-            let read = match self.ctx.resolve(path) {
+            let read = match self.ctx.reach(path) {
                 Some(k) => match read_whole(self.ctx, &k).await {
                     Ok(b) => list_rows(&b, &k),
                     Err(e) => Err(e),
@@ -1204,7 +1204,7 @@ impl Table<'_> {
             self.ctx,
             live.iter()
                 .map(|e| Wanted {
-                    key: self.ctx.resolve(&e.path),
+                    key: self.ctx.reach(&e.path),
                     size: match e.blob {
                         Some((o, l)) => Size::AtLeast(o + l),
                         None => Size::Exact(e.size),
@@ -1243,11 +1243,7 @@ impl Table<'_> {
                 "data files without column ids: the table read them by a name mapping that was lost with its metadata files".into(),
             );
         }
-        if unchecked > 0 {
-            r.notes.push(format!(
-                "{unchecked} file(s) are in another store and were not checked"
-            ));
-        }
+        r.unchecked += unchecked;
         // A deletion vector goes with the data file it covers.
         let gone_paths: HashSet<&str> = live
             .iter()
@@ -1333,7 +1329,7 @@ impl Table<'_> {
             .iter()
             .zip(found)
             .filter(|(e, f)| e.content == 0 && e.parquet && **f == Found::Whole)
-            .filter_map(|(e, _)| Some((self.ctx.resolve(&e.path)?, e.size)))
+            .filter_map(|(e, _)| Some((self.ctx.reach(&e.path)?, e.size)))
             .collect();
         let ctx = self.ctx;
         let read = ctx
@@ -1357,7 +1353,7 @@ impl Table<'_> {
         m: &Manifest,
         keep: impl Fn(&Entry) -> bool,
     ) -> Result<Vec<(Entry, Avro)>> {
-        let key = self.ctx.resolve(&row.path).unwrap_or_default();
+        let key = self.ctx.reach(&row.path).unwrap_or_default();
         let bytes = read_whole(self.ctx, &key).await?;
         let mut out = Vec::new();
         for (rec, e) in avro_records(&bytes, &key)?.zip(&m.entries) {
@@ -1388,7 +1384,7 @@ impl Table<'_> {
                 .md
                 .pointer(&format!("/properties/{p}"))
                 .and_then(Json::as_str)
-                && ctx.resolve(v).is_none_or(|k| ctx.rel(&k).is_none())
+                && ctx.reach(v).is_none_or(|k| ctx.rel(&k).is_none())
             {
                 r.blocked.push(format!(
                     "a manifest is lost, and {p} keeps data files outside the table's directory, where they cannot be looked for"
@@ -1420,12 +1416,12 @@ impl Table<'_> {
         let mut cands: BTreeMap<FileId, Cand> = BTreeMap::new();
         let mut mentioned: HashSet<String> = HashSet::new();
         for (_, m) in whole {
-            mentioned.extend(m.entries.iter().filter_map(|e| ctx.resolve(&e.path)));
+            mentioned.extend(m.entries.iter().filter_map(|e| ctx.reach(&e.path)));
         }
         for (i, (row, m)) in sources.iter().enumerate() {
             for e in &m.entries {
                 let id = file_id(e);
-                mentioned.extend(ctx.resolve(&e.path));
+                mentioned.extend(ctx.reach(&e.path));
                 if e.status == 2 || live.contains(&id) || dead.contains(&id) {
                     continue;
                 }
@@ -1435,7 +1431,7 @@ impl Table<'_> {
                     spec: Some(row.spec),
                     from: Some(i),
                     rel: ctx
-                        .resolve(&e.path)
+                        .reach(&e.path)
                         .and_then(|k| ctx.rel(&k).map(str::to_string))
                         .unwrap_or_default(),
                 });
@@ -1508,7 +1504,7 @@ impl Table<'_> {
                         rel: e
                             .covers
                             .as_deref()
-                            .and_then(|c| ctx.resolve(c))
+                            .and_then(|c| ctx.reach(c))
                             .as_deref()
                             .or(Some(&key))
                             .and_then(|k| ctx.rel(k))
@@ -1717,15 +1713,13 @@ impl Table<'_> {
         &mut self,
         whole: &[(Row, Arc<Manifest>)],
     ) -> Result<Vec<(Row, Arc<Manifest>)>> {
-        let used: HashSet<Option<String>> = whole
-            .iter()
-            .map(|(r, _)| self.ctx.resolve(&r.path))
-            .collect();
+        let used: HashSet<Option<String>> =
+            whole.iter().map(|(r, _)| self.ctx.reach(&r.path)).collect();
         let mut rows: BTreeMap<String, Row> = BTreeMap::new();
         for l in read_lists(self.ctx, &HashSet::new()).await? {
             let bytes = read_whole(self.ctx, &l.key).await?;
             for row in list_rows(&bytes, &l.key)? {
-                if let Some(k) = self.ctx.resolve(&row.path)
+                if let Some(k) = self.ctx.reach(&row.path)
                     && self.ctx.listed(&k).is_some()
                     && !used.contains(&Some(k.clone()))
                 {
@@ -1811,7 +1805,7 @@ impl Table<'_> {
         let Some(key) = s
             .get("manifest-list")
             .and_then(Json::as_str)
-            .and_then(|p| self.ctx.resolve(p))
+            .and_then(|p| self.ctx.reach(p))
         else {
             return Ok(None);
         };
@@ -1845,7 +1839,7 @@ impl Table<'_> {
                     let m = self.manifests.get(&row.path).cloned().flatten();
                     for e in m.iter().flat_map(|m| &m.entries).filter(|e| e.status != 2) {
                         wanted.push(Wanted {
-                            key: self.ctx.resolve(&e.path),
+                            key: self.ctx.reach(&e.path),
                             size: e
                                 .blob
                                 .map_or(Size::Exact(e.size), |(o, l)| Size::AtLeast(o + l)),
@@ -2077,8 +2071,10 @@ impl Table<'_> {
         md["location"] = json!(dest);
         md["table-uuid"] = json!(new_uuid()?);
         if let Some(k) = &base.key {
-            r.notes
-                .push(format!("based on {}", scrub(self.ctx.rel(k).unwrap_or(k))));
+            r.notes.push(format!(
+                "based on {}",
+                scrub(self.ctx.rel(k).unwrap_or(super::shown(k)))
+            ));
         }
         if md.get("properties").is_none() {
             md["properties"] = json!({});

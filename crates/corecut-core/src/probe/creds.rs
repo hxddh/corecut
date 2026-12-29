@@ -139,7 +139,7 @@ impl Vended {
 /// Environment lookup, injectable for tests.
 pub type EnvFn = fn(&str) -> Option<String>;
 
-pub(super) fn real_env(k: &str) -> Option<String> {
+pub(crate) fn real_env(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.is_empty())
 }
 

@@ -25,6 +25,12 @@ ones, with the command to go on with. An Iceberg REST catalog works too:
 with 6 when a table is broken, and with 3 when none is but one could not be
 read: that is never counted as intact.
 
+A table may keep files in another bucket (Iceberg's `write.data.path`, a Delta
+shallow clone, a Lance base path, a rescued table). They are looked up there,
+with the same storage options and login. Where that cannot be done (no
+permission, or a path on some other machine), the table is `NOT CHECKED WHOLE`
+and the exit code 3. `undelete` searches the table's own bucket only.
+
 Every command prints the next one ready to run, with the storage options it was
 given.
 
@@ -60,8 +66,11 @@ tell what the table held: then it says which option settles it. On Windows, run 
 `corecut rescue <table> -o DIR` works out what the table held and writes the
 metadata of a **new** table to `DIR`, which must be empty and outside the old
 one. The new table reads the old one's data files where they are. With
-`--location URI` the metadata is written for another place: copy `DIR` there,
-then open it with the command the rescue prints. Without `-o` it only says
+`--location URI` the metadata is written for another place, which must be
+empty; the commands Corecut prints for a table in a cloud give it one beside
+the old table (`…-rescued`). The rescue then prints how to copy `DIR` there
+(with `aws`, `gcloud` or `az`), how to check the new table, and how to open
+it. Without `-o` it only says
 what it would do. It exits with 0 when no row is lost, with 3 when rows are
 lost with their files (the rest is rescued, and the number is said), and with
 6 when it refuses.
@@ -96,6 +105,8 @@ What to know:
 - Keep the old table's files, and run no cleanup on the old table (`VACUUM`,
   `expire_snapshots`, `remove_orphan_files`): the new one reads them. To be
   free of it, copy the new table with your engine.
+- A rescued Delta table names its files by full address. Spark and DuckDB read
+  that; delta-rs (Python `deltalake`) does not.
 - Only the current version is checked, or the one `--snapshot` names; time
   travel is not rescued.
 - A file is judged by its presence and size, and by its footer when the size
@@ -300,7 +311,7 @@ compaction keeps the order queries filter on, and says so.
 
 Every command accepts `--json` (a `corecut.report/v1` envelope). Exit codes:
 0 ok, 1 error, 2 usage, 3 partial (budget reached, part of the table
-unreadable, rows lost in a rescue, or files gone for good in an undelete), 4 cancelled, 5 SQL rejected, 6 a
+unreadable or not looked at, rows lost in a rescue, or files gone for good in an undelete), 4 cancelled, 5 SQL rejected, 6 a
 finding at or above `--fail-on`, a broken table (`check`), or a rescue
 or undelete refused.
 
