@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 mod commands;
 mod human;
 mod mcp;
+mod progress;
 mod rescue;
 mod sql_worker;
 

@@ -162,6 +162,30 @@ fn list_rows(bytes: &[u8], key: &str) -> Result<Vec<Row>> {
         .collect()
 }
 
+/// The live data files, their rows, and the delete files a list counts;
+/// `None` when it leaves some uncounted.
+fn counted(rows: &[Row]) -> Option<[i128; 3]> {
+    rows.iter().try_fold([0; 3], |[f, n, d], r| {
+        let c = r.live();
+        let (files, rows) = (i128::from(c.files), i128::from(c.rows));
+        r.counted.then_some(if r.content == 0 {
+            [f + files, n + rows, d]
+        } else {
+            [f, n, d + files]
+        })
+    })
+}
+
+/// How far what a list holds is from the totals its snapshot recorded.
+fn off(s: &Json, held: [i128; 3]) -> [Option<i128>; 3] {
+    let keys = ["total-data-files", "total-records", "total-delete-files"];
+    std::array::from_fn(|i| summary_u64(s, keys[i]).map(|t| i128::from(t) - held[i]))
+}
+
+fn adds_up(s: &Json, held: [i128; 3]) -> bool {
+    off(s, held).iter().all(|d| d.is_none_or(|d| d == 0))
+}
+
 fn encrypted() -> CoreError {
     CoreError::Unsupported("rescuing an encrypted Iceberg table".into())
 }
@@ -585,7 +609,10 @@ impl Table<'_> {
             r.version = current;
         }
         if !chain.is_empty() {
-            self.adopt(&chain).await?;
+            if let Some(why) = self.adopt(&chain).await? {
+                r.blocked.push(why);
+                return Ok(None);
+            }
             r.notes.push(format!(
                 "{} snapshot(s) were put back from their manifest lists; a change of properties, sort order or branches made after {} is not recoverable",
                 chain.len(),
@@ -668,7 +695,10 @@ impl Table<'_> {
         }
         r.version = Some(id);
         let chain = vec![list];
-        self.adopt(&chain).await?;
+        if let Some(why) = self.adopt(&chain).await? {
+            r.blocked.push(why);
+            return Ok(None);
+        }
         if self.md["schemas"].as_array().is_none_or(Vec::is_empty) {
             r.blocked
                 .push("no manifest is left to take the table's schema from".into());
@@ -685,7 +715,8 @@ impl Table<'_> {
 
     /// Add snapshots that only their manifest lists record to the metadata,
     /// with the schemas and partition specs their manifests carry.
-    async fn adopt(&mut self, chain: &[ListFile]) -> Result<()> {
+    /// Why it cannot be done, when it cannot.
+    async fn adopt(&mut self, chain: &[ListFile]) -> Result<Option<String>> {
         // Column ids of every schema on record count, so that a new column
         // never takes the id of a dropped one.
         let all: Vec<String> = self.manifest_files();
@@ -705,6 +736,12 @@ impl Table<'_> {
         for l in chain {
             let bytes = read_whole(ctx, &l.key).await?;
             let rows = list_rows(&bytes, &l.key)?;
+            if self.torn(l, &rows).await? {
+                return Ok(Some(format!(
+                    "the manifest list of snapshot {} seems cut short, and the totals that would tell were in a metadata file that is lost. Pass --snapshot with an earlier one",
+                    l.id
+                )));
+            }
             // The newest schema the snapshot wrote with.
             let schema = rows
                 .iter()
@@ -735,6 +772,8 @@ impl Table<'_> {
             }
             let mut totals = [0u64; 7];
             let mut op = "append";
+            // Of a manifest that is lost, only what the list counts is known.
+            let mut known = true;
             for m in &rows {
                 if m.deleted.files > 0 || (m.content == 1 && m.snapshot == l.id) {
                     op = "overwrite";
@@ -743,6 +782,17 @@ impl Table<'_> {
                     for e in man.entries.iter().filter(|e| e.status != 2) {
                         tally(&mut totals, e);
                     }
+                } else {
+                    known = false;
+                }
+            }
+            let mut summary = summary(op, &totals);
+            if !known && let Some(o) = summary.as_object_mut() {
+                o.retain(|k, _| !k.starts_with("total-"));
+                if let Some([files, n, deletes]) = counted(&rows) {
+                    o.insert("total-data-files".into(), json!(files.to_string()));
+                    o.insert("total-records".into(), json!(n.to_string()));
+                    o.insert("total-delete-files".into(), json!(deletes.to_string()));
                 }
             }
             let ts = l
@@ -752,7 +802,7 @@ impl Table<'_> {
                 "snapshot-id": l.id,
                 "sequence-number": l.seq,
                 "timestamp-ms": ts,
-                "summary": summary(op, &totals),
+                "summary": summary,
                 "manifest-list": self.uri_of(&l.key),
                 "schema-id": self.md["current-schema-id"],
             });
@@ -783,7 +833,7 @@ impl Table<'_> {
             self.md["last-sequence-number"] = json!(l.seq);
             self.md["last-updated-ms"] = json!(ts);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Take in the schema and partition spec of a manifest's header.
@@ -926,10 +976,18 @@ impl Table<'_> {
     async fn rows_of(&mut self, id: i64, r: &mut Report) -> Result<Option<Vec<Row>>> {
         // From the snapshot up to the nearest ancestor whose list reads.
         let mut lost: Vec<Json> = Vec::new();
+        // The snapshot's own list, where it reads but was cut short: used as
+        // it is when no better one can be put together.
+        let mut cut: Option<Vec<Row>> = None;
+        let found = r.problems.len();
         let mut at = Some(id);
         let mut rows = loop {
             let Some(s) = at.and_then(|i| self.snapshot(i)).cloned() else {
                 if at.is_some() {
+                    if cut.is_some() {
+                        r.problems.truncate(found);
+                        return Ok(cut);
+                    }
                     r.blocked.push(format!(
                         "the manifest list of snapshot {id} is lost, and so is every list it could be rebuilt from"
                     ));
@@ -953,7 +1011,24 @@ impl Table<'_> {
                 ))),
             };
             match read {
-                Ok(rows) => break rows,
+                Ok(rows) => {
+                    let held = counted(&rows).filter(|c| !adds_up(&s, *c));
+                    match held {
+                        Some(c) if !self.miscounted(&s, c).await? => {
+                            r.problem(
+                                "manifest_list",
+                                path,
+                                "cut short: it lists less, or other, than the snapshot recorded",
+                            );
+                            if lost.is_empty() {
+                                cut = Some(rows);
+                            }
+                            at = json_i64(&s, "parent-snapshot-id");
+                            lost.push(s);
+                        }
+                        _ => break rows,
+                    }
+                }
                 Err(e) if is_gone(&e) && self.moved(path) => {
                     let from = self.md["location"].as_str().unwrap_or(path);
                     let here = self.ctx.loc.display_safe();
@@ -986,6 +1061,10 @@ impl Table<'_> {
         while let Some(s) = lost.pop() {
             match self.rebuild_list(&s, rows).await? {
                 Ok(v) => rows = v,
+                Err(_) if cut.is_some() => {
+                    r.problems.truncate(found);
+                    return Ok(cut);
+                }
                 Err(why) => {
                     r.blocked.push(why);
                     return Ok(None);
@@ -1184,6 +1263,41 @@ impl Table<'_> {
             r.check("delete files", sum("total-delete-files"), totals[3]),
         ];
         let left_out = self.opts.accept_loss || self.opts.accept_undeleted || r.lost_files > 0;
+        if !short
+            && agree.contains(&false)
+            && !self
+                .miscounted(
+                    &snapshot,
+                    [totals[0].into(), totals[1].into(), totals[3].into()],
+                )
+                .await?
+        {
+            let list = snapshot.get("manifest-list").and_then(Json::as_str);
+            let files = sum("total-data-files").and_then(|n| n.checked_sub(totals[0]));
+            let rows = sum("total-records").and_then(|n| n.checked_sub(totals[1]));
+            match (files, rows) {
+                (Some(f), Some(n)) if self.opts.accept_loss && agree[2] => {
+                    r.problem(
+                        "manifest_list",
+                        list.unwrap_or_default(),
+                        "leads to less than the snapshot recorded",
+                    );
+                    r.lose(f, Some(n));
+                }
+                _ => {
+                    r.blocked.push(format!(
+                        "the snapshot's manifests do not add up to the totals it recorded: its manifest list {} was cut short, or its writer miscounted{}",
+                        scrub(list.unwrap_or_default()),
+                        if files.is_some() && rows.is_some() && agree[2] {
+                            ". Pass --accept-loss to go on with the files they do list, or --snapshot with an earlier one"
+                        } else {
+                            ". Pass --snapshot with an earlier one"
+                        }
+                    ));
+                    return Ok(parts);
+                }
+            }
+        }
         if short && !left_out && agree.contains(&false) {
             r.blocked.push(
                 "with a manifest lost, what was recovered does not add up to the totals the snapshot recorded. Pass --accept-loss to go on all the same".into(),
@@ -1321,6 +1435,104 @@ impl Table<'_> {
         }
         parts.retain(|p| !matches!(p, Part::New { entries, .. } if entries.is_empty()));
         Ok(parts)
+    }
+
+    /// Whether the totals of a snapshot were as far off in the one before it:
+    /// writers add to the totals they find, so a miscount stays for good.
+    async fn miscounted(&self, snapshot: &Json, now: [i128; 3]) -> Result<bool> {
+        let Some(before) = json_i64(snapshot, "parent-snapshot-id").and_then(|p| self.snapshot(p))
+        else {
+            return Ok(false);
+        };
+        let then = self.listed_rows(before).await?;
+        let Some(then) = then.as_deref().and_then(counted) else {
+            return Ok(false);
+        };
+        Ok(off(snapshot, now)
+            .into_iter()
+            .zip(off(before, then))
+            .all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => a == b,
+                (a, _) => a.is_none_or(|a| a == 0),
+            }))
+    }
+
+    /// The rows of a snapshot's list; `None` when it does not read.
+    async fn listed_rows(&self, s: &Json) -> Result<Option<Vec<Row>>> {
+        let path = s.get("manifest-list").and_then(Json::as_str);
+        let Some(key) = path.and_then(|p| self.ctx.reach(p)) else {
+            return Ok(None);
+        };
+        self.list_at(&key).await
+    }
+
+    async fn list_at(&self, key: &str) -> Result<Option<Vec<Row>>> {
+        let rows = match read_whole(self.ctx, key).await {
+            Ok(b) => list_rows(&b, key),
+            Err(e) => Err(e),
+        };
+        match rows {
+            Ok(r) => Ok(Some(r)),
+            Err(e) if is_gone(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a list that no snapshot's totals prove may be cut short: it
+    /// misses a manifest its commit wrote, or one of its parent's whose
+    /// files the commit did not account for.
+    async fn torn(&mut self, l: &ListFile, rows: &[Row]) -> Result<bool> {
+        let name = |k: &str| k.rsplit('/').next().unwrap_or(k).to_string();
+        let has: HashSet<String> = rows.iter().map(|r| name(&r.path)).collect();
+        let commit = name(&l.key);
+        if let Some(uuid) = write_uuid(&commit)
+            && self.manifest_files().iter().any(|k| {
+                let n = name(k);
+                n.starts_with(&format!("{uuid}-m")) && !has.contains(&n)
+            })
+        {
+            return Ok(true);
+        }
+        let before = match l.parent {
+            None => None,
+            Some(p) => match self.snapshot(p) {
+                Some(s) => self.listed_rows(s).await?,
+                None => match self.lists.iter().find(|x| x.id == p) {
+                    Some(x) => self.list_at(&x.key).await?,
+                    None => None,
+                },
+            },
+        };
+        let Some(before) = before else {
+            return Ok(rows.is_empty());
+        };
+        let left: Vec<Row> = before
+            .into_iter()
+            .filter(|r| !has.contains(&name(&r.path)) && (!r.counted || r.live().files > 0))
+            .collect();
+        if left.is_empty() {
+            return Ok(false);
+        }
+        let own: Vec<Row> = rows
+            .iter()
+            .filter(|r| r.snapshot == l.id)
+            .cloned()
+            .collect();
+        self.load_manifests(&left).await?;
+        self.load_manifests(&own).await?;
+        let mut named: HashSet<FileId> = HashSet::new();
+        for r in &own {
+            if let Some(m) = self.manifests.get(&r.path).cloned().flatten() {
+                named.extend(m.entries.iter().map(file_id));
+            }
+        }
+        Ok(left.iter().any(|r| {
+            let m = self.manifests.get(&r.path).cloned().flatten();
+            m.is_none_or(|m| {
+                let mut live = m.entries.iter().filter(|e| e.status != 2);
+                live.any(|e| !named.contains(&file_id(e)))
+            })
+        }))
     }
 
     /// Whether every Parquet data file names its columns' ids itself.
@@ -1690,6 +1902,19 @@ impl Table<'_> {
                     ));
                 continue;
             }
+            // A rewrite may give its files the number of the commit it read,
+            // so that the deletes made since still apply to them.
+            let oldest = listed.iter().map(|l| l.min_seq).min().unwrap_or(seq);
+            if oldest < seq && !has_existing {
+                if let [(e, _)] = fresh.as_mut_slice() {
+                    e.seq = oldest;
+                } else if deletes || content == 1 {
+                    r.blocked.push(format!(
+                        "a lost manifest listed {what}, some of them as old as sequence number {oldest}: which is not on record, so which deletes apply to them is unknown"
+                    ));
+                    continue;
+                }
+            }
             match self.fresh_manifest(spec, content, fresh) {
                 Ok(p) => {
                     if content == 0 && json_i64(&self.md, "format-version") == Some(3) {
@@ -1817,6 +2042,10 @@ impl Table<'_> {
             Err(e) if is_gone(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
+        // One cut short still reads.
+        if counted(&rows).is_some_and(|c| !adds_up(s, c)) {
+            return Ok(None);
+        }
         self.load_manifests(&rows).await?;
         let whole = rows
             .iter()
@@ -2354,7 +2583,9 @@ fn partition_value(
     use chrono::Datelike;
     // `null` is also how the string "null" looks.
     if v == "null" || v == "__HIVE_DEFAULT_PARTITION__" {
-        return if source == "string" && transform == "identity" {
+        return if source == "string"
+            && (transform == "identity" || transform.starts_with("truncate["))
+        {
             Err("a null looks like the text \"null\"".into())
         } else {
             Ok(None)

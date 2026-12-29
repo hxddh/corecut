@@ -998,8 +998,8 @@ fn delta_spark(
     }
     if orphans_uncertain(s).is_none() {
         out.push_str(&format!(
-            "\nVACUUM {tq} RETAIN {} HOURS;\n",
-            delta_vacuum_hours(s, retention)
+            "\n-- Deletes only what the table let go of over {hours} hours ago: the files replaced\n-- above stay that long, and RESTORE TABLE … TO VERSION AS OF goes back to them.\nVACUUM {tq} RETAIN {hours} HOURS;\n",
+            hours = delta_vacuum_hours(s, retention)
         ));
     }
     Ok(out)

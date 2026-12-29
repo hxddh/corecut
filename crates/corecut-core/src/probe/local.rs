@@ -175,14 +175,22 @@ fn walk(
         let ft = e.file_type().map_err(|err| map_io(&key, err))?;
         let p = e.path();
         if ft.is_dir() {
-            walk(&p, roots, out, cancel)?;
+            match walk(&p, roots, out, cancel) {
+                Err(CoreError::NotFound(_)) => {}
+                r => r?,
+            }
         } else if ft.is_file() {
             if let Some(rs) = roots
                 && check_confined(&p, rs).is_err()
             {
                 continue;
             }
-            let md = e.metadata().map_err(|err| map_io(&key, err))?;
+            let md = match e.metadata() {
+                Ok(md) => md,
+                // Gone since: a writer's temporary file, say.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(map_io(&key, e)),
+            };
             out.push(entry(&p, &md));
         } else if ft.is_symlink() {
             // Follow symlinks to files only; never into directories (no cycles).

@@ -156,12 +156,19 @@ impl RangeReader for Listed<'_> {
     }
 }
 
+fn verdict_only() -> RescueOptions {
+    RescueOptions {
+        verdict_only: true,
+        ..RescueOptions::default()
+    }
+}
+
 /// Judge the table at `loc`, or every table below it.
 pub async fn check(loc: &Location, scan: &ScanOptions, cx: &ProbeCx) -> Result<Checked> {
     let reader = reader_for(loc, &scan.store)?;
     let reader = reader.as_ref();
     let one = async |reader: &dyn RangeReader| {
-        diagnose_with(loc, reader, &RescueOptions::default(), scan, cx)
+        diagnose_with(loc, reader, &verdict_only(), scan, cx)
             .await
             .map(|r| Checked::One(Box::new(r)))
     };
@@ -213,11 +220,7 @@ pub async fn check(loc: &Location, scan: &ScanOptions, cx: &ProbeCx) -> Result<C
                 files: below,
                 deleted: None,
             };
-            let opts = RescueOptions::default();
-            let mut r = diagnose_with(&at, &known, &opts, scan, cx).await;
-            if !matches!(&r, Ok(r) if r.state == State::Intact) {
-                r = diagnose_with(&at, reader, &opts, scan, cx).await;
-            }
+            let r = diagnose_with(&at, &known, &verdict_only(), scan, cx).await;
             table(at.display_safe(), r)
         }
     };
@@ -519,7 +522,7 @@ pub async fn check_catalog(
             let mut opts = scan.clone();
             let loc = catalog::locate(&url, token, &mut opts).await?;
             let reader = reader_for(&loc, &opts.store)?;
-            diagnose_with(&loc, reader.as_ref(), &RescueOptions::default(), &opts, cx).await
+            diagnose_with(&loc, reader.as_ref(), &verdict_only(), &opts, cx).await
         };
         let mut r = once().await;
         if !matches!(&r, Ok(r) if r.state == State::Intact) {

@@ -187,6 +187,29 @@ fn fragment(b: &[u8]) -> Option<DataFragment> {
     DataFragment::decode(b).ok()
 }
 
+fn first_file(fragments: &[(u64, Msg)]) -> Option<corecut_proto::table::DataFile> {
+    fragments
+        .iter()
+        .filter_map(|(_, f)| fragment(&bytes(f)))
+        .find_map(|f| f.files.first().cloned())
+}
+
+/// The manifest's field that names the format of the data files.
+fn data_format(file: &corecut_proto::table::DataFile) -> std::result::Result<(u32, Val), String> {
+    let format = match (file.file_major_version, file.file_minor_version) {
+        (0, 3) => "2.0".to_string(),
+        (2, m) => format!("2.{m}"),
+        _ => return Err("its data files are of the first Lance format".into()),
+    };
+    Ok((
+        15,
+        Val::Bytes(bytes(&vec![
+            (1, Val::Bytes(b"lance".to_vec())),
+            (2, Val::Bytes(format.into_bytes())),
+        ])),
+    ))
+}
+
 /// What a transaction did to a version; `Err` names what is not redone.
 fn apply(base: Option<Version>, txn: &[u8]) -> std::result::Result<Version, String> {
     let damaged = || "its transaction file is damaged".to_string();
@@ -212,24 +235,9 @@ fn apply(base: Option<Version>, txn: &[u8]) -> std::result::Result<Version, Stri
         Some(v) => v,
         None if is_create => {
             let first = fragments(1)?;
-            let file = first
-                .iter()
-                .filter_map(|(_, f)| fragment(&bytes(f)))
-                .find_map(|f| f.files.first().cloned())
-                .ok_or("the dataset was created without a data file")?;
-            let format = match (file.file_major_version, file.file_minor_version) {
-                (0, 3) => "2.0".to_string(),
-                (2, m) => format!("2.{m}"),
-                _ => return Err("its data files are of the first Lance format".into()),
-            };
+            let file = first_file(&first).ok_or("the dataset was created without a data file")?;
             Version {
-                manifest: vec![(
-                    15,
-                    Val::Bytes(bytes(&vec![
-                        (1, Val::Bytes(b"lance".to_vec())),
-                        (2, Val::Bytes(format.into_bytes())),
-                    ])),
-                )],
+                manifest: vec![data_format(&file)?],
                 indices: Vec::new(),
                 trailer: [0, 0, 2, 0],
             }
@@ -289,7 +297,13 @@ fn apply(base: Option<Version>, txn: &[u8]) -> std::result::Result<Version, Stri
             if subs(&body, 5).next().is_some() {
                 return Err("it writes to several base paths".into());
             }
-            add(&mut live, fragments(1)?);
+            let new = fragments(1)?;
+            // It may have changed the format of the data files.
+            if let Some(file) = first_file(&new) {
+                let (tag, f) = data_format(&file)?;
+                put(&mut v.manifest, tag, f);
+            }
+            add(&mut live, new);
             for (from, to) in [(2, 1), (3, 5)] {
                 clear(&mut v.manifest, to);
                 let f: Vec<_> = subs(&body, from).map(<[u8]>::to_vec).collect();
@@ -367,6 +381,11 @@ pub(super) async fn diagnose(
             .and_then(|j| j.get("version")?.as_u64()),
         None => None,
     };
+    if hinted.is_none() && ctx.listed(&hint).is_some() {
+        r.notes.push(
+            "_versions/latest_version_hint.json is damaged: if a newer version was lost with it, nothing here says so".into(),
+        );
+    }
     // The newest version on record.
     let recorded = manifests.keys().next_back().copied().max(hinted);
     let mut versions: BTreeMap<u64, Version> = BTreeMap::new();
@@ -527,6 +546,13 @@ pub(super) async fn diagnose(
             at += 1;
             txns.retain(|t| t.read_version >= at);
         }
+        if opts.version.is_none() && hinted != Some(target) && !txns.is_empty() {
+            r.blocked.push(format!(
+                "a transaction built on version {target} is left: either a newer manifest is lost too, or a commit never finished. Pass --snapshot {} to redo it, or --snapshot {target} to stay without it",
+                target + 1
+            ));
+            return Ok(());
+        }
         r.notes.push(format!(
             "version(s) up to {target} were redone from their transaction files"
         ));
@@ -536,6 +562,37 @@ pub(super) async fn diagnose(
         return Ok(());
     };
     check_files(ctx, opts, r, &mut version, target).await
+}
+
+/// Whether a data file, or a deletion file of so many rows, has its end.
+async fn ending(ctx: &ScanCtx<'_>, key: &str, deletes: Option<u64>) -> Result<Found> {
+    let cut = |d: &str| Ok(Found::Damaged(d.into()));
+    if let Some(rows) = deletes
+        && key.ends_with(".bin")
+    {
+        return match read_whole(ctx, key).await {
+            Ok(b) => match roaring::RoaringBitmap::deserialize_from(&b[..]) {
+                Ok(m) if m.len() == rows => Ok(Found::Whole),
+                Ok(m) => cut(&format!("it marks {} row(s)", m.len())),
+                Err(_) => cut("cut short"),
+            },
+            Err(CoreError::NotFound(_)) => Ok(Found::Missing),
+            Err(CoreError::AccessDenied(_)) => Ok(Found::Unchecked),
+            Err(e) => Err(e),
+        };
+    }
+    let magic: &[u8] = if deletes.is_some() {
+        b"ARROW1"
+    } else {
+        b"LANC"
+    };
+    match ctx.reader.get_suffix(key, 8, ctx.cx).await {
+        Ok(s) if s.bytes.ends_with(magic) => Ok(Found::Whole),
+        Ok(_) => cut("cut short"),
+        Err(CoreError::NotFound(_)) => Ok(Found::Missing),
+        Err(CoreError::AccessDenied(_)) => Ok(Found::Unchecked),
+        Err(e) => Err(e),
+    }
 }
 
 /// Check a version's files, leave out what is lost, and write the clone.
@@ -599,7 +656,25 @@ async fn check_files(
             of.push((i, Some(d.num_deleted_rows)));
         }
     }
-    let found = verify(ctx, wanted.clone()).await?;
+    let mut found = verify(ctx, wanted.clone()).await?;
+    // Where no size is on record, the end of the file says whether it is
+    // whole.
+    let unproven: Vec<(usize, String, Option<u64>)> = found
+        .iter()
+        .zip(&wanted)
+        .zip(&of)
+        .enumerate()
+        .filter(|(_, ((f, w), _))| **f == Found::Whole && matches!(w.size, Size::AtLeast(_)))
+        .filter_map(|(n, ((_, w), (_, deletes)))| Some((n, w.key.clone()?, *deletes)))
+        .collect();
+    let ends = ctx
+        .probe_all(unproven, |(_, k, deletes)| async move {
+            ending(ctx, &k, deletes).await
+        })
+        .await?;
+    for ((n, ..), f) in ends {
+        found[n] = f?;
+    }
     let mut lost: HashSet<usize> = HashSet::new();
     let mut undeleted: BTreeMap<usize, u64> = BTreeMap::new();
     let mut unchecked = 0u64;
@@ -772,8 +847,9 @@ async fn check_files(
         i += 1;
     }
     let mut out = Vec::new();
-    // Offsets into the old manifest file, and its transaction.
-    for tag in [6, 21, 23] {
+    // Offsets into the old manifest file, its transaction, and the branch
+    // it was: the clone is a dataset of its own.
+    for tag in [6, 20, 21, 23] {
         clear(&mut fields, tag);
     }
     let frame = |out: &mut Vec<u8>, b: &[u8]| {

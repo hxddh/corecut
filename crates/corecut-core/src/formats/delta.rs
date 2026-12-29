@@ -108,12 +108,18 @@ pub(crate) async fn read_whole(ctx: &ScanCtx<'_>, key: &str) -> Result<Bytes> {
 
 /// The actions of a newline-delimited JSON log file.
 pub(crate) fn json_actions(bytes: &[u8], key: &str) -> Result<Vec<Json>> {
+    let mut out = Vec::new();
+    each_json_action(bytes, key, |a| out.push(a))?;
+    Ok(out)
+}
+
+/// The same, one at a time.
+pub(crate) fn each_json_action(bytes: &[u8], key: &str, mut each: impl FnMut(Json)) -> Result<()> {
     let text = std::str::from_utf8(bytes).map_err(|e| CoreError::corrupt("delta", key, e))?;
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| serde_json::from_str(l).map_err(|e| CoreError::corrupt("delta", key, e)))
-        .collect()
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        each(serde_json::from_str(l).map_err(|e| CoreError::corrupt("delta", key, e))?);
+    }
+    Ok(())
 }
 
 /// Top-level action columns read from a Parquet checkpoint or sidecar.
@@ -129,6 +135,17 @@ const CHECKPOINT_COLUMNS: &[&str] = &[
 /// The actions of a Parquet checkpoint part or sidecar, one JSON object
 /// (`{"add": {…}}`) per non-null action cell.
 pub(crate) fn parquet_actions(bytes: Bytes, key: &str) -> Result<Vec<Json>> {
+    let mut out = Vec::new();
+    each_parquet_action(bytes, key, |a| out.push(a))?;
+    Ok(out)
+}
+
+/// The same, one at a time: a checkpoint may hold millions.
+pub(crate) fn each_parquet_action(
+    bytes: Bytes,
+    key: &str,
+    mut each: impl FnMut(Json),
+) -> Result<()> {
     let err = |e: parquet::errors::ParquetError| CoreError::corrupt("delta", key, e);
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(err)?;
     let roots: Vec<usize> = builder
@@ -146,7 +163,6 @@ pub(crate) fn parquet_actions(bytes: Bytes, key: &str) -> Result<Vec<Json>> {
         .with_batch_size(4096)
         .build()
         .map_err(err)?;
-    let mut out = Vec::new();
     for batch in reader {
         let batch = batch.map_err(|e| CoreError::corrupt("delta", key, e))?;
         let schema = batch.schema();
@@ -156,12 +172,12 @@ pub(crate) fn parquet_actions(bytes: Bytes, key: &str) -> Result<Vec<Json>> {
                 if !col.is_null(row) {
                     let mut o = serde_json::Map::new();
                     o.insert(name.clone(), arrow_json(col.as_ref(), row));
-                    out.push(Json::Object(o));
+                    each(Json::Object(o));
                 }
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// One cell of an Arrow array as JSON (the types a checkpoint uses).
