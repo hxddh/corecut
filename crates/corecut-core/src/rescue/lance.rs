@@ -567,18 +567,25 @@ pub(super) async fn diagnose(
 /// Whether a data file, or a deletion file of so many rows, has its end.
 async fn ending(ctx: &ScanCtx<'_>, key: &str, deletes: Option<u64>) -> Result<Found> {
     let cut = |d: &str| Ok(Found::Damaged(d.into()));
+    let end = match ctx.reader.get_suffix(key, 8, ctx.cx).await {
+        Ok(s) => s,
+        Err(CoreError::NotFound(_)) => return Ok(Found::Missing),
+        Err(CoreError::AccessDenied(_)) => return Ok(Found::Unchecked),
+        Err(e) => return Err(e),
+    };
+    // A deleted file that a store shows only once it is restored: looked at
+    // when it is back.
+    if end.bytes.is_empty() && end.total_size > 0 {
+        return Ok(Found::Whole);
+    }
     if let Some(rows) = deletes
         && key.ends_with(".bin")
     {
-        return match read_whole(ctx, key).await {
-            Ok(b) => match roaring::RoaringBitmap::deserialize_from(&b[..]) {
-                Ok(m) if m.len() == rows => Ok(Found::Whole),
-                Ok(m) => cut(&format!("it marks {} row(s)", m.len())),
-                Err(_) => cut("cut short"),
-            },
-            Err(CoreError::NotFound(_)) => Ok(Found::Missing),
-            Err(CoreError::AccessDenied(_)) => Ok(Found::Unchecked),
-            Err(e) => Err(e),
+        let b = read_whole(ctx, key).await?;
+        return match roaring::RoaringBitmap::deserialize_from(&b[..]) {
+            Ok(m) if m.len() == rows => Ok(Found::Whole),
+            Ok(m) => cut(&format!("it marks {} row(s)", m.len())),
+            Err(_) => cut("cut short"),
         };
     }
     let magic: &[u8] = if deletes.is_some() {
@@ -586,12 +593,10 @@ async fn ending(ctx: &ScanCtx<'_>, key: &str, deletes: Option<u64>) -> Result<Fo
     } else {
         b"LANC"
     };
-    match ctx.reader.get_suffix(key, 8, ctx.cx).await {
-        Ok(s) if s.bytes.ends_with(magic) => Ok(Found::Whole),
-        Ok(_) => cut("cut short"),
-        Err(CoreError::NotFound(_)) => Ok(Found::Missing),
-        Err(CoreError::AccessDenied(_)) => Ok(Found::Unchecked),
-        Err(e) => Err(e),
+    if end.bytes.ends_with(magic) {
+        Ok(Found::Whole)
+    } else {
+        cut("cut short")
     }
 }
 
