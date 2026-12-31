@@ -99,7 +99,7 @@ fn queries_to_proof() {
 
     // Exported without the query's value.
     let out = t.path().join("proof.html");
-    app.on_pick_save_path(Some(out.clone())).unwrap();
+    app.on_save_dialog(Some(out.clone())).unwrap();
     app.press("id:export-proof").unwrap();
     app.wait_until("proof written", Duration::from_secs(10), |_| out.exists())
         .unwrap();

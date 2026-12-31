@@ -50,17 +50,13 @@ def corecut(cmd, table, *args):
     return p.returncode, out["data"], ""
 
 
-AGED = set()
-
-
 def age(table):
-    """Make the table an hour old: a commit that may still be under way gets
-    a second look a second later, which would double the time all this takes."""
-    if table in AGED:
-        return
-    AGED.add(table)
+    """Make what was written within the last hour an hour older: a commit that
+    may still be under way is waited for, which would double the time all
+    this takes."""
     for p, _, ns in tree(table):
-        os.utime(p, ns=(ns - 3600 * 10**9,) * 2)
+        if time.time_ns() - ns < 3600 * 10**9:
+            os.utime(p, ns=(ns - 3600 * 10**9,) * 2)
 
 
 class Broken:
@@ -792,6 +788,91 @@ def lance_():
                 note("lance write", "ran")
 
 
+def deleted_again(rounds):
+    """Lost deletion files: the script a rescue writes deletes the same rows
+    again, or none. Tables go through random deletes, updates, merges, new
+    and rewritten columns, compactions and clean-ups first, and are left with
+    a delete that never was committed."""
+    import datetime
+    import lance
+    import pyarrow as pa
+
+    def read(ds):
+        return sorted(map(str, ds.to_table().to_pylist()))
+
+    for n in range(rounds):
+        r = random.Random(ARGS.seed * 1000 + n)
+        path = tempfile.mkdtemp(dir=WORK) + "/t.lance"
+
+        def batch(lo, k):
+            return pa.table({"id": pa.array(range(lo, lo + k), pa.int64()), "g": pa.array([r.randrange(9) for _ in range(k)], pa.int64()),
+                             "s": [r.choice(["a", 'b"c', "d'e", None]) for _ in range(k)]})
+
+        lance.write_dataset(batch(0, 200), path, max_rows_per_file=r.choice([40, 100, 200]))
+        log = []
+        for step in range(r.randint(2, 9)):
+            ds = lance.dataset(path)
+            lo = r.randrange(200)
+            some = r.choice([f"id >= {lo} AND id < {lo + r.randint(1, 40)}", f"g = {r.randrange(9)} AND id % 3 = 0", f"id = {lo}",
+                             "s = 'd''e' AND id % 4 = 1", "s = 'b\"c' AND g < 3", f"id IN ({lo}, {lo + 1}, {lo + 5})"])
+            op = r.choice(["delete"] * 5 + ["update", "merge", "append", "column", "rewrite", "compact", "clean", "again"])
+            log.append((op, some))
+            try:
+                if op == "delete":
+                    ds.delete(some)
+                elif op == "update":
+                    ds.update({"g": "g + 1"}, where=some)
+                elif op == "merge":
+                    t = ds.to_table(columns=["id", "g", "s"], limit=20)
+                    ds.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(t)
+                elif op == "append":
+                    lance.write_dataset(ds.to_table(filter="id < 3").combine_chunks(), path, mode="append")
+                elif op == "column":
+                    ds.add_columns({f"c{step}": "id * 2"})
+                elif op == "rewrite":
+                    ds.alter_columns({"path": "g", "data_type": r.choice([pa.int32(), pa.int64()])})
+                elif op == "compact":
+                    ds.optimize.compact_files(materialize_deletions=r.random() < .3)
+                elif op == "clean":
+                    ds.cleanup_old_versions(older_than=datetime.timedelta(0), delete_unverified=True)
+                elif op == "again":
+                    lance.write_dataset(ds.to_table(filter="id > 190"), path, mode="append")
+            except Exception as e:  # noqa: BLE001
+                log[-1] = (op, some, str(e)[:80])
+        # A delete that lost: its transaction is there, no manifest names it.
+        other = path + "-other"
+        shutil.copytree(path, other)
+        lance.dataset(other).delete(f"id < {r.randrange(1, 200)}")
+        for t in set(os.listdir(other + "/_transactions")) - set(os.listdir(path + "/_transactions")):
+            shutil.copy(f"{other}/_transactions/{t}", f"{path}/_transactions/{t}")
+        ds = lance.dataset(path)
+        want, all_ = read(ds), sum(f.physical_rows for f in ds.get_fragments())
+        gone = glob.glob(path + "/_deletions/*")
+        if not gone or len(want) == all_:
+            note("lance deletion files, again", "no deletion left")
+            continue
+        for g in gone:
+            os.remove(g)
+        age(path)
+        out = path + "-new"
+        code, _, err = corecut("rescue", path, "--accept-undeleted", "-o", out)
+        if err:
+            fail(f"lance/deleted again {n}: {err} after {log}")
+            continue
+        script = out + "/delete-again.py"
+        if not os.path.exists(script):
+            note("lance deletion files, again", "no condition on record")
+            continue
+        before = lance.dataset(out).count_rows()
+        p = subprocess.run([sys.executable, script, out], capture_output=True, text=True)
+        if p.returncode == 0 and read(lance.dataset(out)) == want:
+            note("lance deletion files, again", "the same rows")
+        elif p.returncode and "nothing was deleted" in p.stderr and lance.dataset(out).count_rows() == before:
+            note("lance deletion files, again", "refused")
+        else:
+            fail(f"lance/deleted again {n}: exit {p.returncode}, {lance.dataset(out).count_rows()} rows, {len(want)} right: {p.stderr[-300:]} after {log}")
+
+
 def rows3():
     import pyarrow as pa
     return pa.table({"a": pa.array([1, 2, 3], pa.int64())})
@@ -855,6 +936,7 @@ def main():
             busy_delta()
         if "lance" in only:
             lance_()
+            deleted_again(8 * ARGS.random)
             busy_lance()
     finally:
         shutil.rmtree(WORK, ignore_errors=True)

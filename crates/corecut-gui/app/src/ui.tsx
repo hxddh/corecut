@@ -233,6 +233,10 @@ export function Field(props: { label: string; hint?: string; hintTestID?: string
   );
 }
 
+/** Every field takes a path, a column, SQL or a number: nothing the system
+ *  may correct, nor quotes and dashes it may turn into others. */
+export const PLAIN = { autoCorrect: false, spellCheck: false } as const;
+
 /** The classes of a text field. */
 export const INPUT = "h-8 rounded-md border border-input bg-background px-2.5 text-[13px] text-foreground placeholder:text-muted-foreground focus:border-ring";
 

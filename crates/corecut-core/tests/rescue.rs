@@ -130,6 +130,41 @@ async fn a_file_removed_since_shows_what_a_lost_commit_added() {
     assert_eq!(r.state, State::Undecided, "{r:?}");
 }
 
+/// Files no commit names are shown as clues, and decide nothing.
+#[tokio::test]
+async fn a_lost_commit_leaves_clues_and_no_verdict() {
+    let commits = [(0, first()), (2, add("c.parquet"))];
+    let clues = |r: &Report| -> Vec<String> {
+        let clue = |n: &&String| n.starts_with("a clue");
+        r.notes.iter().filter(clue).cloned().collect()
+    };
+    let d = table(&commits, &[], &["a.parquet", "b.parquet", "c.parquet"]);
+    for (v, age) in [(0, 3000), (2, 1000)] {
+        let f = std::fs::File::options()
+            .write(true)
+            .open(d.path().join(log(v, "json")))
+            .unwrap();
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        f.set_modified(at).unwrap();
+    }
+    let f = std::fs::File::options()
+        .write(true)
+        .open(d.path().join("b.parquet"))
+        .unwrap();
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(2000);
+    f.set_modified(at).unwrap();
+    let r = look(d.path(), RescueOptions::default()).await.unwrap();
+    assert_eq!(r.state, State::Undecided, "{r:?}");
+    assert!(r.output.is_empty());
+    let c = clues(&r);
+    assert_eq!(c.len(), 1, "{r:?}");
+    assert!(c[0].contains("b.parquet") && c[0].contains("between commits 0 and 2"));
+
+    let d = table(&commits, &[], &["a.parquet", "c.parquet"]);
+    let r = look(d.path(), RescueOptions::default()).await.unwrap();
+    assert_eq!((r.state, clues(&r).len()), (State::Undecided, 0), "{r:?}");
+}
+
 #[tokio::test]
 async fn a_table_a_catalog_manages_is_not_called_broken() {
     let d = table(&[(0, first()), (2, add("c.parquet"))], &[], &["a.parquet"]);

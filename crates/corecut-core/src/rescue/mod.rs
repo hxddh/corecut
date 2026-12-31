@@ -14,7 +14,7 @@ mod abroad;
 mod avro;
 mod delta;
 pub(crate) mod iceberg;
-mod lance;
+pub mod lance;
 pub mod survey;
 pub mod undelete;
 
@@ -113,6 +113,10 @@ pub struct Report {
     pub unchecked: u64,
     /// The other stores the table's files are missing from.
     pub elsewhere: Vec<String>,
+    /// The last version with all of its metadata, when all that is in doubt is
+    /// whether a commit after it was finished.
+    #[serde(skip)]
+    pub(crate) tip: Option<i64>,
     /// The new table's metadata, by path below its root.
     #[serde(skip)]
     pub output: Vec<(String, Bytes)>,
@@ -186,7 +190,11 @@ pub async fn diagnose(
 const METADATA: [&str; 4] = ["metadata/", "_delta_log/", "_versions/", "_transactions/"];
 
 /// The most looks at a table that changes while it is judged.
-const LOOKS: usize = 6;
+const LOOKS: usize = 12;
+
+/// The seconds a commit that seems under way is waited for, at each look.
+/// Where nothing hints at one, a second is enough.
+const PATIENCE: u32 = 3;
 
 /// The listing with the metadata directories in it listed again.
 async fn listed_again(
@@ -238,7 +246,9 @@ fn fresh(loc: &Location, listing: &[ListEntry]) -> bool {
 ///
 /// A listing is not of one moment, and a commit is several files: a table
 /// that is written to can look broken. None is called so before its
-/// metadata was listed again and had not changed.
+/// metadata was listed again and had not changed. When the commit that
+/// seemed unfinished did finish and another one is under way, its writers are
+/// alive, and the last whole version is judged.
 pub async fn diagnose_with(
     loc: &Location,
     reader: &dyn RangeReader,
@@ -247,31 +257,54 @@ pub async fn diagnose_with(
     cx: &ProbeCx,
 ) -> Result<Report> {
     let mut listing = crate::scan::list_all(loc, reader, cx).await?;
-    let mut waited = false;
+    let mut tip = None;
+    let mut named = lance::Named::new();
     for _ in 1..LOOKS {
-        let r = look(loc, reader, opts, scan, cx, &listing).await;
+        let r = look(loc, reader, opts, scan, cx, &listing, &mut named).await;
+        if let Ok(r) = &r
+            && let Some(at) = r.tip
+            && tip.replace(at).is_some_and(|before| before != at)
+        {
+            let opts = RescueOptions {
+                version: Some(at),
+                ..opts.clone()
+            };
+            // The hint Lance writes after a commit may be ahead of the listing.
+            let mut listing = listing.clone();
+            listing.retain(|e| !e.key.ends_with("/latest_version_hint.json"));
+            let r = look(loc, reader, &opts, scan, cx, &listing, &mut named).await;
+            if let Ok(r) = r
+                && matches!(r.state, State::Intact | State::Unchecked)
+            {
+                return Ok(r);
+            }
+        }
         match &r {
             Ok(r) if matches!(r.state, State::Intact | State::Unchecked) => return Ok(r.clone()),
             Err(e) if !is_gone(e) => return r,
             _ => {}
         }
+        // Each doubt gets its own wait: the one before was another commit's.
+        let hint = r.as_ref().is_ok_and(|r| r.tip.is_some());
+        let patience = if hint { PATIENCE } else { 1 };
+        let mut waited = 0;
         loop {
             let now = listed_again(loc, reader, &listing, cx).await?;
             if now != listing {
                 listing = now;
                 break;
             }
-            if waited || !fresh(loc, &listing) {
+            if waited == patience || !fresh(loc, &listing) {
                 return r;
             }
-            waited = true;
+            waited += 1;
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
                 () = cx.cancel.cancelled() => return Err(CoreError::Cancelled),
             }
         }
     }
-    let mut r = look(loc, reader, opts, scan, cx, &listing).await?;
+    let mut r = look(loc, reader, opts, scan, cx, &listing, &mut named).await?;
     if !r.problems.is_empty() || !r.blocked.is_empty() {
         r.notes.push(
             "the table is being written to, and changed at every look: check it again once it is quiet".into(),
@@ -287,6 +320,7 @@ async fn look(
     scan: &ScanOptions,
     cx: &ProbeCx,
     listing: &[ListEntry],
+    named: &mut lance::Named,
 ) -> Result<Report> {
     let abroad = abroad::Abroad::new(loc, reader, &scan.store);
     let r = crate::scan::with_listing(loc, &abroad, scan, cx, listing, async |ctx| {
@@ -300,7 +334,7 @@ async fn look(
         match format {
             Format::Iceberg => iceberg::diagnose(&ctx, opts, &mut r).await?,
             Format::Delta => delta::diagnose(&ctx, opts, &mut r).await?,
-            Format::Lance => lance::diagnose(&ctx, opts, &mut r).await?,
+            Format::Lance => lance::diagnose(&ctx, opts, &mut r, named).await?,
             Format::Parquet => unreachable!("not detected"),
         }
         r.telemetry = Some(cx.telemetry.snapshot());
@@ -519,7 +553,11 @@ async fn parquet_facts(ctx: &ScanCtx<'_>, key: &str, size: u64) -> Result<Option
 /// Whether an error means this one object is gone or unreadable, rather
 /// than that storage cannot be read at all.
 fn is_gone(e: &CoreError) -> bool {
-    matches!(e, CoreError::Corrupt { .. } | CoreError::NotFound(_))
+    // 416: it got shorter since it was listed, being written again.
+    matches!(
+        e,
+        CoreError::Corrupt { .. } | CoreError::NotFound(_) | CoreError::Http { status: 416, .. }
+    )
 }
 
 /// The `k=v` directories of a path, percent-decoded. Iceberg writes them as

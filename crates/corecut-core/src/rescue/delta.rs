@@ -569,6 +569,7 @@ impl Log<'_> {
             return Ok(None);
         }
         if !gap.is_empty() && proof.is_none() {
+            self.clues(r, &state, &gap).await?;
             r.blocked.push(blocked_gap(
                 &gap,
                 "no checksum file after it says what the table then held",
@@ -593,6 +594,68 @@ impl Log<'_> {
             cut,
             twice,
         }))
+    }
+
+    /// What storage shows of the lost commits: files no commit left names,
+    /// with their rows, and whether they were written when a lost one was.
+    /// It proves nothing, and is for a person to judge.
+    async fn clues(&self, r: &mut Report, state: &Table, gap: &[u64]) -> Result<()> {
+        const SHOWN: usize = 5;
+        let ctx = self.ctx;
+        let mut strange: Vec<(String, &crate::probe::ListEntry)> = ctx
+            .listing
+            .iter()
+            .filter_map(|e| Some((ctx.rel(&e.key)?.to_string(), e)))
+            .filter(|(rel, _)| {
+                rel.ends_with(".parquet")
+                    && !state.mentions(rel)
+                    && !rel
+                        .split('/')
+                        .any(|s| s.starts_with(['_', '.']) && !s.contains('='))
+            })
+            .collect();
+        strange.sort_by_key(|(_, e)| e.mtime_ms);
+        let written = |v: u64| {
+            let k = self.files.commits.get(&v)?;
+            ctx.listed(k)?.mtime_ms
+        };
+        let at = |v: &u64| {
+            let before = v.checked_sub(1).and_then(written)?;
+            Some((before, written(v + 1)?, *v))
+        };
+        let windows: Vec<(i64, i64, u64)> = gap.iter().filter_map(at).collect();
+        for (rel, e) in strange.iter().take(SHOWN) {
+            let rows = match parquet_facts(ctx, &e.key, e.size).await? {
+                Some(f) => format!("{} row(s)", f.rows),
+                None => "damaged".into(),
+            };
+            let then = e.mtime_ms.and_then(|t| {
+                let w = windows.iter().find(|(a, b, _)| a < b && *a <= t && t <= *b)?;
+                Some(format!(
+                    ", and was written between commits {} and {}: commit {} may have added it, in place of rows of a file it rewrote or as new ones",
+                    w.2 - 1,
+                    w.2 + 1,
+                    w.2
+                ))
+            });
+            r.notes.push(format!(
+                "a clue, no proof: no commit left names {} ({rows}){}",
+                scrub(rel),
+                then.unwrap_or_default()
+            ));
+        }
+        if strange.len() > SHOWN {
+            r.notes.push(format!(
+                "{} more files that no commit left names",
+                strange.len() - SHOWN
+            ));
+        }
+        if strange.is_empty() {
+            r.notes.push(
+                "every data file on storage is named by a commit that is left: what the lost one(s) added is gone too, or they added none".into(),
+            );
+        }
+        Ok(())
     }
 
     /// Bring `state`, replayed without the lost commits, to what the

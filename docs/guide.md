@@ -23,7 +23,8 @@ table is not called intact: `BROKEN`, or `NOT SETTLED` where a writer may have
 miscounted, and the exit code is 6.
 
 A table may be written to while it is checked. Before one is called broken, its
-metadata is looked at again, until it holds still. On a terminal, a line says
+metadata is looked at again, until it holds still or the commit in doubt is
+done: then the last whole version is judged. On a terminal, a line says
 what has been read so far.
 
 Give it a directory with many tables, or a whole bucket, and it finds every
@@ -89,10 +90,11 @@ lost with their files (the rest is rescued, and the number is said), and with
 | Iceberg `metadata.json`, one or all | older metadata files, and the manifest lists of later commits |
 | Iceberg manifest list | its parent's list and the manifests its commit wrote |
 | Iceberg manifest | older manifests and the files themselves, when exactly one set of them has the files, rows and bytes the snapshot recorded |
-| Delta commits, checkpoints | the version checksum files (`.crc`) Spark writes, and the files the lost commits added. Where a commit left no trace of what it did, it refuses |
+| Delta commits, checkpoints | the version checksum files (`.crc`) Spark writes, and the files the lost commits added. Where a commit left no trace of what it did, it refuses, and lists as clues the files no commit names |
 | Lance manifests | the transaction files |
 | Data files | nothing: their rows are lost, and counted |
-| Delete files, deletion vectors | nothing: it refuses, since deleted rows would come back |
+| Lance deletion files | the conditions of the deletes, from the transaction files. With `--accept-undeleted` it writes `delete-again.py` beside the new table's metadata: run it, and Lance deletes the same rows again, or none when their number is not the one on record |
+| Other delete files, deletion vectors | nothing: it refuses, since deleted rows would come back |
 
 **It refuses rather than guesses.** When more than one answer fits, nothing is
 written; it says why and what would settle it: `--metadata` (the metadata file
@@ -482,13 +484,16 @@ cargo test --workspace --locked
 python tests/real_tables/run.py --bin target/debug/corecut   # needs the network and pylance
 pip install -r tests/closed_loop/requirements.txt && python tests/closed_loop/run.py   # needs Java 17+
 python tests/closed_loop/rescue.py --corecut target/debug/corecut   # breaks tables and rescues them; the same needs
+python tests/closed_loop/live.py --corecut target/debug/corecut     # checks tables while they are written to
+python tests/closed_loop/exam.py --corecut target/debug/corecut     # which of 48 tables are broken?
 ```
 
 `real_tables` holds what Corecut says public tables read against what Lance
 counts. `run.py` builds tables with DuckDB, Spark, Iceberg, Delta and Lance,
 runs the scripts Corecut emits on them, and compares every row and every
-prediction.
+prediction. The hard cases, with results, and where Corecut loses:
+[exam.md](exam.md).
 
 The CLI and core build with Rust 1.90; the desktop app (`crates/corecut-gui`,
-Native Shell 0.10) needs Rust 1.97 and is packaged with `nsh package`. The
+Native Shell 0.12) needs Rust 1.97 and is packaged with `nsh package`. The
 specification is [docs/spec/corecut-v1.1.md](spec/corecut-v1.1.md).

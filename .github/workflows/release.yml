@@ -81,7 +81,7 @@ jobs:
           - { os: windows-latest, target: windows, args: '' }
     steps:
       - uses: actions/checkout@v4
-      # The macOS image ships SDKs this job never uses; Native Shell 0.10 builds its release
+      # The macOS image ships SDKs this job never uses; Native Shell 0.12 builds its release
       # runner from source and needs the room (3.2.0 lost the runner twice without it).
       - name: Make room on the macOS runner
         if: runner.os == 'macOS'
@@ -99,12 +99,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       # The nsh CLI from crates.io, at the line the app is built against.
       # (The GUI tests run in CI on every push; this job only packages.)
-      - run: cargo install nsh-cli --version '~0.10' --locked
+      - run: cargo install nsh-cli --version '~0.12' --locked
       - name: Package
         working-directory: crates/corecut-gui
         shell: bash
         run: nsh package --target ${{ matrix.target }} ${{ matrix.args }} --out ../../build
-      # Native Shell 0.10 builds its macOS release runner from source; the build trees
+      # Native Shell 0.12 builds its macOS release runner from source; the build trees
       # leave too little room on the runner for the dmg. The .app is already in build/.
       - name: Free disk for the dmg
         if: runner.os == 'macOS'
@@ -207,8 +207,46 @@ jobs:
       - run: cargo build -p corecut-cli --locked
       - run: python tests/closed_loop/warehouse.py --corecut target/debug/corecut
 
+  live:
+    name: Live (${{ matrix.format }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [lance, delta, iceberg]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r tests/closed_loop/requirements.txt
+      - run: cargo build -p corecut-cli --locked
+      # Checked without a pause while writers append, rewrite, clean up and
+      # are killed: not one check may call the table broken.
+      - run: python tests/closed_loop/live.py --corecut target/debug/corecut --only ${{ matrix.format }} --seconds 60 --seed ${{ github.run_number }}
+      - run: python tests/closed_loop/live.py --corecut target/debug/corecut --only ${{ matrix.format }} --seconds 60 --seed ${{ github.run_number }} --store s3
+
+  exam:
+    name: Exam (which tables are broken, and a million files)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r tests/closed_loop/requirements.txt
+      - run: cargo build --release -p corecut-cli --locked
+      - run: python tests/closed_loop/exam.py --corecut target/release/corecut --seed ${{ github.run_number }}
+      - run: python tests/closed_loop/exam.py --corecut target/release/corecut --million
+
   publish:
-    needs: [cli, gui, real-tables, rescue, undelete, warehouse]
+    needs: [cli, gui, real-tables, rescue, undelete, warehouse, live, exam]
     permissions:
       contents: write
     # A pushed v* tag, or a manual run that names the tag to create. Runs only

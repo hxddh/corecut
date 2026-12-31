@@ -81,7 +81,7 @@ fn body() {
     app.press("id:settings-scanning").unwrap();
     app.type_text("id:opt-max-requests", "3").unwrap();
     close_settings(&mut app);
-    app.on_pick_paths(vec![data.clone()]).unwrap();
+    app.on_open_dialog(vec![data.clone()]).unwrap();
     app.press("text:File").unwrap();
     app.press("text:Scan Folder…").unwrap();
     app.wait_for("id:partial").unwrap();
@@ -95,7 +95,7 @@ fn body() {
     std::fs::write(&salt, b"a shared salt for comparable exports").unwrap();
     app.press_key("mod+,").unwrap();
     app.press("id:settings-privacy").unwrap();
-    app.on_pick_paths(vec![salt.clone()]).unwrap();
+    app.on_open_dialog(vec![salt.clone()]).unwrap();
     app.press("id:opt-salt").unwrap();
     app.wait_until("salt chosen", Duration::from_secs(5), |s| {
         s.texts().iter().any(|t| t.ends_with("salt.bin"))
@@ -105,7 +105,7 @@ fn body() {
     let mut fingerprints = Vec::new();
     for name in ["r1.corecut", "r2.corecut"] {
         let out = t.path().join(name);
-        app.on_pick_save_path(Some(out.clone())).unwrap();
+        app.on_save_dialog(Some(out.clone())).unwrap();
         app.press("text:File").unwrap();
         app.press("text:Export Redacted Snapshot…").unwrap();
         app.wait_until("export written", Duration::from_secs(20), |_| out.exists())

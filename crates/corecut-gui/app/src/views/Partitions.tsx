@@ -7,7 +7,7 @@ import { bytes, count } from "../format";
 import * as I from "../icons";
 import { choices, partitionDrag, sameScope, setScope, simulateScope, state } from "../store";
 import type { ScopeChoice } from "../types";
-import { Btn, DragChip, INPUT, PageHeader, TABLE_CLASSES, Keyed, stableRows } from "../ui";
+import { Btn, DragChip, INPUT, PageHeader, TABLE_CLASSES, Keyed, stableRows, PLAIN } from "../ui";
 import { datasetLine } from "./Overview";
 import { scopeMenu } from "./ScopeMenu";
 import { PartitionTreemap } from "../charts";
@@ -74,7 +74,7 @@ export function Partitions() {
       <PageHeader
         title={t("nav.partitions")}
         subtitle={all().length < total() ? t("scope.partitionsShown", { shown: count(all().length), total: count(total()) }) : datasetLine()}
-        actions={<Input testID="partition-filter" placeholder={t("scope.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} class={`w-[220px] ${INPUT} h-7 text-[12px]`} />}
+        actions={<Input {...PLAIN} testID="partition-filter" placeholder={t("scope.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} class={`w-[220px] ${INPUT} h-7 text-[12px]`} />}
       />
       <View class="flex-row items-center gap-2 px-6 pb-2">
         <If when={current()} else={<Text class="flex-1 text-[12px] text-muted-foreground line-clamp-2">{t("parts.hint")}</Text>}>

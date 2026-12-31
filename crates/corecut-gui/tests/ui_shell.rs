@@ -32,14 +32,14 @@ fn drops_menus_and_dialogs() {
     .unwrap();
 
     // File > Open Snapshot… answers the open dialog with a path.
-    app.on_pick_paths(vec![after.clone()]).unwrap();
+    app.on_open_dialog(vec![after.clone()]).unwrap();
     app.press("text:File").unwrap();
     app.press("text:Open Snapshot…").unwrap();
     app.wait_for("id:telemetry").unwrap();
 
     // File > Export Redacted Snapshot… writes an archive with redacted names.
     let out = t.path().join("red.corecut");
-    app.on_pick_save_path(Some(out.clone())).unwrap();
+    app.on_save_dialog(Some(out.clone())).unwrap();
     app.press("text:File").unwrap();
     app.press("text:Export Redacted Snapshot…").unwrap();
     app.wait_until("redacted archive written", Duration::from_secs(20), |_| {

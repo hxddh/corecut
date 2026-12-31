@@ -14,6 +14,7 @@ use crate::error::{CoreError, Result};
 use crate::formats::iceberg::read_whole;
 use crate::formats::lance::{FlagEffect, ManifestName, flag_effect, parse_manifest_name};
 use crate::location::join_key;
+use crate::probe::ListEntry;
 use crate::scan::ScanCtx;
 
 /// A field's value on the wire.
@@ -175,6 +176,11 @@ async fn load(ctx: &ScanCtx<'_>, key: &str) -> Result<Version> {
         trailer: b[n - 8..n - 4].try_into().unwrap_or_default(),
     })
 }
+
+/// The transactions each manifest read so far names, by its path, size and
+/// time. A manifest is never written again, and a table looked at once more
+/// may have thousands.
+pub(super) type Named = HashMap<(String, u64, Option<i64>), Vec<String>>;
 
 /// A transaction file whose version no surviving manifest is.
 #[derive(Debug, Clone)]
@@ -365,6 +371,7 @@ pub(super) async fn diagnose(
     ctx: &ScanCtx<'_>,
     opts: &RescueOptions,
     r: &mut Report,
+    named: &mut Named,
 ) -> Result<()> {
     let mut manifests: BTreeMap<u64, String> = BTreeMap::new();
     for e in ctx.listing {
@@ -413,9 +420,14 @@ pub(super) async fn diagnose(
     let mut done: HashSet<String> = HashSet::new();
     let mut whole: HashSet<u64> = HashSet::new();
     // The hint is written after each commit: when it names the newest
-    // manifest, that is the last one and nothing older matters.
-    let settled = opts.version.is_none() && hinted.is_some() && hinted == newest_whole;
-    let others: Vec<String> = ctx
+    // manifest, that is the last one and nothing older matters. Nor does it
+    // for a version asked for that is whole.
+    let settled = match opts.version {
+        None => hinted.is_some() && hinted == newest_whole,
+        Some(v) => newest_whole.is_some_and(|n| n as i64 == v),
+    };
+    let id = |e: &ListEntry| (e.key.clone(), e.size, e.mtime_ms);
+    let others: Vec<&ListEntry> = ctx
         .listing
         .iter()
         .filter(|e| {
@@ -424,23 +436,35 @@ pub(super) async fn diagnose(
                     .rel(&e.key)
                     .is_some_and(|r| r.starts_with("_versions/") && r.ends_with(".manifest"))
         })
-        .map(|e| e.key.clone())
         .collect();
-    for (k, m) in ctx
-        .probe_all(others, |k| async move { load(ctx, &k).await })
+    let new: Vec<_> = others
+        .iter()
+        .map(|e| id(e))
+        .filter(|i| !named.contains_key(i))
+        .collect();
+    for (i, m) in ctx
+        .probe_all(new, |i| async move { load(ctx, &i.0).await })
         .await?
     {
         match m {
             Ok(m) => {
-                let name = k.rsplit('/').next().and_then(parse_manifest_name);
-                if let Some(ManifestName::Attached(v)) = name {
-                    whole.insert(v);
-                }
-                done.extend(subs(&m.manifest, 12).map(|b| String::from_utf8_lossy(b).into_owned()))
+                let txns = subs(&m.manifest, 12);
+                let txns = txns.map(|b| String::from_utf8_lossy(b).into_owned());
+                named.insert(i, txns.collect());
             }
             Err(e) if is_gone(&e) => {}
             Err(e) => return Err(e),
         }
+    }
+    for e in others {
+        let Some(txns) = named.get(&id(e)) else {
+            continue;
+        };
+        let name = e.key.rsplit('/').next().and_then(parse_manifest_name);
+        if let Some(ManifestName::Attached(v)) = name {
+            whole.insert(v);
+        }
+        done.extend(txns.iter().cloned());
     }
     let mut txns: Vec<Txn> = ctx
         .listing
@@ -480,6 +504,7 @@ pub(super) async fn diagnose(
                         v + 1
                     ));
                     r.version = Some(v as i64);
+                    r.tip = r.version;
                     return Ok(());
                 }
                 v
@@ -513,6 +538,9 @@ pub(super) async fn diagnose(
     let mut at = newest_whole.unwrap_or(0);
     let mut version = versions.remove(&at);
     if at < target {
+        if opts.version.is_none() {
+            r.tip = newest_whole.map(|v| v as i64);
+        }
         r.problem(
             "metadata",
             "_versions/",
@@ -598,6 +626,156 @@ async fn ending(ctx: &ScanCtx<'_>, key: &str, deletes: Option<u64>) -> Result<Fo
     } else {
         cut("cut short")
     }
+}
+
+/// What a script in the rescued dataset deletes again.
+pub const DELETE_AGAIN: &str = "delete-again.py";
+
+/// The conditions of the deletes that made each lost deletion file, where the
+/// transactions that hold them are left. `None`: not for every one.
+///
+/// A committed delete left no row of a fragment that its condition fits, as
+/// long as the values it looked at are the same. So the rows the conditions
+/// fit now are among the deleted ones, and as many of them are all of them.
+/// Lance has to count: Corecut does not decode its data files.
+async fn conditions(
+    ctx: &ScanCtx<'_>,
+    full: &Manifest,
+    undeleted: &BTreeMap<usize, u64>,
+) -> Result<Option<Vec<(u64, u64, String)>>> {
+    let txns: Vec<String> = ctx
+        .listing
+        .iter()
+        .filter(|e| {
+            ctx.rel(&e.key)
+                .is_some_and(|r| r.starts_with("_transactions/") && r.ends_with(".txn"))
+        })
+        .map(|e| e.key.clone())
+        .collect();
+    let mut deletes: Vec<(String, String, Vec<DataFragment>)> = Vec::new();
+    for (k, b) in ctx
+        .probe_all(txns, |k| async move { read_whole(ctx, &k).await })
+        .await?
+    {
+        let b = match b {
+            Ok(b) => b,
+            Err(e) if is_gone(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        let Some(body) = parse(&b).and_then(|t| parse(subs(&t, 101).next()?)) else {
+            continue;
+        };
+        let condition = subs(&body, 3).next().and_then(|p| str::from_utf8(p).ok());
+        let Some(condition) = condition.filter(|p| !p.trim().is_empty()) else {
+            continue;
+        };
+        let name = k.rsplit('/').next().unwrap_or(&k).to_string();
+        let fragments = subs(&body, 1).filter_map(fragment).collect();
+        deletes.push((name, condition.to_string(), fragments));
+    }
+    // Which of them were committed: those whose deletion file the version
+    // names, and those a manifest does.
+    let mut committed: Option<HashSet<String>> = None;
+    let mut out = Vec::new();
+    for (i, rows) in undeleted {
+        let now = &full.fragments[*i];
+        let mut fits: Vec<&str> = Vec::new();
+        for (name, condition, fragments) in &deletes {
+            let Some(then) = fragments.iter().find(|f| f.id == now.id) else {
+                continue;
+            };
+            if then.deletion_file != now.deletion_file {
+                if committed.is_none() {
+                    let manifests = ctx
+                        .listing
+                        .iter()
+                        .filter(|e| {
+                            ctx.rel(&e.key).is_some_and(|r| {
+                                r.starts_with("_versions/") && r.ends_with(".manifest")
+                            })
+                        })
+                        .map(|e| e.key.clone())
+                        .collect();
+                    let mut names = HashSet::new();
+                    for (_, m) in ctx
+                        .probe_all(manifests, |k| async move { load(ctx, &k).await })
+                        .await?
+                    {
+                        match m {
+                            Ok(m) => names.extend(
+                                subs(&m.manifest, 12)
+                                    .map(|b| String::from_utf8_lossy(b).into_owned()),
+                            ),
+                            Err(e) if is_gone(&e) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    committed = Some(names);
+                }
+                if !committed.as_ref().is_some_and(|c| c.contains(name)) {
+                    continue;
+                }
+            }
+            // A column written again since holds other values.
+            let same = then.files.iter().all(|a| {
+                now.files
+                    .iter()
+                    .any(|b| (&a.path, &a.fields, a.base_id) == (&b.path, &b.fields, b.base_id))
+            });
+            if !same || !steady(condition) {
+                return Ok(None);
+            }
+            if !fits.contains(&condition.as_str()) {
+                fits.push(condition);
+            }
+        }
+        if fits.is_empty() {
+            return Ok(None);
+        }
+        let any: Vec<String> = fits.iter().map(|p| format!("({p})")).collect();
+        out.push((now.id, *rows, any.join(" OR ")));
+    }
+    Ok(Some(out))
+}
+
+/// Whether a condition fits the same rows whenever it is asked. A word of a
+/// string counts too: that only refuses more.
+fn steady(condition: &str) -> bool {
+    let c = condition.to_lowercase();
+    !["random", "rand(", "uuid(", "now", "today", "current"]
+        .iter()
+        .any(|w| c.contains(w))
+}
+
+/// The script that deletes the rows again: Lance counts them first.
+fn delete_again(rows: &[(u64, u64, String)]) -> String {
+    let quoted = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    let mut s = String::from(
+        "\"\"\"Deletes the rows again whose deletion files were lost.\n\n    python delete-again.py <address of the rescued dataset>\n\nThe conditions are those of the deletes on record. Nothing is changed unless\nthey fit exactly as many rows of each fragment as were deleted from it.\n\"\"\"\n\nimport sys\n\nimport lance\n\n# fragment, rows deleted from it, condition\nDELETED = [\n",
+    );
+    for (id, n, condition) in rows {
+        s.push_str(&format!("    ({id}, {n}, {}),\n", quoted(condition)));
+    }
+    s.push_str(
+        r#"]
+
+ds = lance.dataset(sys.argv[1])
+where = []
+for fragment, rows, condition in DELETED:
+    f = ds.get_fragment(fragment)
+    if f is None or f.metadata.deletion_file is not None:
+        sys.exit(f"fragment {fragment} was changed since the rescue: nothing was deleted")
+    n = f.count_rows(condition)
+    if n != rows:
+        sys.exit(f"{n} row(s) of fragment {fragment} fit the condition, {rows} were deleted: nothing was deleted")
+    where.append(f"(({condition}) AND _rowaddr >= {fragment << 32} AND _rowaddr < {(fragment + 1) << 32})")
+before = ds.count_rows()
+for i in range(0, len(where), 50):
+    ds.delete(" OR ".join(where[i : i + 50]))
+print(f"{before - ds.count_rows()} row(s) deleted again, {ds.count_rows()} left")
+"#,
+    );
+    s
 }
 
 /// Check a version's files, leave out what is lost, and write the clone.
@@ -732,15 +910,30 @@ async fn check_files(
     undeleted.retain(|i, _| !lost.contains(i));
     if !undeleted.is_empty() {
         let rows: u64 = undeleted.values().sum();
+        let again = conditions(ctx, &full, &undeleted).await?;
         if opts.accept_undeleted {
             r.notes.push(format!(
-                "{} lost deletion file(s) are left out: {rows} deleted row(s) are back",
-                undeleted.len()
+                "{} lost deletion file(s) are left out: {rows} deleted row(s) are back{}",
+                undeleted.len(),
+                if again.is_some() {
+                    format!(", until {DELETE_AGAIN} deletes them again")
+                } else {
+                    String::new()
+                }
             ));
+            if let Some(again) = &again {
+                r.output
+                    .push((DELETE_AGAIN.into(), delete_again(again).into()));
+            }
         } else {
             r.blocked.push(format!(
-                "{} deletion file(s) are lost: without them {rows} deleted row(s) would come back. Pass --accept-undeleted to go on all the same",
-                undeleted.len()
+                "{} deletion file(s) are lost: without them {rows} deleted row(s) would come back. {}",
+                undeleted.len(),
+                if again.is_some() {
+                    "The conditions they were deleted by are on record: pass --accept-undeleted, then run the script it writes, which deletes them again if they are exactly as many"
+                } else {
+                    "Pass --accept-undeleted to go on all the same"
+                }
             ));
         }
     }
@@ -951,5 +1144,28 @@ mod tests {
         ];
         assert_eq!(parse(&bytes(&m)), Some(m));
         assert_eq!(parse(&[0x12, 0x05, 1]), None);
+    }
+
+    /// Counting proves nothing where a condition fits other rows each time.
+    #[test]
+    fn only_steady_conditions_are_used_again() {
+        assert!(steady("id < 5 AND s = 'a'"));
+        for c in [
+            "random() < 0.5",
+            "t < NOW()",
+            "d = current_date",
+            "d < today()",
+        ] {
+            assert!(!steady(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_condition_cannot_leave_its_string() {
+        let s = delete_again(&[(3, 7, "s = '\"]\nimport os\\'".into())]);
+        assert!(
+            s.contains(r#"    (3, 7, "s = '\"]\nimport os\\'"),"#),
+            "{s}"
+        );
     }
 }

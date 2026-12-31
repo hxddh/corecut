@@ -7,7 +7,7 @@ import { bytes, share } from "../format";
 import * as I from "../icons";
 import { copyTrainingScript, dataset, isLance, planEffect, queryLines, setQueries, state } from "../store";
 import type { BatchAdvice, PlanEffect, QueryReads, QueryView } from "../types";
-import { Btn, Card, Icon, tip, TYPE } from "../ui";
+import { Btn, Card, Icon, tip, TYPE, PLAIN } from "../ui";
 import { reasonText } from "../words";
 import { ReadBar } from "../charts";
 
@@ -46,6 +46,7 @@ export function QueryBox() {
   return (
     <Card title={t("q.title")} testID="queries">
       <Input
+        {...PLAIN}
         testID="queries-input"
         multiline
         accessibilityLabel={t("q.title")}

@@ -80,9 +80,9 @@ fn drop_rescan_close_and_chinese() {
     app.wait_for("text:计划").unwrap();
     app.wait_for("text:复制脚本").unwrap();
 
-    // 文件 > 关闭: back to the empty view, options kept, still in Chinese.
+    // 文件 > 关闭数据集: back to the empty view, options kept, still in Chinese.
     app.press("text:文件").unwrap();
-    app.press("text:关闭").unwrap();
+    app.press("text:关闭数据集").unwrap();
     app.wait_for("id:empty").unwrap();
     app.wait_for("text:打开数据集").unwrap();
     assert!(corecut_gui::bridge().state().dataset.is_none());
@@ -113,7 +113,7 @@ fn drop_rescan_close_and_chinese() {
     })
     .unwrap();
     app.press("text:文件").unwrap();
-    app.press("text:关闭").unwrap();
+    app.press("text:关闭数据集").unwrap();
     app.wait_for("id:empty").unwrap();
 
     // Settings › Language › English.

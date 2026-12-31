@@ -63,7 +63,7 @@ fn copy_export_plans_history_and_rules() {
 
     // The report, saved where the dialog says: one HTML page.
     let report = t.path().join("report.html");
-    app.on_pick_save_path(Some(report.clone())).unwrap();
+    app.on_save_dialog(Some(report.clone())).unwrap();
     app.press("id:export-report").unwrap();
     app.wait_until("report written", Duration::from_secs(10), |_| {
         report.exists()
@@ -104,7 +104,7 @@ fn copy_export_plans_history_and_rules() {
     })
     .unwrap();
     let script = t.path().join("fix.sql");
-    app.on_pick_save_path(Some(script.clone())).unwrap();
+    app.on_save_dialog(Some(script.clone())).unwrap();
     app.wait_for_gone("id:toast", Duration::from_secs(10))
         .unwrap();
     app.press("id:save-script").unwrap();
@@ -121,7 +121,7 @@ fn copy_export_plans_history_and_rules() {
     std::fs::create_dir_all(&hist).unwrap();
     app.press("id:nav-history").unwrap();
     app.wait_for("id:history-off").unwrap();
-    app.on_pick_paths(vec![hist.clone()]).unwrap();
+    app.on_open_dialog(vec![hist.clone()]).unwrap();
     app.press("id:history-choose").unwrap();
     app.wait_for("id:history-none").unwrap();
     for n in 1..=2 {

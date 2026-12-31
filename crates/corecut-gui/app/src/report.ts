@@ -3,7 +3,7 @@
 import { locale } from "nsh";
 import { t } from "nsh/i18n";
 import { Corecut } from "corecut-native";
-import { pickSavePath } from "nsh/desktop";
+import { FileDialog } from "nsh/desktop";
 import { notify, projection, state } from "./store";
 import { revealLabel } from "./ui";
 import type { SimPlan } from "./types";
@@ -50,7 +50,7 @@ export function savedToast(message: string, path: string) {
 
 /** Asks where with the system's save dialog, `null` when the user cancels. */
 export async function askSavePath(fileName: string, filter: { name: string; ext: string }): Promise<string | null> {
-  return pickSavePath({ fileName, filters: [{ name: filter.name, extensions: [filter.ext] }], buttonLabel: t("file.save") });
+  return FileDialog.saveFile({ fileName, filters: [{ name: filter.name, extensions: [filter.ext] }], buttonLabel: t("file.save") });
 }
 
 /** Asks where, then writes the comparison as a proof: `html` or `md`. The

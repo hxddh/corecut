@@ -12,7 +12,7 @@ import { ACTIONS, shortcutLabel, type ActionName } from "../keys";
 import { saltPath, scanOptions, settingsTab, type SettingsTab } from "../store";
 import { openWindow } from "../windows";
 import type { ScanRequest } from "../types";
-import { Btn, Field, Icon, INPUT, Picker, Segmented, SwitchRow, TYPE } from "../ui";
+import { Btn, Field, Icon, INPUT, Picker, Segmented, SwitchRow, TYPE, PLAIN } from "../ui";
 import { chooseHistoryFolder } from "./History";
 
 function set<K extends keyof ScanRequest>(key: K, value: ScanRequest[K]) {
@@ -30,6 +30,7 @@ const textOrNull = (s: string) => (s.trim() === "" ? null : s);
 function Text1(props: { testID: string; value: string; placeholder?: string; onChange: (v: string) => void; mono?: boolean }) {
   return (
     <Input
+      {...PLAIN}
       testID={props.testID}
       value={props.value}
       placeholder={props.placeholder ?? ""}
@@ -43,6 +44,7 @@ function Number1(props: { testID: string; value: number | null; placeholder?: st
   return (
     <View class="flex-row items-center gap-2">
       <Input
+        {...PLAIN}
         testID={props.testID}
         value={props.value?.toString() ?? ""}
         placeholder={props.placeholder ?? ""}
