@@ -14,6 +14,7 @@ use crate::error::{CoreError, Result};
 use crate::formats::iceberg::read_whole;
 use crate::formats::lance::{FlagEffect, ManifestName, flag_effect, parse_manifest_name};
 use crate::location::join_key;
+use crate::probe::ListEntry;
 use crate::scan::ScanCtx;
 
 /// A field's value on the wire.
@@ -175,6 +176,11 @@ async fn load(ctx: &ScanCtx<'_>, key: &str) -> Result<Version> {
         trailer: b[n - 8..n - 4].try_into().unwrap_or_default(),
     })
 }
+
+/// The transactions each manifest read so far names, by its path, size and
+/// time. A manifest is never written again, and a table looked at once more
+/// may have thousands.
+pub(super) type Named = HashMap<(String, u64, Option<i64>), Vec<String>>;
 
 /// A transaction file whose version no surviving manifest is.
 #[derive(Debug, Clone)]
@@ -365,6 +371,7 @@ pub(super) async fn diagnose(
     ctx: &ScanCtx<'_>,
     opts: &RescueOptions,
     r: &mut Report,
+    named: &mut Named,
 ) -> Result<()> {
     let mut manifests: BTreeMap<u64, String> = BTreeMap::new();
     for e in ctx.listing {
@@ -413,9 +420,14 @@ pub(super) async fn diagnose(
     let mut done: HashSet<String> = HashSet::new();
     let mut whole: HashSet<u64> = HashSet::new();
     // The hint is written after each commit: when it names the newest
-    // manifest, that is the last one and nothing older matters.
-    let settled = opts.version.is_none() && hinted.is_some() && hinted == newest_whole;
-    let others: Vec<String> = ctx
+    // manifest, that is the last one and nothing older matters. Nor does it
+    // for a version asked for that is whole.
+    let settled = match opts.version {
+        None => hinted.is_some() && hinted == newest_whole,
+        Some(v) => newest_whole.is_some_and(|n| n as i64 == v),
+    };
+    let id = |e: &ListEntry| (e.key.clone(), e.size, e.mtime_ms);
+    let others: Vec<&ListEntry> = ctx
         .listing
         .iter()
         .filter(|e| {
@@ -424,23 +436,35 @@ pub(super) async fn diagnose(
                     .rel(&e.key)
                     .is_some_and(|r| r.starts_with("_versions/") && r.ends_with(".manifest"))
         })
-        .map(|e| e.key.clone())
         .collect();
-    for (k, m) in ctx
-        .probe_all(others, |k| async move { load(ctx, &k).await })
+    let new: Vec<_> = others
+        .iter()
+        .map(|e| id(e))
+        .filter(|i| !named.contains_key(i))
+        .collect();
+    for (i, m) in ctx
+        .probe_all(new, |i| async move { load(ctx, &i.0).await })
         .await?
     {
         match m {
             Ok(m) => {
-                let name = k.rsplit('/').next().and_then(parse_manifest_name);
-                if let Some(ManifestName::Attached(v)) = name {
-                    whole.insert(v);
-                }
-                done.extend(subs(&m.manifest, 12).map(|b| String::from_utf8_lossy(b).into_owned()))
+                let txns = subs(&m.manifest, 12);
+                let txns = txns.map(|b| String::from_utf8_lossy(b).into_owned());
+                named.insert(i, txns.collect());
             }
             Err(e) if is_gone(&e) => {}
             Err(e) => return Err(e),
         }
+    }
+    for e in others {
+        let Some(txns) = named.get(&id(e)) else {
+            continue;
+        };
+        let name = e.key.rsplit('/').next().and_then(parse_manifest_name);
+        if let Some(ManifestName::Attached(v)) = name {
+            whole.insert(v);
+        }
+        done.extend(txns.iter().cloned());
     }
     let mut txns: Vec<Txn> = ctx
         .listing
@@ -514,6 +538,9 @@ pub(super) async fn diagnose(
     let mut at = newest_whole.unwrap_or(0);
     let mut version = versions.remove(&at);
     if at < target {
+        if opts.version.is_none() {
+            r.tip = newest_whole.map(|v| v as i64);
+        }
         r.problem(
             "metadata",
             "_versions/",

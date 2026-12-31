@@ -258,8 +258,9 @@ pub async fn diagnose_with(
 ) -> Result<Report> {
     let mut listing = crate::scan::list_all(loc, reader, cx).await?;
     let mut tip = None;
+    let mut named = lance::Named::new();
     for _ in 1..LOOKS {
-        let r = look(loc, reader, opts, scan, cx, &listing).await;
+        let r = look(loc, reader, opts, scan, cx, &listing, &mut named).await;
         if let Ok(r) = &r
             && let Some(at) = r.tip
             && tip.replace(at).is_some_and(|before| before != at)
@@ -268,7 +269,10 @@ pub async fn diagnose_with(
                 version: Some(at),
                 ..opts.clone()
             };
-            let r = look(loc, reader, &opts, scan, cx, &listing).await;
+            // The hint Lance writes after a commit may be ahead of the listing.
+            let mut listing = listing.clone();
+            listing.retain(|e| !e.key.ends_with("/latest_version_hint.json"));
+            let r = look(loc, reader, &opts, scan, cx, &listing, &mut named).await;
             if let Ok(r) = r
                 && matches!(r.state, State::Intact | State::Unchecked)
             {
@@ -300,7 +304,7 @@ pub async fn diagnose_with(
             }
         }
     }
-    let mut r = look(loc, reader, opts, scan, cx, &listing).await?;
+    let mut r = look(loc, reader, opts, scan, cx, &listing, &mut named).await?;
     if !r.problems.is_empty() || !r.blocked.is_empty() {
         r.notes.push(
             "the table is being written to, and changed at every look: check it again once it is quiet".into(),
@@ -316,6 +320,7 @@ async fn look(
     scan: &ScanOptions,
     cx: &ProbeCx,
     listing: &[ListEntry],
+    named: &mut lance::Named,
 ) -> Result<Report> {
     let abroad = abroad::Abroad::new(loc, reader, &scan.store);
     let r = crate::scan::with_listing(loc, &abroad, scan, cx, listing, async |ctx| {
@@ -329,7 +334,7 @@ async fn look(
         match format {
             Format::Iceberg => iceberg::diagnose(&ctx, opts, &mut r).await?,
             Format::Delta => delta::diagnose(&ctx, opts, &mut r).await?,
-            Format::Lance => lance::diagnose(&ctx, opts, &mut r).await?,
+            Format::Lance => lance::diagnose(&ctx, opts, &mut r, named).await?,
             Format::Parquet => unreachable!("not detected"),
         }
         r.telemetry = Some(cx.telemetry.snapshot());
