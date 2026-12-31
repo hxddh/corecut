@@ -207,8 +207,46 @@ jobs:
       - run: cargo build -p corecut-cli --locked
       - run: python tests/closed_loop/warehouse.py --corecut target/debug/corecut
 
+  live:
+    name: Live (${{ matrix.format }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [lance, delta, iceberg]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r tests/closed_loop/requirements.txt
+      - run: cargo build -p corecut-cli --locked
+      # Checked without a pause while writers append, rewrite, clean up and
+      # are killed: not one check may call the table broken.
+      - run: python tests/closed_loop/live.py --corecut target/debug/corecut --only ${{ matrix.format }} --seconds 60 --seed ${{ github.run_number }}
+      - run: python tests/closed_loop/live.py --corecut target/debug/corecut --only ${{ matrix.format }} --seconds 60 --seed ${{ github.run_number }} --store s3
+
+  exam:
+    name: Exam (which tables are broken, and a million files)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r tests/closed_loop/requirements.txt
+      - run: cargo build --release -p corecut-cli --locked
+      - run: python tests/closed_loop/exam.py --corecut target/release/corecut --seed ${{ github.run_number }}
+      - run: python tests/closed_loop/exam.py --corecut target/release/corecut --million
+
   publish:
-    needs: [cli, gui, real-tables, rescue, undelete, warehouse]
+    needs: [cli, gui, real-tables, rescue, undelete, warehouse, live, exam]
     permissions:
       contents: write
     # A pushed v* tag, or a manual run that names the tag to create. Runs only

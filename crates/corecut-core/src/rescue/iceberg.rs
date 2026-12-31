@@ -603,6 +603,7 @@ impl Table<'_> {
                     "either the newest metadata file is lost, or a commit never finished: only the catalog knows. Pass --metadata with the path the catalog names (there or not), or --snapshot with one of the choices".into(),
                 );
                 self.choices(r, current, &newer);
+                r.tip = current;
                 return Ok(None);
             }
             chain.clear();

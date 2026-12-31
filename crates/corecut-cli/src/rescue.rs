@@ -7,6 +7,7 @@ use corecut_core::Location;
 use corecut_core::error::{CoreError, Result};
 use corecut_core::probe::{Budget, ProbeCx};
 use corecut_core::report::Envelope;
+use corecut_core::rescue::lance::DELETE_AGAIN;
 use corecut_core::rescue::survey::{self, Checked, Found as Looked, Recovery, Survey};
 use corecut_core::rescue::undelete::{Outcome as Found, Undelete, day};
 use corecut_core::rescue::{self, Report, RescueOptions, State};
@@ -560,6 +561,15 @@ fn how_to_open(r: &Report, dir: &Path, args: &RescueArgs, store: &StoreArgs) -> 
         };
     } else if beside(&r.location).is_some() {
         s.push_str("it is on this machine only: for others to read it, rescue again with --location, the place in the storage it is to have\n");
+    }
+    if r.output.iter().any(|(n, _)| n == DELETE_AGAIN) {
+        let script = format!("{}/{DELETE_AGAIN}", written.trim_end_matches('/'));
+        let _ = writeln!(
+            s,
+            "deleted rows are back in it: before anyone reads it, delete them again with\n  python {} {}",
+            shell_word(&script),
+            shell_word(&at)
+        );
     }
     let known = location.is_none_or(|l| Location::parse(l).is_ok());
     if known {
