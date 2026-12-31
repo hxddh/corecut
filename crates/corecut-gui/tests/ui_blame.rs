@@ -92,7 +92,7 @@ fn attribution_and_growing_writers() {
     // History: the stream's small files grew in every snapshot.
     app.press("id:nav-history").unwrap();
     app.wait_for("id:history-off").unwrap();
-    app.on_pick_paths(vec![hist.clone()]).unwrap();
+    app.on_open_dialog(vec![hist.clone()]).unwrap();
     app.press("id:history-choose").unwrap();
     app.wait_for("id:history-table").unwrap();
     app.wait_for("id:history-growing").unwrap();

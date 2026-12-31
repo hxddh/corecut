@@ -8,7 +8,6 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 pub mod bridge;
@@ -56,6 +55,13 @@ pub fn dropped_path(p: &str) -> PathBuf {
     } else {
         PathBuf::from(p)
     }
+}
+
+/// A dialog that offers `.corecut` files.
+fn snapshot_dialog(label: &str) -> FileDialog {
+    FileDialog::new()
+        .filter(FileFilter::new("Corecut snapshot", ["corecut"]))
+        .button_label(label)
 }
 
 fn optional_path(p: &str) -> Option<PathBuf> {
@@ -212,17 +218,10 @@ impl Corecut {
 
     /// Asks for a `.corecut` file and opens it.
     pub async fn pick_archive() -> Result<String, String> {
-        let picked = pick_paths(
-            OpenDialog::files()
-                .filter(FileFilter::new("Corecut snapshot", ["corecut"]))
-                .button_label("Open"),
-        )
-        .await;
+        let picked = snapshot_dialog("Open").open_file().await;
         match picked {
-            Ok(Some(paths)) if !paths.is_empty() => {
-                outcome_json(bridge().open(paths[0].clone()).await)
-            }
-            Ok(_) => Ok(r#"{"outcome":"cancelled"}"#.into()),
+            Ok(Some(path)) => outcome_json(bridge().open(path).await),
+            Ok(None) => Ok(r#"{"outcome":"cancelled"}"#.into()),
             Err(e) => Err(e.to_string()),
         }
     }
@@ -230,31 +229,25 @@ impl Corecut {
     /// Asks for a dataset directory and scans it with the panel's options.
     pub async fn pick_folder(options: String) -> Result<String, String> {
         let req = scan_request(&options)?;
-        let picked = pick_paths(OpenDialog::folders().button_label("Scan")).await;
+        let picked = FileDialog::new().button_label("Scan").open_folder().await;
         match picked {
-            Ok(Some(paths)) if !paths.is_empty() => {
-                outcome_json(bridge().scan(paths[0].display().to_string(), req).await)
-            }
-            Ok(_) => Ok(r#"{"outcome":"cancelled"}"#.into()),
+            Ok(Some(path)) => outcome_json(bridge().scan(path.display().to_string(), req).await),
+            Ok(None) => Ok(r#"{"outcome":"cancelled"}"#.into()),
             Err(e) => Err(e.to_string()),
         }
     }
 
     /// Asks for two `.corecut` files, before then after, and compares them.
     pub async fn pick_diff() -> Result<String, String> {
-        let filter = || FileFilter::new("Corecut snapshot", ["corecut"]);
-        let before = pick_paths(OpenDialog::files().filter(filter()).button_label("Before")).await;
+        let before = snapshot_dialog("Before").open_file().await;
         let Ok(Some(b)) = before else {
             return Ok(r#"{"outcome":"cancelled"}"#.into());
         };
-        let after = pick_paths(OpenDialog::files().filter(filter()).button_label("After")).await;
+        let after = snapshot_dialog("After").open_file().await;
         let Ok(Some(a)) = after else {
             return Ok(r#"{"outcome":"cancelled"}"#.into());
         };
-        match (b.first(), a.first()) {
-            (Some(b), Some(a)) => outcome_json(bridge().load_diff(b.clone(), a.clone()).await),
-            _ => Ok(r#"{"outcome":"cancelled"}"#.into()),
-        }
+        outcome_json(bridge().load_diff(b, a).await)
     }
 
     /// Compares two archives given as paths, strictly in this order.
@@ -275,13 +268,9 @@ impl Corecut {
 
     /// Asks for one `.corecut` file and puts it in a comparison slot.
     pub async fn pick_diff_slot(after: bool) -> Result<String, String> {
-        let filter = FileFilter::new("Corecut snapshot", ["corecut"]);
         let label = if after { "After" } else { "Before" };
-        match pick_paths(OpenDialog::files().filter(filter).button_label(label)).await {
-            Ok(Some(p)) => match p.first() {
-                Some(p) => outcome_json(bridge().diff_slot(after, Some(p.clone())).await),
-                None => Ok(r#"{"outcome":"cancelled"}"#.into()),
-            },
+        match snapshot_dialog(label).open_file().await {
+            Ok(Some(p)) => outcome_json(bridge().diff_slot(after, Some(p)).await),
             Ok(None) => Ok(r#"{"outcome":"cancelled"}"#.into()),
             Err(e) => Err(e.to_string()),
         }
@@ -300,11 +289,8 @@ impl Corecut {
 
     /// Asks for a file (a salt for redaction); resolves with its path, or "" when cancelled.
     pub async fn pick_file(title: String) -> Result<String, String> {
-        match pick_paths(OpenDialog::files().button_label(title)).await {
-            Ok(Some(paths)) => Ok(paths
-                .first()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()),
+        match FileDialog::new().button_label(title).open_file().await {
+            Ok(Some(path)) => Ok(path.display().to_string()),
             Ok(None) => Ok(String::new()),
             Err(e) => Err(e.to_string()),
         }
@@ -313,12 +299,14 @@ impl Corecut {
     /// Saves the current dataset; `redact` anonymises names, paths and
     /// statistics, with the salt in `salt_path` ("" for a random one).
     pub async fn export(redact: bool, salt_path: String) -> Result<String, String> {
-        let picked = pick_save_path(SaveDialog::new().file_name(if redact {
-            "redacted.corecut"
-        } else {
-            "snapshot.corecut"
-        }))
-        .await;
+        let picked = FileDialog::new()
+            .file_name(if redact {
+                "redacted.corecut"
+            } else {
+                "snapshot.corecut"
+            })
+            .save_file()
+            .await;
         match picked {
             Ok(Some(path)) => match bridge().export(path, redact, optional_path(&salt_path)) {
                 Ok(rx) => outcome_json(rx.await),
@@ -354,7 +342,7 @@ impl Corecut {
     }
 
     /// Writes the diagnosis in view as a document to `path` (the app asked
-    /// where with `pickSavePath`): `format` md or html, `labels` translated
+    /// where with `FileDialog.saveFile`): `format` md or html, `labels` translated
     /// labels (JSON), `scope` the scope in words ("" for the whole table),
     /// with the plan (and its script in `dialect`, "" for none) when
     /// `with_plan`. Resolves with the path written.
@@ -449,11 +437,8 @@ impl Corecut {
 
     /// Asks for a folder; resolves with its path, or "" when cancelled.
     pub async fn pick_dir(title: String) -> Result<String, String> {
-        match pick_paths(OpenDialog::folders().button_label(title)).await {
-            Ok(Some(paths)) => Ok(paths
-                .first()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()),
+        match FileDialog::new().button_label(title).open_folder().await {
+            Ok(Some(path)) => Ok(path.display().to_string()),
             Ok(None) => Ok(String::new()),
             Err(e) => Err(e.to_string()),
         }

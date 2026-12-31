@@ -7,7 +7,7 @@ import { Corecut } from "corecut-native";
 import { bytes, count } from "../format";
 import * as I from "../icons";
 import { address, openSettings, run, scanOptionsJson, scanUri, state } from "../store";
-import { Btn, Icon, INPUT, FOCUS_RING } from "../ui";
+import { Btn, Icon, INPUT, FOCUS_RING, PLAIN } from "../ui";
 import { shortcutLabel, type ActionName } from "../keys";
 import { RecentList } from "./Recent";
 
@@ -43,6 +43,7 @@ export function Empty(props: { dragging: boolean }) {
         <View class="gap-2">
           <View class="flex-row items-center gap-2">
             <Input
+              {...PLAIN}
               testID="uri"
               placeholder={t("empty.placeholder")}
               value={uri()}

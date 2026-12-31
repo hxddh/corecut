@@ -8,7 +8,7 @@ import { bytes, fixed, num, share } from "../format";
 import * as I from "../icons";
 import { columnDrag, contextMenu, copyText, dataset, declaredKeys, fromQueries, inspectChunks, isLance, openColumn, sortable, sortBy, state, toggleKey } from "../store";
 import type { ColumnStats } from "../types";
-import { Btn, DragChip, INPUT, PageHeader, TABLE_CLASSES, Keyed, stableRows } from "../ui";
+import { Btn, DragChip, INPUT, PageHeader, TABLE_CLASSES, Keyed, stableRows, PLAIN } from "../ui";
 import { ColumnTreemap } from "../charts";
 import { datasetLine } from "./Overview";
 
@@ -141,7 +141,7 @@ export function ColumnsPage() {
         subtitle={datasetLine()}
         actions={
           <View class="flex-row items-center gap-2">
-            <Input testID="column-filter" placeholder={t("cols.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} class={`w-[220px] ${INPUT} h-7 text-[12px]`} />
+            <Input {...PLAIN} testID="column-filter" placeholder={t("cols.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} class={`w-[220px] ${INPUT} h-7 text-[12px]`} />
           </View>
         }
       />

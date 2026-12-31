@@ -7,7 +7,7 @@ import { Corecut } from "corecut-native";
 import { baseName } from "../format";
 import * as I from "../icons";
 import { busy, cancelAll, copyText, dataset, diffReport, drawerOpen, rescanAndCompare, run, scanOptionsJson, sidebarOpen, state, switcherOpen } from "../store";
-import { Btn, IS_MAC, Icon, INPUT, tip, spin, FOCUS_RING } from "../ui";
+import { Btn, IS_MAC, Icon, INPUT, tip, spin, FOCUS_RING, PLAIN } from "../ui";
 import { openLocation, RecentList } from "./Recent";
 import { ScopeMenu } from "./ScopeMenu";
 
@@ -56,6 +56,7 @@ function DatasetSwitch() {
     >
       <View class="flex-row items-center gap-2">
         <Input
+          {...PLAIN}
           testID="switch-input"
           placeholder={t("switch.placeholder")}
           value={typed()}

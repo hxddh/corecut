@@ -5,7 +5,7 @@ import { Input, Popover, Toggle } from "nsh/base";
 import { t } from "nsh/i18n";
 import * as I from "../icons";
 import { sortable, state } from "../store";
-import { Icon, INPUT, FOCUS_RING } from "../ui";
+import { Icon, INPUT, FOCUS_RING, PLAIN } from "../ui";
 
 /** Past this many sortable columns, toggles give way to a list. */
 export const INLINE_MAX = 10;
@@ -77,7 +77,7 @@ export function ColumnChooser(props: {
             </View>
           }
         >
-          <Input testID={`${props.prefix}-filter`} placeholder={t("cols.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} class={`${INPUT} h-7 text-[12px]`} />
+          <Input {...PLAIN} testID={`${props.prefix}-filter`} placeholder={t("cols.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} class={`${INPUT} h-7 text-[12px]`} />
           <List each={matches()} keyExtractor={(c) => c} estimatedItemSize={28} style={{ height: Math.min(300, Math.max(28, matches().length * 30)) }}>
             {(c) => (
               <View

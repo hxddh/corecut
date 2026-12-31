@@ -9,7 +9,7 @@ import { plural } from "../i18n";
 import * as I from "../icons";
 import { asDragItem, busy, copyText, drawerOpen, errorText, findOpen, run, state } from "../store";
 import type { DragItem, QueryResult } from "../types";
-import { Btn, Icon, stableRows, TABLE_CLASSES, TYPE } from "../ui";
+import { Btn, Icon, stableRows, TABLE_CLASSES, TYPE, PLAIN } from "../ui";
 
 /** Runs the pane's query (mod+Enter). */
 export const runDrawerQuery = signal<(() => void) | null>(null);
@@ -89,6 +89,7 @@ function FindBar(props: { count: number; current: number; rows: number; query: s
     <View testID="find-bar" role="search" class="h-9 flex-row items-center gap-2 border-b border-border bg-card px-3">
       <Icon icon={I.Search} size={13} class="text-muted-foreground" />
       <Input
+        {...PLAIN}
         testID="find-input"
         autoFocus
         placeholder={t("find.placeholder")}
@@ -255,6 +256,7 @@ export function Drawer() {
             </View>
           </If>
           <Input
+            {...PLAIN}
             testID="sql-input"
             multiline
             selectTextOnFocus

@@ -1,4 +1,4 @@
-//! Native Shell 0.10's native parts, on a desktop: drags between the pages
+//! Native Shell 0.12's native parts, on a desktop: drags between the pages
 //! (a partition onto the scope and into the evidence pane, a column onto
 //! Compare), the evidence pane's find bar, the saved report shown in the
 //! file manager, the keys menus and Settings read from the keymap, and the
@@ -73,7 +73,7 @@ fn drags_find_reveal_keys_and_back() {
     app.press_key("escape").unwrap();
     // The report, saved where the save dialog says, then shown in the file manager.
     let report = t.path().join("report.html");
-    app.on_pick_save_path(Some(report.clone())).unwrap();
+    app.on_save_dialog(Some(report.clone())).unwrap();
     app.press("id:export-report").unwrap();
     app.wait_until("report written", Duration::from_secs(10), |_| {
         report.exists()

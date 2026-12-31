@@ -17,7 +17,7 @@ use corecut_testkit::{GenFile, parquet_gen, write_dir};
 use nsh_core::WorkCounts;
 use support::*;
 
-// Work budgets (Native Shell 0.10's work counts), about twice what 5.0
+// Work budgets (Native Shell 0.12's work counts), about twice what 5.0
 // does (measured in a debug build; the counts do not depend on the
 // profile or the machine): a change that does much more work fails here.
 // The job summary shows the counts of every step.

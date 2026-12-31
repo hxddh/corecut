@@ -8,7 +8,7 @@ import { bytes, count } from "../format";
 import * as I from "../icons";
 import { asDragItem, choices, contextMenu, copyText, dataset, dropOnScope, sameScope, setScope, simulateScope, state } from "../store";
 import type { Scope, ScopeChoice } from "../types";
-import { Badge, Btn, Icon, INPUT, tip, spin, FOCUS_RING } from "../ui";
+import { Badge, Btn, Icon, INPUT, tip, spin, FOCUS_RING, PLAIN } from "../ui";
 
 /** Scope to it, plan its rewrite, copy its name. */
 export function scopeMenu(c: ScopeChoice) {
@@ -146,7 +146,7 @@ export function ScopeMenu() {
         }
       >
         <If when={(choices()?.partitions.length ?? 0) + (choices()?.writers.length ?? 0) > 8}>
-          <Input testID="scope-filter" placeholder={t("scope.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} onSubmit={() => parts().length === 1 && pick(parts()[0])} class={`mx-0.5 mb-1 ${INPUT} h-7 text-[12px]`} />
+          <Input {...PLAIN} testID="scope-filter" placeholder={t("scope.filter")} value={filter()} onChange={(e: { value: string }) => filter.set(e.value)} onSubmit={() => parts().length === 1 && pick(parts()[0])} class={`mx-0.5 mb-1 ${INPUT} h-7 text-[12px]`} />
         </If>
         <List
           testID="scope-list"

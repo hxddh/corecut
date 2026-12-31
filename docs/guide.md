@@ -490,5 +490,5 @@ runs the scripts Corecut emits on them, and compares every row and every
 prediction.
 
 The CLI and core build with Rust 1.90; the desktop app (`crates/corecut-gui`,
-Native Shell 0.10) needs Rust 1.97 and is packaged with `nsh package`. The
+Native Shell 0.12) needs Rust 1.97 and is packaged with `nsh package`. The
 specification is [docs/spec/corecut-v1.1.md](spec/corecut-v1.1.md).

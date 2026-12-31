@@ -10,7 +10,7 @@ import * as I from "../icons";
 import { act, busy, dataset, effectOf, hasQueries, isLance, isPlan, notify, planEffect, projection, recommended, rescanAndCompare, run, sampleMb, simulateFix, state } from "../store";
 import type { Finding, PlanEffect, SimPlan } from "../types";
 import { deletePlan, savedPlans, savePlan } from "../prefs";
-import { Badge, Btn, Card, Field, Icon, INPUT, PageHeader, Picker, Segmented, tip, spin, TYPE } from "../ui";
+import { Badge, Btn, Card, Field, Icon, INPUT, PageHeader, Picker, Segmented, tip, spin, TYPE, PLAIN } from "../ui";
 import { askSavePath, savedToast } from "../report";
 import { ColumnChooser } from "./Columns";
 import { FIXABLE } from "./Findings";
@@ -466,7 +466,7 @@ function ScriptPanel() {
         <Text class="text-[13px] font-semibold text-foreground">{t("sim.script")}</Text>
         <Picker testID="dialect" label={t("sim.dialect")} items={dialects().map((d) => ({ value: d, title: DIALECT_TITLE[d] ?? d }))} value={dialect()} onChange={(d) => dialect.set(d)} size="sm" width={200} />
         <If when={dialect() === "iceberg"}>
-          <Input testID="table" placeholder="catalog.db.table" value={table()} onChange={(e: { value: string }) => table.set(e.value)} class={`w-[180px] ${INPUT} h-7 text-[12px]`} />
+          <Input {...PLAIN} testID="table" placeholder="catalog.db.table" value={table()} onChange={(e: { value: string }) => table.set(e.value)} class={`w-[180px] ${INPUT} h-7 text-[12px]`} />
         </If>
         <View class="flex-1" />
         <Btn label={t("sim.copyScript")} icon={I.Copy} size="sm" testID="copy-script" onPress={() => void copy(script())} />

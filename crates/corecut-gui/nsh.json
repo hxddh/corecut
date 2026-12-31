@@ -3,7 +3,7 @@
   "id": "dev.corecut.workbench",
   "version": "13.2.0",
   "build": 19,
-  "nsh": ">=0.10, <0.11",
+  "nsh": ">=0.12, <0.13",
   "entry": "app/App.tsx",
   "rust": ".",
   "theme": "app/theme.json",
