@@ -28,11 +28,11 @@ python tests/closed_loop/exam.py --mark lake answer.json   # {"t01": {"broken": 
 
 | | 13.2 | 13.3 |
 |---|---|---|
-| Iceberg, disk | 17 of 475 | 0 of 463 |
-| Lance, disk | 0 of 808 | 0 of 1143 |
-| Delta, disk | 1 of 1819 (an error) | 0 of 806 |
-| Lance, local S3 | not run | 0 of 467 |
-| Iceberg, local S3 | not run | 0 of 169 |
+| Iceberg, disk | 17 of 475 | 0 of 1318 |
+| Lance, disk | 0 of 808 | 0 of 956 |
+| Delta, disk | 1 of 1819 (an error) | 0 of 1150 |
+| Lance, local S3 | not run | 0 of 350 |
+| Iceberg, local S3 | not run | 0 of 188 |
 
 **Lost Lance deletion files**, 240 random tables: 76 got the same rows deleted
 again, 74 were refused by the script, 53 had no usable condition on record, 37

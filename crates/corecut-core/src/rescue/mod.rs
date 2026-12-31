@@ -193,6 +193,7 @@ const METADATA: [&str; 4] = ["metadata/", "_delta_log/", "_versions/", "_transac
 const LOOKS: usize = 12;
 
 /// The seconds a commit that seems under way is waited for, at each look.
+/// Where nothing hints at one, a second is enough.
 const PATIENCE: u32 = 3;
 
 /// The listing with the metadata directories in it listed again.
@@ -280,6 +281,8 @@ pub async fn diagnose_with(
             _ => {}
         }
         // Each doubt gets its own wait: the one before was another commit's.
+        let hint = r.as_ref().is_ok_and(|r| r.tip.is_some());
+        let patience = if hint { PATIENCE } else { 1 };
         let mut waited = 0;
         loop {
             let now = listed_again(loc, reader, &listing, cx).await?;
@@ -287,7 +290,7 @@ pub async fn diagnose_with(
                 listing = now;
                 break;
             }
-            if waited == PATIENCE || !fresh(loc, &listing) {
+            if waited == patience || !fresh(loc, &listing) {
                 return r;
             }
             waited += 1;
