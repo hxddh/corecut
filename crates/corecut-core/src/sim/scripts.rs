@@ -222,17 +222,25 @@ fn canonical_codec(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The codec most bytes are in. A plan that names none is projected in it, so
-/// that is what its script writes.
-fn written_codec(s: &Snapshot) -> Option<super::CodecSpec> {
+/// The canonical codec most logical (uncompressed) chunk bytes are in, if any
+/// chunk names one. Weighing by uncompressed bytes prevents a small share of
+/// bloated `UNCOMPRESSED` partitions from outweighing compressed ones.
+pub(crate) fn table_codec(s: &Snapshot) -> Option<&'static str> {
     let mut by: BTreeMap<&str, u64> = BTreeMap::new();
     for c in &s.dataset.chunks {
         if let Some(name) = c.codec.as_deref() {
-            *by.entry(name).or_default() += c.compressed_bytes;
+            let weight = c.uncompressed_bytes.get().unwrap_or(c.compressed_bytes);
+            *by.entry(name).or_default() += weight;
         }
     }
     let (name, _) = by.into_iter().max_by_key(|(_, bytes)| *bytes)?;
-    let name = canonical_codec(name)?;
+    canonical_codec(name)
+}
+
+/// The codec most bytes are in. A plan that names none is projected in it, so
+/// that is what its script writes.
+fn written_codec(s: &Snapshot) -> Option<super::CodecSpec> {
+    let name = table_codec(s)?;
     Some(super::CodecSpec {
         name: name.to_string(),
         level: None,
@@ -978,6 +986,18 @@ fn delta_spark(
         // other order (a subset or reordering of the clustering included)
         // is a new clustering: OPTIMIZE alone keeps the old one.
         if !plan.order_by.is_empty() && plan.order_by != clustering {
+            let dropped: Vec<&str> = clustering
+                .iter()
+                .filter(|c| !plan.order_by.iter().any(|p| p == *c))
+                .map(String::as_str)
+                .collect();
+            if !dropped.is_empty() {
+                out.push_str(&format!(
+                    "-- Note: replaces existing clustering ({}); dropped: {}.\n",
+                    clustering.join(", "),
+                    dropped.join(", "),
+                ));
+            }
             out.push_str(&format!(
                 "ALTER TABLE {tq} CLUSTER BY ({});\n",
                 cols(&plan.order_by)

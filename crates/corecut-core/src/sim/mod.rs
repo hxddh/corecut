@@ -204,6 +204,12 @@ pub fn codec_factor(name: &str) -> f64 {
     }
 }
 
+/// The codec a rewrite without `--codec` writes: the table's majority codec,
+/// falling back to `ZSTD` only when no chunk names one.
+pub(crate) fn implicit_codec(s: &Snapshot) -> &'static str {
+    scripts::table_codec(s).unwrap_or("ZSTD")
+}
+
 /// Layout before or after.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
@@ -332,10 +338,11 @@ fn assumptions(s: &Snapshot, p: &Projection, measured: Option<&Measured>) -> Vec
             .filter_map(|c| c.codecs.first().map(String::as_str))
             .collect();
         let target = plan.codec.as_ref().map(|c| c.name.as_str());
+        let implicit = implicit_codec(s);
         for c in &current {
             let t = match target {
                 Some(t) => t,
-                None if *c == "UNCOMPRESSED" => "ZSTD",
+                None if *c == "UNCOMPRESSED" => implicit,
                 None => continue,
             };
             if t != *c {
@@ -971,8 +978,9 @@ fn project_plan(
         ));
         return Ok(p);
     }
+    let implicit = implicit_codec(s);
     let Some(mut sg) = sg else {
-        let mut p = project_layout(s, plan, measured, prep)?;
+        let mut p = project_layout(s, plan, measured, prep, implicit)?;
         p.funnel = funnel::funnel_with(s, &p, plan, Some(prep));
         note_skew(s, &mut p, prep);
         p.assumptions = assumptions(s, &p, measured);
@@ -993,7 +1001,13 @@ fn project_plan(
         prep
     };
     let part = crate::scope::subset(s, &sg.file_ids);
-    let rewritten = project_layout(&part, plan, measured, &Prepared::for_plan(&part, plan))?;
+    let rewritten = project_layout(
+        &part,
+        plan,
+        measured,
+        &Prepared::for_plan(&part, plan),
+        implicit,
+    )?;
     sg.files_after = rewritten.after.files;
     let mut p = compose(s, &part, rewritten, plan, measured, prep)?;
     if let Some(c) = sg.auto_order_by.first() {
@@ -1084,7 +1098,7 @@ fn compose(
     measured: Option<&Measured>,
     prep: &Prepared<'_>,
 ) -> Result<Projection> {
-    let whole = project_layout(s, plan, measured, prep)?;
+    let whole = project_layout(s, plan, measured, prep, implicit_codec(s))?;
     let (b, pb, pa) = (&whole.before, &rewritten.before, &rewritten.after);
     let keep = |w: u64, x: u64, y: u64| w.saturating_sub(x) + y;
     let after = Layout {
@@ -1156,6 +1170,7 @@ fn project_layout(
     plan: &SimPlan,
     measured: Option<&Measured>,
     prep: &Prepared<'_>,
+    implicit: &str,
 ) -> Result<Projection> {
     let ds = &s.dataset;
     let t = &s.assessment.totals;
@@ -1210,10 +1225,11 @@ fn project_layout(
             None => {
                 let factor = |current: &str| match &plan.codec {
                     Some(k) => codec_factor(&k.name) / codec_factor(current),
-                    // Without --codec the scripts write ZSTD: uncompressed
-                    // bytes shrink, compressed ones are left as they are.
+                    // Without --codec the scripts write the table's majority
+                    // codec (ZSTD when none is known): uncompressed bytes
+                    // shrink only when that target compresses them.
                     None if current == "UNCOMPRESSED" => {
-                        codec_factor("ZSTD") / codec_factor(current)
+                        codec_factor(implicit) / codec_factor(current)
                     }
                     None => 1.0,
                 };

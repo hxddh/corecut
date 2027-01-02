@@ -20,11 +20,18 @@ const GROUP_BYTES: u64 = 1 << 20;
 pub fn refusal(s: &Snapshot) -> Option<&'static str> {
     let ds = &s.dataset;
     match ds.meta.format {
-        Format::Lance => ds
+        Format::Lance => (ds
             .chunks
             .iter()
             .any(|c| crate::formats::lance::chunk_layout(c) == Some("blob"))
-            .then_some("blob columns are read through their own API, row by row: a copy made with take() would lose them"),
+            || ds.files.iter().any(|f| f.is_blob_sidecar())
+            || ds.fields.iter().any(|f| {
+                !f.is_tombstoned
+                    && f.logical_type
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains("blob"))
+            }))
+        .then_some("blob columns are read through their own API, row by row: a copy made with take() would lose them"),
         Format::Parquet => ds
             .fragments
             .iter()

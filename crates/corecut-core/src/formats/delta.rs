@@ -193,7 +193,8 @@ fn arrow_json(a: &dyn arrow_array::Array, i: usize) -> Json {
             .map(Json::Number)
             .unwrap_or(Json::Null)
     };
-    let range = |off: &[i64], i: usize| off[i].max(0) as usize..off[i + 1].max(0) as usize;
+    let range_i32 = |off: &[i32], i: usize| off[i].max(0) as usize..off[i + 1].max(0) as usize;
+    let range_i64 = |off: &[i64], i: usize| off[i].max(0) as usize..off[i + 1].max(0) as usize;
     match a.data_type() {
         D::Boolean => Json::Bool(a.as_boolean().value(i)),
         D::Int8 => a.as_primitive::<Int8Type>().value(i).into(),
@@ -261,9 +262,8 @@ fn arrow_json(a: &dyn arrow_array::Array, i: usize) -> Json {
         }
         D::Map(..) => {
             let m = a.as_map();
-            let off: Vec<i64> = m.value_offsets().iter().map(|&o| i64::from(o)).collect();
             Json::Object(
-                range(&off, i)
+                range_i32(m.value_offsets(), i)
                     .map(|j| {
                         let k = match arrow_json(m.keys().as_ref(), j) {
                             Json::String(s) => s,
@@ -276,9 +276,8 @@ fn arrow_json(a: &dyn arrow_array::Array, i: usize) -> Json {
         }
         D::List(_) => {
             let l = a.as_list::<i32>();
-            let off: Vec<i64> = l.value_offsets().iter().map(|&o| i64::from(o)).collect();
             Json::Array(
-                range(&off, i)
+                range_i32(l.value_offsets(), i)
                     .map(|j| arrow_json(l.values().as_ref(), j))
                     .collect(),
             )
@@ -286,7 +285,7 @@ fn arrow_json(a: &dyn arrow_array::Array, i: usize) -> Json {
         D::LargeList(_) => {
             let l = a.as_list::<i64>();
             Json::Array(
-                range(l.value_offsets(), i)
+                range_i64(l.value_offsets(), i)
                     .map(|j| arrow_json(l.values().as_ref(), j))
                     .collect(),
             )
@@ -952,8 +951,11 @@ fn tr_type(ty: &SType, segs: &[&str], out: &mut Vec<String>, id: Option<i32>) ->
 }
 
 /// A partition value from the log, typed by its column's Delta type.
+/// Per the Delta protocol, `null` and `""` both encode a null partition value.
 fn typed_partition_value(v: Option<&str>, ty: Option<&str>) -> Json {
-    let Some(v) = v else { return Json::Null };
+    let Some(v) = v.filter(|s| !s.is_empty()) else {
+        return Json::Null;
+    };
     match ty.unwrap_or("string") {
         "byte" | "short" | "integer" | "long" => v
             .parse::<i64>()
