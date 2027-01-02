@@ -199,6 +199,59 @@ pub fn from_batch(b: &RecordBatch, out: &mut Vec<ChunkRow>) -> Result<()> {
         })
         .transpose()?;
     let need = |name: &str| bad(name, "null in a required column");
+    // Validate distinct codec/encoding cardinality and lengths before interning
+    // into the process-wide tables so a crafted archive leaks zero slots.
+    const MAX_BATCH_SYMS: usize = 256;
+    const MAX_BATCH_ENC_LISTS: usize = 512;
+    let mut seen_syms: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if let Some(a) = codec {
+        for i in 0..a.len() {
+            if !a.is_null(i) {
+                let s = a.value(i);
+                if s.len() > crate::compact::MAX_SYM_BYTES {
+                    return Err(bad("codec", "codec name is too long"));
+                }
+                seen_syms.insert(s);
+                if seen_syms.len() > MAX_BATCH_SYMS {
+                    return Err(bad("codec", "too many distinct codec names"));
+                }
+            }
+        }
+    }
+    if let (Some(l), Some(v)) = (enc, enc_values) {
+        let mut seen_lists: std::collections::HashSet<Vec<&str>> = std::collections::HashSet::new();
+        for i in 0..l.len() {
+            if l.is_null(i) {
+                return Err(need("encodings"));
+            }
+            let (start, end) = (
+                l.value_offsets()[i] as usize,
+                l.value_offsets()[i + 1] as usize,
+            );
+            if end.saturating_sub(start) > crate::compact::MAX_ENC_LIST_LEN {
+                return Err(bad("encodings", "encoding list is too long"));
+            }
+            let mut list = Vec::with_capacity(end.saturating_sub(start));
+            for j in start..end {
+                if v.is_null(j) {
+                    return Err(need("encodings"));
+                }
+                let s = v.value(j);
+                if s.len() > crate::compact::MAX_SYM_BYTES {
+                    return Err(bad("encodings", "encoding name is too long"));
+                }
+                seen_syms.insert(s);
+                if seen_syms.len() > MAX_BATCH_SYMS {
+                    return Err(bad("encodings", "too many distinct encoding names"));
+                }
+                list.push(s);
+            }
+            seen_lists.insert(list);
+            if seen_lists.len() > MAX_BATCH_ENC_LISTS {
+                return Err(bad("encodings", "too many distinct encoding lists"));
+            }
+        }
+    }
     // Consecutive chunks mostly share their encodings: intern each list
     // once per run.
     let mut last_enc: Option<(Vec<String>, EncList)> = None;

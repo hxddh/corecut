@@ -479,6 +479,18 @@
 | 发布门槛 | 增加 `live.py`（三种格式，两种存储）与 `exam.py`（48 张表、一百万个文件） |
 | 规则版本 | 不变，`RULES_VERSION = 8` |
 
+### 0.32 v13.3.1：加固抢救、仿真精度与只读 MCP（2027-01-02）
+
+| 主题 | 修订 |
+|---|---|
+| `check` 与 `rescue` | Delta 日志回放先在断点处用薄 `.crc` 补齐，再按序重放后续提交（避免新提交的 schema/protocol 被旧 `.crc` 覆盖）；可选字段 `domainMetadata` 缺失不再拒读；`version.crc` 存在且文件计数吻合时，对空截断或缺失删除向量仍判可疑而非无声通过。Lance 抢救丢弃覆盖到丢失或 `--accept-undeleted` 片段的索引，不可达外部索引计入 `unchecked`。Iceberg v3 `Part::New` 缺 `first_row_id` 时写 `status = 1 (ADDED)` 并推进 `next-row-id`。已列出的文件遇 `AccessDenied` 记为 `Unchecked` 而非 `Missing`。`abroad` 对 `az`/`azure` 大小写无关拒绝 |
+| `undelete` 与云端探测 | `restore.sh` 将 HTTP `409` 与 `412` 均视为幂等已存在并移除 `--retry-all-errors`；S3 `ListObjectVersions` 省略空 `version-id-marker=`；Hugging Face 读取器遵循 `--no-sign` / `anonymous` |
+| 安全与归档边界 | `scripts.rs` 对归档内 `chunks.codec` 施加白名单防 SQL 注入；归档解码在触达进程级 interner 前校验符号长度与批内去重基数上限；macOS wheel 固定 `MACOSX_DEPLOYMENT_TARGET=11.0` 并校验 `minos` |
+| 仿真、证明与格式精度 | `auto_plan` 移除基于全表 R3 `file_ids` 的 `pointed_share` 短路，使分区表 R3 仍能推荐局部重写；`Replay::narrow` 在 manifest/stats-first 模型文件上计入 `FieldRow::extra_bytes`；`table_codec` 改按未压缩字节加权并与仿真/抽样/局部重写统一缺省目标 codec；Lance 新建向量索引计入 `2×` 列字节成本；Lance Blob v2 在计划阶段拒绝 shuffled copy；`prove` 窄列查询按所选列总字节缩放容差；Delta 空串分区值按协议解码为 `null`、消除 `arrow_json` $O(N^2)$ 偏移复制、Liquid Clustering 替换丢列时写注释提示；Iceberg 非 `identity` 同名分区不再误剪枝 |
+| 只读 MCP | 保持严格只读、不新增工具：`INSTRUCTIONS` 补全 Delta Lake / `check_table` / `find_deleted_files`；`table_arg` 接入 `catalog::locate`（前后校验公网与允许根目录，且不向 Agent 指定主机透传 `CORECUT_CATALOG_TOKEN`）；`archive::open` 移至 `spawn_blocking` |
+| 构建与测试 | 合并 34 个 `corecut-core` 集成测试为 `tests/all`（保留 `manifest_first` 与 `scale` 独立）及 8 个无状态 `corecut-gui` bridge/locale 测试为 `tests/bridge`，调试期 `corecut-core` 产物由 48 GB 降至 3.9 GB |
+| 规则版本 | 不变，`RULES_VERSION = 8` |
+
 ---
 
 ## 1. 产品定义

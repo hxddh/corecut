@@ -94,6 +94,11 @@ fn lists() -> &'static RwLock<Interner<[Sym]>> {
     })
 }
 
+/// Maximum UTF-8 byte length of a single interned codec or encoding name.
+pub const MAX_SYM_BYTES: usize = 64;
+/// Maximum number of entries in a single interned encoding list.
+pub const MAX_ENC_LIST_LEN: usize = 64;
+
 /// An interned name: a codec (`ZSTD`) or an encoding (`PLAIN`). Two bytes;
 /// reads as the `str` it names.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,8 +114,12 @@ impl Sym {
         Self::try_new(name).unwrap_or(Self(NonZeroU16::MIN))
     }
 
-    /// `name`, interned; `None` once the interner is full.
+    /// `name`, interned; `None` when `name` exceeds [`MAX_SYM_BYTES`] or the
+    /// interner is full.
     pub fn try_new(name: &str) -> Option<Self> {
+        if name.len() > MAX_SYM_BYTES {
+            return None;
+        }
         let id = Interner::intern(names(), name, || Box::leak(name.into()))?;
         // Id 0 is taken by the placeholder; names start at 1. Store id + 1.
         NonZeroU16::new(id.checked_add(1)?).map(Self)
@@ -204,7 +213,7 @@ impl<'de> Deserialize<'de> for Sym {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = std::borrow::Cow::<'de, str>::deserialize(d)?;
         Self::try_new(&s)
-            .ok_or_else(|| D::Error::custom("too many distinct codec or encoding names"))
+            .ok_or_else(|| D::Error::custom("too many or overly long codec or encoding names"))
     }
 }
 
@@ -216,20 +225,30 @@ impl EncList {
     /// `names`, interned. Past [`MAX_INTERNED`] distinct lists it is empty;
     /// [`EncList::try_new`] refuses instead.
     pub fn new<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> Self {
-        let syms: Vec<Sym> = names.into_iter().map(|n| Sym::new(n.as_ref())).collect();
+        let syms: Vec<Sym> = names
+            .into_iter()
+            .take(MAX_ENC_LIST_LEN)
+            .map(|n| Sym::new(n.as_ref()))
+            .collect();
         Self::from_syms(&syms).unwrap_or_default()
     }
 
-    /// `names`, interned; `None` once an interner is full.
+    /// `names`, interned; `None` once an interner is full or a name/list is too long.
     pub fn try_new<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> Option<Self> {
-        let syms = names
-            .into_iter()
-            .map(|n| Sym::try_new(n.as_ref()))
-            .collect::<Option<Vec<Sym>>>()?;
+        let mut syms = Vec::new();
+        for n in names {
+            if syms.len() >= MAX_ENC_LIST_LEN {
+                return None;
+            }
+            syms.push(Sym::try_new(n.as_ref())?);
+        }
         Self::from_syms(&syms)
     }
 
     fn from_syms(syms: &[Sym]) -> Option<Self> {
+        if syms.len() > MAX_ENC_LIST_LEN {
+            return None;
+        }
         Interner::intern(lists(), syms, || Box::leak(syms.into())).map(Self)
     }
 
@@ -676,5 +695,16 @@ mod tests {
             serde_json::to_string(&s).unwrap(),
             r#""2024-01-01T00:00:00.000000""#
         );
+    }
+
+    #[test]
+    fn oversized_symbols_and_lists_are_rejected() {
+        let too_long = "X".repeat(MAX_SYM_BYTES + 1);
+        assert!(Sym::try_new(&too_long).is_none());
+        let ok = "Z".repeat(MAX_SYM_BYTES);
+        assert!(Sym::try_new(&ok).is_some());
+        let many: Vec<&str> = vec!["PLAIN"; MAX_ENC_LIST_LEN + 1];
+        assert!(EncList::try_new(&many).is_none());
+        assert!(EncList::try_new(["PLAIN", &too_long]).is_none());
     }
 }

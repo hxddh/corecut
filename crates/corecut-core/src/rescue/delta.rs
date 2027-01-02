@@ -72,14 +72,25 @@ impl Act {
     }
 }
 
+/// How a commit holds fewer files than its `commitInfo` metrics claim.
+#[derive(Debug, Clone, Copy, Default)]
+struct CutShort {
+    /// Any metric exceeds the actions present.
+    any: bool,
+    /// Metrics claim file/DV changes, yet the commit holds zero add/remove actions.
+    empty: bool,
+    /// Metrics claim more deletion vectors added than the commit holds.
+    missing_dv: bool,
+}
+
 /// Whether a commit holds fewer files than it says it added or removed: a
 /// log file cut between two lines still reads.
-fn cut_short(commit: &[Act]) -> bool {
+fn cut_short(commit: &[Act]) -> CutShort {
     let Some(metrics) = commit.iter().find_map(|a| match a {
         Act::Other(a) => a.pointer("/commitInfo/operationMetrics"),
         _ => None,
     }) else {
-        return false;
+        return CutShort::default();
     };
     let said = |names: &[&str]| {
         names.iter().find_map(|k| match metrics.get(k)? {
@@ -97,12 +108,12 @@ fn cut_short(commit: &[Act]) -> bool {
             }
             Act::Remove(..) => removed += 1,
             // Counted with the others by some.
-            Act::Change(_) => return false,
+            Act::Change(_) => return CutShort::default(),
             Act::Other(_) => {}
         }
     }
     let less = |have: u64, names: &[&str]| said(names).is_some_and(|n| n > have);
-    less(
+    let missing_added = less(
         added,
         &[
             "numAddedFiles",
@@ -110,7 +121,8 @@ fn cut_short(commit: &[Act]) -> bool {
             "num_added_files",
             "num_target_files_added",
         ],
-    ) || less(
+    );
+    let missing_removed = less(
         removed,
         &[
             "numRemovedFiles",
@@ -118,10 +130,19 @@ fn cut_short(commit: &[Act]) -> bool {
             "num_removed_files",
             "num_target_files_removed",
         ],
-    ) || less(
+    );
+    let missing_dv = less(
         marked,
         &["numDeletionVectorsAdded", "numTargetDeletionVectorsAdded"],
-    ) || less(added, &["numFiles"]) && rows.is_some_and(|n| less(n, &["numOutputRows"]))
+    );
+    let missing_rows =
+        less(added, &["numFiles"]) && rows.is_some_and(|n| less(n, &["numOutputRows"]));
+    let any = missing_added || missing_removed || missing_dv || missing_rows;
+    CutShort {
+        any,
+        empty: any && added == 0 && removed == 0,
+        missing_dv,
+    }
 }
 
 /// The table after some version.
@@ -358,8 +379,10 @@ fn head_from_checksum(t: &mut Table, c: &Json) -> Option<()> {
     t.metadata = Some(c.get("metadata").filter(|m| m.is_object())?.clone());
     t.protocol = Some(c.get("protocol").filter(|m| m.is_object())?.clone());
     t.domains.clear();
-    for d in c.get("domainMetadata").and_then(Json::as_array)? {
-        t.apply(Act::Other(json!({ "domainMetadata": d })));
+    if let Some(domains) = c.get("domainMetadata").and_then(Json::as_array) {
+        for d in domains {
+            t.apply(Act::Other(json!({ "domainMetadata": d })));
+        }
     }
     Some(())
 }
@@ -372,6 +395,10 @@ struct Replayed {
     gap: Vec<u64>,
     /// Commits that hold less than they say.
     cut: Vec<u64>,
+    /// Commits claiming file/DV changes with zero add/remove actions present.
+    cut_empty: Vec<u64>,
+    /// Commits claiming more deletion vectors added than present.
+    cut_dv: Vec<u64>,
     /// Commits after which a file is in the table twice.
     twice: Vec<u64>,
 }
@@ -538,28 +565,52 @@ impl Log<'_> {
         let later = proof
             .as_ref()
             .map_or_else(Later::default, |(at, _)| Later::new(&commits, *at));
-        let read: BTreeSet<u64> = commits.keys().copied().collect();
-        let cut = commits
-            .range(after..)
-            .filter(|(_, a)| cut_short(a))
-            .map(|(v, _)| *v)
-            .collect();
+        let (mut cut, mut cut_empty, mut cut_dv) = (Vec::new(), Vec::new(), Vec::new());
+        for (v, a) in commits.range(after..) {
+            let cs = cut_short(a);
+            if cs.any {
+                cut.push(*v);
+            }
+            if cs.empty {
+                cut_empty.push(*v);
+            }
+            if cs.missing_dv {
+                cut_dv.push(*v);
+            }
+        }
         let mut twice = Vec::new();
+        let mut closed = false;
         for (v, a) in commits.split_off(&after) {
+            // The checksum belongs to a lost commit before `v`: close the gap
+            // at `at` before applying commits after it so later metadata,
+            // protocol, and files are preserved.
+            if !closed
+                && let Some((at, c)) = &proof
+                && *at < v
+            {
+                closed = true;
+                if let Err(why) = self.close_gap(&mut state, c, &later, *at).await? {
+                    r.blocked.push(blocked_gap(&gap, &why));
+                    return Ok(None);
+                }
+            }
             if state.twice(&a) {
                 twice.push(v);
             }
             a.into_iter().for_each(|a| state.apply(a));
-            if let Some((at, c)) = &proof
+            if !closed
+                && let Some((at, c)) = &proof
                 && *at == v
-                && let Err(why) = self.close_gap(&mut state, c, &later, *at).await?
             {
-                r.blocked.push(blocked_gap(&gap, &why));
-                return Ok(None);
+                closed = true;
+                if let Err(why) = self.close_gap(&mut state, c, &later, *at).await? {
+                    r.blocked.push(blocked_gap(&gap, &why));
+                    return Ok(None);
+                }
             }
         }
-        if let Some((at, c)) = &proof
-            && !read.contains(at)
+        if !closed
+            && let Some((at, c)) = &proof
             && let Err(why) = {
                 // The checksum of the lost commit itself, the last one.
                 self.close_gap(&mut state, c, &later, *at).await?
@@ -592,6 +643,8 @@ impl Log<'_> {
             table: state,
             gap,
             cut,
+            cut_empty,
+            cut_dv,
             twice,
         }))
     }
@@ -935,6 +988,8 @@ pub(super) async fn diagnose(
         mut table,
         gap,
         mut cut,
+        cut_empty,
+        cut_dv,
         twice,
     }) = log.replay(version, r).await?
     else {
@@ -1014,7 +1069,7 @@ pub(super) async fn diagnose(
                 ),
             );
         }
-        cut.extend(twice);
+        cut.extend(&twice);
         cut.sort_unstable();
         if opts.accept_loss {
             r.lose(0, None);
@@ -1057,6 +1112,39 @@ pub(super) async fn diagnose(
                     {
                         r.fallback_version = Some(v as i64);
                     }
+                    return Ok(());
+                }
+            }
+        } else {
+            // Even when file/byte totals happen to match (e.g. equal-size CoW
+            // rewrite truncated right after commitInfo, or DV delete when the
+            // checksum lacks numDeletedRecordsOpt), structural truncation must
+            // not be called intact.
+            let mut sure_cut = cut_empty;
+            if c.get("numDeletedRecordsOpt").is_none() {
+                sure_cut.extend(cut_dv);
+            }
+            sure_cut.retain(|v| !twice.contains(v));
+            sure_cut.sort_unstable();
+            sure_cut.dedup();
+            if !sure_cut.is_empty() {
+                for v in &sure_cut {
+                    r.problem(
+                        "log",
+                        &format!("_delta_log/{v:020}.json"),
+                        format!(
+                            "commit {v} is cut short: it holds fewer files than it says it added or removed"
+                        ),
+                    );
+                }
+                if opts.accept_loss {
+                    r.lose(0, None);
+                } else {
+                    r.blocked.push(format!(
+                        "what commit(s) {} did is not all there. Pass --accept-loss to go on with what is",
+                        numbers(&sure_cut)
+                    ));
+                    r.fallback_version = sure_cut[0].checked_sub(1).map(|v| v as i64);
                     return Ok(());
                 }
             }

@@ -304,7 +304,13 @@ pub fn compare(
             }
         }
         bases.extend(predicted.as_ref().map(|p| p.basis));
-        let table = after.assessment.totals.active_data_bytes;
+        let table = then
+            .as_ref()
+            .ok()
+            .map(|r| r.total_bytes)
+            .filter(|&n| n > 0)
+            .or_else(|| now.as_ref().ok().map(|r| r.total_bytes).filter(|&n| n > 0))
+            .unwrap_or(after.assessment.totals.active_data_bytes);
         out.push(ProofQuery {
             text: q.text(show_values),
             before_bytes: b,

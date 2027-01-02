@@ -193,29 +193,6 @@ fn candidate(plan: SimPlan, p: &Projection) -> Option<Candidate> {
     })
 }
 
-/// The share of active data bytes in files a finding points at (a lower
-/// bound of a surgical selection, which takes whole partitions).
-fn pointed_share(s: &Snapshot) -> f64 {
-    let ids: std::collections::BTreeSet<u64> = s
-        .assessment
-        .findings
-        .iter()
-        .flat_map(|f| f.file_ids.iter().copied())
-        .collect();
-    let (mut pointed, mut total) = (0u64, 0u64);
-    for f in s.dataset.files.iter().filter(|f| f.is_live_data()) {
-        total += f.size_bytes;
-        if ids.contains(&f.file_id) {
-            pointed += f.size_bytes;
-        }
-    }
-    if total == 0 {
-        1.0
-    } else {
-        pointed as f64 / total as f64
-    }
-}
-
 /// A column a rewrite can sort by.
 fn sortable(c: &ColumnStats) -> bool {
     !c.is_dead
@@ -429,11 +406,6 @@ fn choose(
             ..c.plan.clone()
         })
         .filter(|p| {
-            // The files findings point at first (no chunk read), then the
-            // selection itself.
-            if pointed_share(s) >= SURGICAL_MAX_SHARE {
-                return false;
-            }
             let sg = super::surgical::surgical(s, p);
             // A selection the script cannot name is the full rewrite.
             !sg.file_ids.is_empty()

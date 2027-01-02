@@ -38,8 +38,12 @@ impl ScanCtx<'_> {
 
 /// The store a cloud address is in, and its key there.
 fn cloud(uri: &str) -> Option<(Location, String)> {
-    // `az://` leaves the account to this machine's settings.
-    if uri.starts_with("az") {
+    // `az://` / `azure://` leaves the account to this machine's settings.
+    if uri
+        .trim_start()
+        .get(..2)
+        .is_some_and(|s| s.eq_ignore_ascii_case("az"))
+    {
         return None;
     }
     let mut l = Location::parse(uri).ok()?;
@@ -232,6 +236,9 @@ mod tests {
             "https://h/x",
             "http://169.254.169.254/x",
             "az://c/x",
+            "AZ://c/x",
+            "Azure://c/x",
+            "  AZ://c/x",
             "abfss://c@acct.dfs.evil.example/x",
             "s3://evil%2Eexample/x",
         ] {

@@ -269,12 +269,21 @@ impl HttpReader {
     }
 
     /// Reader for the files of a Hugging Face dataset repository. `HF_TOKEN`
-    /// opens private and gated ones.
+    /// opens private and gated ones unless `opts.anonymous` is set.
     pub fn hugging_face(repo: &str, revision: &str) -> Result<Self> {
-        let token = std::env::var("HF_TOKEN")
-            .ok()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
+        Self::hugging_face_with(repo, revision, &StoreOptions::default())
+    }
+
+    /// [`Self::hugging_face`] with storage options (`anonymous` suppresses `HF_TOKEN`).
+    pub fn hugging_face_with(repo: &str, revision: &str, opts: &StoreOptions) -> Result<Self> {
+        let token = if opts.anonymous {
+            None
+        } else {
+            std::env::var("HF_TOKEN")
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+        };
         Self::hugging_face_at(HF_ENDPOINT, repo, revision, token)
     }
 
@@ -904,7 +913,9 @@ impl HttpReader {
             ]);
             if let Some((k, v)) = &at {
                 q.push(("key-marker".into(), k.clone()));
-                q.push(("version-id-marker".into(), v.clone()));
+                if !v.is_empty() {
+                    q.push(("version-id-marker".into(), v.clone()));
+                }
             }
             let (url, path) = self.object_url("", &q)?;
             let xml = self.page_text(url, path, &q, prefix, cx).await?;
@@ -2105,5 +2116,18 @@ mod tests {
         let last =
             parse_azure_page("<EnumerationResults><Blobs/><NextMarker /></EnumerationResults>");
         assert!(!last.truncated);
+    }
+
+    #[test]
+    fn hugging_face_anonymous_omits_token() {
+        let opts = StoreOptions {
+            anonymous: true,
+            ..StoreOptions::default()
+        };
+        let r = HttpReader::hugging_face_with("own/repo", "main", &opts).unwrap();
+        match r.kind {
+            Kind::Hf { token, .. } => assert!(token.is_none()),
+            other => panic!("expected Kind::Hf, got {other:?}"),
+        }
     }
 }

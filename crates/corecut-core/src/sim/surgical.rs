@@ -177,7 +177,7 @@ pub fn surgical(s: &Snapshot, plan: &SimPlan) -> Surgical {
                                     / super::codec_factor(current)
                             }
                             (None, Some("UNCOMPRESSED")) => {
-                                1.0 - super::codec_factor("ZSTD")
+                                1.0 - super::codec_factor(super::implicit_codec(s))
                                     / super::codec_factor("UNCOMPRESSED")
                             }
                             _ => 0.0,

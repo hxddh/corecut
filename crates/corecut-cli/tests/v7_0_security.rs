@@ -228,6 +228,14 @@ fn agent_requests_stay_public_and_inside_the_roots() {
         json!({"uri": format!("s3://127%2E0%2E0%2E1:{port}x/k"), "max_requests": 1}),
     );
     assert_eq!(code(&r), "E_INVALID_URI", "{r}");
+    // Internal REST catalog URLs must be rejected before any HTTP request is sent.
+    for tool in ["scan_dataset", "check_table"] {
+        let r = m.tool(
+            tool,
+            json!({"uri": format!("http://127.0.0.1:{port}/api/catalog/v1/wh/namespaces/sales/tables/orders")}),
+        );
+        assert_eq!(code(&r), "E_ACCESS_DENIED", "{tool}: {r}");
+    }
     assert!(trap.accept().is_err(), "a request reached this machine");
 
     // Paths outside: the same answer whether or not they exist.

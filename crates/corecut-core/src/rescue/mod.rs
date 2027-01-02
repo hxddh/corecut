@@ -462,7 +462,7 @@ async fn verify(ctx: &ScanCtx<'_>, wanted: Vec<Wanted>) -> Result<Vec<Found>> {
                 Err(e @ (CoreError::Cancelled | CoreError::BudgetExceeded(_))) => return Err(e),
                 Err(_) if is_far(&key) => return Ok(Found::Unchecked),
                 Err(CoreError::AccessDenied(_)) => {
-                    return Ok(if ctx.rel(&key).is_some() {
+                    return Ok(if ctx.rel(&key).is_some() && ctx.listed(&key).is_none() {
                         Found::Missing
                     } else {
                         Found::Unchecked

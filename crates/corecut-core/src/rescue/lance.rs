@@ -954,6 +954,11 @@ async fn check_files(
     }
 
     // Indexes are only checked and dropped, never needed for a row.
+    let changed_frags: HashSet<u32> = lost
+        .iter()
+        .chain(undeleted.keys())
+        .filter_map(|&i| u32::try_from(full.fragments[i].id).ok())
+        .collect();
     let mut kept = Vec::new();
     for b in std::mem::take(&mut version.indices) {
         let Ok(idx) = corecut_proto::table::IndexMetadata::decode(b.as_slice()) else {
@@ -980,24 +985,31 @@ async fn check_files(
         let whole = if files.is_empty() {
             // Older writers list no files: the directory must not be empty.
             // System indexes keep theirs in the manifest.
-            idx.name.starts_with("__lance")
-                || dir.as_ref().is_none_or(|d| {
-                    ctx.rel(d).is_none()
-                        || ctx.listing.iter().any(|e| {
-                            e.key
-                                .strip_prefix(d.as_str())
-                                .is_some_and(|r| r.starts_with('/'))
-                        })
-                })
+            if idx.name.starts_with("__lance") {
+                true
+            } else {
+                match dir.as_deref() {
+                    Some(d) if ctx.rel(d).is_some() => ctx
+                        .listing
+                        .iter()
+                        .any(|e| e.key.strip_prefix(d).is_some_and(|r| r.starts_with('/'))),
+                    _ => {
+                        r.unchecked += 1;
+                        true
+                    }
+                }
+            }
         } else {
-            !verify(ctx, files)
-                .await?
+            let found = verify(ctx, files).await?;
+            r.unchecked += found
+                .iter()
+                .filter(|f| matches!(f, Found::Unchecked))
+                .count() as u64;
+            !found
                 .iter()
                 .any(|f| matches!(f, Found::Missing | Found::Damaged(_)))
         };
-        if whole {
-            kept.push(b);
-        } else {
+        if !whole {
             r.problem(
                 "index",
                 &format!("_indices/{id}"),
@@ -1006,7 +1018,25 @@ async fn check_files(
                     idx.name
                 ),
             );
+            continue;
         }
+        // Drop indexes whose covered fragments were lost or had deletion files
+        // removed: stale indexes cause silent wrong query results and can
+        // prevent `delete-again.py` from finding resurrected rows.
+        let stale = !changed_frags.is_empty()
+            && !idx.name.starts_with("__lance")
+            && match roaring::RoaringBitmap::deserialize_from(&idx.fragment_bitmap[..]) {
+                Ok(bm) if !bm.is_empty() => changed_frags.iter().any(|f| bm.contains(*f)),
+                _ => true,
+            };
+        if stale {
+            r.notes.push(format!(
+                "index {} covers changed or lost fragments: it is left out of the rescued table, build it again",
+                idx.name
+            ));
+            continue;
+        }
+        kept.push(b);
     }
 
     // The clone: every path without a base gets the old dataset as its own.

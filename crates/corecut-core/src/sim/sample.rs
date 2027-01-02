@@ -650,10 +650,13 @@ pub async fn run(
     match &plan.codec {
         Some(c) => opt_props = opt_props.set_compression(compression(c)?),
         None => {
-            let zstd3 = Compression::ZSTD(ZstdLevel::try_new(3).map_err(perr)?);
+            let implicit = compression(&CodecSpec {
+                name: super::implicit_codec(s).to_string(),
+                level: None,
+            })?;
             for (path, codec) in &base_codecs {
                 let target = if matches!(codec, Compression::UNCOMPRESSED) {
-                    zstd3
+                    implicit
                 } else {
                     *codec
                 };

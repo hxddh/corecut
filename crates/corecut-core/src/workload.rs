@@ -1251,6 +1251,9 @@ pub(crate) struct Replay<'a> {
     s: &'a Snapshot,
     /// Live data files.
     files: Vec<&'a FileRow>,
+    /// Live data files modelled from manifests or Delta stats (only planned
+    /// columns have chunks; other columns live in `FieldRow::extra_bytes`).
+    modelled: BTreeSet<u64>,
     units: Vec<Unit>,
     /// The unit of each chunk ([`UNSEEN`]: not of the table queries read).
     unit_of: Vec<u32>,
@@ -1465,6 +1468,7 @@ impl<'a> Replay<'a> {
         Ok(Self {
             s,
             files,
+            modelled,
             units,
             unit_of,
             parts,
@@ -1484,15 +1488,24 @@ impl<'a> Replay<'a> {
                     Some(k) => k.ranges(&c.test)?,
                     None => Vec::new(),
                 };
-                // The partition key of that name. Iceberg's are named after
-                // columns only for identity partitions; a transform's name
-                // is no column.
+                // The partition key of that name. On Iceberg a transformed
+                // partition field may share its source column's name (e.g.
+                // day(ts) named "ts"), so only bind when the spec says it is
+                // an identity transform of that field.
+                let pf = &ds.meta.maintenance.partition_fields;
                 let key = self
                     .parts
                     .iter()
                     .filter_map(|(_, v)| v.as_object())
                     .flat_map(|m| m.keys())
                     .find(|k| match field {
+                        Some(f) if ds.meta.format == Format::Iceberg && !pf.is_empty() => {
+                            pf.iter().any(|p| {
+                                p.name == **k
+                                    && p.source_id == f.field_id
+                                    && p.transform == "identity"
+                            })
+                        }
                         Some(f) => **k == f.path,
                         None => {
                             ds.meta.format != Format::Iceberg && k.eq_ignore_ascii_case(&c.column)
@@ -1599,11 +1612,33 @@ impl<'a> Replay<'a> {
                 }
             }
         }
+        // On modelled files (manifest/stats-first), only planned columns have
+        // chunks; the rest of the columns live in `FieldRow::extra_bytes`.
+        let (mut extra_sel, mut extra_all) = (0u64, 0u64);
+        if !self.modelled.is_empty() {
+            for f in &self.s.dataset.fields {
+                if !f.is_tombstoned && !f.is_system_lineage {
+                    extra_all = extra_all.saturating_add(f.extra_bytes);
+                    if fields.contains(&f.field_id) {
+                        extra_sel = extra_sel.saturating_add(f.extra_bytes);
+                    }
+                }
+            }
+        }
         self.units
             .iter()
             .zip(of)
             .map(|(u, (part, all))| {
-                if all == 0 {
+                if self.modelled.contains(&self.files[u.file].file_id) && extra_all > 0 {
+                    let chunk_part = if all > u.bytes && all > 0 {
+                        (u.bytes as u128 * part as u128 / all as u128) as u64
+                    } else {
+                        part
+                    };
+                    let rest = u.bytes.saturating_sub(all);
+                    let extra_part = (rest as u128 * extra_sel as u128 / extra_all as u128) as u64;
+                    chunk_part.saturating_add(extra_part).min(u.bytes)
+                } else if all == 0 {
                     u.bytes
                 } else {
                     // A modelled file's bytes are its size: scale.

@@ -187,6 +187,10 @@ pub(super) fn project(s: &Snapshot, plan: &SimPlan) -> Projection {
         })
         .collect();
     // Indexing a row reads its column and writes an entry of about its size.
+    let new_vectors: f64 = rules::unindexed_vectors(ds)
+        .iter()
+        .map(|(_, bytes)| 2.0 * *bytes as f64)
+        .sum();
     let reindexed: f64 = ds
         .indices
         .iter()
@@ -200,7 +204,8 @@ pub(super) fn project(s: &Snapshot, plan: &SimPlan) -> Projection {
                 .sum();
             2.0 * col as f64 * (1.0 - coverage(i))
         })
-        .sum();
+        .sum::<f64>()
+        + new_vectors;
     let deleted_row_bytes = inside.saturating_sub(dead).saturating_sub(written);
     let mut freed = Freed {
         dead_column_bytes: dead,

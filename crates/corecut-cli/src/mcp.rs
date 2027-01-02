@@ -77,7 +77,7 @@ const SQL_AT_ONCE: usize = 2;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_SAMPLE_MB: u64 = 512;
 const MAX_LINE_BYTES: usize = 4 << 20;
-const INSTRUCTIONS: &str = "Corecut inspects the physical layout of Parquet, Iceberg and Lance datasets without reading row data. Statistic values are never returned; partition values appear as part of file paths and partition labels, and the reads reported for `queries` reveal whether a file may hold the value asked about. Scan a dataset, then read findings and run evidence SQL by evidence_id.";
+const INSTRUCTIONS: &str = "Corecut inspects the physical layout of Parquet, Iceberg, Delta Lake and Lance datasets without reading row data. Statistic values are never returned; partition values appear as part of file paths and partition labels, and the reads reported for `queries` reveal whether a file may hold the value asked about. Scan a dataset, then read findings and run evidence SQL by evidence_id; use check_table and find_deleted_files to check table integrity or locate recoverable deleted files.";
 
 fn server_info() -> Value {
     json!({"name": "corecut", "version": env!("CARGO_PKG_VERSION")})
@@ -254,9 +254,9 @@ fn tools() -> Value {
     let mut list = json!([
         {
             "name": "scan_dataset",
-            "description": "Probe a Parquet/Iceberg/Lance dataset (footers and metadata only, read-only) and return an archive handle with the overview and findings.",
+            "description": "Probe a Parquet/Iceberg/Delta/Lance dataset (footers and metadata only, read-only) and return an archive handle with the overview and findings.",
             "inputSchema": {"type": "object", "properties": with_s3(json!({
-                "uri": {"type": "string", "description": "s3://, gs://, abfss://, https:// or a local path under an allowed root"},
+                "uri": {"type": "string", "description": "s3://, gs://, abfss://, https:// (including an Iceberg REST catalog table URL), or a local path under an allowed root"},
                 "output": {"type": "string", "description": "Optional .corecut path under an allowed root"},
                 "metadata": {"type": "string", "description": "Explicit Iceberg metadata file"},
                 "max_requests": {"type": "integer", "minimum": 1},
@@ -272,7 +272,7 @@ fn tools() -> Value {
             "name": "check_table",
             "description": "Is every file an Iceberg, Delta or Lance table references there? Says what is missing (metadata, manifests, commits, data and delete files), whether rows are lost and how many. `state`: intact, unchecked (nothing is known to be missing, but `unchecked` files could not be looked at), recoverable (broken, no row lost), rows_lost, or undecided (see `blocked`). Read-only; `corecut rescue` on the command line writes the repaired table.",
             "inputSchema": {"type": "object", "properties": with_s3(json!({
-                "uri": {"type": "string", "description": "The table's directory: s3://, gs://, abfss:// or a local path under an allowed root"},
+                "uri": {"type": "string", "description": "The table's directory (s3://, gs://, abfss:// or a local path under an allowed root) or an Iceberg REST catalog table URL"},
                 "metadata": {"type": "string", "description": "The Iceberg metadata file the catalog names, whether it exists or not"}
             })), "required": ["uri"]}
         },
@@ -280,7 +280,7 @@ fn tools() -> Value {
             "name": "find_deleted_files",
             "description": "For an Iceberg, Delta or Lance table on S3, Google Cloud or Azure that misses files (see check_table): which of them the storage still keeps after deletion (S3 versioning, soft delete), and until when. `outcome`: nothing_missing, restorable (everything comes back), metadata_first (restore these, then ask again), partly, lost, or undecided (see `table.blocked`). Read-only: it restores nothing; `corecut undelete -o DIR` on the command line writes the script that does.",
             "inputSchema": {"type": "object", "properties": with_s3(json!({
-                "uri": {"type": "string", "description": "The table's directory: s3://, gs:// or abfss://"},
+                "uri": {"type": "string", "description": "The table's directory (s3://, gs:// or abfss://) or an Iceberg REST catalog table URL"},
                 "metadata": {"type": "string", "description": "The Iceberg metadata file the catalog names, whether it exists or not"}
             })), "required": ["uri"]}
         },
@@ -1117,17 +1117,35 @@ impl Server {
         Ok(Err(self.allowed(Path::new(handle))?))
     }
 
-    fn archive(&self, handle: &str) -> Result<Arc<Archive>> {
+    async fn archive(&self, handle: &str) -> Result<Arc<Archive>> {
         match self.find(handle)? {
             Ok((a, _)) => Ok(a),
-            Err(p) => Ok(Arc::new(archive::open(&p, DEFAULT_MEM_BUDGET)?)),
+            Err(p) => {
+                let a = tokio::task::spawn_blocking(move || archive::open(&p, DEFAULT_MEM_BUDGET))
+                    .await
+                    .map_err(|e| CoreError::Io(e.to_string()))??;
+                Ok(Arc::new(a))
+            }
         }
     }
 
     /// The table a call names and its Iceberg metadata file, where this
-    /// server may read them.
-    fn table_arg(&self, args: &Value) -> Result<(Location, Option<String>)> {
-        let loc = Location::parse(need(args, "uri")?)?;
+    /// server may read them. Resolves Iceberg REST catalog table URLs while
+    /// enforcing public-only HTTP and allowed-root confinement before and
+    /// after resolution.
+    async fn table_arg(&self, args: &Value, opts: &mut ScanOptions) -> Result<Location> {
+        let uri = need(args, "uri")?;
+        opts.metadata = str_arg(args, "metadata").map(str::to_string);
+        let loc = if corecut_core::catalog::is_table_url(uri) {
+            if let Location::Https(u) = Location::parse(uri)? {
+                refuse_internal_host(&u)?;
+            }
+            // Do not send ambient CORECUT_CATALOG_TOKEN to agent-chosen hosts
+            // over MCP (same policy as custom S3 endpoints).
+            corecut_core::catalog::locate(uri, None, opts).await?
+        } else {
+            Location::parse(uri)?
+        };
         match &loc {
             Location::Local(p) => {
                 self.allowed(p)?;
@@ -1138,11 +1156,14 @@ impl Server {
             | Location::Azure { .. }
             | Location::Hf { .. } => {}
         }
-        let metadata = str_arg(args, "metadata").map(str::to_string);
-        if let Some(meta) = &metadata {
+        if let Some(meta) = &opts.metadata {
             if meta.contains("://") {
-                if let Ok(Location::Local(mp)) = Location::parse(meta) {
-                    self.allowed(&mp)?;
+                match Location::parse(meta) {
+                    Ok(Location::Local(mp)) => {
+                        self.allowed(&mp)?;
+                    }
+                    Ok(Location::Https(mu)) => refuse_internal_host(&mu)?,
+                    _ => {}
                 }
             } else if Path::new(meta).is_absolute() {
                 self.allowed(Path::new(meta))?;
@@ -1150,20 +1171,19 @@ impl Server {
                 self.allowed(&p.join(meta))?;
             }
         }
-        Ok((loc, metadata))
+        Ok(loc)
     }
 
     async fn call(&self, name: &str, args: &Value, cx: &CallCx) -> Result<Value> {
         match name {
             "check_table" => {
-                let (loc, metadata) = self.table_arg(args)?;
-                let opts = ScanOptions {
+                let mut opts = ScanOptions {
                     max_requests: Some(AGENT_MAX_REQUESTS),
                     max_transfer_bytes: Some(AGENT_MAX_TRANSFER_BYTES),
-                    metadata,
                     store: store_opts(args)?,
                     ..ScanOptions::default()
                 };
+                let loc = self.table_arg(args, &mut opts).await?;
                 let reader: Arc<dyn RangeReader> = match &loc {
                     Location::Local(_) => Arc::new(ConfinedLocalReader::new(&self.roots)),
                     _ => reader_for(&loc, &opts.store)?,
@@ -1188,14 +1208,13 @@ impl Server {
                 Ok(v)
             }
             "find_deleted_files" => {
-                let (loc, metadata) = self.table_arg(args)?;
-                let opts = ScanOptions {
+                let mut opts = ScanOptions {
                     max_requests: Some(AGENT_MAX_REQUESTS),
                     max_transfer_bytes: Some(AGENT_MAX_TRANSFER_BYTES),
-                    metadata,
                     store: store_opts(args)?,
                     ..ScanOptions::default()
                 };
+                let loc = self.table_arg(args, &mut opts).await?;
                 let reader: Arc<dyn RangeReader> = match &loc {
                     Location::Local(_) => Arc::new(ConfinedLocalReader::new(&self.roots)),
                     _ => reader_for(&loc, &opts.store)?,
@@ -1218,7 +1237,6 @@ impl Server {
                 Ok(v)
             }
             "scan_dataset" => {
-                let (loc, metadata) = self.table_arg(args)?;
                 let output = str_arg(args, "output")
                     .map(|o| self.allowed(Path::new(o)))
                     .transpose()?;
@@ -1235,7 +1253,7 @@ impl Server {
                     })
                     .transpose()?;
                 // An agent's scan is bounded unless it asks for more.
-                let opts = ScanOptions {
+                let mut opts = ScanOptions {
                     max_requests: Some(
                         args.get("max_requests")
                             .and_then(Value::as_u64)
@@ -1244,7 +1262,6 @@ impl Server {
                     max_transfer_bytes: Some(
                         max_transfer_bytes.unwrap_or(AGENT_MAX_TRANSFER_BYTES),
                     ),
-                    metadata,
                     store: store_opts(args)?,
                     skip_orphans: args.get("skip_orphans").and_then(Value::as_bool) == Some(true),
                     keys: str_list(args, "keys"),
@@ -1252,6 +1269,7 @@ impl Server {
                     full_footers: args.get("full_footers").and_then(Value::as_bool) == Some(true),
                     ..ScanOptions::default()
                 };
+                let loc = self.table_arg(args, &mut opts).await?;
                 let reader: Arc<dyn RangeReader> = match &loc {
                     Location::Local(_) => Arc::new(ConfinedLocalReader::new(&self.roots)),
                     _ => reader_for(&loc, &opts.store)?,
@@ -1296,7 +1314,7 @@ impl Server {
                 }))
             }
             "get_overview_and_findings" => {
-                let a = self.archive(need(args, "archive")?)?;
+                let a = self.archive(need(args, "archive")?).await?;
                 let (s, sc) = scoped(&a.snapshot, args)?;
                 let mut v = serde_json::to_value(report::overview(&s, None)).unwrap_or_default();
                 if sc != Scope::All {
@@ -1310,7 +1328,7 @@ impl Server {
                 Ok(v)
             }
             "inspect_forensics" => {
-                let a = self.archive(need(args, "archive")?)?;
+                let a = self.archive(need(args, "archive")?).await?;
                 let (s, sc) = scoped(&a.snapshot, args)?;
                 Ok(json!({
                     "scope": scope::summary(&a.snapshot, &sc)?,
@@ -1321,7 +1339,7 @@ impl Server {
                 }))
             }
             "inspect_column_physics" => {
-                let a = self.archive(need(args, "archive")?)?;
+                let a = self.archive(need(args, "archive")?).await?;
                 let buckets = args
                     .get("skyline_buckets")
                     .and_then(Value::as_u64)
@@ -1344,12 +1362,12 @@ impl Server {
                 Ok(json!({ "datasets": rows }))
             }
             "diff_snapshots" => {
-                let b = self.archive(need(args, "before")?)?;
-                let a = self.archive(need(args, "after")?)?;
+                let b = self.archive(need(args, "before")?).await?;
+                let a = self.archive(need(args, "after")?).await?;
                 Ok(serde_json::to_value(report::diff(&b, &a)).unwrap_or_default())
             }
             "simulate_relayout" => {
-                let a = self.archive(need(args, "archive")?)?;
+                let a = self.archive(need(args, "archive")?).await?;
                 let (snap, sc) = scoped(&a.snapshot, args)?;
                 let queries = queries_arg(args)?;
                 let plan = plan_arg(args, &queries)?;
@@ -1441,8 +1459,8 @@ impl Server {
                 )
             }
             "prove_rewrite" => {
-                let b = self.archive(need(args, "before")?)?;
-                let a = self.archive(need(args, "after")?)?;
+                let b = self.archive(need(args, "before")?).await?;
+                let a = self.archive(need(args, "after")?).await?;
                 let queries = queries_arg(args)?;
                 let planned = [
                     "order_by",

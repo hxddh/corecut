@@ -2374,12 +2374,22 @@ impl Table<'_> {
                     entries,
                 } => {
                     let mut records = Vec::new();
-                    let mut count = Count::default();
+                    let mut added = Count::default();
+                    let mut existing = Count::default();
                     for (e, mut rec) in entries.iter().cloned() {
                         tally(&mut totals, &e);
-                        count.files += 1;
-                        count.rows += e.rows as i64;
-                        set(&mut rec, "status", Avro::Int(0));
+                        // Iceberg v3 Row Lineage: only ADDED (1) data entries
+                        // inherit first_row_id from the manifest list; EXISTING
+                        // (0) entries must carry an explicit first_row_id.
+                        if version >= 3 && content == 0 && e.first_row_id.is_none() {
+                            added.files += 1;
+                            added.rows += e.rows as i64;
+                            set(&mut rec, "status", Avro::Int(1));
+                        } else {
+                            existing.files += 1;
+                            existing.rows += e.rows as i64;
+                            set(&mut rec, "status", Avro::Int(0));
+                        }
                         set(&mut rec, "snapshot_id", Avro::Long(e.snapshot));
                         set(&mut rec, "sequence_number", Avro::Long(e.seq));
                         set(&mut rec, "file_sequence_number", Avro::Long(e.file_seq));
@@ -2400,8 +2410,8 @@ impl Table<'_> {
                         seq,
                         min_seq: entries.iter().map(|(e, _)| e.seq).min().unwrap_or(seq),
                         snapshot: id,
-                        added: Count::default(),
-                        existing: count,
+                        added,
+                        existing,
                         deleted: Count::default(),
                         counted: true,
                         partitions: Avro::Null,
@@ -2421,7 +2431,7 @@ impl Table<'_> {
                 .filter(|r| r.content == 0 && r.first_row_id.is_none())
             {
                 row.first_row_id = Some(next);
-                next += row.live().rows;
+                next += row.added.rows;
             }
         }
         let parent = r.version;

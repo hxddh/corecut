@@ -1589,13 +1589,13 @@ fn add_data_file(
             uncompressed_bytes: OptU64::NONE,
             unencoded_bytes: OptU64::NONE,
             codec: None,
-            encodings: stats
-                .column_layouts
-                .get(unit as usize)
-                .cloned()
-                .flatten()
-                .map(|l| EncList::new([format!("{LAYOUT_PREFIX}{l}")]))
-                .unwrap_or_default(),
+            encodings: if b.blob_fields.contains(&field) {
+                Some("blob".to_string())
+            } else {
+                stats.column_layouts.get(unit as usize).cloned().flatten()
+            }
+            .map(|l| EncList::new([format!("{LAYOUT_PREFIX}{l}")]))
+            .unwrap_or_default(),
             data_page_plain_ratio: None,
             dict_present: false,
             null_count: OptU64::NONE,
