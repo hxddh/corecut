@@ -279,11 +279,18 @@ fn an_agent_can_check_a_table() {
         .unwrap();
         serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap()
     };
-    ask(
+    let init = ask(
         1,
         "initialize",
         json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
     );
+    let instr = init["result"]["instructions"].as_str().unwrap_or("");
+    for want in ["Delta Lake", "check_table", "find_deleted_files"] {
+        assert!(
+            instr.contains(want),
+            "missing `{want}` in MCP instructions: {instr}"
+        );
+    }
     let r = ask(
         2,
         "tools/call",
