@@ -208,6 +208,20 @@ fn dialect_codec(dialect: Dialect, name: &str) -> String {
     }
 }
 
+/// Normalize a Parquet codec name from archive metadata, rejecting unknown or
+/// hostile strings before they can reach SQL/script templates.
+fn canonical_codec(name: &str) -> Option<&'static str> {
+    match name {
+        "LZ4" | "LZO" | "LZ4_RAW" => Some("LZ4_RAW"),
+        "UNCOMPRESSED" => Some("UNCOMPRESSED"),
+        "SNAPPY" => Some("SNAPPY"),
+        "GZIP" => Some("GZIP"),
+        "BROTLI" => Some("BROTLI"),
+        "ZSTD" => Some("ZSTD"),
+        _ => None,
+    }
+}
+
 /// The codec most bytes are in. A plan that names none is projected in it, so
 /// that is what its script writes.
 fn written_codec(s: &Snapshot) -> Option<super::CodecSpec> {
@@ -218,12 +232,7 @@ fn written_codec(s: &Snapshot) -> Option<super::CodecSpec> {
         }
     }
     let (name, _) = by.into_iter().max_by_key(|(_, bytes)| *bytes)?;
-    // Retired: written by no current engine.
-    let name = if matches!(name, "LZ4" | "LZO") {
-        "LZ4_RAW"
-    } else {
-        name
-    };
+    let name = canonical_codec(name)?;
     Some(super::CodecSpec {
         name: name.to_string(),
         level: None,
@@ -1519,5 +1528,23 @@ mod tests {
         assert_eq!(py_str("a\"b\n"), "\"a\\\"b\\n\"");
         assert_eq!(dotted("c.d.t", ident_bt), "`c`.`d`.`t`");
         assert!("sql".parse::<Dialect>().is_err());
+    }
+
+    #[test]
+    fn written_codec_rejects_unknown_or_hostile_names() {
+        for bad in [
+            "zstd; DROP TABLE x; --",
+            "ZSTD'); SELECT 1; --",
+            "zstd",
+            "",
+            "UNKNOWN",
+        ] {
+            assert_eq!(canonical_codec(bad), None, "{bad}");
+        }
+        assert_eq!(canonical_codec("LZ4"), Some("LZ4_RAW"));
+        assert_eq!(canonical_codec("LZO"), Some("LZ4_RAW"));
+        assert_eq!(canonical_codec("ZSTD"), Some("ZSTD"));
+        assert_eq!(canonical_codec("SNAPPY"), Some("SNAPPY"));
+        assert_eq!(canonical_codec("UNCOMPRESSED"), Some("UNCOMPRESSED"));
     }
 }

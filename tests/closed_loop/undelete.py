@@ -154,6 +154,12 @@ def attempt(store, label, files, gone, read, want, args=(), must="restorable", f
             p = subprocess.run(["bash", f"{out}/restore.sh"], capture_output=True, text=True, env=ENV)
             if p.returncode:
                 return fail(f"{name}: restore.sh: {p.stdout[-300:]} {p.stderr[-500:]}")
+            after_first = b.all()
+            p2 = subprocess.run(["bash", f"{out}/restore.sh"], capture_output=True, text=True, env=ENV)
+            if p2.returncode:
+                return fail(f"{name}: restore.sh (second run): {p2.stdout[-300:]} {p2.stderr[-500:]}")
+            if b.all() != after_first:
+                return fail(f"{name}: restore.sh second run changed the storage")
             steps += 1
         if got != "metadata_first" or steps > 4:
             break

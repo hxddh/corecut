@@ -768,9 +768,9 @@ for batch in requests-*.cfg; do
   requests=$(<"$batch")
   requests=${requests//@TOKEN@/$TOKEN}
   requests=${requests//@SAS@/$SAS}
-  answers=$(curl --silent --show-error --parallel --parallel-max 32 --retry 5 --retry-all-errors -K <(printf '%s\n' "$requests"))
-  # 412: the file is there already.
-  if refused=$(grep -Ev '^(2[0-9][0-9]|412) ' <<<"$answers"); then
+  answers=$(curl --silent --show-error --parallel --parallel-max 32 --retry 5 -K <(printf '%s\n' "$requests"))
+  # 409/412: the file is there already.
+  if refused=$(grep -Ev '^(2[0-9][0-9]|409|412) ' <<<"$answers"); then
     printf 'refused (HTTP status, file):\n%s\n' "${refused//$SAS/}" >&2
     exit 1
   fi
@@ -1041,5 +1041,28 @@ mod tests {
             ..g
         };
         assert!(script(&loc, &ScanOptions::default(), &[bad]).is_err());
+    }
+
+    #[test]
+    fn azure_restore_script_treats_409_as_already_present() {
+        let loc = Location::parse("abfss://c@acct.dfs.core.windows.net/t").unwrap();
+        let g = Gone {
+            key: "t/data/0.parquet".into(),
+            size: 10,
+            created_ms: None,
+            deleted_ms: Some(0),
+            expires_ms: None,
+            id: "12345".into(),
+            md5: None,
+            how: Restore::Undelete,
+        };
+        let out = script(&loc, &ScanOptions::default(), &[g]).unwrap();
+        let sh = out
+            .iter()
+            .find(|(n, _)| n == "restore.sh")
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .unwrap();
+        assert!(sh.contains("2[0-9][0-9]|409|412"), "{sh}");
+        assert!(!sh.contains("--retry-all-errors"), "{sh}");
     }
 }

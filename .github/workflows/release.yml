@@ -47,6 +47,8 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p corecut-cli --release --locked --target ${{ matrix.target }}
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
       - name: glibc baseline
         if: matrix.container != ''
         shell: bash
@@ -55,6 +57,14 @@ jobs:
           need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
           echo "requires glibc $need"
           [[ "$(printf '%s\n' "$need" 2.34 | sort -V | tail -1)" == "2.34" ]] || { echo "::error::needs glibc $need (> 2.34)"; exit 1; }
+      - name: macOS deployment baseline
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          need=$(otool -l "$bin" | awk '/minos/{print $2; exit}')
+          echo "requires macOS $need"
+          [[ -n "$need" && "$(printf '%s\n' "$need" 11.0 | sort -V | tail -1)" == "11.0" ]] || { echo "::error::needs macOS ${need:-unknown} (> 11.0)"; exit 1; }
       - name: Archive
         shell: bash
         run: ./scripts/package-cli.sh "${{ matrix.target }}" "${{ matrix.exe }}"

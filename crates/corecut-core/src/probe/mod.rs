@@ -155,7 +155,7 @@ pub fn reader_for(loc: &Location, opts: &StoreOptions) -> Result<Arc<dyn RangeRe
         } => Arc::new(http::HttpReader::azure(account, suffix, container, opts)?),
         Location::Https(url) => Arc::new(http::HttpReader::https(url)?),
         Location::Hf { repo, revision, .. } => {
-            Arc::new(http::HttpReader::hugging_face(repo, revision)?)
+            Arc::new(http::HttpReader::hugging_face_with(repo, revision, opts)?)
         }
     })
 }
