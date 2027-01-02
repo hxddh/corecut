@@ -7,7 +7,7 @@ catalog, no server: one program that only reads your tables.
 ## Install
 
 ```sh
-pip install https://github.com/hxddh/corecut/releases/download/v13.3.0/corecut-13.3.0-py3-none-manylinux_2_34_x86_64.whl
+pip install https://github.com/hxddh/corecut/releases/download/v13.3.1/corecut-13.3.1-py3-none-manylinux_2_34_x86_64.whl
 ```
 
 That is Linux x86_64. Wheels for other platforms, plain archives and the
